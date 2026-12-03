@@ -1,0 +1,15 @@
+[package]
+name = "xtx"
+version = "0.0.1"
+edition = "2021"
+description = "Inference engine specialised for RX 7900 XTX (gfx1100): Qwen3.6-35B-A3B (qwen35moe) with MTP speculative decoding"
+
+[dependencies]
+anyhow = "1"
+memmap2 = "0.9"
+libloading = "0.8"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+debug = false

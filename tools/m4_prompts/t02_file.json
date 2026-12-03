@@ -1,0 +1,7 @@
+{"messages": [{"role": "system", "content": "You can edit files with the provided tools."},
+              {"role": "user", "content": "Create a file notes/todo.md containing a checklist with three items: buy milk, call Anna, renew passport."}],
+ "tools": [{"type": "function", "function": {"name": "write_file", "description": "Write a file", "parameters": {"type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "overwrite": {"type": "boolean"}}, "required": ["path", "content"]}}},
+           {"type": "function", "function": {"name": "list_dir", "description": "List a directory", "parameters": {"type": "object",
+            "properties": {"path": {"type": "string"}}, "required": ["path"]}}}],
+ "chat_template_kwargs": {"enable_thinking": false}}

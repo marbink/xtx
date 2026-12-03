@@ -1,0 +1,7 @@
+{"messages": [{"role": "system", "content": "You are an agent. Use tools when they help."},
+              {"role": "user", "content": "Find the three most recent papers about speculative decoding and summarise their titles."}],
+ "tools": [{"type": "function", "function": {"name": "web_search", "description": "Search the web", "parameters": {"type": "object",
+            "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}}},
+           {"type": "function", "function": {"name": "read_url", "description": "Fetch a web page as text", "parameters": {"type": "object",
+            "properties": {"url": {"type": "string"}}, "required": ["url"]}}}],
+ "chat_template_kwargs": {"enable_thinking": false}}

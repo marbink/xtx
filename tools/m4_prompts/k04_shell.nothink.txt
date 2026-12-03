@@ -1,0 +1,1 @@
+Explain what this shell command does, step by step: find . -name "*.log" -mtime +7 -print0 | xargs -0 gzip -9

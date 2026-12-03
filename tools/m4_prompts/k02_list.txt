@@ -1,0 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
+
+/* singly linked list with insert, reverse and print */
+typedef struct node {

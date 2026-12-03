@@ -1,0 +1,201 @@
+//! Batched kernels (kernels/prefill.hip): WMMA GEMM for quantised weights, f32 GEMM for F32/BF16 weights,
+//! flash attention (prefill + decode), and the batched elementwise / MoE grouping / Gated DeltaNet kernels.
+use crate::gguf::QType;
+use crate::hip::{Args, Hip, Kernel, Module};
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+pub struct PK {
+    _m: Module,
+    gemm: HashMap<(QType, u32), Kernel>,
+    gemmf: HashMap<QType, Kernel>,
+    /// prefill flash attention per KV format (key: KvFmt::tag), decode/verify attention per (format, tokens 1..=5)
+    fattn: HashMap<&'static str, Kernel>,
+    fdq: HashMap<(&'static str, usize), Kernel>,
+    fdw: HashMap<&'static str, Kernel>,
+    /// decode / verify attention kernel: "fdw" WMMA (default), "fdq" dot2 (the M3-M5 fdec arithmetic); env XTX_DEC_ATTN
+    pub dec_attn: String,
+    pub merge: Kernel,
+    pub merge_b: Kernel,
+    kv_deq: Kernel,
+    attn_acc: Kernel,
+    pub prep_b: Kernel,
+    pub embed_q6: Kernel,
+    pub embed_q8: Kernel,
+    pub rn_b: Kernel,
+    pub swiglu: Kernel,
+    pub route: Kernel,
+    pub count: Kernel,
+    pub scan: Kernel,
+    pub scatter: Kernel,
+    pub conv: Kernel,
+    pub ring: Kernel,
+    pub gprep: Kernel,
+    pub gpre: Kernel,
+    pub gscan: Kernel,
+    pub gout: Kernel,
+    pub copy_row: Kernel,
+    pub wmma_test: Kernel,
+}
+
+/// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/prefill.hip), plus the Hadamard
+/// rotations llama.cpp applies to quantised caches (K and Q by H_256 when K is q8_0, V by H_64 when V is q8_0)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvFmt { pub kq8: bool, pub vq8: bool, pub krot: bool, pub vrot: bool }
+impl Default for KvFmt { fn default() -> Self { KvFmt { kq8: false, vq8: false, krot: false, vrot: false } } }
+impl KvFmt {
+    pub fn new(kq8: bool, vq8: bool, rot: bool) -> Self { KvFmt { kq8, vq8, krot: kq8 && rot, vrot: vq8 && rot } }
+    /// bytes per kv head of one layer: f16 ctx*256*2; q8_0 ctx*256 int8 + ctx*8 f16 scales
+    pub fn head_bytes(q8: bool, ctx: usize) -> usize { if q8 { ctx * 272 } else { ctx * 512 } }
+    pub fn hsk(&self, ctx: usize) -> usize { Self::head_bytes(self.kq8, ctx) }
+    pub fn hsv(&self, ctx: usize) -> usize { Self::head_bytes(self.vq8, ctx) }
+    pub fn tag(&self) -> &'static str { match (self.kq8, self.vq8) { (false, false) => "hh", (true, false) => "qh", (false, true) => "hq", (true, true) => "qq" } }
+    pub fn name(q8: bool) -> &'static str { if q8 { "q8_0" } else { "f16" } }
+    pub fn describe(&self) -> String {
+        format!("K {} V {}{}", Self::name(self.kq8), Self::name(self.vq8),
+                if self.krot || self.vrot { format!(" (Hadamard rotation{}{})", if self.krot { " K/Q H256" } else { "" }, if self.vrot { " V H64" } else { "" }) } else { String::new() })
+    }
+    /// --kv-type f16|q8_0 (both), -ctk/--cache-type-k, -ctv/--cache-type-v (llama.cpp spelling), --kv-rot on|off
+    /// (default on, as llama.cpp; env LLAMA_ATTN_ROT_DISABLE=1 also disables it)
+    pub fn from_args(a: &[String]) -> anyhow::Result<Self> {
+        let get = |names: &[&str]| -> Option<String> { a.iter().position(|x| names.contains(&x.as_str())).and_then(|i| a.get(i + 1)).cloned() };
+        let parse = |v: &str| -> anyhow::Result<bool> { match v { "f16" => Ok(false), "q8_0" | "q8" => Ok(true), _ => anyhow::bail!("KV cache type {v}: only f16 and q8_0 are supported") } };
+        let both = get(&["--kv-type"]).map(|v| parse(&v)).transpose()?;
+        let k = get(&["-ctk", "--cache-type-k"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false);
+        let v = get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false);
+        let env_off = std::env::var("LLAMA_ATTN_ROT_DISABLE").ok().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
+        let rot = match get(&["--kv-rot"]).as_deref() { Some("on") | Some("1") => true, Some("off") | Some("0") => false, Some(x) => anyhow::bail!("--kv-rot {x}: on|off"), None => !env_off };
+        Ok(Self::new(k, v, rot))
+    }
+}
+
+static KV_FMT: std::sync::OnceLock<KvFmt> = std::sync::OnceLock::new();
+/// process-wide KV cache format (set once from the command line by main; default f16)
+pub fn set_kv_fmt(k: KvFmt) { let _ = KV_FMT.set(k); }
+pub fn kv_fmt() -> KvFmt { KV_FMT.get().copied().unwrap_or_default() }
+
+pub const GEMM_TYPES: [QType; 7] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS];
+
+/// f32 bits as a kernel argument
+pub fn fb(v: f32) -> i64 { v.to_bits() as i64 }
+pub fn null() -> *mut c_void { std::ptr::null_mut() }
+
+impl PK {
+    pub fn load(h: &Hip) -> Result<Self> {
+        let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
+        let mut gemm = HashMap::new();
+        for q in GEMM_TYPES {
+            for bm in [64u32, 128] { gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}", q.kname().unwrap()))?); }
+        }
+        let mut gemmf = HashMap::new();
+        gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
+        gemmf.insert(QType::BF16, h.kernel(&m, "gemmf_bf16")?);
+        let k = |n: &str| h.kernel(&m, n);
+        let (mut fattn, mut fdq, mut fdw) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for tag in ["hh", "qh", "hq", "qq"] {
+            fattn.insert(tag, k(&format!("fattn_{tag}"))?);
+            if tag == "hh" { fattn.insert("chunk", k("fattn_chunk")?); }
+            fdw.insert(tag, k(&format!("fdw_{tag}"))?);
+            for nt in 1..=5 { fdq.insert((tag, nt), k(&format!("fdq_{tag}_{nt}"))?); }
+        }
+        Ok(Self {
+            gemm, gemmf, fattn, fdq, fdw, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdw".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
+            embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, route: k("moe_route_b")?, count: k("moe_count")?,
+            scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
+            gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
+        })
+    }
+
+    /// Y[r][n] = sum_k X[r][k] W[n][k] for a quantised W (n < nrows, multiple of 128), X f16 (row stride ldx halves).
+    /// Dense: rows 0..m. Grouped (tiles != null): up to `max_tiles` tiles read from the device tile list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(&self, h: &Hip, q: QType, w: *mut c_void, estride: usize, k: usize, nrows: usize, x: *mut c_void, ldx: usize,
+                xrows: *mut c_void, y: *mut c_void, ldy: usize, m: usize, tiles: *mut c_void, ntiles: *mut c_void, max_tiles: usize,
+                bm: u32) -> Result<()> {
+        if matches!(q, QType::F32 | QType::BF16) { bail!("gemm: use gemmf for {q:?}"); }
+        if nrows % 128 != 0 || k % 64 != 0 { bail!("gemm: nrows {nrows} % 128 or K {k} % 64 != 0"); }
+        let kern = self.gemm.get(&(q, bm)).with_context(|| format!("no gemm kernel for {q:?} bm {bm}"))?;
+        let gx = if tiles.is_null() { m.div_ceil(bm as usize) } else { max_tiles };
+        if gx == 0 { return Ok(()); }
+        h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
+            .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
+    }
+    /// f32-activation GEMM for F32/BF16 weights
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemmf(&self, h: &Hip, q: QType, w: *mut c_void, k: usize, n: usize, x: *mut c_void, ldx: usize, y: *mut c_void, ldy: usize, m: usize) -> Result<()> {
+        let kern = self.gemmf.get(&q).with_context(|| format!("no gemmf kernel for {q:?}"))?;
+        h.run(kern, (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1), 256, &mut Args::new().ptr(w).i32(k as i32).i32(n as i32)
+            .ptr(x).i32(ldx as i32).ptr(y).i32(ldy as i32).i32(m as i32))
+    }
+    /// prefill flash attention over `t` query tokens at positions pos0.. (pos0 read from posp), `nsplit` key splits.
+    /// q16 [t][16][256] f16 (scaled), kc/vc: K and V caches of one layer (format kv, head strides from ctx).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fattn(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, t: usize, posp: *mut c_void,
+                 nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
+        self.fattn_x(h, kv.tag(), q16, kc, vc, kv.hsk(ctx), kv.hsv(ctx), ctx, t, posp, nsplit, po, pml, 0, i32::MAX as usize, false)
+    }
+    /// fattn with explicit head strides, key range [jlo, jhi) and continuation of the previous chunk's online softmax
+    #[allow(clippy::too_many_arguments)]
+    pub fn fattn_x(&self, h: &Hip, tag: &str, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, t: usize,
+                   posp: *mut c_void, nsplit: usize, po: *mut c_void, pml: *mut c_void, jlo: usize, jhi: usize, cont: bool) -> Result<()> {
+        let nct = t.div_ceil(2);
+        let cw: usize = if nsplit >= 4 { 1 } else { 4 };
+        let (gx, gz) = if cw == 4 { (nct.div_ceil(4), nsplit) } else { (nct, nsplit.div_ceil(4)) };
+        h.run(&self.fattn[tag], (gx as u32, 2, gz as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64)
+            .i64(hsv as i64).i32(ctx as i32).i32(t as i32).ptr(posp).i32(cw as i32).i32(nsplit as i32).ptr(po).ptr(pml)
+            .i32(jlo.min(i32::MAX as usize) as i32).i32(jhi.min(i32::MAX as usize) as i32).i32(cont as i32))
+    }
+    /// prefill attention over a q8_0 cache: keys in chunks of `chunk` dequantised into the f16 scratch (kscr/vscr, head
+    /// stride chunk*512 bytes), the f16 kernel continues its online softmax chunk by chunk (nsplit 1). total = keys seen
+    /// by the last query (pos0 + t, host-side); f16 parts of the cache are read in place. po2/pml2: partials of chunks > 0
+    /// (folded into po/pml by attn_acc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fattn_q8(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, t: usize, posp: *mut c_void,
+                    total: usize, po: *mut c_void, pml: *mut c_void, kscr: *mut c_void, vscr: *mut c_void, chunk: usize,
+                    po2: *mut c_void, pml2: *mut c_void) -> Result<usize> {
+        let mut n = 0;
+        let off = |base: *mut c_void, k0: usize| -> *mut c_void { unsafe { (base as *mut u8).sub((k0 / 16) * 16 * 256 * 2) as *mut c_void } };
+        for (ci, k0) in (0..total).step_by(chunk).enumerate() {
+            let nk = (total - k0).min(chunk).div_ceil(16) * 16;
+            for (q8, src, dst) in [(kv.kq8, kc, kscr), (kv.vq8, vc, vscr)] {
+                if !q8 { continue; }
+                h.run(&self.kv_deq, ((nk / 16) as u32, 16, 2), 256, &mut Args::new().ptr(src).i32(ctx as i32).i64(KvFmt::head_bytes(true, ctx) as i64)
+                    .ptr(dst).i64((chunk * 512) as i64).i32(k0 as i32).i32((dst == vscr) as i32))?;
+                n += 1;
+            }
+            let (kp, hsk) = if kv.kq8 { (off(kscr, k0), chunk * 512) } else { (kc, ctx * 512) };
+            let (vp, hsv) = if kv.vq8 { (off(vscr, k0), chunk * 512) } else { (vc, ctx * 512) };
+            let (o, ml) = if ci == 0 { (po, pml) } else { (po2, pml2) };
+            // one chunk holds every key: the plain f16 kernel (faster code than the range-limited one)
+            let tag = if total <= chunk { "hh" } else { "chunk" };
+            self.fattn_x(h, tag, q16, kp, vp, hsk, hsv, ctx, t, posp, 1, o, ml, k0, k0 + chunk, false)?;
+            n += 1;
+            if ci > 0 { h.run(&self.attn_acc, (16, t as u32, 1), 256, &mut Args::new().ptr(po).ptr(pml).ptr(po2).ptr(pml2))?; n += 1; }
+        }
+        Ok(n)
+    }
+    /// decode / verify attention of `nt` (1..=5) tokens at positions pos0.. (posp), split layout per token (see fdq_impl)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fdq(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
+               nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
+        if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
+        if self.dec_attn == "fdw" {
+            let cw = match nt { 1 => 1, 2 => 2, _ => 4 };
+            return h.run(&self.fdw[kv.tag()], (nt.div_ceil(cw) as u32, 2, (nsplit * cw).div_ceil(4) as u32), 128, &mut Args::new().ptr(q16)
+                .ptr(kc).ptr(vc).i64(kv.hsk(ctx) as i64).i64(kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp).i32(cw as i32)
+                .i32(nsplit as i32).ptr(po).ptr(pml));
+        }
+        let k = self.fdq.get(&(kv.tag(), nt)).with_context(|| format!("no fdq kernel for {nt} tokens"))?;
+        h.run(k, (nsplit as u32, 2, 1), 256, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(kv.hsk(ctx) as i64).i64(kv.hsv(ctx) as i64)
+            .i32(ctx as i32).ptr(posp).i32(nsplit as i32).ptr(po).ptr(pml))
+    }
+    /// attn_prep_b launch: Q/K norm + RoPE (+ rotation) for t tokens; K/V stored at pos0.. into the caches of one layer
+    #[allow(clippy::too_many_arguments)]
+    pub fn prep(&self, h: &Hip, kv: KvFmt, qkv: *mut c_void, ld: usize, qn: *mut c_void, kn: *mut c_void, kc: *mut c_void, vc: *mut c_void,
+                posp: *mut c_void, ctx: usize, t: usize, q16: *mut c_void, qscale: f32, eps: f32, theta_scale: f32, n_rot: usize) -> Result<()> {
+        h.run(&self.prep_b, (18, t as u32, 1), 256, &mut Args::new().ptr(qkv).i32(ld as i32).ptr(qn).ptr(kn).ptr(kc).ptr(vc).ptr(posp)
+            .i32(ctx as i32).ptr(q16).i64(fb(qscale)).i64(fb(eps)).i64(fb(theta_scale)).i32(n_rot as i32).i64(kv.hsk(ctx) as i64)
+            .i64(kv.hsv(ctx) as i64).i32(kv.kq8 as i32).i32(kv.vq8 as i32).i32(kv.krot as i32).i32(kv.vrot as i32))
+    }
+}

@@ -1,0 +1,16 @@
+# build output and local toolchain
+target/
+rust-home/
+*.hsaco
+__pycache__/
+# all run outputs: logs, dumps, window results, replay JSON, learned states, rankings
+out/
+models/
+# binary dumps, draft-vocabulary rankings (u32 id lists) and learned count/state files
+*.f32
+*.bin
+*.counts
+*.counts.tmp
+state/
+# local environment overrides
+.env

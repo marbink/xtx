@@ -1,0 +1,8 @@
+{"messages": [{"role": "system", "content": "You are a helpful assistant."},
+              {"role": "user", "content": "What's the weather in Oslo?"},
+              {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}]},
+              {"role": "tool", "tool_call_id": "c1", "content": "{\"temp_c\": -3, \"sky\": \"snow\", \"wind_kmh\": 20}"},
+              {"role": "user", "content": "And should I take the bike tomorrow? Check tomorrow too."}],
+ "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather forecast for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}],
+ "chat_template_kwargs": {"enable_thinking": false}}

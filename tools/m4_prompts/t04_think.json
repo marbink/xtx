@@ -1,0 +1,3 @@
+{"messages": [{"role": "user", "content": "Convert 72 degrees Fahrenheit to Celsius using the tool, then tell me if it is warm."}],
+ "tools": [{"type": "function", "function": {"name": "calculator", "description": "Evaluate an arithmetic expression", "parameters": {"type": "object",
+            "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}}]}
