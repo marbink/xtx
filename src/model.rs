@@ -115,6 +115,44 @@ pub(crate) fn opt3_off(what: &str) -> bool {
     std::env::var("XTX_OPT3_OFF").map(|v| v.split(',').any(|x| x == what || x == "all")).unwrap_or(false)
 }
 
+/// Infinity Cache study: XTX_IC=g1,g2,.. selects groups of main-model loads made non-temporal (no allocation in the L2
+/// / Infinity Cache; default IC_DEFAULT, XTX_IC=none = off):
+/// w (the main model's GEMV weights incl. the LM head = XTX_NT=1), router (F32 router weights of norm_router), ab (F32
+/// ssm_alpha/beta weights of norm9_ab), state (GDN state loads + stores of gdn_b / gdn_bw), replay (the same in
+/// gdn_replay), kv (K/V cache loads of the fdx attention, all phases), head (the main LM head; wproj / wout / wexp:
+/// subsets of w, see role_nt). The MTP block and the draft head keep cached loads. Same values (kernels/model_ic.hsaco,
+/// kernels/prefill_ic.hsaco, kernels/gemv_nt.hsaco).
+pub(crate) fn ic_nt(group: &str) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let v = V.get_or_init(ic_groups);
+    v.split(',').any(|x| x == group || x == "all")
+}
+/// default XTX_IC groups (kept after the IC study: rounds -5%, plain TG +7-8%, bit-identical); XTX_IC=none = the
+/// 302c8e7 cache policy (everything allocates)
+pub(crate) const IC_DEFAULT: &str = "w,router,ab,state,replay";
+pub(crate) fn ic_groups() -> String {
+    match std::env::var("XTX_IC") { Ok(v) if v == "none" || v == "0" => String::new(), Ok(v) => v, Err(_) => IC_DEFAULT.to_string() }
+}
+/// Anomaly 5 experiment: XTX_NT=1 = every main-model GEMV (layers + LM head) non-temporal
+pub(crate) fn nt_legacy() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_NT").map(|v| v == "1").unwrap_or(false))
+}
+/// XTX_IC GEMV groups: wproj (attn_qkv, gdn_qkvz), wout (attn_out, gdn_out), wexp (routed + shared experts), w = the
+/// three, head (the main LM head)
+pub(crate) fn role_nt(group: &str) -> bool { nt_legacy() || ic_nt(group) || (group != "head" && ic_nt("w")) }
+/// sets QKernels::ntrole for one GEMV call site (effective only inside an NtOn region = the main model), restores it
+pub(crate) struct NtRole<'a>(&'a std::cell::Cell<bool>, bool);
+impl<'a> NtRole<'a> {
+    pub fn new(c: &'a std::cell::Cell<bool>, group: &str) -> Self { let prev = c.get(); c.set(role_nt(group)); Self(c, prev) }
+}
+impl Drop for NtRole<'_> { fn drop(&mut self) { self.0.set(self.1); } }
+/// kernels/model_ic.hsaco if any XTX_IC group of model.hip kernels is on
+pub(crate) fn ic_module(h: &Hip) -> Result<Option<Module>> {
+    if !["router", "ab", "state", "replay"].iter().any(|g| ic_nt(g)) { return Ok(None); }
+    Ok(Some(h.load_module(&std::fs::read("kernels/model_ic.hsaco").context("kernels/model_ic.hsaco (run ./build.sh)")?)?))
+}
+
 /// Opt 9 same-binary A/B: XTX_OPT9_OFF=act (moe_act(_b) as its own launch) [,...] or all; results identical
 pub(crate) fn opt9_off(what: &str) -> bool {
     std::env::var("XTX_OPT9_OFF").map(|v| v.split(',').any(|x| x == what || x == "all")).unwrap_or(false)
@@ -322,6 +360,14 @@ impl<'g> Model<'g> {
             },
             n9ab: [h.kernel(&m, "norm9_ab_f32")?, h.kernel(&m, "norm9_ab_bf16")?],
         };
+        let mut k = k;
+        let icm = ic_module(h)?;
+        if let Some(im) = &icm {
+            if ic_nt("router") { for (n, kk) in k.nr.iter_mut() { if n.starts_with("f32") { *kk = h.kernel(im, &format!("norm_router_{n}"))?; } } }
+            if ic_nt("ab") { k.n9ab[0] = h.kernel(im, "norm9_ab_f32")?; }
+            if ic_nt("state") { k.gdn_bw = h.kernel(im, "gdn_bw")?; }
+            println!("model: Infinity Cache policy XTX_IC={} (non-temporal main-model loads; XTX_IC=none = all cached)", ic_groups());
+        }
         // smalls: norms that are needed across block boundaries (resident in every mode)
         let mut sp = Plan::default();
         let mut norm_attn = vec![]; let mut norm_post = vec![];
@@ -626,6 +672,7 @@ impl<'g> Model<'g> {
         let mut ab_done = false;   // ssm_alpha/beta of this layer already computed by the previous layer's norm9_ab
         // Opt 3: GDN layers out of place with gdn_bw (B = 1), slot parity toggled by argmax_mb (XTX_OPT3_OFF=dec: gdn_step)
         let dec_bw = !opt2_off("argmax") && !opt3_off("dec");
+        let _nt = NtOn::new(&self.ks.nt);
         for (ri, &il) in self.run_layers.iter().enumerate() {
             let ly = &self.layers[il];
             let base = self.block(h, il)?;
@@ -634,6 +681,7 @@ impl<'g> Model<'g> {
             self.pf_join(h, ri)?;
             if ly.attn {
                 let _o = prof::op(|| wop("attn_qkv", &ly.qkv, 1));
+                let _nr = NtRole::new(&self.ks.ntrole, "wproj");
                 self.gemv(h, base, &ly.qkv, b.hq.ptr, b.hd.ptr, b.proj.ptr, null, 1, 0)?;
                 self.pf_fork(h, ri)?;
                 d(format!("Qcur_full-{il}"), b.proj.ptr, 8192)?;
@@ -658,10 +706,12 @@ impl<'g> Model<'g> {
                     .buf(&b.proj).i32(0).buf(&b.of).ptr(crate::qk::null()).buf(&b.oq).buf(&b.od).i32(self.kv.vrot as i32))?;
                 d(format!("attn_gated-{il}"), b.of.ptr, 4096)?;
                 let _o = prof::op(|| wop("attn_out", &ly.wo, 1));
+                let _nr = NtRole::new(&self.ks.ntrole, "wout");
                 self.gemv(h, base, &ly.wo, b.oq.ptr, b.od.ptr, b.y.ptr, null, 1, 0)?;
                 d(format!("attn_output-{il}"), b.y.ptr, 2048)?;
             } else {
                 let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz, 1));
+                let _nr = NtRole::new(&self.ks.ntrole, "wproj");
                 self.gemv(h, base, &ly.qkvz, b.hq.ptr, b.hd.ptr, b.proj.ptr, null, 1, 0)?;
                 self.pf_fork(h, ri)?;
                 let _o = prof::op(|| wop("gdn_ab", &ly.ab, 1));
@@ -681,6 +731,7 @@ impl<'g> Model<'g> {
                 }
                 d(format!("gdn_gated_out-{il}"), b.of.ptr, 4096)?;
                 let _o = prof::op(|| wop("gdn_out", &ly.ssm_out, 1));
+                let _nr = NtRole::new(&self.ks.ntrole, "wout");
                 self.gemv(h, base, &ly.ssm_out, b.oq.ptr, b.od.ptr, b.y.ptr, null, 1, 0)?;
                 d(format!("linear_attn_out-{il}"), b.y.ptr, 2048)?;
             }
@@ -703,6 +754,7 @@ impl<'g> Model<'g> {
             d(format!("shared_expert_gate_sigmoid-{il}"), p(b.wts.ptr, 32), 1)?;
             // Opt 9: swiglu + q8 as the epilogue of the gate/up launch (not while dumping: moe_act also writes the f32 af)
             let _o = prof::op(|| eop("moe_gate_up", &ly.gu, b.ids.ptr, 8, Some(&ly.gu_sh), 1));
+            let _nr = NtRole::new(&self.ks.ntrole, "wexp");
             let fused = if dumping || opt9_off("act") { None } else {
                 let ga = GemvArgs { w: p(base, ly.gu.off), k: ly.gu.k, nrows: ly.gu.nrows, expert_stride: ly.gu.estride, ids: b.ids.ptr, nslots: 8, x_stride: 0 };
                 let ms = &ly.gu_sh;
@@ -718,6 +770,7 @@ impl<'g> Model<'g> {
             }
             d(format!("ffn_moe_swiglu-{il}"), b.af.ptr, 8 * 512)?;
             let _o = prof::op(|| eop("moe_down", &ly.down, b.ids.ptr, 8, Some(&ly.down_sh), 1));
+            let _nr = NtRole::new(&self.ks.ntrole, "wexp");
             self.moe_shared(h, base, &ly.down, b.aq.ptr, b.ad.ptr, b.y.ptr, 512, &ly.down_sh, p(b.aq.ptr, 8 * 512), p(b.ad.ptr, 8 * 16 * 4), p(b.y.ptr, 8 * 2048 * 4))?;
             d(format!("ffn_moe_down-{il}"), b.y.ptr, 8 * 2048)?;
             let next = if ri + 1 < self.run_layers.len() { self.norm_attn[self.run_layers[ri + 1]] } else { self.norm_out };
@@ -736,6 +789,7 @@ impl<'g> Model<'g> {
         let base = self.block(h, nl)?;
         let _ph = prof::phase("lm-head");
         let _o = prof::op(|| wop("lm_head", &self.head, 1).lt("head"));
+        let _nr = NtRole::new(&self.ks.ntrole, "head");
         self.gemv(h, base, &self.head, b.hq.ptr, b.hd.ptr, b.logits.ptr, null, 1, 0)?;
         let _o = prof::op(|| Op::new("argmax").lt("head"));
         self.argmax(h, b.logits.ptr, c.vocab, b.tok.ptr, b.pos.ptr, if dec_bw && self.n_gdn > 0 { b.par.ptr } else { crate::qk::null() })?;
@@ -919,6 +973,7 @@ impl<'g> Model<'g> {
                 d(format!("attn_norm-{il}"), pb.hf.ptr, 2048)?;
                 if ly.attn {
                     let _o = prof::op(|| wop("attn_qkv", &ly.qkv, u));
+                    let _nr = NtRole::new(&self.ks.ntrole, "wproj");
                     gemm(base, &ly.qkv, &pb.h16, &pb.proj)?;
                     let (kcl, vcl) = self.kv_layer(ly.kv_idx);
                     self.launches.set(self.launches.get() + 4);
@@ -938,10 +993,12 @@ impl<'g> Model<'g> {
                     h.run(&pk.merge, (16, u as u32, 1), 256, &mut Args::new().buf(&pb.po).buf(&pb.pml).i32(1).i32(u as i32).buf(&b.pos)
                         .buf(&pb.proj).i32(9216).ptr(null).buf(&pb.o16).ptr(null).ptr(null).i32(self.kv.vrot as i32))?;
                     let _o = prof::op(|| wop("attn_out", &ly.wo, u));
+                    let _nr = NtRole::new(&self.ks.ntrole, "wout");
                     gemm(base, &ly.wo, &pb.o16, &pb.y)?;
                     d(format!("attn_output-{il}"), pb.y.ptr, 2048)?;
                 } else {
                     let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz, u));
+                    let _nr = NtRole::new(&self.ks.ntrole, "wproj");
                     gemm(base, &ly.qkvz, &pb.h16, &pb.proj)?;
                     let _o = prof::op(|| wop("gdn_ab", &ly.ab, u));
                     gemmf(base, &ly.ab, &pb.ab)?;
@@ -961,6 +1018,7 @@ impl<'g> Model<'g> {
                     self.run(h, &pk.gout, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().buf(&pb.o).buf(&pb.proj).i32(12288)
                         .ptr(p(base, ly.ssm_norm)).buf(&pb.o16).i64(fb(c.eps)).i32(u as i32))?;
                     let _o = prof::op(|| wop("gdn_out", &ly.ssm_out, u));
+                    let _nr = NtRole::new(&self.ks.ntrole, "wout");
                     gemm(base, &ly.ssm_out, &pb.o16, &pb.y)?;
                     d(format!("linear_attn_out-{il}"), pb.y.ptr, 2048)?;
                 }
@@ -1016,9 +1074,16 @@ impl<'g> Model<'g> {
         self.resid_norm(h, null, null, 0, self.norm_out)?;
         let base = self.block(h, nl)?;
         let _o = prof::op(|| wop("lm_head", &self.head, 1).lt("head"));
+        let _nr = NtRole::new(&self.ks.ntrole, "head");
         self.gemv(h, base, &self.head, b.hq.ptr, b.hd.ptr, b.logits.ptr, null, 1, 0)?;
         let _o = prof::op(|| Op::new("argmax").lt("head"));
         self.argmax(h, b.logits.ptr, c.vocab, b.tok.ptr, b.pos.ptr, crate::qk::null())?;
         Ok(())
     }
 }
+
+/// Anomaly 5: turns the non-temporal GEMV switch (QKernels::nt, effective only with XTX_NT=1) on for the main model's
+/// layers and LM head of a decode step / verify; off again when dropped (MTP drafts and ingest keep cached loads)
+pub(crate) struct NtOn<'a>(&'a std::cell::Cell<bool>);
+impl<'a> NtOn<'a> { pub fn new(c: &'a std::cell::Cell<bool>) -> Self { c.set(true); Self(c) } }
+impl Drop for NtOn<'_> { fn drop(&mut self) { self.0.set(false); } }

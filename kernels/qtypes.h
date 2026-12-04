@@ -23,15 +23,44 @@
 
 // RDNA3 supports unaligned global loads (KFD sets SH_MEM_CONFIG alignment_mode=unaligned), so a dword load from a
 // 2-byte aligned address is one instruction. The GEMV verification checks this on every type.
-static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return *(const uint32_t *) p; }
-static __device__ __forceinline__ uint2 ld64(const uint8_t * p) { return *(const uint2 *) p; }
+// Anomaly 5 (experiment): kernels/gemv_nt.hsaco is gemv.hip built with -DXTX_NT_WEIGHTS: every weight load of the
+// T::load functions below is non-temporal (gfx1100: "slc dlc" = no allocation in the Infinity Cache), so streamed
+// weights do not evict small re-read data (routers, GDN state, KV, the draft head). Same values. Used for the main
+// model's layers and LM head when XTX_NT=1 (src/model.rs).
+typedef uint32_t u32x2e __attribute__((ext_vector_type(2)));
+typedef uint32_t u32x4e __attribute__((ext_vector_type(4)));
+#ifdef XTX_NT_WEIGHTS
+#define WLD(T, p) __builtin_nontemporal_load((const T *)(p))
+#else
+#define WLD(T, p) (*(const T *)(p))
+#endif
+// Infinity Cache study (kernels/model_ic.hsaco = model.hip built with -DXTX_IC_NT): the F32/BF16 weight loads of the
+// fused router / ab kernels (FLD) and the GDN state loads / stores of gdn_b / gdn_bw / gdn_replay (SLD / SST) are
+// non-temporal (no IC allocation); selected per group at run time by XTX_IC (src/model.rs). Same values.
+// kernels/prefill_ic.hsaco (prefill.hip -DXTX_IC_NT): the K / V cache loads of the fdx decode attention (KLD4 / KLD2).
+typedef float f32x4e __attribute__((ext_vector_type(4)));
+#ifdef XTX_IC_NT
+static __device__ __forceinline__ uint4 KLD4(const void * p) { const u32x4e v = __builtin_nontemporal_load((const u32x4e *) p); return make_uint4(v.x, v.y, v.z, v.w); }
+static __device__ __forceinline__ uint2 KLD2(const void * p) { const u32x2e v = __builtin_nontemporal_load((const u32x2e *) p); return make_uint2(v.x, v.y); }
+#define FLD(T, p) __builtin_nontemporal_load((const T *)(p))
+static __device__ __forceinline__ float4 SLD(const float * p) { const f32x4e v = __builtin_nontemporal_load((const f32x4e *) p); return make_float4(v.x, v.y, v.z, v.w); }
+static __device__ __forceinline__ void SST(float * p, float4 v) { __builtin_nontemporal_store(f32x4e{v.x, v.y, v.z, v.w}, (f32x4e *) p); }
+#else
+#define KLD4(p) (*(const uint4 *)(p))
+#define KLD2(p) (*(const uint2 *)(p))
+#define FLD(T, p) (*(const T *)(p))
+#define SLD(p) (*(const float4 *)(p))
+#define SST(p, v) (*(float4 *)(p) = (v))
+#endif
+static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return WLD(uint32_t, p); }
+static __device__ __forceinline__ uint2 ld64(const uint8_t * p) { const u32x2e v = WLD(u32x2e, p); return make_uint2(v.x, v.y); }
 // dword load that the compiler may not narrow to a d16/u8 load: sub-dword loads write half registers, and a half
 // register with a pending load blocks reads of the other half, which serialises the software pipeline
 // (the asm only hides the identity byte selector in an SGPR, so the v_perm demands all bits without waiting on the load)
 static __device__ __forceinline__ uint32_t ld32k(const uint8_t * p) {
     uint32_t sel = 0x03020100u;
     asm volatile("" : "+s"(sel));
-    return __builtin_amdgcn_perm(0u, *(const uint32_t *) p, sel);
+    return __builtin_amdgcn_perm(0u, WLD(uint32_t, p), sel);
 }
 static __device__ __forceinline__ float ldh(const uint8_t * p) { return __half2float(*(const __half *) p); }
 static __device__ __forceinline__ float h2f(uint32_t bits16) { return __half2float(__ushort_as_half((unsigned short) bits16)); }
@@ -351,7 +380,7 @@ struct T_F32 {
     static constexpr int QK = 32, BYTES = 128, UNITS = 1;
     static __device__ __forceinline__ void deq(const uint8_t * b, int, float * o) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { const float4 v = ((const float4 *) b)[i]; o[4*i] = v.x; o[4*i+1] = v.y; o[4*i+2] = v.z; o[4*i+3] = v.w; }
+        for (int i = 0; i < 8; ++i) { const f32x4e v = FLD(f32x4e, (const f32x4e *) b + i); o[4*i] = v.x; o[4*i+1] = v.y; o[4*i+2] = v.z; o[4*i+3] = v.w; }
     }
 };
 struct T_BF16 {
@@ -359,7 +388,7 @@ struct T_BF16 {
     static __device__ __forceinline__ void deq(const uint8_t * b, int, float * o) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint4 v = ((const uint4 *) b)[i];
+            const u32x4e v = FLD(u32x4e, (const u32x4e *) b + i);
             const uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
             for (int k = 0; k < 4; ++k) { o[8*i + 2*k] = __uint_as_float(w[k] << 16); o[8*i + 2*k + 1] = __uint_as_float(w[k] & 0xFFFF0000u); }
@@ -400,7 +429,7 @@ typedef Wide<T_Q2_K, 4> T_Q2_K_X4;   typedef Wide<T_Q3_K, 4> T_Q3_K_X4;   typede
 typedef Wide<T_IQ4_XS, 4> T_IQ4_XS_X4;
 // IQ2_S / IQ3_S half blocks (128 weights) with explicit 16-byte loads: the generic Wide<> leaves them as dword loads
 // because the fields are only 2-byte aligned (the hardware runs in unaligned mode, the compiler cannot know that)
-static __device__ __forceinline__ uint4 ld128(const uint8_t * p) { return *(const uint4 *) p; }
+static __device__ __forceinline__ uint4 ld128(const uint8_t * p) { const u32x4e v = WLD(u32x4e, p); return make_uint4(v.x, v.y, v.z, v.w); }
 struct T_IQ2_S_X4 : T_IQ2_S {
     static constexpr int UNITS = 2;
     struct R { uint4 g, sg; uint32_t qh, sc, d; };

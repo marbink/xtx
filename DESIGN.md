@@ -1544,3 +1544,187 @@ soak 0 errors, VRAM flat. The prefill attention fix changes outputs slightly vs 
 dependence on stale KV); MTP vs plain and anchors on vs off are bit-identical. Profiler headroom (real clocks): decode
 step 4.42 ms vs a 2.37 ms bandwidth lower bound (3.14 ms with 308 launch boundaries at 2.45 us), MTP3 round 7.14 vs
 4.41 ms target; read ceiling 918 GB/s, WMMA f16 peak 119 TFLOP/s.
+
+## Anomalies (2026-12-04, from the profiler window)
+
+One commit per item, each bit-identical: spec-check layers 2 / 3 (MTP, forced drafts, roll-backs + fixup, vary-nd
+graphs) 0 differing rows and reference logits == dd576c4; generate plain == MTP3 == dd576c4 (tools/opt_gen_ident.sh,
+19/19); opt7_serve_test ALL PASS. All numbers below are partial-model (layer 3 + MTP, vocab 16384) or kernel benches on
+the dev GPU while another GPU workload was running; the full-model effect is measured by `tools/anom_window.sh` (pending). Same-binary
+switches: `XTX_ANOM_OFF=sample,order` (or `all`); microbenchmarks: `xtx anom-bench --icache | --ic` (src/anom.rs).
+
+1. **Draft 0 ~100 us slower than drafts 1/2** (mtp_eh p99 21 vs p50 6.7 us). Cause: cold weights, not a kernel
+   problem. Every kernel of draft 0 is slower (lm_head 99 vs 37, attn_qkv 27 vs 13.5, mtp_eh 18.6 vs 8.3, attn_out 16
+   vs 7.4, router / experts +4..6): the verify streams ~1.5 GB (the LM head alone 417 MB) and gdn_replay then rewrites
+   up to 126 MB of GDN state right before the next draft 0, so nothing of the MTP block survives in the 96 MB Infinity
+   Cache. The mtp_eh variance is rounds with vs without a replay. Fix (f1b4cb5): gdn_replay runs before the MTP ingest
+   (independent data), so the 24 MB the ingest reads (mtp_eh, attn_qkv) are still cached for draft 0. Emulated
+   (`XTX_DEV_FLUSH_MB=128 XTX_DEV_FLUSH_AT=replay`, a 128 MB read in the replay slot): draft 0 199 -> 175 us, round
+   nd 3 0.876 -> 0.852 ms. Only rounds with a rejected draft gain. Tried and dropped: a side-stream prefetch of the rest
+   of draft 0's weights (compact head, attn_out, router, shared expert) inside the round graph. Draft 0 got 20 us
+   faster, but the forked branch slowed the main stream more (round +12..+33 us at the round end, +360 us when forked
+   at draft 0).
+2. **Sampling ~70 us per round with no bytes read** (9c25559): one 1024-thread workgroup per row walked 248k logits.
+   Now a grid of 16 workgroups per row. Greedy: per-WG max + last-WG reduce. Sampled: per-WG top-K, union, then the
+   dd576c4 tail on the union, so the candidate set, tie rule and RNG are unchanged. sample-test, 4 rows: greedy
+   29.9 -> 6.1 us, k40 199.8 -> 44.0, k0 244.5 -> 102.2.
+3. **fdx_hh 16-18 us at short depth** (56152e2). The scheduler had interleaved the K / q loads with the dependent WMMA
+   chain (~8 serial memory round trips). The q heads are now staged in LDS, with a sched_barrier. fattn-bench: depth 128
+   5.8 -> 5.0 us, 32k T=4 153 -> 136, 127k T=4 513 -> 477, 127k T=1 equal. The rest is the shell (~3 us of launch +
+   output writes) plus the dependent QK / softmax / PV latency. Cold code is not a cause (anom-bench --icache).
+4. **gdn_replay p50 ~5 us, p99 ~135 us: expected, no change.** The kernel exits at once when every draft was accepted
+   (n >= B-1). Otherwise it reads and writes 30 layers x 32 heads x 128x128 f32 (2 x 63 MB): 126 MB in ~135 us =
+   ~930 GB/s, the DRAM ceiling. The work is data-dependent and already at the floor. Its real cost is the side effect
+   on item 1 (it flushes the IC), which the reorder addresses.
+5. **Infinity Cache pollution (experiment, e1e17f0).** `anom-bench --ic` (dev GPU shared with another workload, so noisy):
+   - The streaming GB/s of a 512 MB buffer is the same for every policy (808-826 GB/s).
+   - With the `dlc` bit (`__builtin_nontemporal_load` emits `slc dlc`), re-reads of 40 x 2 MB / 4 x 8 MB small buffers
+     stay hot inside the stream: 2.8 / 5.5 us vs 5.4 / 12.0 plain (= cold).
+   - glc / slc alone do nothing. The 55 MB single buffer does not benefit.
+
+   Applied opt-in as `XTX_NT=1`: kernels/gemv_nt.hsaco has every weight load non-temporal, used for the main model's
+   GEMVs (decode step, verify; the MTP draft and ingest keep cached loads).
+   - Emulated full-model verify (`XTX_DEV_FLUSH_NT=1`): round nd 3 0.853 -> 0.790 ms.
+   - Without emulation the partial model's weights fit in the IC, and NT loses those hits (decode step 0.117 ->
+     0.142 ms). Neither case is the full model.
+
+   **OFF by default until the window A/B** (`sc_nt_*`, `gen_nt_mtp3` in tools/anom_window.sh).
+
+### Anomalies: full-model window result (tools/anom_window.sh, d3590f4 vs dd576c4)
+- Round costs at short depth: new/base 0.995-1.012 (noise); the sampling and draft-0 fixes are below the noise of a
+  7 ms round (draft-0 only helps rounds with a rejected draft).
+- Depth-bench MTP3, 32k head: depth 0 353.1 -> 353.9, 32k 319.5 -> 327.8 (+2.6%), 127k 205.4 -> 210.6 (+2.5%), from
+  the fdx LDS fix. No-MTP TG: depth 0 x0.993, 32k x1.017.
+- XTX_NT=1: NT/new 0.992-1.006 on all rounds -> no net gain, stays off. IC microbench on the idle GPU: streaming
+  823-839 GB/s for every policy (incl. NT); 40 x 2 MB re-read inside the stream 5.0 us with default policy vs 3.4 us
+  with the no-allocate policies; a 55 MB buffer gains nothing (instruction-level policy does not keep it resident).
+- Identity: plain == MTP3 == base 20/20, MTP3 == MTP3 + NT 20/20, spec-check 0 differing rows; VRAM unchanged.
+
+## Infinity Cache study (2026-12-04)
+
+Question: can the 96 MB Infinity Cache (MALL) be steered so that re-read data stays resident while the weights
+stream? Base = 302c8e7. No other GPU workload ran during this study, so every number below was measured on the idle GPU.
+The microbenchmarks are not contaminated. Commits: 40987ab (`xtx ic-bench`, src/ic.rs, kernels/ic.hip), 1fd87f6
+(XTX_IC groups, default on), 36f6982 (tools/ic_reuse.py), 18db712 (tools/ic_window.sh).
+
+### 1. Characterisation (`xtx ic-bench lat,bw,cap,cyc,raw,wr,l2,post`, idle GPU)
+- Latency (1 lane, dependent loads, one node per 128 B line, random order): L2 (<= 4 MB) 74-78 ns; IC (8-96 MB)
+  126-133 ns; DRAM 268-330 ns at 128 MB and 394-415 ns at 192-256 MB (TLB misses included). Non-temporal loads hit
+  the L2 and IC like plain loads. Their DRAM misses are ~110-130 ns faster (226-286 ns at 128-256 MB): a miss that
+  does not allocate skips the fill path.
+- Hot re-read bandwidth of one buffer: 32 MB 2.56 TB/s, 48-64 MB 2.86-3.0 TB/s, 96 MB 2.74 TB/s. At 112 MB and above
+  it falls to DRAM speed, 883-921 GB/s (fresh streaming 916 GB/s).
+- Capacity under a concurrent stream: an S MB buffer re-read after X MB of fresh data hits while S + X <= ~96 MB and
+  misses from ~112 MB on (S 32: X 64 partial, X 80 miss; S 64: X 32 hit, X 48 miss). The effective capacity is the
+  full ~96 MB.
+- Replacement: cyclic streaming over W MB gives 1.56 TB/s up to W = 96 and 696-703 GB/s from W = 104 on. That is a
+  pure LRU cliff (no adaptive / random insertion): a working set just above the capacity gets zero hits.
+- Read after write: plain stores allocate (written data re-read hits: 32 MB written, then 64 MB of other reads, still
+  2.1 TB/s). The GDN state written by step t is re-read only by step t+1, ~2.2 GB later, so it never hits. NT stores do
+  not allocate: 32 MB written NT reads back at 785 GB/s, i.e. from DRAM. A plain 80 MB write stream makes the
+  following re-reads slower than a cold read (dirty evictions: 4 x 8 MB at 369 vs 729 GB/s cold). An NT write stream
+  keeps them hot (1880 GB/s).
+- L2: a plain 20 MB read stream evicts <= 4 MB of hot data from the L2 (pointer chase 78 -> 133 ns = IC latency). An
+  NT stream leaves it in the L2 (78 ns). In this model, this matters more than IC capacity.
+
+### 2. Allocation-level control: none exists in ROCm 7.2.1 on Linux
+`ic-bench alloc` (1 GB streamed buffer of kind K; 32 MB hot buffer of K; 4 x 20 MB of K streamed between re-reads of
+default 40 x 2 / 4 x 8 / 1 x 55 MB buffers):
+- Kinds tested: hipMalloc, hipExtMallocWithFlags Finegrained (0x1) / Uncached (0x3) / Contiguous (0x4),
+  hipMallocManaged + hipMemAdvise SetCoarseGrain / PreferredLocation + prefetch, and hipMemCreate type Pinned /
+  Uncached (0x40000000). For every kind the 32 MB hot read runs at 2.55-2.70 TB/s, so all of them allocate in the
+  IC. They evict the small buffers in the same way (re-reads 4 x 8 at 704-716 and 1 x 55 at 892-899 GB/s, = cold).
+  Streaming runs at 825-830 GB/s.
+- PAL_MALL_POLICY=1/2 (a ROCclr flag found in libamdhip64 strings) changes nothing: it belongs to the PAL backend,
+  and Linux uses ROCr.
+- hipStreamSetAttribute(AccessPolicyWindow) returns hipErrorInvalidValue.
+- KFD allocation flags (kfd_ioctl.h) have no MALL / no-alloc bit (VRAM, GTT, ..., COHERENT, UNCACHED, EXT_COHERENT).
+  The amdgpu `mtype_local` parameter is for gfx 9.4.3 only and needs root.
+- The only lever is the instruction policy: `__builtin_nontemporal_load/store` = "slc dlc". The same streams with NT
+  loads keep 4 x 8 at 1456-1518 GB/s and 1 x 55 at 2620-2670 GB/s (resident), at 841-843 GB/s streaming. This also
+  corrects Anomaly 5: the 55 MB buffer "gained nothing" there only because 20 MB of stream between its re-reads left
+  it resident under every policy.
+
+### 3. Reuse map of a real round (tools/ic_reuse.py on full-model profiles, 32k head)
+- Decode step: 2173 MB read + written per step, all of it allocating. Every buffer is touched once per step, so the
+  reuse distance is the whole step, 2.2 GB. Nothing can be IC-resident (0 hits under a 100 MB LRU).
+- MTP3 round: 3232 MB per round. Re-use exists only inside the draft phase: the MTP block (eh 8.9, qkv 15.5, wo 6.9,
+  router 1, ~11 MB of experts) and the 55 MB compact head. Drafts 1/2 hit already (lm_head 36 vs 99 us, attn_qkv 13.5
+  vs 27 us). Draft 0 misses because the verify streams ~3 GB in between.
+- If everything except the MTP traffic were non-allocating (326 MB allocating per round), the drafts' own working set
+  (~99 MB per draft + the 24 MB ingest) would still just exceed the LRU capacity. Estimated saving from capacity
+  reuse: -70..-160 us per round (bytes model / hot estimate), ~1-2%. Measured draft 0: 243 -> 214 us.
+- So IC capacity reuse is worth little. The measured gain below comes from the latency side: small, latency-bound
+  kernels keep their activations, tickets and short KV in L2 / IC, and the misses that remain are faster.
+
+### 4. Change kept: non-temporal main-model traffic by group (XTX_IC, default `w,router,ab,state,replay`)
+Groups (src/model.rs `ic_nt` / `role_nt`; XTX_IC=none restores the 302c8e7 policy; XTX_NT=1 is still the Anomaly 5
+switch):
+- `w`: the main model's layer GEMV weights, split as wproj / wout / wexp.
+- `head`: the main LM head.
+- `router` / `ab`: the F32 weights of norm_router / norm9_ab.
+- `state` / `replay`: the GDN state loads + stores of gdn_bw / gdn_b and of gdn_replay.
+- `kv`: the fdx K/V loads.
+The MTP block and the draft head stay cached. The kernels come from model_ic.hsaco / prefill_ic.hsaco (-DXTX_IC_NT)
+and gemv_nt.hsaco, selected per call site. Values are unchanged.
+
+Full model, idle GPU (dev runs, spec-check --bench unprofiled graph ms; profiles at real clocks):
+
+| config | nd 0 | nd 1 | nd 2 | nd 3 (32k head) | nd 3 (full head) |
+|---|---|---|---|---|---|
+| base 302c8e7 (3 runs) | 4.55-4.58 | 5.40-5.44 | 6.27-6.33 | 7.13-7.20 | 8.46-8.53 |
+| XTX_IC=none (new binary) | 4.58 | 5.45 | 6.33 | 7.20 | 8.51 |
+| w only (= XTX_NT without head) | 4.52 | 5.38 | 6.26 | 7.22 | - |
+| state / router,ab,state (no w) | 4.47 | 5.34 | 6.21 | 7.09-7.10 | - |
+| w,router,ab (state cached) | 4.40 | 5.27 | 6.13 | 7.06 | - |
+| w,state | 4.20 | 5.12 | 6.00 | 6.96 | - |
+| default w,router,ab,state,replay (4 runs) | 4.13-4.14 | 4.99-5.00 | 5.82-5.85 | 6.76-6.80 | 8.13 |
+| + head / replay cached / + kv | 4.07-4.14 | 4.96-4.99 | 5.81-5.84 | 6.76-6.78 | - |
+
+- Profile, default vs base, round nd 3 h32k (attributed 7.07 -> 6.65 ms). Faster:
+  - norm_router -158 us; fdx_hh -87 (short KV stays hot).
+  - wout GEMVs -80; gdn_bw -55; resid_norm_b -38; norm9_ab -29; draft 0 lm_head -25.
+  - attn_prep / merge -21.
+  Slower:
+  - NT B=4 gate/up +36 and qkvz +34 (NT costs a little streaming rate in those two kernels).
+  - gdn_replay +23.
+  Round nd 0: the verify phase gets -471 us (-11.8%).
+- depth-bench MTP3 (32k head, f16 KV, 2 reps): TG 354.1 -> 369.3 (+4.3%) at depth 0, 328.1 -> 343.6 (+4.7%) at 32k,
+  211.2 -> 214.8 (+1.7%) at 127k. Acceptance is identical. At depth the KV (normal policy, ~2 GB per step at 127k)
+  pollutes the caches again. Making it NT (`kv`) is much worse there (127k 176.4 tok/s): those fdx K/V NT loads lose
+  throughput. `kv` is not in the default.
+- Plain TG (no MTP): 219.1 -> 237.2 (+8.3%) at depth 0, 179.2 -> 191.3 (+6.8%) at 32k.
+- Bit-identity (all with the default on):
+  - spec-check layers 2/3: MTP, forced drafts with 9 roll-backs + fixup, vary-nd graphs, 320-token prompt. 0
+    differing rows, and the reference logits are byte-identical to 302c8e7 (also with XTX_IC=all).
+  - Full-model profiled spec-check: 0 rows for every config.
+  - tools/opt_gen_ident.sh vs 302c8e7: 19/19 plain, MTP3 and draft stats.
+  - Full-model generate (20 prompts x 256): plain == MTP3 == base 20/20.
+  - opt7_serve_test: ALL PASS (default and explicit XTX_IC).
+- Kept ON by default, because the win is clear on the idle GPU at every measured depth. Caveat: on partial dev models
+  whose weights fit in the IC, NT loses those hits. Use XTX_IC=none for dev benchmarks that compare against older
+  partial-model numbers.
+- Not done:
+  - Kernel reordering to shorten reuse distances. The reuse map shows nothing reachable beyond the draft phase.
+  - Splitting allocations. Allocation attributes have no effect, so contiguity does not help.
+
+Window: `tools/ic_window.sh` (build first with `XTX_BUILD_ONLY=1`, then `XTX_SKIP_BUILD=1`; CANDS / BEST / RANK
+env). It runs ic-bench on the idle GPU, profiled rounds (base / off / 3 candidates x 32k + full head) + reuse maps,
+depth MTP3 and plain TG base vs BEST, identity, agent replay held-out half x1 base vs BEST, and VRAM. The plumbing test
+(`XTX_WINDOW_TEST=1`) passed with all steps rc 0.
+
+### Window run (tools/ic_window.sh at 18db712, idle GPU, 14 min)
+- ic-bench reproduces section 1: L2 54-96 ns, IC 128-134 ns, DRAM 208-438 ns. Hot 96 MB 2.72 TB/s, 112 MB 881 GB/s.
+  Cyclic 96 MB 1560 vs 104 MB 695 GB/s. NT store stream: keep 4 x 8 at 2359 / 1 x 55 at 2865 GB/s vs plain 364 / 677.
+  All allocation kinds pollute like the default; only +nt keeps the buffers (1422-1513 / 2636-2640 GB/s). The access
+  policy window gives hip error 1.
+- Rounds (unprofiled graph ms, base -> default ic): 32k head nd 0 4.570 -> 4.139 (-9.4%), nd 3 7.169 -> 6.790
+  (-5.3%); full head nd 3 8.536 -> 8.121 (-4.9%). Off (XTX_IC=none) = base within 0.3%. `ich` (+head) and `icrc`
+  (replay cached) are the same as ic within noise, so the default is ic. The "step" column has single outliers (first
+  measurement, e.g. 8.9 ms); use round nd 0. Profiled decode step 4.469 -> 3.978 ms attributed (-11%).
+- depth-bench MTP3: +3.3% / +5.0% / +1.6% at 0 / 32k / 127k, with identical acceptance and round counts. Plain TG +8.1% /
+  +7.2% at 0 / 32k.
+- Agent replay, held-out half x1 (0 errors): TG 292.5 -> 306.3 tok/s (+4.7%), PP 3710 -> 3899. Draft acceptance, gen
+  tokens and all quality fields are identical.
+- Identity: generate 20/20 off == best == best MTP3 == base, 0 differing rows in all 10 profiled spec-checks. VRAM
+  +8 MB (the extra modules).

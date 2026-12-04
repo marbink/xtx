@@ -31,6 +31,12 @@ pub struct SBufs {
     yr: DevBuf, ysh: DevBuf, q16: DevBuf, po: DevBuf, pml: DevBuf, pub logits: DevBuf, st: DevBuf, pub vt: DevBuf, th: DevBuf,
     sav: DevBuf, nacc: DevBuf, res: DevBuf, stats: DevBuf, dpos: DevBuf, pub pend: DevBuf, hist: DevBuf, sp: DevBuf,
     cq: DevBuf, cd: DevBuf,
+    /// Anomaly 2: multi-workgroup greedy sample_b: partial (value, index) per (row, workgroup) and per-row tickets
+    gpart: DevBuf, gcnt: DevBuf, pub sample_g: u32,
+    /// dev only (XTX_DEV_FLUSH_MB=N): an N MB streaming read that flushes the Infinity Cache, after verify (emulates the
+    /// full model's verify traffic on partial models) or, with XTX_DEV_FLUSH_AT=replay, in the gdn_replay slot (emulates
+    /// a 130 MB GDN replay)
+    flush: Option<(DevBuf, Kernel)>,
     /// penalty history ring (hmask + 1 entries, a power of two >= ctx, + count) and the per-row occurrence counters of
     /// sample_b (bmax x vocab ints, kept zero by the kernel)
     hmask: usize, pcnt: DevBuf,
@@ -58,7 +64,7 @@ impl SBufs {
     pub fn hring(ctx: usize) -> usize { ctx.next_power_of_two().max(64) }
     pub fn bytes(bm: usize, nsplit: usize, vocab: usize, n_gdn: usize, ctx: usize) -> usize {
         let f = 4;
-        bm * (2048 * f * 4 + 2048 + 64 * f + 12288 * f + 64 * f + 4096 * (1 + 4 + 4) + 257 * f + 8 * 4 + 9 * f + 8 * 1024 * f
+        bm * (32 * 2049 * f + 4 + 2048 * f * 4 + 2048 + 64 * f + 12288 * f + 64 * f + 4096 * (1 + 4 + 4) + 257 * f + 8 * 4 + 9 * f + 8 * 1024 * f
               + 1024 * f + 8 * 512 + 8 * 16 * f + 512 + 16 * f + 8 * 2048 * f + 2048 * f + 4096 * 2 + nsplit * 16 * 258 * f
               + vocab * f + 4 + 4 + 2048 * f + 4096 + 128 * f + n_gdn * SAV * f) + 4096 * 4 + vocab.div_ceil(32) * 4 + 1024
               + (Self::hring(ctx) + 1) * 4 + bm * vocab * 4
@@ -72,6 +78,13 @@ impl SBufs {
             accept: kk("spec_accept")?, finish: kk("spec_finish")?, argmax: kk("argmax_step")?, mask: kk("mask_logits")?,
             force: kk("force_st")?, _m: m,
         };
+        let mut k = k;
+        if let Some(im) = crate::model::ic_module(h)? {
+            // Infinity Cache study: GDN state traffic of verify (state) / of the replay (replay) non-temporal
+            if crate::model::ic_nt("state") { k.gdn_b = h.kernel(&im, "gdn_b")?; k.gdn_bw = h.kernel(&im, "gdn_bw")?; }
+            if crate::model::ic_nt("replay") { k.gdn_replay = h.kernel(&im, "gdn_replay")?; }
+            std::mem::forget(im);
+        }
         let a = |n: usize| h.alloc(n);
         let f = 4;
         Ok(Self {
@@ -86,6 +99,20 @@ impl SBufs {
             pend: a(2048 * f)?, hist: a((Self::hring(ctx) + 1) * 4)?, sp: a(16 * f)?, cq: a(bm * 4096)?, cd: a(bm * 128 * f)?,
             mbits: a(vocab.div_ceil(32) * 4)?, fout: a(4)?, fpos: a(4)?, spfix: a(16 * f)?, fseq: std::cell::RefCell::new(None),
             hmask: Self::hring(ctx) - 1, pcnt: { let c = a(bm * vocab * 4)?; h.memset(&c, 0)?; c },
+            gpart: a(bm * sample_wgs(vocab) as usize * (2 * 1024 + 1) * 4)?, gcnt: { let c = a(bm.max(1) * 4)?; h.memset(&c, 0)?; c }, sample_g: sample_wgs(vocab),
+            flush: match std::env::var("XTX_DEV_FLUSH_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
+                Some(mb) if mb > 0 => {
+                    // XTX_DEV_FLUSH_NT=1: the read is non-temporal (anom_stream_nt: emulates a verify with XTX_NT=1)
+                    let nt = std::env::var("XTX_DEV_FLUSH_NT").map(|v| v == "1").unwrap_or(false);
+                    let gm = h.load_module(&std::fs::read(if nt { "kernels/anom.hsaco" } else { "kernels/gemv.hsaco" })?)?;
+                    let k = h.kernel(&gm, if nt { "anom_stream_nt" } else { "read_bw" })?;
+                    std::mem::forget(gm);
+                    let b = a(mb << 20)?; h.memset(&b, 1)?;
+                    println!("spec: dev flush of {mb} MB per round (XTX_DEV_FLUSH_MB, XTX_DEV_FLUSH_AT={})", std::env::var("XTX_DEV_FLUSH_AT").unwrap_or_default());
+                    Some((b, k))
+                }
+                _ => None,
+            },
         })
     }
     pub fn reset(&self, h: &Hip) -> Result<()> {
@@ -103,6 +130,17 @@ impl Default for Sampling {
 impl Sampling {
     pub fn greedy(&self) -> bool { self.temp <= 0.0 || self.top_k == 1 }
 }
+
+/// Anomaly 2: workgroups per row of sample_b (greedy rows reduce in parallel): ~16k logits per workgroup, at most 32;
+/// XTX_ANOM_OFF containing "sample" = 1 (the single-workgroup argmax of dd576c4, same tokens)
+pub fn sample_wgs(vocab: usize) -> u32 {
+    if crate::anom::off("sample") { return 1; }
+    // XTX_SAMPLE_WGS=G: force G (dev checks on partial models, whose 16k vocabulary gives G = 1)
+    if let Some(g) = std::env::var("XTX_SAMPLE_WGS").ok().and_then(|v| v.parse::<u32>().ok()) { return g.clamp(1, 32); }
+    vocab.div_ceil(16384).clamp(1, 32) as u32
+}
+
+fn flush_at_replay() -> bool { std::env::var("XTX_DEV_FLUSH_AT").map(|v| v == "replay").unwrap_or(false) }
 
 fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
@@ -148,6 +186,7 @@ impl<'g> Model<'g> {
         if let Some(ri) = pf_ri { self.pf_join(h, ri)?; }
         if ly.attn {
             let _o = prof::op(|| wop("attn_qkv", &ly.qkv, nb));
+            let _nr = NtRole::new(&self.ks.ntrole, "wproj");
             self.gemvb(h, base, &ly.qkv, sb.hq.ptr, sb.hd.ptr, sb.proj.ptr, nb, 2048)?;
             if let Some(ri) = pf_ri { self.pf_fork(h, ri)?; }
             let (kcl, vcl) = self.kv_layer(ly.kv_idx);
@@ -162,9 +201,11 @@ impl<'g> Model<'g> {
             h.run(&pk.merge_b, (16, u, 1), 256, &mut Args::new().buf(&sb.po).buf(&sb.pml).i32(self.nsplit as i32).ptr(posp)
                 .buf(&sb.proj).i32(9216).ptr(null).ptr(null).buf(&sb.oq).buf(&sb.od).i32(self.kv.vrot as i32))?;
             let _o = prof::op(|| wop("attn_out", &ly.wo, nb));
+            let _nr = NtRole::new(&self.ks.ntrole, "wout");
             self.gemvb(h, base, &ly.wo, sb.oq.ptr, sb.od.ptr, sb.y.ptr, nb, 4096)?;
         } else {
             let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz, nb));
+            let _nr = NtRole::new(&self.ks.ntrole, "wproj");
             self.gemvb(h, base, &ly.qkvz, sb.hq.ptr, sb.hd.ptr, sb.proj.ptr, nb, 2048)?;
             if let Some(ri) = pf_ri { self.pf_fork(h, ri)?; }
             let _o = prof::op(|| wop("gdn_ab", &ly.ab, nb));
@@ -180,6 +221,7 @@ impl<'g> Model<'g> {
             if old { self.run(h, &sb.k.gdn_b, (32, 1, 1), 256, &mut { args })?; }
             else { self.run(h, &sb.k.gdn_bw, (32, 1, 1), 1024, &mut args.i32(0))?; }
             let _o = prof::op(|| wop("gdn_out", &ly.ssm_out, nb));
+            let _nr = NtRole::new(&self.ks.ntrole, "wout");
             self.gemvb(h, base, &ly.ssm_out, sb.oq.ptr, sb.od.ptr, sb.y.ptr, nb, 4096)?;
         }
         // residual + post-attention norm, MoE router + routing
@@ -195,6 +237,7 @@ impl<'g> Model<'g> {
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: sb.ids.ptr, nslots: 8 * nb, x_stride: xs };
         // Opt 9: swiglu + q8 (moe_act_b) as the epilogue of the gate/up launch where a fused kernel exists
         let _o = prof::op(|| eop("moe_gate_up", &ly.gu, sb.ids.ptr, 8 * nb, Some(&ly.gu_sh), nb));
+        let _nr = NtRole::new(&self.ks.ntrole, "wexp");
         let fused = if opt9_off("act") { None } else {
             self.ks.gemv_moe_shared_act(h, ly.gu.q.unwrap(), &ga(&ly.gu, 2048), sb.hq.ptr, sb.hd.ptr, sb.gu.ptr, 3,
                 ly.gu_sh.q.unwrap(), p(base, ly.gu_sh.off), ly.gu_sh.k, ly.gu_sh.nrows, sb.hq.ptr, sb.hd.ptr, sb.gus.ptr, nb, 2048,
@@ -208,6 +251,7 @@ impl<'g> Model<'g> {
             self.run(h, &sb.k.moe_act_b, (9, 2, u), 256, &mut Args::new().buf(&sb.gu).buf(&sb.gus).buf(&sb.aq).buf(&sb.ad).buf(&sb.aqs).buf(&sb.ads))?;
         }
         let _o = prof::op(|| eop("moe_down", &ly.down, sb.ids.ptr, 8 * nb, Some(&ly.down_sh), nb));
+        let _nr = NtRole::new(&self.ks.ntrole, "wexp");
         let n = self.ks.gemv_moe_shared(h, ly.down.q.unwrap(), &ga(&ly.down, 512), sb.aq.ptr, sb.ad.ptr, sb.yr.ptr, 0,
             ly.down_sh.q.unwrap(), p(base, ly.down_sh.off), ly.down_sh.k, ly.down_sh.nrows, sb.aqs.ptr, sb.ads.ptr, sb.ysh.ptr, nb, 512, ly.down_sh.nrows)?;
         self.launches.set(self.launches.get() + n);
@@ -232,6 +276,7 @@ impl<'g> Model<'g> {
         let _o = prof::op(|| Op::new("norm").tok(nb));
         self.rnb(h, nb, null, null, null, 0, self.norm_attn[self.first_layer])?;
         let mut ab_done = false;
+        let _nt = crate::model::NtOn::new(&self.ks.nt);
         for (ri, &il) in self.run_layers.iter().enumerate() {
             let base = self.block(h, il)?;
             let _l = prof::layer(il as i32, if self.layers[il].attn { "attn" } else { "gdn" });
@@ -246,6 +291,7 @@ impl<'g> Model<'g> {
         let base = self.block(h, nl)?;
         let _ph = prof::phase("lm-head");
         let _o = prof::op(|| wop("lm_head", &self.head, nb).lt("head"));
+        let _nr = NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, base, &self.head, sb.hq.ptr, sb.hd.ptr, sb.logits.ptr, nb, 2048)
     }
 
@@ -273,6 +319,7 @@ impl<'g> Model<'g> {
         // Opt 5: compact head of the ranked draft vocabulary (argmax row -> token id through the map)
         if let (true, Some(dh)) = (reduced, self.dhead.borrow().as_ref()) {
             let _o = prof::op(|| wop("lm_head", &dh.mat, 1).lt("head"));
+            let _nr = NtRole::new(&self.ks.ntrole, "head");
             self.gemvb(h, dh.w.ptr, &dh.mat, sb.hq.ptr, sb.hd.ptr, sb.logits.ptr, 1, 2048)?;
             let _o = prof::op(|| Op::new("argmax").lt("head"));
             return self.argmax_map(h, sb.logits.ptr, dh.n, p(sb.vt.ptr, 4 * (i + 1)), sb.dpos.ptr, crate::qk::null(), dh.map.ptr);
@@ -281,6 +328,7 @@ impl<'g> Model<'g> {
         let dv = match self.draft_vocab.get() { 0 => self.c.vocab, v if reduced => v.min(self.c.vocab), _ => self.c.vocab };
         let head = Mat { nrows: dv, ..self.head };
         let _o = prof::op(|| wop("lm_head", &head, 1).lt("head"));
+        let _nr = NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, base, &head, sb.hq.ptr, sb.hd.ptr, sb.logits.ptr, 1, 2048)?;
         let _o = prof::op(|| Op::new("argmax").lt("head"));
         self.argmax(h, sb.logits.ptr, dv, p(sb.vt.ptr, 4 * (i + 1)), sb.dpos.ptr, crate::qk::null())
@@ -318,6 +366,7 @@ impl<'g> Model<'g> {
         let _o = prof::op(|| Op::new("norm").tok(nb));
         self.rnb(h, nb, null, null, null, 0, m.attn_norm)?;
         let _o = prof::op(|| wop("attn_qkv", &m.ly.qkv, nb));
+        let _nr = NtRole::new(&self.ks.ntrole, "wproj");
         self.gemvb(h, base, &m.ly.qkv, sb.hq.ptr, sb.hd.ptr, sb.proj.ptr, nb, 2048)?;
         let (kcl, vcl) = self.kv_layer(m.ly.kv_idx);
         let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
@@ -350,6 +399,7 @@ impl<'g> Model<'g> {
         self.run(h, &pk.rn_b, (u as u32, 1, 1), 256, &mut Args::new().buf(&pb.y).ptr(null).ptr(null).ptr(null).ptr(null).ptr(null)
             .ptr(p(b.smalls.ptr, m.attn_norm)).buf(&pb.hf).buf(&pb.h16).i64(fb(c.eps)))?;
         let _o = prof::op(|| wop("attn_qkv", &m.ly.qkv, u));
+        let _nr = NtRole::new(&self.ks.ntrole, "wproj");
         pk.gemm(h, m.ly.qkv.q.unwrap(), p(base, m.ly.qkv.off), 0, m.ly.qkv.k, m.ly.qkv.nrows, pb.h16.ptr, 2048, null, pb.proj.ptr, m.ly.qkv.nrows, u, null, null, 0, bm)?;
         let (kcl, vcl) = self.kv_layer(m.ly.kv_idx);
         let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
@@ -376,26 +426,47 @@ impl<'g> Model<'g> {
             }
         }
         self.verify(h, nb)?;
+        if !flush_at_replay() { self.dev_flush(h)?; }
         let _ph = prof::phase("sample");
         let _o = prof::op(|| Op::new("sample").tok(nb));
-        self.run(h, &sb.k.sample_b, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&sb.logits).i32(self.c.vocab as i32).buf(&sb.sp)
-            .buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt).buf(&b.pos).buf(&sb.st).buf(&sb.pcnt))?;
+        self.run(h, &sb.k.sample_b, (sb.sample_g, nb as u32, 1), 1024, &mut Args::new().buf(&sb.logits).i32(self.c.vocab as i32).buf(&sb.sp)
+            .buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt).buf(&b.pos).buf(&sb.st).buf(&sb.pcnt).buf(&sb.gpart).buf(&sb.gcnt))?;
         if let Some((fb_, nf, base)) = sb.fseq.borrow().as_ref() {
             let _o = prof::op(|| Op::new("force"));
             self.run(h, &sb.k.force, (1, 1, 1), 32, &mut Args::new().buf(&sb.st).i32(nb as i32).buf(fb_).i32(*nf as i32).i32(*base as i32).buf(&b.pos))?;
         }
         let _o = prof::op(|| Op::new("accept"));
         self.run(h, &sb.k.accept, (1, 1, 1), 32, &mut Args::new().buf(&sb.vt).buf(&sb.st).i32(nb as i32).buf(&sb.nacc).buf(&sb.res).buf(&sb.stats))?;
-        if self.mtp.is_some() { self.mtp_ingest(h, nb)?; }
+        // Anomaly 1: gdn_replay (up to 130 MB of GDN state through the Infinity Cache) before the MTP ingest, so the MTP
+        // weights the ingest reads (mtp_eh, attn_qkv: 24 MB) are still cached for the next round's draft 0. The two kernels
+        // are independent (GDN state / MTP KV). XTX_ANOM_OFF=order: dd576c4's order.
+        let order = !crate::anom::off("order");
+        if self.mtp.is_some() && !order { self.mtp_ingest(h, nb)?; }
         if nb > 1 && self.n_gdn > 0 {
             let _ph = prof::phase("gdn replay");
             let _o = prof::op(|| Op::new("gdn_replay").lt("gdn").tok(nb).bytes((self.n_gdn as u64) * (8 * GSTATE as u64 + (nb * SAV * 4) as u64)));
             self.run(h, &sb.k.gdn_replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64)
                 .i64(GSTATE as i64).buf(&b.par).buf(&sb.nacc).i32(nb as i32).buf(&sb.sav).i64((sb.bmax * SAV) as i64))?;
         }
+        if flush_at_replay() { self.dev_flush(h)?; }
+        if self.mtp.is_some() && order { self.mtp_ingest(h, nb)?; }
         let _o = prof::op(|| Op::new("finish"));
         self.run(h, &sb.k.finish, (1, 1, 1), 256, &mut Args::new().buf(&sb.th).buf(&sb.pend).buf(&sb.vt).buf(&sb.st).buf(&sb.nacc)
-            .buf(&b.pos).buf(&sb.dpos).buf(&b.par).buf(&sb.hist).i32(sb.hmask as i32))
+            .buf(&b.pos).buf(&sb.dpos).buf(&b.par).buf(&sb.hist).i32(sb.hmask as i32))?;
+        Ok(())
+    }
+
+    fn dev_flush(&self, h: &Hip) -> Result<()> {
+        let sb = self.sbufs();
+        if let Some((fb_, k)) = &sb.flush {
+            let _ph = prof::phase("dev flush");
+            let _o = prof::op(|| Op::new("dev_flush"));
+            // anom_stream_nt has no tail: grid = n16 / (1024 x iterations), <= 1536 (a power-of-two MB size divides)
+            let q = fb_.bytes / 16 / 1024;
+            let g = q / (1..=q).find(|i| q % i == 0 && q / i <= 1536).unwrap();
+            self.run(h, k, (g as u32, 1, 1), 256, &mut Args::new().buf(fb_).i64((fb_.bytes / 16) as i64).buf(&sb.gcnt))?;
+        }
+        Ok(())
     }
 
     /// everything a captured round graph depends on besides device-side scalars: the draft count, the draft-vocabulary
@@ -479,8 +550,8 @@ impl<'g> Model<'g> {
         prof::seg(h, "grammar resample");
         let _ph = prof::phase("sample");
         h.run(&sb.k.mask, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(row).buf(&sb.mbits).i32(n as i32))?;
-        h.run(&sb.k.sample_b, (1, 1, 1), 1024, &mut Args::new().ptr(row).i32(n as i32).buf(&sb.spfix).buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt)
-            .buf(&sb.fpos).buf(&sb.fout).buf(&sb.pcnt))?;
+        h.run(&sb.k.sample_b, (sb.sample_g, 1, 1), 1024, &mut Args::new().ptr(row).i32(n as i32).buf(&sb.spfix).buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt)
+            .buf(&sb.fpos).buf(&sb.fout).buf(&sb.pcnt).buf(&sb.gpart).buf(&sb.gcnt))?;
         h.sync()?;
         let mut v = [0u8; 4];
         h.d2h(&mut v, &sb.fout)?;
@@ -537,8 +608,8 @@ impl<'g> Model<'g> {
         // b.pos = P after prefill; the RNG counter uses pos + row, here P (the position of the sampled token)
         prof::seg(h, "spec start");
         let _ph = prof::phase("sample");
-        self.run(h, &sb.k.sample_b, (1, 1, 1), 1024, &mut Args::new().buf(&b.logits).i32(self.c.vocab as i32).buf(&sb.sp)
-            .buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt).buf(&b.pos).buf(&sb.st).buf(&sb.pcnt))?;
+        self.run(h, &sb.k.sample_b, (sb.sample_g, 1, 1), 1024, &mut Args::new().buf(&b.logits).i32(self.c.vocab as i32).buf(&sb.sp)
+            .buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt).buf(&b.pos).buf(&sb.st).buf(&sb.pcnt).buf(&sb.gpart).buf(&sb.gcnt))?;
         h.sync()?;
         let mut v = [0u8; 4];
         h.d2h(&mut v, &sb.st)?;
@@ -896,12 +967,73 @@ pub fn sample_test(_a: &[String]) -> Result<()> {
     let vt: Vec<i32> = (0..nb).map(|_| rnd(3000) as i32).collect();
     let (dl, dh, dv, dp, dout, dc, dsp) = (h.alloc(nb * n * 4)?, h.alloc((ring + 1) * 4)?, h.alloc(nb * 4)?, h.alloc(4)?, h.alloc(nb * 4)?, h.alloc(nb * n * 4)?, h.alloc(16 * 4)?);
     h.h2d(&dh, &i32s(&ringv))?; h.h2d(&dv, &i32s(&vt))?; h.h2d(&dp, &i32s(&[7]))?; h.memset(&dc, 0)?;
+    let (gp, gc) = (h.alloc(nb * 32 * 2049 * 4)?, h.alloc(nb * 4)?); h.memset(&gc, 0)?;
     let mut bad = 0;
+    // Anomaly 2: --ref DIR = the sample_b of another build (DIR/kernels/model.hsaco, dd576c4 signature: grid (rows), no
+    // gpart/gcnt): picks compared row by row over random rows (planted maximum ties, -inf runs) for greedy, greedy with
+    // penalties and several sampled settings and seeds; GPU time per call of both (graph of 20 calls, best of 5)
+    if let Some(dir) = crate::opt(_a, "--ref") {
+        let mr = h.load_module(&std::fs::read(format!("{dir}/kernels/model.hsaco"))?)?;
+        let kr = h.kernel(&mr, "sample_b")?;
+        let (dout2, dl2) = (h.alloc(nb * 4)?, h.alloc(nb * n * 4)?);
+        let settings: [(&str, [f32; 9]); 6] = [
+            ("greedy", [1.0, 0.0, 40.0, 0.95, 0.05, 1.0, 0.0, 0.0, 64.0]),
+            ("greedy+penalties", [1.0, 0.0, 40.0, 0.95, 0.05, 1.1, 0.1, 0.2, 64.0]),
+            ("t0.8 k40 p0.95 m0.05", [0.0, 0.8, 40.0, 0.95, 0.05, 1.0, 0.0, 0.0, 64.0]),
+            ("t1.0 k0 p1 m0", [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 64.0]),
+            ("t0.6 k20 p0.9 m0.1 pen", [0.0, 0.6, 20.0, 0.9, 0.1, 1.1, 0.0, 0.0, 64.0]),
+            ("t0.7 k1", [0.0, 0.7, 1.0, 0.95, 0.05, 1.0, 0.0, 0.0, 64.0]),
+        ];
+        let mut tot_diff = 0;
+        for (name, st) in &settings {
+            let mut diff = 0; let mut rows = 0; let mut rr = 0; let mut dfine = 0;
+            for trial in 0..24u32 {
+                // logits: continuous random values (trials 0..11) or values on a 0.001 grid (trials 12..23: many exact ties,
+                // also at the K-th key, where dd576c4's own pick depends on the atomic order); planted ties of the maximum
+                // and of the 4th value in every other trial; a -inf run
+                let coarse = trial >= 12;
+                let mut l: Vec<f32> = (0..nb * n).map(|_| if coarse { (rnd(20000) as f32 - 10000.0) / 1000.0 }
+                                                       else { rnd(1 << 30) as f32 / (1u64 << 30) as f32 * 20.0 - 10.0 }).collect();
+                for r in 0..nb {
+                    let row = &mut l[r * n..(r + 1) * n];
+                    if trial % 2 == 0 { for (q, val) in [(0, 12.5f32), (0, 12.5), (1, 12.0), (2, 11.5), (3, 11.0), (3, 11.0)] { let _ = q; row[rnd(n as u64) as usize] = val; } }
+                    let s0 = rnd(n as u64 - 1000) as usize; for x in &mut row[s0..s0 + 1000] { *x = f32::NEG_INFINITY; }
+                }
+                let lb: Vec<u8> = l.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let mut sp = [0f32; 16]; sp[..9].copy_from_slice(st); sp[9] = f32::from_bits(trial * 7919 + 1); sp[11] = f32::from_bits(trial);
+                h.h2d(&dsp, &sp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                h.h2d(&dl, &lb)?; h.h2d(&dl2, &lb)?;
+                h.run(&k, (sample_wgs(n), nb as u32, 1), 1024, &mut Args::new().buf(&dl).i32(n as i32).buf(&dsp).buf(&dh).i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout).buf(&dc)
+                    .buf(&gp).buf(&gc))?;
+                h.run(&kr, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&dl2).i32(n as i32).buf(&dsp).buf(&dh).i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout2).buf(&dc))?;
+                h.sync()?;
+                let (mut x, mut y) = (vec![0u8; nb * 4], vec![0u8; nb * 4]); h.d2h(&mut x, &dout)?; h.d2h(&mut y, &dout2)?;
+                let dd = x.chunks(4).zip(y.chunks(4)).filter(|(p, q)| p != q).count();
+                diff += dd; rows += nb; if !coarse { dfine += dd; }
+                // the reference against itself (a second run on fresh logits): its own run-to-run differences
+                h.h2d(&dl2, &lb)?;
+                h.run(&kr, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&dl2).i32(n as i32).buf(&dsp).buf(&dh).i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout).buf(&dc))?;
+                h.sync()?;
+                h.d2h(&mut x, &dout)?;
+                rr += x.chunks(4).zip(y.chunks(4)).filter(|(p, q)| p != q).count();
+            }
+            let tn = crate::anom::graph_us_pub(&h, 20, &|_| h.run(&k, (sample_wgs(n), nb as u32, 1), 1024, &mut Args::new().buf(&dl).i32(n as i32).buf(&dsp).buf(&dh)
+                .i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout).buf(&dc).buf(&gp).buf(&gc)))?;
+            let tr = crate::anom::graph_us_pub(&h, 20, &|_| h.run(&kr, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&dl2).i32(n as i32).buf(&dsp).buf(&dh)
+                .i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout2).buf(&dc)))?;
+            println!("sample-test vs {dir}: {name:24} {rows} rows, differing picks {diff} (continuous logits {dfine}; ref vs ref {rr}); {nb} rows x {n}: new {tn:.2} us, ref {tr:.2} us per call (G {})", sample_wgs(n));
+            // top_k 1 never reaches the sampled path (Sampling::greedy() sets the greedy flag); here its planted tie of
+            // the maximum is a tie at the K-th key, where dd576c4 keeps whichever tied logit its atomic counter sees first
+            if !name.ends_with("k1") { tot_diff += dfine; }
+        }
+        if tot_diff > 0 { bad += 1; }
+    }
     for &win in &[0usize, 1, 64, 65, 100, 1000, 4096, 4100, 9999] {
         h.h2d(&dl, &lg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         let sp: [f32; 16] = [1.0, 0.0, 40.0, 1.0, 0.0, rep, fpen, ppen, win as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         h.h2d(&dsp, &sp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-        h.run(&k, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&dl).i32(n as i32).buf(&dsp).buf(&dh).i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout).buf(&dc))?;
+        h.run(&k, (sample_wgs(n), nb as u32, 1), 1024, &mut Args::new().buf(&dl).i32(n as i32).buf(&dsp).buf(&dh).i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout).buf(&dc)
+            .buf(&gp).buf(&gc))?;
         h.sync()?;
         let mut got = vec![0u8; nb * n * 4]; h.d2h(&mut got, &dl)?;
         let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();

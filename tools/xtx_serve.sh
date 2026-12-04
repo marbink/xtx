@@ -2,6 +2,11 @@
 # xtx server in the dev image ($XTX_IMAGE, tools/env.sh), with a llama-server-style command line (the same flags a
 # llama-server for this model would get; xtx accepts them). Dockerfile-less: binary, kernels and the Rust-free runtime come from this directory (built by ./build.sh).
 #   tools/xtx_serve.sh                      foreground on :8080 (Ctrl-C stops)
+#   Recommended (best measured, README "Recommended configuration"):
+#     XTX_DRAFT_VOCAB=32768 XTX_DRAFT_VOCAB_FILE=none tools/xtx_serve.sh
+#                                           = MTP 3, f16 KV, adaptive 32k draft head learned online from a cold start,
+#                                           counts persisted under XTX_DRAFT_STATE_DIR; leave XTX_IC, XTX_NT and
+#                                           XTX_PREFETCH unset (the default Infinity Cache policy is the measured best)
 #   XTX_DETACH=1 XTX_NAME=xtx XTX_PORT=8080 tools/xtx_serve.sh [extra xtx flags]   detached container (docker logs NAME)
 #   XTX_MTP=N                               MTP draft tokens per round (default 3; 0 = plain decoding)
 #   XTX_KV=q8_0 tools/xtx_serve.sh          KV cache type for K and V (-ctk/-ctv, default f16; q8_0 = llama.cpp q8_0 blocks
@@ -26,9 +31,11 @@
 #   devices: [/dev/kfd, /dev/dri/renderD128]   group_add: [<gid of /dev/kfd>, <gid of the render node>]   working_dir: /w
 #   volumes: [<this repository>:/w:ro, <models>:/models:ro]      restart: unless-stopped
 #   healthcheck: curl -fs localhost:8080/health   (503 while loading, 500 after a fatal GPU error: the process also exits 3)
+#   volumes (adaptive draft head): + [<state dir>:/state]   (read-write; the learned counts survive restarts)
 #   command: ./target/release/xtx serve -m /models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
 #            --spec-type draft-mtp --spec-draft-n-max 3 --alias qwen3.6-35b-a3b --host 0.0.0.0 --port 8080 -ngl 99 -lm dio
 #            -c 131072 -fa on -np 1 -ub 2048 -b 2048 -ctk f16 -ctv f16 --cache-ram 1024 --jinja --vram-limit-mb 20480
+#            --draft-vocab 32768 --draft-adaptive on --draft-vocab-state /state/draft_vocab.counts
 # All flags: ./run.sh ./target/release/xtx serve --help
 set -euo pipefail
 cd "$(dirname "$0")/.."

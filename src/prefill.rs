@@ -105,6 +105,12 @@ impl PK {
             fdx.insert(tag, k(&format!("fdx_{tag}"))?);
             for nt in 1..=5 { fdq.insert((tag, nt), k(&format!("fdq_{tag}_{nt}"))?); }
         }
+        if crate::model::ic_nt("kv") {
+            // Infinity Cache study (XTX_IC=kv): decode / verify / draft attention K/V loads non-temporal
+            let im = h.load_module(&std::fs::read("kernels/prefill_ic.hsaco").context("kernels/prefill_ic.hsaco (run ./build.sh)")?)?;
+            for tag in ["hh", "qh", "hq", "qq"] { fdx.insert(tag, h.kernel(&im, &format!("fdx_{tag}"))?); }
+            std::mem::forget(im);
+        }
         Ok(Self {
             gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, route: k("moe_route_b")?, count: k("moe_count")?,

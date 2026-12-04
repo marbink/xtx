@@ -40,7 +40,8 @@ design choices, the measurements behind them, and what was tried and rejected.
   RMSNorm, sigmoid output gate, GQA 8:1 folded into the WMMA N dimension.
 - Flash-decode, and a WMMA decode/verify kernel that reads the KV cache once per verify batch, with 4 waves per
   (token, split) (`fdx`) so short contexts are not bound by single-wave latency. Keys past a token's position are masked
-  bitwise, so results never depend on stale cache contents.
+  bitwise, so results never depend on stale cache contents. The query heads are staged in LDS, which removes a
+  fixed cost at short depth (fattn-bench 5.8 -> 5.0 us at depth 128, 153 -> 136 us at 32k).
 - WMMA flash-attention prefill with the KV cache in 16x16 tiles (every fragment is 512 contiguous bytes). Context up to
   131072 tokens. **Exact masking**: a two-pass kernel (unchanged hot loop over fully visible blocks, masked tail pass)
   makes every token's result depend only on keys at or before its position, at base speed. Prefill output is therefore
@@ -57,6 +58,18 @@ design choices, the measurements behind them, and what was tried and rejected.
 - Optional Infinity Cache prefetch of the next layer's input projection on a side stream (`XTX_PREFETCH`, off by
   default: measured slower).
 
+**Infinity Cache policy**
+- Non-temporal loads (`slc dlc`: no allocation in the 96 MB Infinity Cache) for the traffic that is streamed once per
+  step: the main model's layer weights, the router and GDN alpha/beta F32 weights, and the GDN state loads/stores of
+  the decode/verify kernels and of the rollback replay. Small re-read data (activations, tickets, short KV, the MTP
+  block and the compact draft head) then stays in L2 / Infinity Cache. Values are unchanged (bit-identical outputs).
+- Selected per group at run time: default `XTX_IC=w,router,ab,state,replay`; `XTX_IC=none` restores the old
+  all-cached behaviour. The `kv` group (non-temporal K/V loads) is opt-in and slower at long context.
+- ROCm 7.2.1 on Linux exposes no allocation-level MALL control (every allocation kind, managed-memory advice and the
+  stream access-policy window were measured to have no effect); only the instruction-level policy works.
+- `xtx ic-bench`: Infinity Cache characterisation (latency, bandwidth, capacity, replacement, read-after-write, L2
+  interaction, allocation kinds, non-temporal loads/stores). See DESIGN.md "Infinity Cache study".
+
 **MTP speculative decoding**
 - Uses the model's own MTP block (nextn layer) as the drafter, with llama.cpp `draft-mtp` semantics. Default: 3 drafts
   per round.
@@ -64,6 +77,8 @@ design choices, the measurements behind them, and what was tried and rejected.
   output. Sampling preserves the target distribution.
 - A whole round (drafts, verify, sample, accept, MTP ingest, GDN replay) is a fixed launch list captured as one
   **hipGraph**. Per round the host does one graph launch and reads a 20-byte result from host-pinned mapped memory.
+- Round tail order: the GDN rollback replay runs before the MTP ingest, so the weights the next round's first draft
+  needs are still cached (fixes a cold-weights penalty on draft 0).
 - Optional variable draft count per round (`--mtp-adaptive on|step`, off by default: measured no gain), with
   `xtx spec-trace` / `xtx mtp-sim` to evaluate policies offline.
 - **Reduced draft vocabulary**: the drafts run over a compact LM head of the top-N token ids, while verification still
@@ -77,6 +92,8 @@ design choices, the measurements behind them, and what was tried and rejected.
 - On the device: repeat/frequency/presence penalties, top-k, top-p, min-p, temperature, then sampling, in llama.cpp's
   default order. Candidates are found by radix select and bitonic sort. The RNG is seeded by seed and position, so
   results are independent of draft acceptance.
+- Multi-workgroup sampling (16 workgroups per row for greedy and sampled paths, same candidate set, tie rule and RNG):
+  greedy 29.9 -> 6.1 us per round, top-k 40 199.8 -> 44.0 us.
 - `repeat_last_n` with llama.cpp semantics: any window up to the context, -1 = whole context, 0 = off.
 
 **Tokenizer, chat template, tool calls (llama.cpp-compatible)**
@@ -124,7 +141,9 @@ design choices, the measurements behind them, and what was tried and rejected.
   by impact.
 
 **Tooling**
-- Microbenchmarks: `bench-gemv`, `bench-read`, `gemm-bench`, `fattn-bench`, `gdn-bench`, `moe-bench`, `route-bench`.
+- Microbenchmarks: `bench-gemv`, `bench-read`, `gemm-bench`, `fattn-bench`, `gdn-bench`, `moe-bench`, `route-bench`,
+  `ic-bench` (Infinity Cache), `anom-bench`.
+- `tools/ic_reuse.py`: Infinity Cache reuse map (reuse distance per buffer) of a profiled round or decode step.
 - Depth benchmark (`depth-bench`, `tools/llama_depth.py`): PP/TG at a given context depth, with identical token ids
   for both engines.
 - Full-GPU A/B windows that run the base and new builds interleaved (`tools/opt_window.sh`, `tools/*_window.sh`), plus
@@ -134,7 +153,33 @@ design choices, the measurements behind them, and what was tried and rejected.
 
 ### Progress since the previous release
 
-Same machine, A/B in one session, previous release vs current build.
+Commit hashes in parentheses are development-history labels (the same ones DESIGN.md uses).
+
+#### Release 3 vs release 2
+
+Measured on an idle GPU, A/B in one session, same machine. All outputs are bit-identical to the previous build: 20/20
+prompts plain == MTP3 == previous build, spec-check 0 differing logit rows.
+
+**Anomaly fixes** (d3590f4 vs dd576c4: multi-workgroup sampling, decode attention q in LDS, round tail order):
+- MTP3 TG (32k draft head): depth 32k 319.5 -> 327.8 tok/s (**+2.6%**), depth 127k 205.4 -> 210.6 (**+2.5%**), depth 0
+  unchanged (353.1 -> 353.9).
+- No-MTP TG at depth 32k: **+1.7%**.
+
+**Infinity Cache policy** (fc4ac56 vs 302c8e7):
+- MTP3 round with the 32k draft head: 7.17 -> 6.79 ms (**-5.3%**); with the full head **-4.9%**; round without drafts
+  **-9.4%**.
+- MTP3 TG at depth 0 / 32k / 127k: **+3.3% / +5.0% / +1.6%**.
+- No-MTP TG at depth 0 / 32k: **+8.1% / +7.2%**.
+- Agent replay, held-out half: TG 292.5 -> 306.3 tok/s (**+4.7%**); draft acceptance and tool-call quality identical.
+- VRAM: +8 MB.
+
+**Infinity Cache facts measured** (`xtx ic-bench`, idle GPU): latency L2 74-90 ns, Infinity Cache 126-134 ns, DRAM
+270-440 ns; hot re-reads of a 64-96 MB buffer at 2.7-3.0 TB/s, above 112 MB ~900 GB/s (DRAM); LRU replacement, the full
+96 MB usable.
+
+#### Release 2 (dd576c4) vs release 1
+
+Same machine, A/B in one session, release 1 vs release 2.
 
 **Round cost** (full model, hipGraphs):
 - Decode step: 4.73 -> 4.41 ms (**-7%**).
@@ -167,7 +212,7 @@ average contexts and short tool-call answers.
 
 ### Comparison with llama.cpp
 
-This is the last head-to-head comparison, measured on an earlier build (ae4d62f-era, the previous release) in one
+This is the last head-to-head comparison, measured on an earlier build (ae4d62f-era, release 1) in one
 session against llama.cpp, with the same requests for both engines. Hardware: RX 7900 XTX. Settings: MTP 3
 drafts, context 131072, ubatch/batch 2048, f16 KV cache, one slot. The baseline is **llama.cpp** (ROCm build with an
 RDNA3 patch series) with the same flags. TG with MTP varies between runs because draft acceptance depends on the text,
@@ -248,7 +293,15 @@ export XTX_IMAGE=my-rocm-dev:latest XTX_MODELS=$HOME/models
 ```
 
 Without containers, the same build is:
-`for k in kernels/*.hip; do hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -o ${k%.hip}.hsaco $k; done; cargo build --release`.
+
+```sh
+for k in kernels/*.hip; do hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -o ${k%.hip}.hsaco $k; done
+# non-temporal variants (Infinity Cache policy, XTX_IC / XTX_NT)
+hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip
+hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_IC_NT -o kernels/model_ic.hsaco kernels/model.hip
+hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_IC_NT -o kernels/prefill_ic.hsaco kernels/prefill.hip
+cargo build --release
+```
 
 ### Serving
 
@@ -276,6 +329,39 @@ Main flags:
 - `--budget-mb`, `--vram-limit-mb`: VRAM guards.
 
 Then use any OpenAI client against `http://host:8080/v1`.
+
+## Recommended configuration (best measured performance)
+
+For the RX 7900 XTX and Qwen3.6-35B-A3B UD-IQ3_XXS, the best measured setup is:
+
+```sh
+./target/release/xtx serve -m /models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf \
+    --host 0.0.0.0 --port 8080 -c 131072 -ub 2048 -b 2048 -np 1 -fa on -ngl 99 --jinja \
+    --spec-type draft-mtp --spec-draft-n-max 3 -ctk f16 -ctv f16 --cache-ram 1024 \
+    --draft-vocab 32768 --draft-adaptive on --draft-vocab-state /state/draft_vocab.counts
+```
+
+In a container, mount a writable host directory at `/state` (e.g. `-v $PWD/out/state:/state`) so the learned draft
+counts survive restarts. `XTX_DRAFT_VOCAB=32768 XTX_DRAFT_VOCAB_FILE=none tools/xtx_serve.sh` starts the same
+configuration (it mounts `out/state` at `/state`). `-b`, `-np 1`, `-fa on`, `-ngl 99` and `--jinja` are accepted for
+llama-server compatibility; xtx always behaves that way.
+
+Why these settings:
+- **MTP with 3 drafts** per round. A variable draft count (`--mtp-adaptive`) measured no gain: leave it off.
+- **Adaptive 32k draft vocabulary**, learned online from the ids the server emits and persisted with
+  `--draft-vocab-state`. A cold start is fine: a seeded ranking (`--draft-vocab-file`) was only +0.5% faster.
+- **f16 KV cache.** q8_0 (`-ctk q8_0 -ctv q8_0`) saves ~1.2 GiB at context 131072 but is slower and slightly worse; use
+  it only if VRAM is limited.
+- **Prompt-cache anchors on** (the default, `--snapshots 4`).
+- **Infinity Cache policy: leave `XTX_IC` unset** (default `w,router,ab,state,replay`); do not add `kv`. Leave
+  `XTX_NT`, `XTX_PREFETCH` and `--mtp-adaptive` off as well.
+- **`--cache-ram`** sized to the free host RAM: abandoned conversations spill to host memory and resume without a
+  re-prefill.
+
+Expected numbers on this GPU: ~306 tok/s TG on the agent replay (held-out half), ~350 tok/s TG at empty context, PP
+~7500 tok/s at depth 0. VRAM ~17.5 GB at context 131072.
+
+Optional: raising the board power limit (needs root) was not measured here.
 
 ## Limitations
 
@@ -306,8 +392,10 @@ src/dvocab.rs      draft-vocabulary ranking and coverage tools
 src/adapt.rs       adaptive draft vocabulary (online counts, ranking, persistence)
 src/ndpol.rs       variable MTP draft-count policy and its offline simulator (mtp-sim)
 src/prof.rs        integrated profiler (stamps, attribution, targets, anomalies, JSON)
+src/ic.rs          Infinity Cache microbenchmark (ic-bench)
+src/anom.rs        anomaly microbenchmarks (anom-bench) and same-binary switches
 src/ktest.rs       kernel tests and microbenchmarks
-kernels/           HIP kernels (qtypes.h block decoders, gemv, model, prefill, dequant, prof stamps)
+kernels/           HIP kernels (qtypes.h block decoders, gemv, model, prefill, dequant, prof stamps, ic / anom benches)
 vendor/            ggml-common.h (vendored from ggml, MIT) + its license
 tools/             checks against numpy / gguf-py / llama.cpp, benchmark and A/B window scripts, synthetic prompts
 DESIGN.md          engineering notes and measurements

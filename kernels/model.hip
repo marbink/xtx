@@ -493,7 +493,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_b(const float * __restrict
     float * st_out = state + (1 - par[0]) * slot_stride + (long long) h * S * S;
     float4 m[16];
 #pragma unroll
-    for (int r = 0; r < 16; ++r) m[r] = *(const float4 *)(st_in + (w * 16 + r) * S + lane * 4);
+    for (int r = 0; r < 16; ++r) m[r] = SLD(st_in + (w * 16 + r) * S + lane * 4);
     for (int tk = 0; tk < B; ++tk) {
         const int pos = pos0 + tk;
         const float * row = qkvz + (long long) tk * LD;
@@ -559,7 +559,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_b(const float * __restrict
         __syncthreads();
     }
 #pragma unroll
-    for (int r = 0; r < 16; ++r) *(float4 *)(st_out + (w * 16 + r) * S + lane * 4) = m[r];
+    for (int r = 0; r < 16; ++r) SST(st_out + (w * 16 + r) * S + lane * 4, m[r]);
 }
 
 // After a verify with n accepted drafts (*nacc) of B tokens: if n < B-1, recompute the state after token n from the
@@ -578,7 +578,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_replay(float * __restrict_
     sav += l * sav_stride;
     float4 m[16];
 #pragma unroll
-    for (int r = 0; r < 16; ++r) m[r] = *(const float4 *)(st_in + (w * 16 + r) * S + lane * 4);
+    for (int r = 0; r < 16; ++r) m[r] = SLD(st_in + (w * 16 + r) * S + lane * 4);
     for (int tk = 0; tk <= n; ++tk) {
         const float * sp = sav + ((long long) tk * 32 + h) * 258;
         __syncthreads();
@@ -598,7 +598,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_replay(float * __restrict_
         }
     }
 #pragma unroll
-    for (int r = 0; r < 16; ++r) *(float4 *)(st_out + (w * 16 + r) * S + lane * 4) = m[r];
+    for (int r = 0; r < 16; ++r) SST(st_out + (w * 16 + r) * S + lane * 4, m[r]);
 }
 
 // ---------------------------------------------------------------- Opt 3: Gated DeltaNet verify kernel (gdn_bw)
@@ -682,7 +682,7 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw(const float * __restri
     float * st_out = state + (inplace ? pin : 1 - pin) * slot_stride + (long long) h * S * S;
     float4 m[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) m[r] = *(const float4 *)(st_in + (j0 + r) * S + lane * 4);
+    for (int r = 0; r < R; ++r) m[r] = SLD(st_in + (j0 + r) * S + lane * 4);
     // early loads: gate inputs of token `lane`, output-norm operands of token `w`
     float pa = 0.f, pb = 0.f;
     if (lane < B) { pa = ab[lane * 64 + h]; pb = ab[lane * 64 + 32 + h]; }
@@ -748,7 +748,7 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw(const float * __restri
         }
     }
 #pragma unroll
-    for (int r = 0; r < R; ++r) *(float4 *)(st_out + (j0 + r) * S + lane * 4) = m[r];
+    for (int r = 0; r < R; ++r) SST(st_out + (j0 + r) * S + lane * 4, m[r]);
     __syncthreads();
     // gated RMSNorm (wave tk)
     if (w < B) {
@@ -1087,90 +1087,62 @@ static __device__ __forceinline__ uint32_t fkey(float f) { const uint32_t b = __
 static __device__ __forceinline__ uint64_t mix64(uint64_t z) {
     z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31);
 }
-extern "C" __global__ void __launch_bounds__(1024) sample_b(float * __restrict__ logits, int n, const float * __restrict__ sp,
-        const int * __restrict__ hist, int hmask, const int * __restrict__ vt, const int * __restrict__ posp, int * __restrict__ out,
-        int * __restrict__ pcnt) {
-    __shared__ uint32_t hcnt[256];
-    __shared__ float cv[SCAND];
-    __shared__ int ci[SCAND];
-    __shared__ int ncand, sel_prefix_sh;
-    __shared__ float bv[32];
-    __shared__ int bi[32];
-    const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
-    float * x = logits + (long long) r * n;
-    // penalties
-    const float rep = sp[5], fpen = sp[6], ppen = sp[7];
-    const int win = (int) sp[8];
-    if ((rep != 1.f || fpen != 0.f || ppen != 0.f) && win > 0) {
-        const int hc = hist[hmask + 1];
-        const int nh = min(hc, hmask + 1);
-        const int tot = nh + r + 1;
-        const int start = max(0, tot - win);
-        int * c = pcnt + (long long) r * n;
-        for (int j = start + t; j < tot; j += 1024) {
-            const int tok = j < nh ? hist[(hc - nh + j) & hmask] : vt[j - nh];
-            if (tok >= 0 && tok < n) atomicAdd(&c[tok], 1);
-        }
-        __threadfence();
-        __syncthreads();
-        for (int j = start + t; j < tot; j += 1024) {
-            const int tok = j < nh ? hist[(hc - nh + j) & hmask] : vt[j - nh];
-            if (tok < 0 || tok >= n) continue;
-            const int cnt = atomicExch(&c[tok], 0);
-            if (cnt > 0) {
-                float l = x[tok];
-                if (rep != 1.f) l = l <= 0.f ? l * rep : l / rep;
-                l -= (float) cnt * fpen + (cnt > 0 ? ppen : 0.f);
-                x[tok] = l;
-            }
-        }
-        __threadfence();
-        __syncthreads();
+// radix-select digit step (Anomaly 2: one wave instead of a serial loop of thread 0): the largest digit d >= 1 with
+// sum_{e >= d} h[e] >= kk (else d = 0), kk -= sum_{e > d} h[e]. Exactly the result of the serial loop
+// "acc = 0; for (d = 255; d > 0; --d) { if (acc + h[d] >= kk) break; acc += h[d]; } kk -= acc". Called by wave 0.
+static __device__ __forceinline__ void radix_digit(const uint32_t * hc, int & kk, int & dsel) {
+    const int lane = threadIdx.x & 31;
+    int c[8], s = 0;                                   // lane l owns digits 255-8l .. 248-8l (descending)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { c[j] = (int) hc[255 - 8 * lane - j]; s += c[j]; }
+    int inc = s;                                       // inclusive prefix over lanes 0..l (higher digits first)
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int u = __shfl_up(inc, o, 32); if (lane >= o) inc += u; }
+    const int exc = inc - s;
+    // the crossing digit (largest d >= 1 with cumulative >= kk) is in the first lane whose inclusive sum reaches kk
+    int d = 0, acc = exc, found = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int dd = 255 - 8 * lane - j;
+        if (!found && dd >= 1) { if (acc + c[j] >= kk) { d = dd; found = 1; } else acc += c[j]; }
     }
-    if (sp[0] != 0.f) {   // greedy: argmax (ties -> lower index)
-        float v = -INFINITY; int idx = 0x7fffffff;
-        for (int i = t; i < n; i += 1024) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
-        warp_amax(v, idx);
-        if (lane == 0) { bv[w] = v; bi[w] = idx; }
-        __syncthreads();
-        if (t == 0) {
-            float bb = bv[0]; int ii = bi[0];
-            for (int i = 1; i < 32; ++i) if (bv[i] > bb || (bv[i] == bb && bi[i] < ii)) { bb = bv[i]; ii = bi[i]; }
-            out[r] = ii;
-        }
-        return;
-    }
-    const int topk = (int) sp[2];
-    const int K = topk > 0 ? min(topk, SCAND) : SCAND;
-    // radix select of the K-th largest key (4 passes of 8 bits)
+    const unsigned long long m = __ballot(found);
+    if (m) { const int fl = __ffsll((long long) m) - 1; d = __shfl(d, fl, 32); acc = __shfl(acc, fl, 32); }
+    else { d = 0; acc = __shfl(inc, 31, 32) - (int) hc[0]; }   // no digit >= 1 reaches kk: acc = sum over digits 1..255
+    kk -= acc; dsel = d;
+}
+// top-K candidate selection + sort + top_p / min_p / temperature / dist over the values v[0..nn) with token ids
+// id ? id[i] : i, as the single-workgroup sample_b of dd576c4 (same set of candidates when the K-th key is not tied,
+// same order after the sort, same arithmetic and RNG). 1024 threads.
+static __device__ __forceinline__ void sample_tail(const float * __restrict__ v, const int * __restrict__ id, int nn, int K,
+        const float * __restrict__ sp, int rowpos, int * __restrict__ outp, uint32_t * hcnt, float * cv, int * ci, int & ncand, int & sel_sh, int & kk_sh) {
+    const int t = threadIdx.x;
     uint32_t prefix = 0, pmask = 0; int kk = K;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
         if (t < 256) hcnt[t] = 0;
         __syncthreads();
-        for (int i = t; i < n; i += 1024) {
-            const uint32_t k = fkey(x[i]);
+        for (int i = t; i < nn; i += 1024) {
+            const uint32_t k = fkey(v[i]);
             if ((k & pmask) == prefix) atomicAdd(&hcnt[(k >> shift) & 255], 1u);
         }
         __syncthreads();
-        if (t == 0) {
-            int acc = 0, d = 255;
-            for (; d > 0; --d) { if (acc + (int) hcnt[d] >= kk) break; acc += hcnt[d]; }
-            kk -= acc;
-            sel_prefix_sh = d;
-        }
+        if (t < 32) { int d; radix_digit(hcnt, kk, d); if (t == 0) { sel_sh = d; kk_sh = kk; } }
         __syncthreads();
-        prefix |= (uint32_t) sel_prefix_sh << shift; pmask |= 255u << shift;
+        kk = kk_sh;
+        prefix |= (uint32_t) sel_sh << shift; pmask |= 255u << shift;
         __syncthreads();
     }
-    // prefix = key of the K-th largest; candidates: keys > prefix, plus (kk) keys == prefix
     if (t == 0) { ncand = 0; hcnt[0] = 0; }
     __syncthreads();
-    for (int i = t; i < n; i += 1024) {
-        const uint32_t k = fkey(x[i]);
+    for (int i = t; i < nn; i += 1024) {
+        const uint32_t k = fkey(v[i]);
+        const int tok = id ? id[i] : i;
         bool take = k > prefix;
-        if (k == prefix) take = (int) atomicAdd(&hcnt[0], 1u) < kk;
-        if (take) { const int s = atomicAdd(&ncand, 1); if (s < SCAND) { cv[s] = x[i]; ci[s] = i; } }
+        // values equal to the K-th key: dd576c4 compared the tie counter with the remaining count kk only in thread 0
+        // (the logits i = 0 mod 1024) and with K in every other thread (kk was not broadcast); kept as is (same tokens)
+        if (k == prefix) take = (int) atomicAdd(&hcnt[0], 1u) < ((tok & 1023) == 0 ? kk : K);
+        if (take) { const int s = atomicAdd(&ncand, 1); if (s < SCAND) { cv[s] = v[i]; ci[s] = tok; } }
     }
     __syncthreads();
     const int nc = min(ncand, SCAND);
@@ -1210,12 +1182,156 @@ extern "C" __global__ void __launch_bounds__(1024) sample_b(float * __restrict__
         float z = 0.f;
         for (int i = 0; i < m; ++i) z += expf((cv[i] - cv[0]) * it);
         const uint64_t seed = (uint64_t) __float_as_uint(sp[9]) | ((uint64_t) __float_as_uint(sp[10]) << 32);
-        const uint64_t ctr = ((uint64_t) __float_as_uint(sp[11]) << 32) ^ (uint64_t)(posp[0] + r);
+        const uint64_t ctr = ((uint64_t) __float_as_uint(sp[11]) << 32) ^ (uint64_t) rowpos;
         const float u = (float)(mix64(seed ^ mix64(ctr)) >> 40) * (1.f / 16777216.f) * z;
         float c = 0.f; int pick = m - 1;
         for (int i = 0; i < m; ++i) { c += expf((cv[i] - cv[0]) * it); if (u < c) { pick = i; break; } }
-        out[r] = ci[pick];
+        outp[0] = ci[pick];
     }
+}
+// Anomaly 2: grid (G, rows) x 1024 (G from the host: ~16k logits per workgroup). Without penalties the G workgroups of a
+// row reduce in parallel and the last to arrive (ticket gcnt[r], reset by it) finishes:
+//   greedy: each workgroup's (value, lower index) maximum of its grid-strided share -> gpart; the last reduces them
+//     -> the same token as the 1-workgroup argmax (that maximum does not depend on the reduction order);
+//   sampled: each workgroup selects the top K of its share (radix select as below) -> gpart (values, ids, count); the last
+//     runs the selection + sort + sampling of dd576c4 over the union (<= G*SCAND values). A workgroup holds fewer than K
+//     values above the global K-th key g, so its local K-th key is <= g and it keeps every value >= g (up to K ties):
+//     the union holds every value >= g, its K-th key is g, and the final pass keeps the set dd576c4 keeps (values > g,
+//     values == g under the same tie rule; dd576c4 is itself run-to-run nondeterministic when the ties exceed the cap).
+// Penalties are applied in place first, each workgroup for the window tokens in its own share. The launch shape does not depend on the sampling parameters (device-side sp): one captured graph serves both.
+// gpart per row: G*SCAND values + G*SCAND ids + G counts (+ the greedy (value, index) pairs in the same space).
+#define GP_ROW(G) ((long long)(G) * (2 * SCAND + 1))
+extern "C" __global__ void __launch_bounds__(1024) sample_b(float * __restrict__ logits, int n, const float * __restrict__ sp,
+        const int * __restrict__ hist, int hmask, const int * __restrict__ vt, const int * __restrict__ posp, int * __restrict__ out,
+        int * __restrict__ pcnt, float * gpart, unsigned * gcnt) {
+    __shared__ uint32_t hcnt[256];
+    __shared__ float cv[SCAND];
+    __shared__ int ci[SCAND];
+    __shared__ int ncand, sel_prefix_sh, kk_sh;
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ bool glast;
+    __shared__ int off[33];
+    const int r = blockIdx.y, t = threadIdx.x, lane = t & 31, w = t >> 5, G = gridDim.x, g = blockIdx.x;
+    float * x = logits + (long long) r * n;
+    const float rep = sp[5], fpen = sp[6], ppen = sp[7];
+    const int win = (int) sp[8];
+    const bool greedy = sp[0] != 0.f;
+    const int topk = (int) sp[2];
+    const int K = topk > 0 ? min(topk, SCAND) : SCAND;
+    float * pr = gpart + (long long) r * GP_ROW(G);
+    // penalties (in place). Workgroup g owns the logits i with (i >> 10) % G == g (its share below) and counts / applies
+    // only window tokens in its share: per token the same count and arithmetic as one workgroup doing all of them.
+    if ((rep != 1.f || fpen != 0.f || ppen != 0.f) && win > 0) {
+        const int hc = hist[hmask + 1];
+        const int nh = min(hc, hmask + 1);
+        const int tot = nh + r + 1;
+        const int start = max(0, tot - win);
+        int * c = pcnt + (long long) r * n;
+        for (int j = start + t; j < tot; j += 1024) {
+            const int tok = j < nh ? hist[(hc - nh + j) & hmask] : vt[j - nh];
+            if (tok >= 0 && tok < n && (tok >> 10) % G == g) atomicAdd(&c[tok], 1);
+        }
+        __threadfence();
+        __syncthreads();
+        for (int j = start + t; j < tot; j += 1024) {
+            const int tok = j < nh ? hist[(hc - nh + j) & hmask] : vt[j - nh];
+            if (tok < 0 || tok >= n || (tok >> 10) % G != g) continue;
+            const int cnt = atomicExch(&c[tok], 0);
+            if (cnt > 0) {
+                float l = x[tok];
+                if (rep != 1.f) l = l <= 0.f ? l * rep : l / rep;
+                l -= (float) cnt * fpen + (cnt > 0 ? ppen : 0.f);
+                x[tok] = l;
+            }
+        }
+        __threadfence();
+        __syncthreads();
+    }
+    if (greedy) {   // argmax (ties -> lower index) of the share, then over the G partials
+        float v = -INFINITY; int idx = 0x7fffffff;
+        for (int i = g * 1024 + t; i < n; i += G * 1024) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
+        warp_amax(v, idx);
+        if (lane == 0) { bv[w] = v; bi[w] = idx; }
+        __syncthreads();
+        if (t < 32) { v = bv[t]; idx = bi[t]; warp_amax(v, idx); }
+        if (G == 1) { if (t == 0) out[r] = idx; return; }
+        if (t == 0) {
+            pr[g] = v; ((int *) pr)[G + g] = idx;
+            __threadfence();
+            glast = atomicAdd(gcnt + r, 1u) == (unsigned)(G - 1);
+        }
+        __syncthreads();
+        if (!glast || t >= 32) return;
+        __threadfence();
+        v = -INFINITY; idx = 0x7fffffff;
+        for (int i = t; i < G; i += 32) {
+            const float a = __hip_atomic_load(pr + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const int ia = __hip_atomic_load((int *) pr + G + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (a > v || (a == v && ia < idx)) { v = a; idx = ia; }
+        }
+        warp_amax(v, idx);
+        if (t == 0) { out[r] = idx; gcnt[r] = 0; }
+        return;
+    }
+    if (G == 1) { sample_tail(x, nullptr, n, K, sp, posp[0] + r, out + r, hcnt, cv, ci, ncand, sel_prefix_sh, kk_sh); return; }
+    // sampled, G > 1: local top K of this workgroup's share (elements i = g*1024 + t + j*G*1024)
+    uint32_t prefix = 0, pmask = 0; int kk = K;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (t < 256) hcnt[t] = 0;
+        __syncthreads();
+        for (int i = g * 1024 + t; i < n; i += G * 1024) {
+            const uint32_t k = fkey(x[i]);
+            if ((k & pmask) == prefix) atomicAdd(&hcnt[(k >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (t < 32) { int d; radix_digit(hcnt, kk, d); if (t == 0) { sel_prefix_sh = d; kk_sh = kk; } }
+        __syncthreads();
+        kk = kk_sh;
+        prefix |= (uint32_t) sel_prefix_sh << shift; pmask |= 255u << shift;
+        __syncthreads();
+    }
+    float * uv = pr; int * ui = (int *)(pr + (long long) G * SCAND); int * uc = (int *)(pr + 2LL * G * SCAND);
+    if (t == 0) { ncand = 0; hcnt[0] = 0; }
+    __syncthreads();
+    for (int i = g * 1024 + t; i < n; i += G * 1024) {
+        const float a = x[i];
+        const uint32_t k = fkey(a);
+        bool take = k > prefix;
+        if (k == prefix) take = (int) atomicAdd(&hcnt[0], 1u) < K;   // a superset of what the final selection keeps
+        if (take) { const int s = atomicAdd(&ncand, 1); if (s < SCAND) { uv[g * SCAND + s] = a; ui[g * SCAND + s] = i; } }
+    }
+    __syncthreads();
+    if (t == 0) {
+        uc[g] = min(ncand, SCAND);
+        __threadfence();
+        glast = atomicAdd(gcnt + r, 1u) == (unsigned)(G - 1);
+    }
+    __syncthreads();
+    if (!glast) return;
+    __threadfence();
+    // compact the union in place: workgroup q's candidates (slots q*SCAND.., count uc[q]) move to the dense range
+    // [off[q], off[q] + uc[q]) (off[q] <= q*SCAND; each range is read into registers before it is written)
+    if (t == 0) {
+        int o = 0;
+        for (int q = 0; q < G; ++q) { off[q] = o; o += __hip_atomic_load(uc + q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+        off[G] = o;
+    }
+    __syncthreads();
+    const int nu = off[G];
+    for (int q = 0; q < G; ++q) {
+        const int c = off[q + 1] - off[q];
+        float a = 0.f; int ia = 0;
+        if (t < c) { a = __hip_atomic_load(uv + q * SCAND + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                     ia = __hip_atomic_load(ui + q * SCAND + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+        __syncthreads();
+        if (t < c) { uv[off[q] + t] = a; ui[off[q] + t] = ia; }
+        __syncthreads();
+    }
+    __threadfence();
+    sample_tail(uv, ui, nu, K, sp, posp[0] + r, out + r, hcnt, cv, ci, ncand, sel_prefix_sh, kk_sh);
+    if (t == 0) gcnt[r] = 0;
 }
 
 // speculative acceptance (1 thread): vt[0..B-1] = verified tokens (id_last + drafts), st[0..B-1] = target samples per

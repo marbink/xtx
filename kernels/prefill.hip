@@ -719,11 +719,20 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
     const int col = lane & 15, hi = lane >> 4;
     const int hcol = kv * 8 + (col & 7);
     const bool real = col < 8;
-    const _Float16 * qrow = q + ((long long) tok * 16 + hcol) * 256;
+    // Anomaly 3: the 8 q heads of this kv head (f16, 256 dims) staged in LDS once (the same fragments serve every wave and
+    // key block); read by the score loop below instead of global loads that the scheduler had interleaved with the
+    // dependent WMMA chain (~8 serial memory round trips at short depth). Same values, same arithmetic.
+    __shared__ uint4 qsh[8][16][2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int u = threadIdx.x * 2 + k, hd = u >> 5, c = (u >> 1) & 15, h = u & 1;
+        qsh[hd][c][h] = *(const uint4 *)(q + ((long long) tok * 16 + kv * 8 + hd) * 256 + c * 16 + h * 8);
+    }
     f32x8 o[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = f32x8{};
     float m = -INFINITY, l = 0.f;
+    bool qready = false;
     for (int jb = j0; jb < jend; jb += 64) {
         const int kt0 = jb >> 4;
         // V fragments of this wave's dim tiles for the 4 key tiles (raw), issued first
@@ -734,31 +743,33 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
-                if constexpr (VQ) vq[pt][e] = *(const uint2 *)(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
-                else vr[pt][e] = *(const uint4 *)((const _Float16 *) vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                if constexpr (VQ) vq[pt][e] = KLD2(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                else vr[pt][e] = KLD4((const _Float16 *) vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
             }
             if constexpr (VQ) {
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2)
-                    vs[pt][e2] = *(const uint4 *)((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+                    vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
             }
         }
+        if (!qready) { __syncthreads(); qready = true; }   // qsh written (first block; the loop is workgroup-uniform)
         // scores of key tile w
         f32x8 s = f32x8{};
         const int jt = jb + w * 16;
         if (jt <= pos) {
             uint4 kr[16]; uint2 kq[16]; uint4 ks;
             if constexpr (KQ) {
-                ks = *(const uint4 *)((const _Float16 *)(kc + (long long) ctx * 256) + (jt + col) * 8);
+                ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (jt + col) * 8);
 #pragma unroll
-                for (int c = 0; c < 16; ++c) kq[c] = *(const uint2 *)(kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+                for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
             } else {
 #pragma unroll
-                for (int c = 0; c < 16; ++c) kr[c] = *(const uint4 *)((const _Float16 *) kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+                for (int c = 0; c < 16; ++c) kr[c] = KLD4((const _Float16 *) kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
             }
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
-                const h16x16 b = frag_x16(qrow + c * 16, hi);
+                const h16x16 b = frag_mine(qsh[col & 7][c][hi], hi);
                 h16x16 a;
                 if constexpr (KQ) {
                     const uint32_t kw = (&ks.x)[c >> 2];

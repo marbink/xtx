@@ -15,6 +15,8 @@ mod dvocab;
 mod adapt;
 mod ndpol;
 mod prof;
+mod anom;
+mod ic;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
 use hip::{DevBuf, Hip};
@@ -99,6 +101,8 @@ fn main() -> Result<()> {
         Some("launch-bench") => ktest::launch_bench(&a),
         Some("nr-bench") => ktest::nr_bench(&a),
         Some("pf-bench") => ktest::pf_bench(&a),
+        Some("anom-bench") => anom::bench(&a),
+        Some("ic-bench") => ic::bench(&a),
         Some("serve") => server::serve(&a, &a[2]),
         Some("draft-vocab") => dvocab::cmd(&a, &a[2]),
         Some("draft-vocab-sim") => adapt::sim(&a, &a[2]),
@@ -117,7 +121,7 @@ fn main() -> Result<()> {
 fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
-        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
+        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
         v.push(a[i].as_str()); i += 1;
     }
     v

@@ -19,6 +19,12 @@ pub const UNRS: [u32; 15] = [1, 2, 4, 11, 13, 101, 102, 111, 201, 202, 211, 99, 
 pub struct QKernels {
     _mods: Vec<Module>,
     gemv_mod: Module,
+    /// Anomaly 5 (experiment, XTX_NT=1): kernels/gemv_nt.hsaco (non-temporal weight loads) and the switch that selects
+    /// it for the quantised GEMVs launched while it is on (the main model's layers and LM head, see Model::nt_scope)
+    nt_mod: Option<Module>, gemv_nt: RefCell<HashMap<String, Option<Kernel>>>, pub nt: std::cell::Cell<bool>,
+    /// Infinity Cache study: the role of the GEMV being issued is non-temporal (XTX_IC groups; NtRole guard in model.rs);
+    /// default = XTX_NT=1 (every main-model GEMV, the Anomaly 5 experiment)
+    pub ntrole: std::cell::Cell<bool>,
     pub quantize: Kernel,
     deq: HashMap<QType, Kernel>,
     gemv: RefCell<HashMap<String, Option<Kernel>>>,
@@ -56,7 +62,12 @@ impl QKernels {
             gemvf.insert(*q, h.kernel(&mg, &format!("gemvf_{n}_t16"))?);
         }
         let quantize = h.kernel(&mg, "quantize_q8")?;
-        Ok(Self { _mods: vec![md], gemv_mod: mg, quantize, deq, gemv: RefCell::new(HashMap::new()), gemvf, lds_wgs: 1536 })
+        let nt_mod = if crate::model::nt_legacy() || ["w", "wproj", "wout", "wexp", "head"].iter().any(|g| crate::model::ic_nt(g)) {
+            println!("qk: non-temporal weight loads for (some of) the main model's GEMVs (XTX_NT=1 or XTX_IC groups, kernels/gemv_nt.hsaco)");
+            Some(h.load_module(&std::fs::read("kernels/gemv_nt.hsaco").context("kernels/gemv_nt.hsaco (run ./build.sh)")?)?)
+        } else { None };
+        Ok(Self { _mods: vec![md], gemv_mod: mg, nt_mod, gemv_nt: RefCell::new(HashMap::new()), nt: std::cell::Cell::new(false),
+                  ntrole: std::cell::Cell::new(crate::model::nt_legacy()), quantize, deq, gemv: RefCell::new(HashMap::new()), gemvf, lds_wgs: 1536 })
     }
 
     /// Dequantise `ngroups` groups of 32 elements starting at `w` into `y` (f32).
@@ -111,6 +122,9 @@ impl QKernels {
         }
     }
     fn gemv_kernel(&self, h: &Hip, name: &str) -> Option<Kernel> {
+        if let (true, true, Some(m)) = (self.nt.get(), self.ntrole.get(), self.nt_mod.as_ref()) {
+            return *self.gemv_nt.borrow_mut().entry(name.to_string()).or_insert_with(|| h.kernel(m, name).ok());
+        }
         *self.gemv.borrow_mut().entry(name.to_string()).or_insert_with(|| h.kernel(&self.gemv_mod, name).ok())
     }
     /// weights per work unit of a variant
