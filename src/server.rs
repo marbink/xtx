@@ -1039,10 +1039,10 @@ fn completion_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBo
 
 // ------------------------------------------------------------------------------------------------ CLI
 pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server --jinja -np 1 semantics). Flags (llama-server spelling accepted):
-  -m, --model PATH            GGUF (Qwen3.6-35B-A3B qwen35moe; or the first positional argument)
+  -m, --model PATH            GGUF (Qwen3.6-35B-A3B qwen35moe; or the first positional argument; env LLAMA_ARG_MODEL)
   --host ADDR                 bind address (default 0.0.0.0; env LLAMA_ARG_HOST)
   --port N                    port (default 8080; env LLAMA_ARG_PORT)
-  -a, --alias NAME            model name reported by /v1/models and responses (default: file name)
+  -a, --alias NAME            model name reported by /v1/models and responses (default: file name; env LLAMA_ARG_ALIAS)
   -c, --ctx-size, --ctx N     context size, multiple of 256 (default 131072)
   -ub, --ubatch-size, --ub N  prefill ubatch (default 2048)
   -b, --batch-size N          accepted, prefill uses -ub
@@ -1069,7 +1069,8 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
   --anchor-save-min N         tokens past the divergence that make the left sequence worth a host save (default 2048)
   --budget-mb MB              VRAM guard for the model + buffers (default 22000): load fails above it
   --vram-limit-mb MB          refuse to start if the whole device uses more than MB after load (default 0 = off)
-  --draft-vocab N             MTP draft steps use only N vocabulary rows of the LM head (default 0 = all, as llama.cpp).
+  --draft-vocab N             MTP draft steps use only N vocabulary rows of the LM head (default 0 = all, as llama.cpp;
+                              env XTX_ARG_DRAFT_VOCAB; the Docker image sets 32768).
                               Verification always uses the full head: outputs are unchanged, only acceptance and speed
                               change. Without --draft-vocab-file: the first N token ids
   --draft-vocab-file F        ranked token-id list (u32 LE, `xtx draft-vocab --out`): the top N ids; their head rows are
@@ -1087,7 +1088,8 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
   --draft-cov-drop F          also re-rank early when the coverage since the last re-rank falls F below the reference (0 = off)
   --draft-vocab-state PATH    persist the aggregate counts (u32 id -> f32 count, nothing else) atomically every
                               --draft-state-every TOKENS (default 65536 counted tokens) and at SIGTERM/SIGINT; loaded at
-                              start. Suggested: a mounted directory, e.g. /state/draft_vocab.counts (tools/xtx_serve.sh)
+                              start. Suggested: a mounted directory, e.g. /state/draft_vocab.counts (tools/xtx_serve.sh). Env
+                              XTX_ARG_DRAFT_VOCAB_STATE (the Docker image sets /state/draft_vocab.counts)
   -np, --parallel 1           only 1 slot is supported (requests queue)
   --kv-type f16|q8_0          KV cache type of K and V (default f16); q8_0 = llama.cpp q8_0 blocks (32 dims, f16 scale),
                               ~53% of the f16 VRAM. -ctk/--cache-type-k and -ctv/--cache-type-v set K and V separately
@@ -1116,7 +1118,8 @@ fn gguf_f(g: &Gguf, k: &str) -> Option<f32> { match g.kv.get(k) { Some(Val::F(x)
 /// xtx serve [-m] <gguf> [flags]   (see SERVE_HELP)
 pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     if flag(a, "--help") || flag(a, "-h") { println!("{}", SERVE_HELP.replace("{MTPD}", MTP_ADAPTIVE_DEFAULT)); return Ok(()); }
-    let path = argv(a, &["-m", "--model"]).or_else(|| a.get(2).filter(|s| !s.starts_with('-')).cloned()).context("model path (-m)")?;
+    let path = argv(a, &["-m", "--model"]).or_else(|| a.get(2).filter(|s| !s.starts_with('-')).cloned())
+        .or_else(|| std::env::var("LLAMA_ARG_MODEL").ok().filter(|s| !s.is_empty())).context("model path (-m or env LLAMA_ARG_MODEL)")?;
     let host = argv(a, &["--host"]).or_else(|| std::env::var("LLAMA_ARG_HOST").ok()).unwrap_or_else(|| "0.0.0.0".into());
     let port: u16 = argv(a, &["--port"]).or_else(|| std::env::var("LLAMA_ARG_PORT").ok()).map(|v| v.parse()).transpose()?.unwrap_or(8080);
     let num = |names: &[&str], d: usize| -> Result<usize> { Ok(argv(a, names).map(|v| v.parse()).transpose().with_context(|| format!("{names:?}"))?.unwrap_or(d)) };
@@ -1136,7 +1139,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let log = flag(a, "--log-requests") || flag(a, "--log-prompts");
     let g = Gguf::open(&path)?;
     let tk = Tokenizer::from_gguf(&g)?;
-    let name = argv(a, &["-a", "--alias"]).unwrap_or_else(|| std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned());
+    let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned());
     // sampling defaults: flags > GGUF general.sampling.* > llama.cpp defaults
     let fs = |names: &[&str], key: &str, d: f32| -> f32 { argv(a, names).and_then(|v| v.parse().ok()).or_else(|| gguf_f(&g, key)).unwrap_or(d) };
     let defaults = Sampling { temp: fs(&["--temp"], "general.sampling.temp", 0.8), top_k: fs(&["--top-k"], "general.sampling.top_k", 40.0) as i32,
@@ -1167,7 +1170,8 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let vl = opt(a, "--vocab-limit").map(|v| v.parse().unwrap());
     let m = Model::new_full(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub, nd + 1, vl)?;
     // Opt 6: adaptive draft vocabulary (default on with --draft-vocab N > 0) or the static Opt 5 setting
-    let dvn: usize = num(&["--draft-vocab"], 0)?;
+    let dvn: usize = match argv(a, &["--draft-vocab"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB").ok().filter(|s| !s.is_empty())) {
+        Some(v) => v.parse().context("--draft-vocab / XTX_ARG_DRAFT_VOCAB")?, None => 0 };
     let adaptive = match argv(a, &["--draft-adaptive"]).as_deref() { None | Some("on") => true, Some("off") => false, Some(x) => bail!("--draft-adaptive {x}: on|off") };
     let mut dv: Option<crate::adapt::Adapt> = None;
     if dvn > 0 && dvn < m.c.vocab && adaptive && nd > 0 {
@@ -1176,7 +1180,8 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         let cfg = crate::adapt::Cfg { n: dvn, adaptive: true, halflife: fnum("--draft-halflife", d.halflife)?.max(1.0),
             rebuild_every: fnum("--draft-rebuild-every", d.rebuild_every)?.max(1.0), prompt_w: fnum("--draft-prompt-weight", d.prompt_w)?,
             prior: fnum("--draft-prior", d.prior)?, cov_drop: fnum("--draft-cov-drop", d.cov_drop)?,
-            save_every: fnum("--draft-state-every", d.save_every)?.max(1.0), state: argv(a, &["--draft-vocab-state"]) };
+            save_every: fnum("--draft-state-every", d.save_every)?.max(1.0), state: argv(a, &["--draft-vocab-state"])
+                .or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB_STATE").ok().filter(|s| !s.is_empty())) };
         let seed = argv(a, &["--draft-vocab-file"]).map(|f| crate::dvocab::load_ids(&f).map(|v| (v, f))).transpose()?;
         let mut ad = crate::adapt::Adapt::new(cfg, m.c.vocab, crate::adapt::builtin_prio(&tk, m.c.vocab), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
         if let Some(sp) = ad.cfg.state.clone() {

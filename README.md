@@ -271,20 +271,23 @@ Tool-call quality is equal:
 ## Quick start with Docker
 
 The [Dockerfile](Dockerfile) builds the kernels and the binary on the official ROCm 7.2.1 development image (no local
-Rust or ROCm install needed) and produces a ~1.2 GB runtime image:
+Rust or ROCm install needed) and produces a ~1.2 GB runtime image. Only the model has to be mounted; the image's
+defaults are the [recommended configuration](#recommended-configuration-best-measured-performance):
 
 ```sh
 docker build -t xtx .
 docker run -d --name xtx --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-    -p 8080:8080 -v /path/to/models:/models:ro -v xtx-state:/state xtx
+    -p 8080:8080 -v /path/to/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf:/model.gguf:ro -v xtx-state:/state xtx
 ```
 
-The default command is the [recommended configuration](#recommended-configuration-best-measured-performance) and
-expects the model at `/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf`; pass your own
-arguments to override it (`docker run ... xtx serve -m /models/<file>.gguf ...`, or `xtx --help` for every command).
-The `xtx-state` volume keeps the learned draft vocabulary across restarts. Build args: `ROCM_IMAGE`, `GPU_ARCH`
-(default `gfx1100`; other architectures are untested). The server exposes an OpenAI-compatible API on port 8080 and
-`/health` (used by the image's healthcheck).
+- The model is the single GGUF file mounted at `/model.gguf` (env `LLAMA_ARG_MODEL` to use another path).
+- The `xtx-state` volume keeps the learned draft vocabulary across restarts.
+- Flags appended after the image name override the defaults, e.g. `... xtx serve -c 65536`; `... xtx --help` lists
+  every command.
+- Environment overrides: `LLAMA_ARG_PORT`, `LLAMA_ARG_ALIAS` (default `qwen3.6-35b-a3b`), `XTX_ARG_DRAFT_VOCAB`
+  (default `32768`; `0` = full LM head for drafts), `XTX_ARG_DRAFT_VOCAB_STATE`, and `XTX_IC` (Infinity Cache policy).
+- Build args: `ROCM_IMAGE`, `GPU_ARCH` (default `gfx1100`; other architectures are untested).
+- The server exposes an OpenAI-compatible API on port 8080 and `/health` (used by the image's healthcheck).
 
 ## Build and run (development)
 
