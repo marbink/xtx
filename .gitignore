@@ -14,3 +14,6 @@ models/
 state/
 # local environment overrides
 .env
+
+# machine-local settings (paths, images, private data locations)
+tools/env.local.sh

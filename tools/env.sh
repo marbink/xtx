@@ -17,6 +17,9 @@
 #                each file is mounted read-only at /corpus/<i>.txt and passed BY PATH (never printed).
 #   REPLAY_SET   host path of a replay set (JSON list of recorded chat-completion requests; used by the replay tools).
 #   BENCH_DIR    external replay harness directory with replay_speed.py / replay_eval.py (not part of this repository).
+# Optional machine-local overrides (not tracked by git): tools/env.local.sh is sourced first, so it can set any of the
+# variables below (and RANK, BENCH_DIR, ...) without touching tracked files.
+_xtx_local="$(dirname "${BASH_SOURCE[0]}")/env.local.sh"; [ -f "$_xtx_local" ] && . "$_xtx_local"
 XTX_IMAGE=${XTX_IMAGE:-xtx-dev}
 XTX_MODELS=${XTX_MODELS:-$PWD/models}
 XTX_MODEL=${XTX_MODEL:-/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf}
