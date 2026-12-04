@@ -303,6 +303,18 @@ All settings are environment variables with defaults, documented in [tools/env.s
 `XTX_IMAGE`, `XTX_MODELS` (host models directory, mounted at `/models`), `XTX_MODEL` (GGUF path inside the
 container), and `LLAMA_BIN`/`LLAMA_SRC` (a llama.cpp build, needed only for the comparison and oracle tools).
 
+To keep your own values without exporting them every time, put them in `tools/env.local.sh`. `tools/env.sh` sources
+this file if it exists, and it is git-ignored, so local paths never end up in a commit. Use `${VAR:-...}` so the
+environment still wins:
+
+```sh
+# tools/env.local.sh (not tracked)
+XTX_IMAGE=${XTX_IMAGE:-my-rocm-dev:latest}
+XTX_MODELS=${XTX_MODELS:-$HOME/models}
+CORPUS=${CORPUS:-$HOME/data/filler.txt}         # only for the depth benchmarks / draft-vocab tools
+REPLAY_SET=${REPLAY_SET:-$HOME/data/replay.json} # only for the replay tools
+```
+
 ```sh
 export XTX_IMAGE=my-rocm-dev:latest XTX_MODELS=$HOME/models
 ./build.sh                                   # hipcc --offload-arch=gfx1100 kernels/*.hip -> .hsaco; cargo build --release
