@@ -268,7 +268,25 @@ Tool-call quality is equal:
 - VRAM: xtx uses 17.5 GiB, flat at context 131072. llama.cpp uses 17.0-17.7 GiB.
 - MTP output is identical to non-MTP greedy decoding: 20 of 20 prompts.
 
-## Build and run
+## Quick start with Docker
+
+The [Dockerfile](Dockerfile) builds the kernels and the binary on the official ROCm 7.2.1 development image (no local
+Rust or ROCm install needed) and produces a ~1.2 GB runtime image:
+
+```sh
+docker build -t xtx .
+docker run -d --name xtx --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+    -p 8080:8080 -v /path/to/models:/models:ro -v xtx-state:/state xtx
+```
+
+The default command is the [recommended configuration](#recommended-configuration-best-measured-performance) and
+expects the model at `/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf`; pass your own
+arguments to override it (`docker run ... xtx serve -m /models/<file>.gguf ...`, or `xtx --help` for every command).
+The `xtx-state` volume keeps the learned draft vocabulary across restarts. Build args: `ROCM_IMAGE`, `GPU_ARCH`
+(default `gfx1100`; other architectures are untested). The server exposes an OpenAI-compatible API on port 8080 and
+`/health` (used by the image's healthcheck).
+
+## Build and run (development)
 
 You need:
 - Linux with an RX 7900 XTX (gfx1100) and the amdgpu/KFD driver.

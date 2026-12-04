@@ -1,0 +1,10 @@
+target
+rust-home
+out
+models
+kernels/*.hsaco
+**/__pycache__
+*.bin
+*.counts
+*.f32
+.git
