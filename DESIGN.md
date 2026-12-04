@@ -1,6 +1,6 @@
 # xtx: inference engine specialised for RX 7900 XTX (gfx1100)
 
-Engineering notes, in the order the work was done (milestones M0-M6, then optimisation steps Opt 1-6). Numbers are
+Engineering notes, in the order the work was done (milestones M0-M6, then optimisation steps Opt 1-10 and the integrated profiler). Numbers are
 measurements on one RX 7900 XTX unless marked as estimates. Commit ids quoted below refer to the original development
 history and are kept only as labels. "Window" = a measurement session with the whole GPU; most development checks ran
 on partial models within ~1.2 GiB of VRAM because the GPU was shared with another workload.
@@ -1005,3 +1005,542 @@ made_call 94.6% vs 93.5% = 1 turn). Depth TG (real text, identical ids, median o
 (x2.00/1.87/1.88/2.08/2.01); PP llama.cpp 3917/3297/2285/1610/1034, xtx 7445/6085/3889/2584/1574 (x1.90/1.85/1.70/
 1.61/1.52). VRAM: xtx 17.5 GiB flat, llama.cpp 17.0-17.7 GiB. MTP output identical to non-MTP greedy (20/20). TG with
 MTP varies between runs (text-dependent acceptance); medians reported.
+
+
+## Opt 7: variable MTP draft count per round (+ review fixes) (2026-12-03)
+Goal: choose the number of drafts of the next round (nd) from the acceptance of the current generation instead of a
+fixed 3: fewer drafts where the MTP head is failing (each draft costs an MTP step + a verify token), more (up to 4) where
+it is on a run (tool-call JSON, code). The verify is exact for every batch size, so outputs never change; only speed.
+
+Review fixes (separate commits, each with a test)
+- Spec round-graph cache (5f8c87d): g_one cached the graph of the FIRST nd != self.nd and replayed it for every other nd;
+  a draft-vocabulary change (new compact-head buffers) or set_forced also replayed stale graphs. The cache is now keyed by
+  Model::round_key (nd, first-N, compact head pointers + N, full-head steps, forced buffer); a superseded graph for the
+  same nd is destroyed (hipGraphExecDestroy). spec-check --vary-nd 3,1,0,2,2,1,3 --graph: ae4d62f replayed the nd=1 graph
+  for nd 0/2 (drafted 62 instead of 68); now 4 graphs, = eager; --revocab-at 7 (new head buffers mid-run): 8 captures,
+  draft ids md5-identical to eager. Opt 6's in-place re-gather keeps the key (same buffers), as intended.
+- repeat_last_n (32bb198): the penalty ring had 64 entries and sample_b an 80-slot LDS window, so windows > 64 were cut
+  silently and -1 meant "off". Now: ring of next_pow2(ctx) committed tokens, occurrences counted with atomics in a per-row
+  scratch (bmax x vocab ints, zeroed again by the applying atomicExch pass: one thread per distinct token applies the
+  penalty with its count, the llama.cpp formula unchanged); -1 = whole context, 0 = off, < -1 -> HTTP 400 (llama-server).
+  `xtx sample-test`: windows 0..9999 over a wrapped 4096 ring + verify rows bit-identical to a host reference; server
+  ae4d62f vs new: last_n 64/16/0 outputs identical (greedy and seeded sampling with penalties).
+- Incremental stop-string search (92ad048): the server rebuilt the whole text (from_utf8_lossy of all bytes) and searched
+  every stop string in it after every round (O(n^2)); now an incremental prefix-stable UTF-8 decoder and a search of the
+  tail that can hold a new match only. cargo test: 4000 random piece sequences (> 10k rounds), stop position/word, held-back
+  stream text and final text identical to the old code; m5_serve_test dev ALL PASS. (The chat stream path still re-parses
+  the whole message per round in parse_msg: separate, not done.)
+
+Code
+- src/ndpol.rs NdPolicy (Spec::pol; Spec::next_nd clamps to the context end, observe(nd, accepted) after every round;
+  reset at the start of every generate / request, so a request's rounds depend only on its own history: deterministic,
+  no timing). Policies: `off` (fixed n-max, the pre-Opt-7 path: byte-identical launches), `on` = ema, `step`.
+  ema: a[i] = moving average (alpha 0.15) of the conditional acceptance of draft i, updated only when draft i was made
+  and drafts < i were accepted; depths not drafted relax toward the prior 0.8 (relax 0.05) so a cut depth is probed again;
+  next nd in [--mtp-min (1), n-max] maximising E(nd)/T(nd), E = 1 + sum_i prod_{j<=i} a[j], T = c0 + c1*nd + cpos*pos/1k.
+  Defaults c0 5.0 ms, c1 1.3 (full draft head) / 0.85 (compact head), cpos 0.05 (from the final window: decode step
+  4.73 ms, MTP3 round 8.96 / 7.61 ms full / 32k at depth 0, 7.6 -> 14.0 ms from depth 0 to 127k). Only ratios matter.
+  step: +1 after a fully accepted round, -1 after a round with no accepted draft.
+- Flags: generate / depth-bench / serve `--mtp-adaptive off|on|step`, `--mtp-min`, `--mtp-cost c0,c1,cpos`,
+  `--mtp-cost-compact` (model used with a reduced draft head), `--mtp-alpha/--mtp-relax/--mtp-prior`; n-max = --mtp /
+  --spec-draft-n-max (0..4). Serve default `off` (MTP_ADAPTIVE_DEFAULT) until the window decides; with `on` all round
+  graphs 0..n-max are captured at load. Logs: generate / depth-bench per rep and the server request line print
+  "rounds per nd a/b/c/d/e"; /health mtp_adaptive.
+- 5-token batched kernels (765faa3): B = 5 verify (4 drafts; the conv ring of 8 caps B at 5) was split into a 4- and a
+  1-token launch, i.e. a second pass over every dense / shared-expert weight. gemvb5 / gemvfu5 / gemvfd5 / gemvfb5 from
+  the existing templates; gemvb-test NB 2..5 0 differing values (8 tensors). Partial-model round with 4 drafts 0.994 ->
+  0.976 ms (layer 2), 0.964 -> 0.944 ms (layer 3). nd 5 would need a conv ring of 16 (gdn kernels, snapshots): not done.
+- `xtx spec-trace` (src/gen.rs): per generated position p, every draft variant runs K draft steps from p
+  (Model::draft_only), then one nd = 0 round commits the greedy token. L(p) = leading drafts equal to the generated text.
+  The drafts from p do not depend on how earlier rounds were cut (step i reads only committed MTP KV and its own steps'
+  entries), so a round with nd drafts at p accepts exactly min(L(p), nd): one trace replays every policy offline.
+  Output: accepted counts only (no ids / text). Prompts: files or `--replay SET --parity odd|even --limit N` (by path).
+- `xtx mtp-sim --trace F --variant full|32k [--mtp-max M] [--mtp-cost ..] [--sim-cost ..]`: replays policies fixedN /
+  step / ema / per-round oracle (knows L(p)) on the trace with the policy code above; tokens per modelled ms, x vs fixed 3.
+
+Measurements on the shared dev GPU (<= 1.2 GiB; NOT model speeds)
+- Round GPU time per draft count (spec-check --bench --mtp 4, 1 layer + MTP block, 16k vocab, graphs):
+      nd            0      1      2      3      4        (ms; decode step 0.110 / 0.130)
+      layer 2      0.172  0.423  0.590  0.764  0.976
+      layer 3      0.193  0.391  0.560  0.738  0.944
+  The first draft costs more (MTP block's first step + batched verify kernels instead of batch-1); later drafts
+  ~0.17-0.21 ms each here. These do not scale to the full model in a known way (40 layers of verify per extra token vs one
+  MTP step); the window measures the full model's T(nd) directly (step rcost) and feeds the fit to the adaptive runs.
+- Full-model acceptance traces could NOT be recorded here: --stream needs the 13.4 GB weights per position and the host
+  page cache (15 GB RAM) cannot hold them: 24 positions did not finish in 13 min. The trace + simulation run in the window
+  (full model resident, ~15 ms per position).
+- Synthetic plumbing check of the simulator (made-up acceptance processes, NOT model data; 50 x 400 positions, cost
+  5 + 1.3 nd / 5 + 0.85 nd): ema vs fixed 3 = x1.032 / x1.023 (alpha 0.15; 0.25: x1.029 / x1.016; 0.4: x1.016 / x1.008):
+  gains where acceptance switches between easy and hard stretches (+4..6%) and with flat 90% acceptance (nd 4, +4..8%),
+  -1.5% on a flat 65% process with the compact-head cost (estimation noise). Oracle bound +18..40%. alpha 0.15 chosen.
+
+Correctness (dev GPU, partial models)
+- spec-check --mtp 4 --vary-nd (layers 2 and 3, eager and graph, forced drafts with fix-ups): 0 differing logit rows.
+- generate plain vs --mtp 4 --mtp-adaptive on / step --mtp-min 0 / on + 4096 ranked head, 19 m4 prompts x 64: 19/19
+  identical each (rounds per nd e.g. 0/57/3/3/0, 59/1/1/1/1).
+- Default path vs ae4d62f (tools/opt_gen_ident.sh layer 3 with out/opt/base7): plain == MTP3 == base 19/19, draft
+  statistics identical.
+- tools/opt7_serve_test.sh (layer 3 + MTP block): the opt6_serve_test request sequence (multi-turn prefix reuse, forced
+  tool grammar with fix-ups inside rounds, raw ids, seeded sampling) on plain / MTP 3 off / MTP 4 ema + 4096 head /
+  MTP 4 step min 0: outputs identical to plain 61/61 each (rounds per nd 0/2131/122/122/244 and 2375/61/61/61/61).
+- XTX_WINDOW_TEST=1 tools/opt7_window.sh (layer 3, 4k head, 3 min): every step ran; trace check 3/3 (fixed-4 rounds
+  simulated from the trace == real generate --mtp 4 rounds); policy off vs ae4d62f: per-rep acceptance identical 16/16,
+  text identical across variants everywhere; plain == MTP 4 ema 19/19 (partial model: no accepted drafts, so the
+  ema runs fall to nd 1: the partial-model "speedups" there are meaningless).
+
+Full-GPU window (not run yet; needs the whole GPU): `tools/opt7_window.sh` (cap 40 min, estimate ~33): rcost (full
+model T(nd) per head, fit -> --mtp-cost/--mtp-cost-compact of all adaptive runs) -> trace (m4 prompts x 256 + 24 ODD
+replay items x 384, K 4, full + 32k RANK head) + mtp-sim (fixed1-4 / step / ema max 3 and 4 / oracle; measured, default
+and two alternative cost models) + trace check -> depth-bench base / off3 / ema4 / ema3 (0 / 32k / 127k, full + 32k
+variants in each run) -> replay EVEN half x2: B3 (ae4d62f MTP 3), N4 (MTP 4 ema), N3 (MTP 3 ema), static 32k head from
+the RANK ranking file (never committed) -> identity plain vs MTP 4 ema (20 m4 prompts x 256) ->
+out/opt7/window-<date>/summary.md. Serve default stays `--mtp-adaptive off` until a window shows a gain.
+
+## Opt 8: launch overhead / clock-aware profiling (2026-12-03)
+Goal: the cheap wins of a code review: runtime env knobs for graph replay latency, the kernel-boundary ("gap") budget
+measured at real clocks, and removal of avoidable host work per round. Base = 98169bb (Opt 7). Commits: 097e2d9
+(tooling), 7f07dd2 (pinned round result), this section + tools/opt8_window.sh.
+
+Runtime knobs (researched in the installed ROCm 7.2.1: `strings` of libamdhip64.so.7 / libhsa-runtime64.so.1; nothing
+invented). Relevant to a single-stream hipGraph replay + blocking readback: HIP_FORCE_DEV_KERNARG, DEBUG_CLR_GRAPH_PACKET_
+CAPTURE, ROC_USE_FGS_KERNARG, DEBUG_CLR_KERNARG_HDP_FLUSH_WA, ROC_SKIP_KERNEL_ARG_COPY, HSA_ENABLE_INTERRUPT,
+ROC_ACTIVE_WAIT_TIMEOUT, HSA_ENABLE_SDMA, GPU_MAX_HW_QUEUES, AMD_DIRECT_DISPATCH (AMD_SERIALIZE_KERNEL / HIP_LAUNCH_BLOCKING
+stay off); API side: hipGraphUpload, hipGraphInstantiateWithFlags, hipStreamCreateWithPriority (XTX_GRAPH_UPLOAD,
+XTX_GRAPH_FLAGS, XTX_STREAM_PRIO, default off). No HIP_GRAPH_* env exists in this runtime.
+Partial model (layer 3 + MTP block, 16k vocab, shared dev GPU; spec-check --bench, 3 interleaved passes, min/median
+ms; step / round nd 3 back-to-back / loop round nd 3 with readback / loop step with readback):
+      none                              0.131/0.131  0.732/0.740  0.760/0.770  0.151/0.153
+      HIP_FORCE_DEV_KERNARG=1           0.129/0.130  0.730/0.736  0.755/0.771  0.151/0.151
+      HIP_FORCE_DEV_KERNARG=0           0.130/0.130  0.731/0.735  0.758/0.762  0.150/0.152
+      DEBUG_CLR_GRAPH_PACKET_CAPTURE=0  0.127/0.128  0.727/0.734  0.756/0.770  0.149/0.152
+      HSA_ENABLE_INTERRUPT=0            0.129/0.130  0.731/0.734  0.755/0.762  0.150/0.150
+      ROC_ACTIVE_WAIT_TIMEOUT=0 / 1000  0.130/0.130  0.735/0.738  0.760/0.761 | 0.734/0.742  0.759/0.766
+      HSA_ENABLE_SDMA=0                 0.129/0.130  0.735/0.740  0.761/0.763  0.150/0.153
+      ROC_USE_FGS_KERNARG=1             0.132/0.132  0.745/0.746  0.766/0.770  0.152/0.152  (=0: as none)
+      DEBUG_CLR_KERNARG_HDP_FLUSH_WA=0  0.130/0.131  0.737/0.737  0.759/0.772  0.150/0.151
+      GPU_MAX_HW_QUEUES=1               0.130/0.130  0.734/0.735  0.761/0.765  0.150/0.151
+      AMD_DIRECT_DISPATCH=0             0.124/0.127  0.676/0.718  0.776/0.782  0.166/0.170  (worker thread: loop slower)
+      ROC_SKIP_KERNEL_ARG_COPY=1        GPU memory access fault (kernel args freed before the graph runs): unusable
+  launch-bench (chain of no-op kernels, graph replay): 2.39-2.41 us per kernel (1 WG), 2.78-2.81 (1024 WGs) with every
+  knob above and with XTX_GRAPH_UPLOAD=1 / XTX_STREAM_PRIO=-1; DEBUG_CLR_GRAPH_PACKET_CAPTURE=0 2.48 / 3.17 (worse).
+  Result: no knob is a measurable win on the partial model (all within +-1%, run-to-run drift is larger), so xtx sets
+  none itself. The full-model window re-measures them (rcost + depth with all harmless knobs).
+
+Gap budget (kernel boundaries; measured on the partial model, extrapolated to the full model = ESTIMATE)
+- A dependent kernel boundary costs ~2.4-2.8 us in this stack (launch-bench floor; graph replay is only 0.1-0.5 us
+  cheaper than eager launches). XTX_PAD_NOOP=1 (a no-op after every launch) adds 2.4-2.7 us per launch to the real round
+  (partial round nd 3 0.748 -> 0.927 ms for 66 launches) and 2.5-2.9 us to the decode step: the boundary cost holds with
+  real kernels and real clocks.
+- rocprofv3 kernel-trace (tools/opt8_trace.py): busy (union of kernel intervals) vs the unprofiled hip-event time of
+  the same graph: partial round nd 3 0.633 of 0.728 ms (13% idle, 1.4 us per boundary), decode step 0.101 of 0.136 ms
+  (26%, 2.5 us per boundary). The profiler stretches the graph itself (round nd 3 wall 1.83 ms under kernel-trace vs
+  0.73 without; earlier M5/M6 profiles ran at 1231 MHz mean sclk), so durations from it are upper bounds and its
+  idle share is a lower bound.
+- Full model (launch counts: MTP3 round 400 in the Opt 7 window, decode step 347 in earlier full-model decode-bench logs;
+  times 4.72 / 7.41 ms with the 32k head): 1.4-2.7 us x launches = 0.49-0.94 ms per decode step (10-20%) and 0.56-1.08 ms per MTP3 round (8-15%).
+  tools/opt8_window.sh measures it directly (rc_pad_32k: +us per launch on the full model; prof: busy vs T).
+- Host side per round (graph launch + blocking readback, partial loop bench): 23-36 us before, 18-27 us after the
+  pinned result (below); ~0.3% of a full-model round. Not worth a pipelined launch (next round enqueued before the
+  readback; stop handling would need to discard a round's state changes).
+- Partial-model window test (XTX_WINDOW_TEST=1, layer 3 + MTP, sclk 2240-3030 MHz between steps on the shared GPU):
+  rocprofv3 busy vs unprofiled T: step 0.101/0.130 ms (22% idle, 2.06 us per boundary), rounds nd 0..3 16-22% idle
+  (1.8-2.2 us per boundary); XTX_PAD_NOOP: +2.43-2.73 us per extra launch (24-29% of the partial graph times). The clock column of the window summary
+  matters: the same binary ran its depth-bench at 2243 MHz in one step and 2843 MHz in the next.
+
+Top kernels (partial model, trace, round nd 3 = 66 launches): fdw_hh (attention, 4 calls) 19%, gemvb4 Q6_K t32 (verify
+qkv / head) 12%, resid_norm_b 8% (9 calls of ~5.3 us: one per layer pass, latency-bound), mtp_in 7%, norm_router 6%,
+gemvfd4 IQ2_S gate/up 5%. Small (<= 3 us) kernels per layer pass: attn_prep_b, attn_merge_b, moe_act_b (2-3 us each,
+i.e. about as long as the boundary they add). The full-model ranking comes from the window (prof step).
+
+Kept
+- 7f07dd2 round result in host-pinned mapped memory (hipHostMalloc Mapped|Coherent): spec_accept writes it, round_result
+  does hipStreamSynchronize + a volatile read instead of a blocking hipMemcpy (blit kernel + staging copy). Partial:
+  host overhead per round 25-36 -> 18-27 us (~-10 us; ~0.1% of a full-model round, estimate). XTX_PINNED_RES=0 = old
+  path. Checks: spec-check layers 2/3 (MTP / forced drafts, roll-backs, --mtp 4 --graph --vary-nd) 0 differing rows;
+  tools/opt_gen_ident.sh 3 vs 98169bb (out/opt/base8) plain == MTP3 == base 19/19, draft statistics identical;
+  tools/opt7_serve_test.sh ALL PASS.
+- 097e2d9 tooling: `xtx launch-bench`, XTX_PAD_NOOP, spec-check --bench warm-up >= 300 ms before each timed graph (the
+  Opt 7 window's first bench item read a decode step of 14.975 ms vs 4.718 ms in the next run: GPU not yet at load
+  clocks), decode step launch count, loop-with-readback lines; tools/opt8_trace.py.
+Not kept / not done (no measurable effect or not cheap): every env knob above (none set by xtx); hipGraphUpload /
+instantiate flags / stream priority (no effect, code stays as default-off experiments); hipGraphInstantiate leaks the
+hipGraph_t template of every capture (never destroyed; a few KB per capture, captures are rare: harmless, noted).
+
+Future ideas, with the boundary budget (2.4-2.6 us per removed launch + the removed kernel's own ramp; full-model
+counts per MTP3 round / decode step, savings ESTIMATED):
+- moe_act_b folded into the gate/up GEMV as a last-workgroup epilogue per expert slot (ticket + fence): -43 / -40
+  launches -> ~0.10-0.15 ms per round (~1.5-2%), ~0.1 ms per step. Opt 2's prologue variant was slower (every
+  workgroup recomputed the activations); the epilogue does it once but needs a cross-workgroup ticket. Medium effort.
+- attn_merge_b into fdw (last workgroup per head merges the splits) and attn_prep_b into the qkv GEMV: -13 + -13 per
+  round (~0.06 ms, ~0.8%).
+- round tail: spec_accept into sample_b, mtp_ingest in parallel with gdn_replay (two-branch graph): -2 boundaries.
+- per-layer persistent "megakernel" (all launches of a layer pass in one kernel with grid-wide barriers): would remove
+  most of the 8-15% boundary budget; large refactor (grid sync cost on RDNA3 unknown, ~1-2 us per barrier).
+- pipelined round launch (enqueue round k+1 before reading round k): ~20 us per round (0.3%); needs undo of a
+  speculative extra round at stop tokens.
+- GPU power profile COMPUTE / a minimum sclk (pp_power_profile_mode, root, host setting): clocks vary 2.2-3.0 GHz between
+  steps at the 291 W cap; a host-level choice, not measured here.
+
+Full-GPU window (not run yet; needs the whole GPU): `tools/opt8_window.sh` (cap 35 min, estimate ~29): prof
+(rocprofv3 full model, busy vs T, top kernels per graph) -> rcost (base / new / knobs / all knobs / PAD_NOOP / pinned
+off, full and 32k heads, with sclk / power per step) -> depth base / new / new + knobs (0 / 32k / 127k, full + 32k
+variants) -> identity (new plain == new MTP 3 == base plain, 20 prompts x 256) -> replay even half x2 B3 (98169bb) vs
+N3 (new), static 32k head -> out/opt8/window-<date>/summary.md. XTX_WINDOW_TEST=1 run (partial, 3 min): every step
+rc 0, identity 19/19 and 19/19, per-rep acceptance new == base, text identical across variants.
+
+## Opt 9: hot-kernel anomalies, launch fusion, Infinity Cache prefetch (2026-12-03)
+Base = ea1d3df (Opt 8). Inputs: the Opt 8 window trace (full model, MTP 3, 32k draft head; rocprofv3 ran at 1385 MHz,
+so absolute kernel times are inflated, shares hold): decode step 4.72 ms, 347 launches; gemv_q6_k_t32_w4_u2 26% (x40,
+27.5 us), norm_router 12.5% (x40, 18 us), fdw_hh 11% (x10, 64 us at depth ~100-500), moe_act x40 2.7 us. Every kept
+change is bit-identical to ea1d3df and has a same-binary off switch. Commits: fa47481 (9a), b302bae (nr-bench), 7152f3a
+(9b), e97cfda (9c, default off), this section + tools/opt9_window.sh.
+
+A. Hot-kernel anomalies
+- (1) fdw_hh at short depth (fixed, 9a). Cause: fdw ran ONE wave per split; the split span is max(64, total/nsplit)
+  rounded to 64, so below depth 64*nsplit (16k at ctx 131072) every active split is a single 64-key block and the kernel
+  time is the serial latency of one wave: 4 rounds of 16 dependent K-fragment loads + 64 QK WMMAs, softmax, 4 x 16 V
+  loads + 64 PV WMMAs. Nothing scaled with max context (splits past the keys exit at once); it was pure single-wave
+  latency, worse with the KV cold in DRAM in the full model. fdx: the 4 waves of a workgroup share one (token, split):
+  wave w loads all K fragments of key tile w up front and scores it, the 4 tiles' scores go through LDS, every wave runs
+  the identical online-softmax arithmetic on all 64 keys (same per-lane order as fdw: same m, l, P bits), wave w
+  accumulates O for dim tiles 4w..4w+3 over the 4 key tiles in order (its V fragments loaded at block start); tiles past
+  the token's position are skipped (fdw computed them and masked to -inf / zero-V: o + 0 = o, and the merge sums onto
+  +0, so not even a sign-of-zero difference survives). Grid (T, 2, nsplit). XTX_DEC_ATTN=fdw = old kernel.
+  fattn-bench --no-merge (us, eager incl. launch gap, cold KV copies) fdw -> fdx:
+      depth 12, T=1: ctx 4k 17.1 -> 6.3, ctx 128k 14.6 -> 5.5; T=4 15.3 -> 5.4; depth 300 (ctx 4k) 18.0 -> 7.4
+      depth 2000 T=1 18.8 -> 9.3; depth 32k T=1 111.7 -> 106.7, T=4 157.7 -> 153.3
+      depth 127k T=1 332 -> 316, T=2 429 -> 350, T=3 477 -> 421, T=4 500 -> 509 (+1.7%: fdw's cw=4 workgroup shared
+      K/V across the 4 tokens in L0; fdx's per-token workgroups re-read them from L2), T=5 754 -> 610
+  Partial model (layer 3 + MTP, spec-check --bench, ctx 4096): step 0.130-0.134 -> 0.118 ms, round nd 3 0.732-0.742 ->
+  0.664-0.667 ms. Full model estimate (NOT measured): ~-10 us x 10 attention layers per step (more with cold KV), i.e.
+  ~-2..-3% per decode step / round at short depth; at 127k ~+40 us per MTP3 round (verify T=4) against -16 us per draft
+  step: roughly neutral.
+  Identity: fattn-bench --ident (merged outputs + every split's (max, sum), fdx vs fdw) 0 differing over f16/q8_0 K and V
+  x depths 0..20000 x T 1..5 and 127k spot checks.
+- (2) norm_router (investigated, no change kept). xtx nr-bench (64 rotating copies of the 2.1 MB F32 router = cold,
+  graph of 64): 7.7-7.8 us per launch for b1 incl. the ~2.4 us boundary, 9.0-9.8 us for b4. The 18 us of the trace is
+  the 1385 MHz profiler clock on a latency-bound kernel. Floor estimate: boundary 2.4 + 2.1 MB stream ~2.5 + the
+  ticket / route_wave tail ~2 us. Tried (bit-identical, measured, not kept): router weights prefetched into registers
+  before the norm phase (b1 7.80 -> 8.06, b4 9.79 -> 10.35 us); NW 1/2/4 (129/65/33 workgroups instead of 17): b1 12.1 /
+  9.2 / 7.9 us, b4 29.8 / 17.7 / 12.2 us (every workgroup redoes the 2048-value residual + norm; fewer threads per
+  workgroup make that serial part longer). Fusing it into the previous GEMV (ssm_out / wo) would need a grid-wide
+  reduction of the residual + norm (ticket) in a bandwidth-bound kernel: see the 9b ticket costs below; not done.
+- (3) gemv_q6_k_t32_w4_u2 x40 = the input projections: GDN attn_qkv+attn_gate (qkvz, 12288 x 2048, 20.6 MB, 30 layers)
+  and attention q+k+v (9216 x 2048, 15.5 MB, 10 layers): 19.3 MB on average per call. Cold B=1 (Opt 1 bench, unchanged
+  since): qkvz 26.67 us = 774 GB/s = 87% of 890 GB/s and 92% of the read_bw kernel at the same size (25.67 us, 841 GB/s
+  at 3072 workgroups); attn_qkv alone (13.8 MB) 18.72 us = 735 GB/s. The kernel shape is at the streaming ceiling
+  (Opt 1 swept TPR / NW / unroll / prefetch variants); the trace's 27.5 us at 1385 MHz matches (memory-bound, clock-
+  insensitive). The only levers are fewer bytes or the weights already in the Infinity Cache: hot (IC-resident) the
+  same GEMV takes 11.7-12.4 us (pf-bench) -> part C.
+
+B. Launch-count reduction
+- 9b (kept): moe_act(_b) folded into the gate/up launch (gemvfa{u,d}<NB>_*). The fused routed + shared gate/up GEMV is
+  unchanged; each workgroup then counts itself on a per-32-value-group ticket (8 producer workgroups: 4 gate + 4 up row
+  groups of 8 rows; 16 for the shared expert's 4-row groups; Opt 4 dedup pairs count for both slots, odd-ranked slots
+  produce nothing) and the completing workgroup computes swiglu + wave_quant for those 32 values exactly as moe_act(_b)
+  (device-scope loads of the gate/up rows). Counters in b.amx (41 x 16), zero at reset, reset by the last arriver.
+  -1 launch per layer pass where the shared expert is fusable (39 of 40 layers + the MTP block; blk.39 has a Q8_0 shared
+  expert). XTX_OPT9_OFF=act = old sequence; also used while dumping (moe_act writes the f32 af).
+  First version (one counter per slot, the last workgroup computing all 512 values) was slower on the partial model
+  (step 0.112 -> 0.113 ms, round nd 3 0.700 -> 0.714); diagnostics: no act at all 0.107 / 0.682 (the launch is worth
+  ~5 us per pass hot), atomics + fences only 0.108 / 0.691, so the serial 512-value tail was the cost.
+  Per-group tickets: partial model (hot) neutral (step 0.112, rounds 0.699-0.705 both ways); xtx moe-bench --act (layer 8
+  real weights, 192 MB flush before every pair = cold, graph of 64): B=1 gate/up + act + down 25.45/25.50 -> 23.67/23.77
+  us, B=4 61.33/61.73 -> 61.75/61.92 (noise). Estimate (NOT measured): decode step ~-70 us (~1.5%), MTP3 round ~-5 us.
+- attn_merge into fdx (not done, analysed): a last-workgroup merge per (token, kv head) needs a ticket over nsplit (256)
+  workgroups and a serial merge of 8 heads x 256 dims x ns splits in one workgroup (2 MB at 127k): far slower than the
+  16 x T merge workgroups at depth; a static graph cannot switch by depth. Below 64*nsplit keys a single split holds
+  everything and the merge degenerates to O / l * gate, but the launch stays in the graph.
+- attn_prep into the qkv GEMV epilogue (not done): Q/K RMSNorm + RoPE need the whole 256-dim head, spread over 64
+  row-group workgroups -> another ticket epilogue in a bandwidth-bound GEMV; 9b shows such tickets roughly cancel the
+  saved boundary when the GEMV is hot and win ~1.7 us when cold. Expected <= -1..2 us x 10 per step; not worth the risk
+  of a second K/V-store path (the verify batch's later tokens read the earlier tokens' K from the cache).
+- Round tail (spec_accept into sample_b, mtp_ingest || gdn_replay): -2 boundaries per round (~5 us, 0.07%); not done.
+
+C. Infinity Cache prefetch (9c, experimental, default OFF)
+- Mechanism: XTX_PREFETCH=G: right after a layer's input projection GEMV is issued, xtx_prefetch (G workgroups,
+  coalesced uint4 loads, 8 in flight per thread) reads the NEXT run layer's input projection on a side stream; it is
+  joined (event wait) right before that projection's GEMV. In captured graphs the fork/join are graph edges
+  (two-branch graph); only reads, results unchanged (verified: layers 2,3 + MTP, spec-check incl. vary-nd graphs 0
+  rows, reference logits == ea1d3df). Routed experts are known only after the router and are read immediately by the
+  next launch; the shared expert / router are 2-3 MB each (latency-dominated): the input projection (19 MB on average,
+  2.2x faster hot) is the only target with a large cold/hot gap.
+- xtx pf-bench (Q6_K 12288 x 2048, 20.6 MB): GEMV cold 25.5 us, hot 11.7-12.4 us. After a 1-workgroup spin of 5 / 20 us:
+  cold 32.8 / 47.9, hot 20.9 / 35.5, with prefetch (16 WG) 52.2 / 45.0, (32 WG) 55.0 / 43.3 us: a 20.6 MB read needs
+  >= 23 us of DRAM time and cannot hide in one latency-bound kernel. GDN-layer-shaped chain (target GEMV, spin 10,
+  6.9 MB GEMV, spin 5, 6 + 4 MB GEMVs, spin 5; prefetch of the next step's target forked after the target GEMV): cold
+  81.7, target-hot bound 64.2, prefetch 8 / 16 / 32 / 96 WG 77.5 / 77.5 / 82.3 / 84.9 us (read_bw 32 WG 76.8). Touching
+  one dword per 128-byte line (normal or nontemporal loads) was much worse (126-149 us).
+- Partial model layers 2,3 + MTP (XTX_EMBD_LIMIT=1; per-token weights mostly IC-resident, nothing cold to save): step
+  0.227-0.229 -> 0.228-0.231 ms (16 WG), round nd 3 0.862-0.865 -> 0.871-0.876 (16) / 0.878-0.887 (32): the expected
+  small loss without cold reads. Full-model effect UNKNOWN (estimate <= -4 us per layer, could be negative where the
+  GEMVs already saturate DRAM): the window A/Bs XTX_PREFETCH=16/32 (rcost full + 32k, depth-bench MTP 3 if time allows).
+  Keep default off unless that shows a clear win.
+
+Tools: fattn-bench --ident [--vs fdw] / --no-merge; xtx nr-bench [--nb] [--bf16]; xtx moe-bench --act; xtx pf-bench
+[--spin] [--wgs] [--rdbw]; out/opt9 dev scripts (not committed).
+Correctness of every commit (shared dev GPU, partial models): spec-check layers 2 and 3 (MTP drafts, forced
+drafts, 9 roll-backs, --mtp 4 --graph --vary-nd 3,1,0,2,4,2,1, 12- and 320-token prompts): 0 logit rows differing from
+step(), and step() reference logits byte-identical to ea1d3df; tools/opt_gen_ident.sh 3 vs ea1d3df: plain == MTP3 ==
+base 19/19, draft statistics identical; tools/opt7_serve_test.sh ALL PASS.
+
+Full-GPU window (not run here; needs the whole GPU): `tools/opt9_window.sh` (cap 35 min, estimate ~30; extras skipped first if short; plumbing tested with XTX_WINDOW_TEST=1 on the shared GPU: all steps rc=0, identity 19/19): rcost (base /
+new full + 32k; same-binary A/B: XTX_DEC_ATTN=fdw, XTX_OPT9_OFF=act, XTX_PREFETCH=16/32) -> depth-bench MTP 3 base / new
+(0 / 32k / 127k, full + 32k heads) -> plain decode TG base / new (0 / 32k) -> identity (new plain == new MTP 3 == base
+plain, 20 prompts x 256) -> replay even half x2 B3 (ea1d3df) vs N3 (new), static 32k head -> if time: depth-bench new +
+XTX_PREFETCH=16, rocprofv3 trace -> out/opt9/window-<date>/summary.md.
+
+## Opt 10: prompt-cache anchor snapshots (2026-12-04)
+Base = f014985. Hybrid model: the attention KV of any common prefix is reusable, the Gated DeltaNet state (30 layers:
+delta-rule state 32 x 128 x 128 f32 = 2 MiB + conv ring 8 x 8192 f32 = 256 KiB per layer) only from a snapshot taken
+exactly at a position. One snapshot = 67.5 MiB (70.8 MB) on the full model (+ 8 KiB MTP pending h); the host KV of a
+sequence is 22 KiB per token (f16 K + V, 2 kv heads x 256, 10 attention layers + the MTP block).
+
+Before (f014985): one device snapshot per request at p-1 (the last prompt token is prefilled separately), a pool of 2
+(LRU), all invalidated on a miss; the current sequence was saved to host RAM only when the new prompt shared < 512
+tokens with it. A request that shared the long system + tools prefix but diverged after it (new conversation, sub-agent,
+retried turn, the parent after a sub-agent) found no snapshot <= the divergence and re-prefilled from token 0, and the
+sequence it left was not saved (it shared >= 512 tokens).
+Replay structure (tools/opt10_prefix_stats.py, numbers only): several multi-turn conversations sharing one long
+system + tools prefix; within a conversation each prompt extends the previous one. Base re-prefilled the shared prefix
+at every conversation start (235210 prefilled tokens); an ideal prefix tree would prefill 180887.
+
+Code (src/server.rs; Model::plan_mb)
+- Snapshots are keyed by their token prefix (DevSnap.toks, kind End / Head / Branch / Interval) and usable while the
+  device KV holds that prefix (`live`: toks is a prefix of `cur`); no blanket invalidation on a miss or a host restore, so
+  an anchor becomes usable again when a host restore brings its prefix back. Errors still reset everything.
+- Anchors (prefill stops at the position, then a snapshot; prefill results do not depend on the split, verified below):
+  Head = the 2nd <|im_start|> (end of the system / tools message) if >= --anchor-head-min (512); Branch = the LCP with the
+  previous device sequence when it lies >= --anchor-branch-min (512) past the resume point (a prefix shared by two
+  sequences, e.g. the tools block shared by sub-agents with their own system message); Interval = every
+  --anchor-interval absolute positions (default 0 = off: no case in the replay or the synthetic workload needed it,
+  measured identical prefill with 4096). Cost per anchor: one shorter ubatch at the cut + a 67.5 MiB device copy.
+- Lookup: the longest live snapshot <= LCP(prompt, cur), or a host entry if it is > 256 tokens longer (unchanged); every
+  live snapshot on the prompt's path is touched (LRU), so the shared head anchor stays warm.
+- Host spill: when the device is about to leave its sequence >= --anchor-save-min (2048) tokens before its longest live
+  snapshot, that sequence (KV [0, pos) + state) goes to host RAM first (existing --cache-ram LRU; entries larger than the
+  budget are skipped, e.g. > ~46k tokens at 1024 MB). Cancelled requests keep the completed segments (cur = prefix).
+- Eviction (fixed pool, --snapshots default 4, allocated at load, counted in --budget-mb: fewer slots if the model plan
+  leaves no room): never used < dead End/Interval < dead anchors < Interval / End snapshots extended by a longer live one
+  (LRU) < anchors beyond half the pool (LRU) < the chain tip < anchors.
+- Stats: GET /slots [0].prompt_cache and /health xtx.prompt_cache (requests, prompt / cached / prefilled tokens, reuse
+  rate, hits end / anchor / host / miss, anchor-hit tokens, anchors taken per kind, host saves / restores with ms, live
+  evictions, snapshot ms, pool positions + kinds, no tokens); timings prompt_n / cache_n as llama-server (unchanged).
+  --anchors off = previous behaviour (dev check: identical prefill counts and outputs to f014985).
+
+Dev results (shared GPU, partial models <= 1.2 GiB; speeds meaningless, counts exact):
+- Synthetic workload (tools/opt10_prefix_test.py: 26 synthetic tools + system = 9.6k-token prefix, 38 requests: 2 rounds
+  of main conversation, 2 sub-agents with their own system message, parent resumes, a retried turn, 2 new
+  conversations; greedy 8 tokens + logprobs). base f014985 vs new: tokens AND logprobs identical 38/38 on layer 2
+  (GDN only), layers 2,3 (GDN + attention), layer 2 + MTP 3; prefilled tokens 375675 -> 96313 (cached 198174 ->
+  477536), server TTFT sum 13.05 -> 4.52 s (layers 2,3). Per kind (prefilled tokens): new conversation 57992 -> 10558,
+  sub-agent start 38131 -> 10126, parent resume 187293 -> 22787 (host restores), retry 46048 -> 6631, continuation
+  unchanged 46211. Hits: end 21, anchor 8, host 7, miss 2; --snapshots 8: 95807 prefilled (the head anchor survives).
+- Replay (98 turns, layer 2, ctx 131072): response digests identical 98/98, prefilled 235210 -> 181870 (head-anchor
+  hits on the shared prefix; within 1k tokens of the ideal prefix tree, 180887), 6 host saves of conversations left (never
+  restored in this replay; their d2h is the only added cost besides the anchor copies).
+- tools/m5_serve_test.sh dev (300-request soak): ALL PASS, VRAM flat (19390 MB in every sample); tools/opt7_serve_test.sh
+  ALL PASS (outputs identical 61/61 x 3).
+Estimate for the full model (NOT measured here): ~53k fewer prefilled tokens per full replay pass (~11-13 s at the
+measured ~4500 tok/s, of the TTFT; even half ~27k); the synthetic workload's TTFT about 1/3 of base.
+
+Full-GPU window (not run here; needs the whole GPU): `tools/opt10_window.sh` (cap 35 min, estimate ~23-25): per build
+(B = f014985, N = new; reference command line, static 32k head, MTP 3) three cold-started servers so that no step sees another
+step's cache: (1) full replay x1 in the original order, (2) even half x2, (3) synthetic workload + the m4 prompts + (N)
+300-request soak; wall, TTFT (server prompt_ms), PP, TG, quality and /slots cache counters after each step; identity B
+vs N (tokens + logprobs, replay response digests) -> out/opt10/window-<date>/summary.md. Caveat: even pass 2 replays
+the requests of pass 1 on the same server, so its N prompt-cache hits (host restores of pass-1 sequences) are an upper
+bound; pass 1 and the full pass are the clean numbers.
+Plumbing test (XTX_WINDOW_TEST=1, layer 2 + MTP 3 on the shared GPU, 3 min): every step rc=0; synthetic N/B TTFT x0.370
+(prefilled 375675 -> 96313), tokens + logprobs identical 38/38, m4 20/20, replay digests identical (6-item limit = one
+conversation, so no anchor gain there), soak ALL PASS with VRAM flat.
+
+### Opt 10 follow-up: full-model non-identity, request errors, host-save cost (2026-12-04)
+First full-model window (2026-12-04, not accepted): replay full wall x0.966, even x0.92, synthetic TTFT
+x0.45, soak VRAM flat, but outputs differed from base (replay 73/98, even 39/49 + 34/49, synthetic tokens 32/38,
+logprobs 22/38), 1 failed synthetic request, 1 soak server error, host saves 350-500 ms each.
+
+Root cause (xtx prefill-split: scratch vs resumed at --at cuts, compares logits, GDN state, live conv slots, MTP pending,
+KV; bisected with --layers subsets and XTX_DUMP_POS dumps): the anchor resume itself was exact (GDN state, conv, MTP
+pending, every KV row the resumed run wrote), but the prefill attention (fattn) was not split-invariant. It multiplied
+P = 0 by the V values of keys past each token (the rest of its 64-key block) and the RDNA3 WMMA result depends on V where
+P = 0 (out/opt10/wt microtest: 1187/2000 random 16x16 cases change; result columns stay independent of each other), as
+already found for v_dot2 in M4 and fixed in the decode / verify kernel (fdw). So a token's output depended on what the
+cache held past it: real later keys of the same chunk in one run, zeros or an earlier conversation's stale KV past the
+chunk end in another. First seen at 5 layers (0,1,2,3,7; GDN + attention + MoE), cut 1301 of a 3000-token prompt:
+attention layer 3, token 2324 (last of a resumed chunk) differs by 1 ulp, then everything after; --prekv (stale KV =
+the scratch run's values) made it identical, which isolated the cause. Base f014985 has the same dependence: its outputs
+depend on the chunk split and on the KV history of the server (prefill-check without a reset even depends on uninitialised
+memory), so "B vs N identical" cannot be reached by any resume policy.
+Fix (kernels/prefill.hip fattn_impl): in the 16-key tiles at or past a pair's tokens the V operand is masked per token
+(vmask, two WMMAs, each lane keeps its column), tiles below both tokens unchanged. The tile bounds go through
+readfirstlane: without it the compiler made the branch divergent and ran a WMMA under a partial EXEC mask (wrong
+results for odd-length chunks). Now a token's prefill result depends only on keys <= its position.
+Proof (full 40 layers, --stream, partial vocab): resumed == scratch bit-identical (logits, all GDN states, conv slots,
+MTP pending, KV) for f16 and q8_0 KV, ub 512 / 1024 / 2048, MTP on / off, cuts 777, 999, 1301, 2049, 2077, 2500, with
+zero or stale (another sequence's) KV past the cut; the 5-layer case that failed is identical too. On a reset cache the
+scratch logits are bit-identical to f014985 (1500 tokens); with real later keys or stale KV past a token they differ at
+the ulp level from base (the fix removes exactly that dependence).
+Cost of the fix and the cheap version (second full-model window: replay PP 4522 -> 2944 tok/s, full replay 108.8 -> 141.2 s).
+fattn-bench (one full-model layer, T 2048 = ub 2048, f16, attention + merge, us): f014985 990 / 6950 / 25500 / 103400 at
+depth 0 / 8k / 32k / 127k; 9d0498a 1930 / 18970 / 71770 / 293600 (x2-2.9: the masked per-token PV path sat in every
+block's loop body and made the whole kernel register-bound). Variants (single loop with a peeled masked last block,
+unroll / readfirstlane variants) stayed +5-15% (spills at 256 VGPRs). Now two passes, both from one template:
+hot pass (fattn_<kv>) = the f014985 loop body unchanged over the key blocks entirely <= the pair's first token (scalar
+bound jh), storing its exact running state (unnormalised o, m, and both lane halves' sums l: half 1 in a third pml slot,
+pml is now 3 floats per row); tail pass (fattn_<kv>_t, a second launch) loads that state and runs the masked fa_block
+over the 1-2 remaining blocks. A block takes the same per-column arithmetic in either pass (plain tile == masked
+two-step per column, WMMA columns independent, an all-zero P column leaves its o column bit-exact), so where the pass
+boundary falls (it depends on the pair mate) does not matter. Measured (base vs new, interleaved, x3, us per layer):
+d0 ~988 vs ~1069 (+8%), d8k ~6820 vs ~7067 (+3.5%), d32k 25538 vs 25657 (+0.5%), d127k 104690 vs 101370 (-3%); q8_0 KV
+d0 ~1908 vs ~1812, d8k ~13870 vs ~12740 (both faster). The remaining +80-120 us is the tail (state reload + store, 32
+MB each way, one block of work per wave); over 10 attention layers that is ~1 ms of a ~450 ms ub-2048 ubatch at d0
+(~0.2% of full-model PP, estimate: not measured on the full model here; tools/opt10_window.sh ppbench step + replay PP).
+Proofs on the two-pass kernel: prefill-split IDENTICAL for 5 layers (cut 1301 ub 1024; cuts 63,127,1023,1024,1025,2047
+ub 512) and the full 40 layers (cut 1301 ub 1024; 1301,2500 ub 1024 + MTP); with --stale (5-layer f16 and q8_0, full
+777,2049 ub 512, 999 ub 2048 + MTP, 1301,2077 ub 512 q8_0 + MTP) logits, GDN states, conv slots and MTP pending are
+identical and the only KV difference is the padding of the last 16-key tile past n (n 3000: keys 3000-3007 hold the
+stale values; with n 3008 the run is IDENTICAL). spec-check (f16, q8_0, --fixup) 0 differing rows; opt_gen_ident vs
+f014985 19/19 x 3 and draft stats identical; opt7_serve_test ALL PASS; m5_serve_test 300 dev ALL PASS (VRAM flat).
+Identity criterion therefore: R (new binary, --anchors off: from-scratch result, since history no longer matters) vs N
+(anchors on) must be 100%; B vs N / B vs R are reported as the effect of the kernel fix. Dev (layers 0,1,2,3,7 + MTP 3,
+--stream, ctx 32768, partial vocab; three fresh servers): synthetic R vs N tokens 38/38 AND logprobs 38/38 (B vs R/N:
+tokens 37/38, logprobs 0/38: the kernel fix); m4 (8 prompts, 64 tokens) R vs N 8/8 + 8/8 (B vs R 6/8 tokens); replay
+(20 turns, 48 tokens; 6 turns > ctx 32768 rejected in all three) digests R vs N 14/14, B vs R 14/14. N: prefilled
+375675 -> 96313 tokens, hits end 33 / anchor 9 / host 7 / miss 11, 0 request errors.
+
+Request / server errors: the soak 500 ("range end index out of range") and the failed synthetic request were one bug: the
+host entry index was taken before the Opt 10 divergence save, whose LRU eviction could remove / shift that entry. Indices
+are now taken after the save, and a host hit whose entry was evicted falls through to the device / miss path.
+Host saves: KV regions + conv + state now go through a 32 MiB pinned staging buffer (hipHostMalloc, allocated only with
+--cache-ram > 0, no VRAM), double-buffered (async DMA of piece i overlaps the host copy-out of piece i-1), all regions of
+a save in one pipelined pass; restores through the same buffer. Dev synthetic workload (N): staged synchronously 20
+saves / 2391 MB in 1330 ms (1.8 GB/s), pipelined 17 saves / 1930 MB in 882 ms (2.2 GB/s, 52 ms per save); the remaining
+cost is the host copy into freshly allocated (page-faulting) entry memory. Not done: a pinned host arena of --cache-ram
+(the DMA would write the entries directly, ~10x), saves deferred past the next prefill. The full-model cost per save is
+in the window (host_save_ms in /slots).
+Dev checks after the fixes: tools/m5_serve_test.sh dev ALL PASS (300-request soak, VRAM 19390 MB in every sample, 0
+server errors), tools/opt7_serve_test.sh ALL PASS (61/61 x 3), synthetic N run twice: tokens + logprobs 38/38.
+Window update (tools/opt10_window.sh): a third config R (new binary, --anchors off) with the same three cold servers;
+summary prints identity R vs N (the criterion, must be 100%), B vs N and B vs R for synthetic (tokens + logprobs), m4
+and every replay pass (response digests). Previous window took 18 min for B + N; with R ~27 min (cap 35). Test mode
+now runs layer 2 (GDN) + layer 3 (attention), both with MoE, + MTP.
+Plumbing test after the fixes (CAP_MIN=60 XTX_WINDOW_TEST=1, layers 2,3 streamed + MTP 3,
+52 min): synthetic (8 tools, 1 round, 19 requests) N/B TTFT x0.426, prefilled 154857 -> 54787, 8 host saves 217 ms,
+0 errors; identity R vs N, B vs N, B vs R tokens + logprobs 19/19; replay digests identical in all passes and pairs
+(6 + 3 + 3); every replay / synthetic step rc=0. The m4 steps and the soak hit their step timeouts on the streamed
+partial model (decode of 20 x 64 tokens / 60 soak requests too slow there; soak 29 PASS 0 FAIL before the timeout):
+test mode now uses 16 m4 tokens and a 20-request soak (not re-run); the full-model window is unaffected.
+
+## Profiler: integrated per-launch profiler (2026-12-04)
+
+Purpose: know how far each phase / kernel is from its physical limit and catch timing anomalies, at the real clocks,
+the same way on every ROCm build (ROCm 7.2.1 vs later builds, new model bring-up). rocprofv3 is not the reference: it
+drops sclk to ~1.3 GHz (Opt 8) and its output format changes between ROCm versions.
+
+### Usage
+
+- `--profile F.json` (or env `XTX_PROFILE=F.json`) on `decode-bench`, `depth-bench`, `spec-check --bench`,
+  `generate` and `serve`. Writes `F.json` (schema `xtx-prof/1`) and `F.txt` (the summary, also printed).
+  - decode-bench: the normal 3 timed runs, then one more run of the same protocol profiled (a graph captured with
+    stamps); the unprofiled median is the reference.
+  - spec-check --bench: the correctness loop runs profiled (segments suffixed ` [check]`; logits must stay
+    bit-identical); then for every bench graph (decode step, rounds nd 0..k) a profiled copy is replayed 100 times
+    after the unprofiled timing; the loop with readback runs profiled (host spans). Eager vs graph deltas are in
+    `notes.eager_vs_graph`.
+  - depth-bench: after the timed reps of each depth, one profiled rep per variant (segments suffixed ` @d<bucket>`);
+    the unprofiled medians of the same depth are the reference.
+  - generate: every prompt runs unprofiled, then profiled; the generated ids must be identical
+    (`profiler identity: ... k/k prompts`).
+  - serve: `--profile F.json [--profile-requests N] [--profile-seconds S]` profiles from load on and writes when N
+    requests / S seconds are reached (else at `POST /profile {"action":"stop"}` or SIGTERM). At runtime:
+    `POST /profile {"action":"start","file":"NAME.json","requests":N,"seconds":S}` (file under `--profile-dir`, default
+    the directory of `--profile` or `.`), `{"action":"stop"}`, `GET /profile` = status. Graph caches key on the
+    profiler session (a new session captures its own graphs).
+- `xtx prof-calib [--out F] [--read-mb 256] [--set-mb 768]`: read ceiling (bench-read kernel at 1536/3072/6144 WGs),
+  WMMA f16 peak, no-op chain graph vs eager vs eager + hipEventRecord, stamp overhead in a graph, sclk/power,
+  identity. `XTX_PROF_CALIB=F` makes later profiles use its ceilings (else: quick WMMA probe at start and the
+  read ceiling 890 GB/s "assumed").
+- `xtx prof-summary F.json`: reprint the summary.
+- `tools/prof_compare.py A.json B.json [--seg L] [--by kernel|role] [--top N]`: identity (build, ROCm runtime, GPU,
+  env), clocks/power, per-segment / per-phase / per-kernel deltas sorted by absolute impact, new warn anomalies.
+- `tools/prof_window.sh`: <= 20 min full-model window (needs the whole GPU): prof-calib, spec-check --bench
+  full and 32k head, depth-bench prefill ub 2048 at 0 / 8k / 32k / 127k (+ MTP3 rounds there), generate identity,
+  serve replay segment unprofiled then profiled. Output `out/prof/window-<date>/summary.md` (+ JSON / txt per
+  profile). `XTX_WINDOW_TEST=1` = plumbing test on a partial model.
+
+### Method (measured choice)
+
+| method | cost per launch | distortion |
+|---|---|---|
+| rocprofv3 kernel trace | - | sclk ~1.3 GHz instead of ~2.9 GHz (Opt 8): not the real clocks |
+| hipEventRecord around every launch | +3.69 us per launch (prof-calib: no-op chain eager 2.38 -> 6.07 us) | eager only: graphs must be broken up, so the measured thing is not the shipped thing |
+| stamp kernel after every launch (chosen) | +2.61 us per launch, inside graphs (no-op chain 2.39 -> 4.99 us) | graphs kept, real clocks; the added time is a fixed, known per-launch cost |
+| PC / timer sampling | not available without rocprof (no in-process API) | - |
+
+The stamp (`kernels/prof.hip: xtx_stamp`, one wave) appends `[site id, n, wall_clock64, payload[n]]` to a device log
+(atomic cursor; 100 MHz constant counter, independent of sclk). Launch i's attributed time = stamp(i) - stamp(i-1)
+- d0, where d0 = the calibrated empty stamp->stamp interval (2.6-2.8 us): kernel time + one boundary. The payload
+carries what a launch's bytes depend on at run time: routed expert ids (distinct experts -> weight bytes, which also
+counts the Opt 4 dedup in verify), the KV position (keys read, causal attention FLOPs, depth bucket), the prefill
+MoE cursor (experts that got rows). Every launch is tagged (guards in model/spec code): phase (prefill / decode /
+draft k / verify / sample / ingest / gdn replay / lm-head), layer, layer type (attn / gdn / moe / shexp / mtp / head /
+io), role, kernel, quant. A segment-start stamp per graph / eager region gives the gaps between segments (GPU idle:
+host turnaround, readback), labelled (b2b, loop+readback, check, serve, ...). Host spans: graph launch call, result
+wait + read, serve host time between rounds. sysfs (hwmon freq1/freq2/power1_average/temp, gpu_busy_percent) is
+sampled every 20 ms by a thread and attached per segment. Off: `prof::on()` is one relaxed atomic load at each launch
+site; no extra launches, syncs or allocations; the prof module is not loaded.
+
+Measured (partial model: 1 layer + MTP, vocab 16384, 2026-12-04, shared GPU):
+- off vs 514c439, spec-check --bench, 3 alternating runs each: decode step 0.116 / 0.116; rounds nd 0..3
+  0.168-0.176 / 0.169-0.175, 0.363-0.372 / 0.367-0.371, 0.505-0.507 / 0.504-0.505, 0.652-0.659 / 0.652-0.661 ms:
+  equal within noise.
+- profiled wall vs unprofiled: decode step 0.116 -> 0.151 ms (13 launches, +2.7 us each), round nd 3 0.659 ->
+  0.841 ms (62 launches, +2.9 us each) = launches x d0 as expected.
+- sum of attributed launch times vs unprofiled wall (the check that the per-launch numbers add up): decode step
+  0.928-0.953, rounds nd 0..3 0.95-1.06; depth-bench rounds 0.97-0.98 (prefill 0.86-0.89: the reference there is the
+  PP wall including host work).
+- eager vs graph (decode step 0.107 vs 0.116, round nd 3 0.657 vs 0.659 ms): in `notes.eager_vs_graph`.
+- outputs: spec-check profiled logits bit-identical; generate (plain and MTP 3) ids identical on/off.
+- the Opt 9 fdw short-depth problem is caught: XTX_DEC_ATTN=fdw gives `[warn/depth-scaling] fdw_hh 25-30 us at depth
+  <= 1.4k = 4.3-5.1x the latency floor`; fdx 10-13 us (info at 2.1x only in the [check] round).
+
+### Targets and anomalies
+
+- bytes per launch: weights (`Mat` bytes; routed: distinct experts x expert bytes from the payload), KV keys x bytes
+  per key, GDN state, activations where they matter; FLOPs: 2 x rows x cols x tokens for GEMMs, causal attention.
+- lb per launch = max(bytes / read ceiling, flops / WMMA peak); target per phase = sum lb + launches x boundary
+  (noop chain, ~2.5 us); headroom = measured - target; kernel excess = measured - budget - lb. GB/s above the ceiling
+  (Infinity Cache hits, 96 MB) is reported as `above-ceiling` (lb is pessimistic there).
+- anomalies: `variance` (per-call p99/p50), `sibling` (same seg / phase / kernel / grid > 1.5x median and > 2 us),
+  `low-bandwidth` (>= 4 MB at < 50% of the ceiling), `depth-scaling` (attention at short depth > 2x the latency floor
+  = median p50 of small kernels; warn > 3x; plus a fit t = a + b x depth per segment in `kv_depth_fit`),
+  `batch-scaling` (verify time ratio vs B=1 > 1.5x the bytes ratio).
+- JSON keys: schema, created_unix, cmd, identity (git rev, binary / hsaco FNV, ROCm runtime + driver version,
+  /opt/rocm version, HIP lib path, GPU name / PCI / vbios / power cap, XTX_* env), method, telemetry, segments,
+  targets, phases, kernels, ltypes, roles, kv_depth_fit, batch_scaling, host, anomalies, notes, sites (one row per
+  launch site with us mean/p50/p90/p99/min/max, bytes, flops, GB/s).
+
+Limits: the attributed time includes one boundary per launch (so a phase of many tiny kernels shows its launch cost,
+which is the point of the boundary budget); stamps add ~2.6 us per launch to the profiled wall (reported per segment
+as `expected_stamp_overhead_ms`); serve profiles have no same-request unprofiled reference (prof_window.sh runs the
+replay segment twice: unprofiled server, then profiled server).
+
+Window test (`XTX_WINDOW_TEST=1`, partial model on the shared GPU, 2026-12-04): all steps rc 0 in ~2 min after the
+build; spec-check profiled logits bit-identical (full and 4k head), generate ids identical 3/3, depth-bench profiled
+reps at 4 depths, serve unprofiled + profiled servers up and the profile written after 3 requests; the replay
+requests themselves returned HTTP 400 there (test ctx 8192 < the replay prompts), so the serve segment content is
+only exercised by the full window (and by a dev serve test with short chat requests: /profile start/stop/status,
+second session in the same process). The full-model window has not been run yet.
+
+## Release measurement after Opt 7-10 and the profiler (2026-12-04)
+Full model, same machine, previous release vs this build A/B in one session (Opt 7 variable draft count and Opt 9c IC
+prefetch stay off by default: no measured gain). Decode step 4.73 -> 4.41 ms (-7%), MTP3 round with the 32k draft head
+7.41 -> 7.17 ms (-3.3%); no-MTP TG 207.7 -> 220.0 tok/s at depth 0, 168.2 -> 175.2 at 32k; PP unchanged (7503 vs 7495).
+Agent replay, all 98 turns in the original order: wall 109.8 -> 102.8 s (-6.4%), TTFT sum 58.6 -> 53.2 s, TG 303.2 ->
+305.2 tok/s, tool-call quality metrics identical; held-out half wall 74.3 -> 65.6 s. Synthetic shared-prefix workload
+(38 requests, ~9.6k-token prefix): TTFT sum 65.5 -> 28.2 s. VRAM 17.38 -> 17.52 GB (4 snapshots of 67.5 MiB); 300-request
+soak 0 errors, VRAM flat. The prefill attention fix changes outputs slightly vs the previous release (it removed the
+dependence on stale KV); MTP vs plain and anchors on vs off are bit-identical. Profiler headroom (real clocks): decode
+step 4.42 ms vs a 2.37 ms bandwidth lower bound (3.14 ms with 308 launch boundaries at 2.45 us), MTP3 round 7.14 vs
+4.41 ms target; read ceiling 918 GB/s, WMMA f16 peak 119 TFLOP/s.

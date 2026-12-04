@@ -28,6 +28,8 @@ LLAMA_SRC=${LLAMA_SRC:-$PWD/../llama.cpp}
 LLAMA_IMAGE=${LLAMA_IMAGE:-$XTX_IMAGE}
 GGUF_PY=${GGUF_PY:-$LLAMA_SRC/gguf-py}
 REPLAY_SET=${REPLAY_SET:-}
+# replay set -> container mount at /replay.json ($REPLAY_VOL; for the tools that read it inside the container)
+REPLAY_VOL=""; [ -n "$REPLAY_SET" ] && REPLAY_VOL="-v $(realpath "$REPLAY_SET"):/replay.json:ro"
 BENCH_DIR=${BENCH_DIR:-}
 XTX_GPU="--device /dev/kfd --device $XTX_RENDER --group-add $(stat -c %g /dev/kfd 2>/dev/null || echo video) --group-add $(stat -c %g "$XTX_RENDER" 2>/dev/null || echo render)"
 # CORPUS -> container mounts ($CORPUS_VOLS) and the comma-separated container paths ($FILLER; $FILLER1 = first file only)

@@ -6,11 +6,13 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::null_mut;
 
 type Err = c_int;
-pub struct Hip { lib: Library, pub stream: *mut c_void }
-pub struct Graph { exec: *mut c_void }
+pub struct Hip { lib: Library, pub stream: *mut c_void, pad: Option<(Module, Kernel, DevBuf)> }
+/// instantiated graph; `seg` / `words`: profiler segment and stamp-log words per replay (profiled captures only)
+pub struct Graph { exec: *mut c_void, seg: Option<u32>, words: u64 }
 pub struct Module(*mut c_void);
+/// kernel handle + its name (profiler attribution)
 #[derive(Clone, Copy)]
-pub struct Kernel(*mut c_void);
+pub struct Kernel(*mut c_void, pub &'static str);
 pub struct DevBuf { pub ptr: *mut c_void, pub bytes: usize }
 pub struct Event(*mut c_void);
 
@@ -31,14 +33,27 @@ impl Args {
 impl Hip {
     pub fn new() -> Result<Self> {
         let lib = unsafe { Library::new("libamdhip64.so").or_else(|_| Library::new("libamdhip64.so.7"))? };
-        let mut h = Self { lib, stream: null_mut() };
+        let mut h = Self { lib, stream: null_mut(), pad: None };
         h.check(unsafe { (sym!(h, b"hipInit\0", unsafe extern "C" fn(c_uint) -> Err))(0) }, "hipInit")?;
         h.check(unsafe { (sym!(h, b"hipSetDevice\0", unsafe extern "C" fn(c_int) -> Err))(0) }, "hipSetDevice")?;
         // one blocking stream for all launches and events (hipGraph capture needs a non-null stream; synchronous
         // hipMemcpy on the null stream still orders against it)
         let mut st = null_mut();
-        h.check(unsafe { (sym!(h, b"hipStreamCreate\0", unsafe extern "C" fn(*mut *mut c_void) -> Err))(&mut st) }, "hipStreamCreate")?;
+        match std::env::var("XTX_STREAM_PRIO").ok().and_then(|v| v.parse::<c_int>().ok()) {
+            // Opt 8 experiment: XTX_STREAM_PRIO=P creates the stream with priority P (HIP: lower = higher priority,
+            // range from hipDeviceGetStreamPriorityRange, typically -1..0)
+            Some(p) => h.check(unsafe { (sym!(h, b"hipStreamCreateWithPriority\0", unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> Err))(&mut st, 0, p) }, "hipStreamCreateWithPriority")?,
+            None => h.check(unsafe { (sym!(h, b"hipStreamCreate\0", unsafe extern "C" fn(*mut *mut c_void) -> Err))(&mut st) }, "hipStreamCreate")?,
+        }
         h.stream = st;
+        // Opt 8 probe: XTX_PAD_NOOP=1 launches a no-op kernel after every kernel (graphs included), so the change of a
+        // graph's time / its extra launches = the marginal cost of one dependent kernel boundary at the real clocks
+        if std::env::var("XTX_PAD_NOOP").map(|v| v == "1").unwrap_or(false) {
+            let m = h.load_module(&std::fs::read("kernels/model.hsaco")?)?;
+            let k = h.kernel(&m, "xtx_noop")?;
+            let b = h.alloc(64)?;
+            h.pad = Some((m, k, b));
+        }
         Ok(h)
     }
     pub fn check(&self, e: Err, what: &str) -> Result<()> {
@@ -52,6 +67,22 @@ impl Hip {
         self.check(unsafe { (sym!(self, b"hipMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize) -> Err))(&mut p, bytes.max(4)) }, "hipMalloc")?;
         Ok(DevBuf { ptr: p, bytes })
     }
+    /// host-pinned, device-mapped, coherent memory (hipHostMalloc Mapped | Coherent): kernels write it directly (same
+    /// address on host and device), the host reads it after a stream synchronisation without a copy (Opt 8)
+    pub fn host_alloc(&self, bytes: usize) -> Result<DevBuf> {
+        let mut p = null_mut();
+        self.check(unsafe { (sym!(self, b"hipHostMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Err))(&mut p, bytes.max(4), 0x2 | 0x4000_0000) }, "hipHostMalloc")?;
+        Ok(DevBuf { ptr: p, bytes })
+    }
+    /// plain host-pinned memory (hipHostMalloc default flags): DMA target for staged host <-> device copies (Opt 10)
+    pub fn host_pinned(&self, bytes: usize) -> Result<DevBuf> {
+        let mut p = null_mut();
+        self.check(unsafe { (sym!(self, b"hipHostMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Err))(&mut p, bytes.max(4), 0) }, "hipHostMalloc")?;
+        Ok(DevBuf { ptr: p, bytes })
+    }
+    pub fn stream_sync(&self) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipStreamSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(self.stream) }, "hipStreamSynchronize")
+    }
     pub fn free(&self, b: DevBuf) -> Result<()> { self.check(unsafe { (sym!(self, b"hipFree\0", unsafe extern "C" fn(*mut c_void) -> Err))(b.ptr) }, "hipFree") }
     pub fn h2d(&self, dst: &DevBuf, src: &[u8]) -> Result<()> { self.h2d_at(dst, 0, src) }
     pub fn h2d_at(&self, dst: &DevBuf, off: usize, src: &[u8]) -> Result<()> {
@@ -64,6 +95,13 @@ impl Hip {
     }
     pub fn d2h_ptr(&self, dst: &mut [u8], src: *mut c_void) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst.as_mut_ptr() as _, src, dst.len(), 2) }, "memcpy d2h")
+    }
+    /// asynchronous device -> host copy on the stream (dst must be pinned host memory for a true async copy)
+    pub fn d2h_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 2, self.stream) }, "memcpy d2h async")
+    }
+    pub fn event_sync(&self, e: &Event) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipEventSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(e.0) }, "hipEventSynchronize")
     }
     pub fn d2h(&self, dst: &mut [u8], src: &DevBuf) -> Result<()> {
         assert!(dst.len() <= src.bytes);
@@ -92,13 +130,31 @@ impl Hip {
     pub fn kernel(&self, m: &Module, name: &str) -> Result<Kernel> {
         let mut f = null_mut(); let n = CString::new(name)?;
         self.check(unsafe { (sym!(self, b"hipModuleGetFunction\0", unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> Err))(&mut f, m.0, n.as_ptr()) }, name)?;
-        Ok(Kernel(f))
+        Ok(Kernel(f, Box::leak(name.to_string().into_boxed_str())))
     }
     /// args: pointers to each kernel argument value
     pub fn launch(&self, k: &Kernel, grid: (u32, u32, u32), block: (u32, u32, u32), shm: u32, args: &mut [*mut c_void]) -> Result<()> {
         self.check(unsafe {
             (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
                 (k.0, grid.0, grid.1, grid.2, block.0, block.1, block.2, shm, self.stream, args.as_mut_ptr(), null_mut())
+        }, "launch")?;
+        if crate::prof::on() { crate::prof::after_launch(self, k, grid, block); }
+        if let Some((_, pk, pb)) = &self.pad {
+            let (mut a0, mut a1) = (pb.ptr as u64, 1u64);
+            let mut pa = [&mut a0 as *mut u64 as *mut c_void, &mut a1 as *mut u64 as *mut c_void];
+            self.check(unsafe {
+                (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
+                    (pk.0, 1, 1, 1, 32, 1, 1, 0, self.stream, pa.as_mut_ptr(), null_mut())
+            }, "pad launch")?;
+        }
+        Ok(())
+    }
+    /// launch without the profiler hook / pad probe (profiler stamps and calibration)
+    pub fn launch_raw(&self, k: &Kernel, grid: (u32, u32, u32), block: (u32, u32, u32), shm: u32, args: &mut Args) -> Result<()> {
+        let mut ptrs: Vec<*mut c_void> = args.vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        self.check(unsafe {
+            (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
+                (k.0, grid.0, grid.1, grid.2, block.0, block.1, block.2, shm, self.stream, ptrs.as_mut_ptr(), null_mut())
         }, "launch")
     }
     pub fn run(&self, k: &Kernel, grid: (u32, u32, u32), block: u32, args: &mut Args) -> Result<()> { self.run_shm(k, grid, block, 0, args) }
@@ -124,21 +180,93 @@ impl Hip {
     }
     /// begin capturing all launches on the stream into a graph (global capture mode)
     pub fn begin_capture(&self) -> Result<()> {
+        if crate::prof::on() { crate::prof::capture_begin(); }
+        self.begin_capture_raw()
+    }
+    pub fn begin_capture_raw(&self) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipStreamBeginCapture\0", unsafe extern "C" fn(*mut c_void, c_int) -> Err))(self.stream, 0) }, "hipStreamBeginCapture")
     }
     pub fn end_capture(&self) -> Result<Graph> {
+        let (seg, words) = if crate::prof::on() { crate::prof::capture_end() } else { (None, 0) };
+        let mut g = self.end_capture_raw()?;
+        g.seg = seg; g.words = words;
+        Ok(g)
+    }
+    pub fn end_capture_raw(&self) -> Result<Graph> {
         let mut g = null_mut();
         self.check(unsafe { (sym!(self, b"hipStreamEndCapture\0", unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> Err))(self.stream, &mut g) }, "hipStreamEndCapture")?;
         let mut e = null_mut();
-        self.check(unsafe { (sym!(self, b"hipGraphInstantiate\0", unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut c_void, *mut c_char, usize) -> Err))(&mut e, g, null_mut(), null_mut(), 0) }, "hipGraphInstantiate")?;
-        Ok(Graph { exec: e })
+        // Opt 8 experiment: XTX_GRAPH_FLAGS=F instantiates with hipGraphInstantiateWithFlags (2 = upload), XTX_GRAPH_UPLOAD=1
+        // calls hipGraphUpload on the stream after instantiation (both: default off)
+        let flags: u64 = std::env::var("XTX_GRAPH_FLAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if flags != 0 {
+            self.check(unsafe { (sym!(self, b"hipGraphInstantiateWithFlags\0", unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> Err))(&mut e, g, flags) }, "hipGraphInstantiateWithFlags")?;
+        } else {
+            self.check(unsafe { (sym!(self, b"hipGraphInstantiate\0", unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut c_void, *mut c_char, usize) -> Err))(&mut e, g, null_mut(), null_mut(), 0) }, "hipGraphInstantiate")?;
+        }
+        if std::env::var("XTX_GRAPH_UPLOAD").map(|v| v == "1").unwrap_or(false) {
+            self.check(unsafe { (sym!(self, b"hipGraphUpload\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(e, self.stream) }, "hipGraphUpload")?;
+        }
+        Ok(Graph { exec: e, seg: None, words: 0 })
     }
     /// destroy an instantiated graph (the caller must not launch it again; synchronise first if it may still run)
     pub fn graph_destroy(&self, g: Graph) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipGraphExecDestroy\0", unsafe extern "C" fn(*mut c_void) -> Err))(g.exec) }, "hipGraphExecDestroy")
     }
     pub fn graph_launch(&self, g: &Graph) -> Result<()> {
+        if g.words > 0 && crate::prof::on() { crate::prof::graph_launched(g.seg, g.words); }
+        self.graph_launch_raw(g)
+    }
+    /// true if the graph was captured with profiler stamps
+    pub fn graph_profiled(g: &Graph) -> bool { g.words > 0 }
+    pub fn graph_launch_raw(&self, g: &Graph) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipGraphLaunch\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(g.exec, self.stream) }, "hipGraphLaunch")
+    }
+    /// Opt 9 (prefetch side stream): a second blocking stream, events on any stream, cross-stream waits, launches on it
+    /// (during a capture of self.stream, a fork = record on self.stream + wait on the side stream, join = the reverse)
+    pub fn new_stream(&self) -> Result<*mut c_void> {
+        let mut st = null_mut();
+        self.check(unsafe { (sym!(self, b"hipStreamCreate\0", unsafe extern "C" fn(*mut *mut c_void) -> Err))(&mut st) }, "hipStreamCreate")?;
+        Ok(st)
+    }
+    pub fn record_on(&self, e: &Event, st: *mut c_void) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipEventRecord\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(e.0, st) }, "hipEventRecord")
+    }
+    pub fn wait_on(&self, st: *mut c_void, e: &Event) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipStreamWaitEvent\0", unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> Err))(st, e.0, 0) }, "hipStreamWaitEvent")
+    }
+    pub fn run_on(&self, st: *mut c_void, k: &Kernel, grid: (u32, u32, u32), block: u32, args: &mut Args) -> Result<()> {
+        let mut ptrs: Vec<*mut c_void> = args.vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        self.check(unsafe {
+            (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
+                (k.0, grid.0, grid.1, grid.2, block, 1, 1, 0, st, ptrs.as_mut_ptr(), null_mut())
+        }, "launch")
+    }
+    /// runtime identity (profiler): hipRuntimeGetVersion / hipDriverGetVersion / device name / PCI bus id / library path
+    pub fn runtime_version(&self) -> i64 {
+        let mut v: c_int = 0;
+        let f = unsafe { self.lib.get::<unsafe extern "C" fn(*mut c_int) -> Err>(b"hipRuntimeGetVersion\0") };
+        match f { Ok(f) => { unsafe { f(&mut v) }; v as i64 } Err(_) => -1 }
+    }
+    pub fn driver_version(&self) -> i64 {
+        let mut v: c_int = 0;
+        let f = unsafe { self.lib.get::<unsafe extern "C" fn(*mut c_int) -> Err>(b"hipDriverGetVersion\0") };
+        match f { Ok(f) => { unsafe { f(&mut v) }; v as i64 } Err(_) => -1 }
+    }
+    pub fn device_name(&self) -> String {
+        let mut b = [0 as c_char; 256];
+        let f = unsafe { self.lib.get::<unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Err>(b"hipDeviceGetName\0") };
+        match f { Ok(f) if unsafe { f(b.as_mut_ptr(), 255, 0) } == 0 => unsafe { CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned(), _ => String::new() }
+    }
+    pub fn pci_bus_id(&self) -> String {
+        let mut b = [0 as c_char; 64];
+        let f = unsafe { self.lib.get::<unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Err>(b"hipDeviceGetPCIBusId\0") };
+        match f { Ok(f) if unsafe { f(b.as_mut_ptr(), 63, 0) } == 0 => unsafe { CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned(), _ => String::new() }
+    }
+    /// resolved path of the loaded libamdhip64 (from /proc/self/maps)
+    pub fn lib_path(&self) -> String {
+        std::fs::read_to_string("/proc/self/maps").unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(5))
+            .find(|p| p.contains("libamdhip64")).map(|p| std::fs::canonicalize(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or(p.to_string())).unwrap_or_default()
     }
     pub fn memset(&self, b: &DevBuf, v: u8) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipMemset\0", unsafe extern "C" fn(*mut c_void, c_int, usize) -> Err))(b.ptr, v as c_int, b.bytes) }, "hipMemset")

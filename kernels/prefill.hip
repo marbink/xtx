@@ -315,10 +315,96 @@ static __device__ __forceinline__ int fa_span(int total, int nsplit) {
 // Work split: wave w of workgroup (bx, kv, bz): column tile bx*cw + w%cw, split bz*(4/cw) + w/cw.
 // Outputs per split: po[((sp*T + t)*16 + h)*256 + d] (unnormalised), pml[..*2] = (max, sum).
 // Keys are processed in blocks of 64; ctx must be a multiple of 64 (keys past the end are masked).
-template <bool KQ, bool VQ, bool CH>
+// one 64-key block of fattn_impl (QK^T, mask, online softmax, PV); MASKED: the Opt 10 per-token V masking (see there)
+template <bool KQ, bool VQ, bool MASKED>
+static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * __restrict__ qrow, const uint8_t * __restrict__ kc,
+        const uint8_t * __restrict__ vc, const int ctx, const int col, const int hi, const int pcol, const int j1, const int lastA,
+        const int lastB, f32x8 (&o)[16], float & m, float & l) {
+            f32x8 s[4];
+#pragma unroll
+            for (int pt = 0; pt < 4; ++pt) s[pt] = f32x8{};
+#pragma unroll 8
+            for (int c = 0; c < 16; ++c) {
+                const h16x16 b = frag_x16(qrow + c * 16, hi);
+#pragma unroll
+                for (int pt = 0; pt < 4; ++pt) {
+                    const h16x16 a = frag_k<KQ>(kc, ctx, (jb >> 4) + pt, c, col, hi);
+                    s[pt] = wmma(a, b, s[pt]);
+                }
+            }
+            // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi)
+            float mx = -INFINITY;
+#pragma unroll
+            for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int j = jb + pt * 16 + 2 * v + hi;
+                    if (j > pcol || j >= j1) s[pt][v] = -INFINITY;
+                    mx = fmaxf(mx, s[pt][v]);
+                }
+            mx = fmaxf(mx, xshf<16>(mx));
+            const float mn = fmaxf(m, mx);
+            const float corr = mn == -INFINITY ? 1.f : expf(m - mn);
+            float ls = 0.f;
+#pragma unroll
+            for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const float pv = mn == -INFINITY ? 0.f : expf(s[pt][v] - mn);
+                    s[pt][v] = pv;
+                    ls += pv;
+                }
+            l = l * corr + ls;
+            m = mn;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) o[i] *= corr;
+        if constexpr (!MASKED) {
+#pragma unroll
+            for (int pt = 0; pt < 4; ++pt) {
+                h16x16 b;
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const float other = xshf<16>(s[pt][v]);
+                    b[2 * v] = (_Float16)(hi ? other : s[pt][v]);
+                    b[2 * v + 1] = (_Float16)(hi ? s[pt][v] : other);
+                }
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    const h16x16 a = frag_v<VQ>(vc, ctx, (jb >> 4) + pt, dt, col, hi);
+                    o[dt] = wmma(a, b, o[dt]);
+                }
+            }
+        } else {
+            // per token: its own P columns (the other token's zeroed) times V with the rows past it zeroed (not unrolled:
+            // this cold code must not raise the register pressure of the hot loop)
+#pragma unroll 1
+            for (int pt = 0; pt < 4; ++pt) {
+                const int tb = jb + pt * 16;
+#pragma unroll 1
+                for (int tk = 0; tk < 2; ++tk) {
+                    const int r = min((tk ? lastB : lastA) - tb, 15);
+                    if (r < 0) continue;
+                    const bool mine = (col >> 3) == tk;
+                    h16x16 b;
+#pragma unroll
+                    for (int v = 0; v < 8; ++v) {
+                        const float other = xshf<16>(s[pt][v]);
+                        b[2 * v] = mine ? (_Float16)(hi ? other : s[pt][v]) : (_Float16) 0.f;
+                        b[2 * v + 1] = mine ? (_Float16)(hi ? s[pt][v] : other) : (_Float16) 0.f;
+                    }
+#pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        const h16x16 a = frag_v<VQ>(vc, ctx, (jb >> 4) + pt, dt, col, hi);
+                        o[dt] = wmma(vmask(a, r), b, o[dt]);
+                    }
+                }
+            }
+        }
+    }
+template <bool KQ, bool VQ, bool CH, bool TAIL>
 static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp, int cw,
-        int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont) {
+        int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh) {
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ct = blockIdx.x * cw + w % cw, sp = blockIdx.z * (4 / cw) + w / cw, kv = blockIdx.y;
     const int nct = (T + 1) / 2;
@@ -336,11 +422,38 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
     const int pcol = tcol < T ? pos0 + tcol : -1;
     // Q fragment rows straight from global memory (row = column of S^T): token tcol (clamped), head hcol
     const _Float16 * qrow = q + ((long long) min(tcol, T - 1) * 16 + hcol) * 256;
+    // Opt 10: exact per-token masking (see fa_block) in two passes. Hot pass (TAIL false): the unchanged code over the
+    // key blocks entirely <= the pair's first token (lastA); it stores its exact running state (o, m and the per-lane-half
+    // sums l: hi = 0 in pml, hi = 1 in plh). Tail pass: continues from that state over the 1-2 remaining blocks with the
+    // masked code and stores the result. A block takes the same arithmetic in either pass (a plain tile and the masked
+    // path agree bit for bit per column), so where the pass boundary falls (it depends on the pair mate) does not matter.
+    const int lastA = __builtin_amdgcn_readfirstlane(min(pos0 + ct * 2, j1 - 1));
+    const int lastB = __builtin_amdgcn_readfirstlane(ct * 2 + 1 < T ? min(pos0 + ct * 2 + 1, j1 - 1) : -1);
+    const int jh = __builtin_amdgcn_readfirstlane(max(j0, min(j1, ((lastA + 1) >> 6) << 6)));   // end of the hot blocks
     f32x8 o[16];
+    float m = -INFINITY, l = 0.f;
+    if constexpr (TAIL) {
+        float * pob = po + (((long long) sp * T + min(tcol, T - 1)) * 16 + hcol) * 256;
+        float * pm = pml + (((long long) sp * T + min(tcol, T - 1)) * 16 + hcol) * 2;
+        float * plp = plh + ((long long) sp * T + min(tcol, T - 1)) * 16 + hcol;
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) o[dt][v] = tcol < T ? pob[dt * 16 + 2 * v + hi] : 0.f;
+        if (tcol < T) { m = pm[0]; l = hi ? plp[0] : pm[1]; }
+        for (int jb = jh; jb < j1; jb += 64) fa_block<KQ, VQ, true>(jb, qrow, kc, vc, ctx, col, hi, pcol, j1, lastA, lastB, o, m, l);
+        l += xshf<16>(l);
+        if (tcol >= T) return;
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) pob[dt * 16 + 2 * v + hi] = o[dt][v];
+        if (hi == 0) { pm[0] = m; pm[1] = l; }
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = f32x8{};
-    float m = -INFINITY, l = 0.f;
-    for (int jb = j0; jb < j1; jb += 64) {
+    for (int jb = j0; jb < jh; jb += 64) {
         f32x8 s[4];
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) s[pt] = f32x8{};
@@ -395,7 +508,6 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
             }
         }
     }
-    l += xshf<16>(l);
     if (tcol >= T) return;
     float * pob = po + (((long long) sp * T + tcol) * 16 + hcol) * 256;
     float * pm = pml + (((long long) sp * T + tcol) * 16 + hcol) * 2;
@@ -403,13 +515,17 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
     for (int dt = 0; dt < 16; ++dt)
 #pragma unroll
         for (int v = 0; v < 8; ++v) pob[dt * 16 + 2 * v + hi] = o[dt][v];
-    if (hi == 0) { pm[0] = m; pm[1] = l; }
+    if (hi == 0) { pm[0] = m; pm[1] = l; } else plh[((long long) sp * T + tcol) * 16 + hcol] = l;
 }
 #define FATTN_KERNEL(name, KQ, VQ) \
     extern "C" __global__ void __launch_bounds__(128) fattn_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
         long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml, \
-        int jlo, int jhi, int cont) { \
-        fattn_impl<KQ, VQ, false>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont); }
+        int jlo, int jhi, int cont, float * plh) { \
+        fattn_impl<KQ, VQ, false, false>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh); } \
+    extern "C" __global__ void __launch_bounds__(128) fattn_##name##_t(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml, \
+        int jlo, int jhi, int cont, float * plh) { \
+        fattn_impl<KQ, VQ, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh); }
 FATTN_KERNEL(hh, false, false)
 FATTN_KERNEL(qh, true, false)
 FATTN_KERNEL(hq, false, true)
@@ -418,8 +534,13 @@ FATTN_KERNEL(qq, true, true)
 // partial results of chunks > 0 are folded into the running ones by attn_acc
 extern "C" __global__ void __launch_bounds__(128) fattn_chunk(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
         long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml,
-        int jlo, int jhi, int cont) {
-    fattn_impl<false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont);
+        int jlo, int jhi, int cont, float * plh) {
+    fattn_impl<false, false, true, false>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh);
+}
+extern "C" __global__ void __launch_bounds__(128) fattn_chunk_t(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml,
+        int jlo, int jhi, int cont, float * plh) {
+    fattn_impl<false, false, true, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh);
 }
 
 // fold a chunk's partial attention (po2/pml2, nsplit 1 layout, T tokens) into the running one (po/pml): split-merge rule.
@@ -572,6 +693,151 @@ FDW_KERNEL(hh, false, false)
 FDW_KERNEL(qh, true, false)
 FDW_KERNEL(hq, false, true)
 FDW_KERNEL(qq, true, true)
+
+// Opt 9: decode / verify attention with the 4 waves of a workgroup on ONE (token, split) instead of 4 splits. fdw_impl's
+// single wave walks its 64-key blocks serially (16 dependent K-load rounds + 64 QK and 64 PV WMMAs per block); at depths
+// below 64*nsplit every split holds one block, so the whole kernel is the latency of one wave (measured 10-15 us at depth
+// 12, and ~64 us at profiler clocks in the full model with the KV cold in DRAM). Here wave w computes the scores of key
+// tile pt = w (all its K fragments loaded up front), the 4 tiles' scores are exchanged through LDS, every wave runs the
+// same online-softmax arithmetic on all 64 keys (same operation order per lane as fdw_impl: identical m, l, P), and wave
+// w accumulates O for the dim tiles 4w..4w+3 over pt = 0..3 in order (its V fragments loaded at block start). Tiles past
+// the token's position are skipped (their scores are -inf in fdw_impl, their V operand all zero: o + 0 = o, and the merge
+// cannot see a sign-of-zero difference since it sums onto +0). Same outputs (po, pml) bit for bit; grid (T, 2, nsplit).
+template <bool KQ, bool VQ>
+static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
+        const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp,
+        int nsplit, float * __restrict__ po, float * __restrict__ pml) {
+    __shared__ float ssh[4][8][32];
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int tok = blockIdx.x, sp = blockIdx.z, kv = blockIdx.y;
+    if (tok >= T || sp >= nsplit) return;                 // workgroup-uniform
+    const int pos = posp[0] + tok;
+    const int span = fa_span(pos + 1, nsplit);
+    const int j0 = sp * span, jend = min(pos + 1, j0 + span);
+    if (j0 >= jend) return;                                // workgroup-uniform
+    kc += kv * hsk; vc += kv * hsv;
+    const int col = lane & 15, hi = lane >> 4;
+    const int hcol = kv * 8 + (col & 7);
+    const bool real = col < 8;
+    const _Float16 * qrow = q + ((long long) tok * 16 + hcol) * 256;
+    f32x8 o[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] = f32x8{};
+    float m = -INFINITY, l = 0.f;
+    for (int jb = j0; jb < jend; jb += 64) {
+        const int kt0 = jb >> 4;
+        // V fragments of this wave's dim tiles for the 4 key tiles (raw), issued first
+        uint4 vr[4][4]; uint2 vq[4][4]; uint4 vs[4][2];
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt) {
+            if (jb + pt * 16 > pos) continue;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int dt = 4 * w + e;
+                if constexpr (VQ) vq[pt][e] = *(const uint2 *)(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                else vr[pt][e] = *(const uint4 *)((const _Float16 *) vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+            }
+            if constexpr (VQ) {
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2)
+                    vs[pt][e2] = *(const uint4 *)((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+            }
+        }
+        // scores of key tile w
+        f32x8 s = f32x8{};
+        const int jt = jb + w * 16;
+        if (jt <= pos) {
+            uint4 kr[16]; uint2 kq[16]; uint4 ks;
+            if constexpr (KQ) {
+                ks = *(const uint4 *)((const _Float16 *)(kc + (long long) ctx * 256) + (jt + col) * 8);
+#pragma unroll
+                for (int c = 0; c < 16; ++c) kq[c] = *(const uint2 *)(kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+            } else {
+#pragma unroll
+                for (int c = 0; c < 16; ++c) kr[c] = *(const uint4 *)((const _Float16 *) kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+            }
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const h16x16 b = frag_x16(qrow + c * 16, hi);
+                h16x16 a;
+                if constexpr (KQ) {
+                    const uint32_t kw = (&ks.x)[c >> 2];
+                    a = frag_mine(deq8s(kq[c], __builtin_bit_cast(h2, kw)[(c >> 1) & 1]), hi);
+                } else a = frag_mine(kr[c], hi);
+                s = wmma(a, b, s);
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int j = jt + 2 * v + hi;
+            if (j > pos || !real) s[v] = -INFINITY;
+            ssh[w][v][lane] = s[v];
+        }
+        __syncthreads();
+        float S[4][8];
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) S[pt][v] = ssh[pt][v][lane];
+        __syncthreads();                                   // ssh is rewritten by the next block
+        float mx = -INFINITY;
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) mx = fmaxf(mx, S[pt][v]);
+        mx = fmaxf(mx, xshf<16>(mx));
+        const float mn = fmaxf(m, mx);
+        const float corr = mn == -INFINITY ? 1.f : expf(m - mn);
+        float ls = 0.f;
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const float pv = mn == -INFINITY ? 0.f : expf(S[pt][v] - mn);
+                S[pt][v] = pv;
+                ls += pv;
+            }
+        l = l * corr + ls;
+        m = mn;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[i] *= corr;
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt) {
+            const int r = min(pos - (jb + pt * 16), 15);
+            if (r < 0) continue;                           // wave-uniform: all keys of the tile past the position
+            h16x16 b;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const float other = xshf<16>(S[pt][v]);
+                b[2 * v] = (_Float16)(hi ? other : S[pt][v]);
+                b[2 * v + 1] = (_Float16)(hi ? S[pt][v] : other);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                h16x16 a;
+                if constexpr (VQ) a = frag_mine(deq8(vq[pt][e], vs[pt][e >> 1]), hi);
+                else a = frag_mine(vr[pt][e], hi);
+                o[e] = wmma(vmask(a, r), b, o[e]);
+            }
+        }
+    }
+    l += xshf<16>(l);
+    if (!real) return;
+    float * pob = po + (long long) tok * nsplit * 16 * 256 + ((long long) sp * 16 + hcol) * 256;
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) pob[(4 * w + e) * 16 + 2 * v + hi] = o[e][v];
+    if (hi == 0 && w == 0) { float * pm = pml + (long long) tok * nsplit * 16 * 2 + ((long long) sp * 16 + hcol) * 2; pm[0] = m; pm[1] = l; }
+}
+#define FDX_KERNEL(name, KQ, VQ) \
+    extern "C" __global__ void __launch_bounds__(128) fdx_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int nsplit, float * po, float * pml) { \
+        fdx_impl<KQ, VQ>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml); }
+FDX_KERNEL(hh, false, false)
+FDX_KERNEL(qh, true, false)
+FDX_KERNEL(hq, false, true)
+FDX_KERNEL(qq, true, true)
 
 // decode attention (1..NT query tokens at positions pos0..pos0+NT-1), memory-streaming version: workgroup = (split, kv
 // head), 256 threads, keys in blocks of 64, the next block's K and V loaded into registers while the current one is

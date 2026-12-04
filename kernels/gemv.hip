@@ -230,7 +230,7 @@ XTX_FOR_TYPES(PROBE_KERNEL)
 XTX_FOR_FLOAT_TYPES(GEMVF_KERNELS)
 
 
-// ---------------------------------------------------------------- batched dense GEMV (MTP verify, NB = 2..4 tokens)
+// ---------------------------------------------------------------- batched dense GEMV (MTP verify, NB = 2..5 tokens; 5: Opt 7)
 // Same lane/unit mapping, accumulation order and row reduction as gemv_q8_impl, so the result for every token is
 // bit-identical to the batch-1 kernel of the same (T, TPR); the weight unit is loaded once and dotted with the NB
 // activation vectors (token b: xq + b*xtok, xd + b*xtok/32, y + b*ytok).
@@ -271,7 +271,8 @@ static __device__ __forceinline__ void gemvb_impl(const uint8_t * __restrict__ W
     extern "C" __global__ void __launch_bounds__(NW * 32) gemvb##NB##_##name##_t##TPR##_w##NW##_u##UNR(const uint8_t * W, \
         const int8_t * xq, const float * xd, float * y, int K, int nrows, int xtok, int ytok) { \
         gemvb_impl<T, TPR, NW, UNR, NB>(W, xq, xd, y, K, nrows, xtok, ytok); }
-#define GEMVB(name, T, TPR, NW, UNR) GEMVB_ONE(name, T, TPR, NW, UNR, 2) GEMVB_ONE(name, T, TPR, NW, UNR, 3) GEMVB_ONE(name, T, TPR, NW, UNR, 4)
+#define GEMVB(name, T, TPR, NW, UNR) GEMVB_ONE(name, T, TPR, NW, UNR, 2) GEMVB_ONE(name, T, TPR, NW, UNR, 3) GEMVB_ONE(name, T, TPR, NW, UNR, 4) \
+    GEMVB_ONE(name, T, TPR, NW, UNR, 5)
 // the default configurations of src/qk.rs default_cfg (the batch kernels exist only for those)
 GEMVB(iq2_s_x2, T_IQ2_S_X2, 16, 4, 1)
 GEMVB(iq3_s_x2, T_IQ3_S_X2, 16, 4, 1)
@@ -319,7 +320,7 @@ static __device__ __forceinline__ void gemv_fused_impl(
             WB, xqB, xdB, yB, KB, nrowsB, xtok, ytok); }
 #define GEMVFU(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 1) \
     GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) \
-    GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4)
+    GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5)
 // combinations of src/qk.rs default_cfg that occur in Qwen3.6 (routed gate/up + shared gate/up, routed down + shared down)
 GEMVFU(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFU(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
@@ -431,13 +432,121 @@ static __device__ __forceinline__ void gemv_fused_dd_impl(
         gemv_fused_dd_impl<TA, TPRA, UNRA, TB, TPRB, UNRB, NW, NB>(WA, xqA, xdA, yA, KA, nrowsA, esA, idsA, xsA, xshA, nslotsA, \
             WB, xqB, xdB, yB, KB, nrowsB, xtok, ytok); }
 #define GEMVFD(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) \
-    GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4)
+    GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) \
+    GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5)
 GEMVFD(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(iq3_s_x2, T_IQ3_S_X2, 8, 1, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
+
+// ---------------------------------------------------------------- Opt 9: MoE swiglu folded into the gate/up launch
+// gemvfa{u,d}<NB>_*: the fused routed + shared gate/up GEMV (gemv_fused_impl / gemv_fused_dd_impl, unchanged) followed by
+// a ticket epilogue that replaces the moe_act / moe_act_b launch. Every workgroup counts itself, after its outputs are
+// written, on the counter of each output it produced: expert slot s (with the Opt 4 dedup the workgroup of an even-ranked
+// slot also produces its partner slot, odd-ranked ones produce nothing) or the shared expert (every token). The
+// workgroup that completes a counter computes swiglu + q8 for that output exactly as
+// moe_act(_b) (same silu, same 32-value wave_quant groups, lane = value % 32) reading the gate/up rows with device-scope
+// loads, and resets the counter. Routed slot s -> aq/ad + s*512 (moe_act_b's (t*8+k)*512), shared token t -> aqs/ads +
+// t*512 (decode: aqs = aq + 8*512, as moe_act's slot 8). Bit-identical to the two-launch sequence; one launch less per
+// layer pass. The ticket is per 32-value group (8 producers for 8-row workgroups, 16 for the shared expert's 4-row
+// ones; one counter per slot measured slower: 128 arrivals on one address + a 512-value tail in one workgroup).
+// Counters: cnt[c*16 + group], c = slot (0..nslots) or nslots for the shared expert (zero at start, left zero).
+static __device__ __forceinline__ float act_silu(float x) { return x / (1.f + expf(-x)); }   // == model.hip silu
+static __device__ __forceinline__ float act_wmax(float v) {
+    v = fmaxf(v, xshf<16>(v)); v = fmaxf(v, xshf<8>(v)); v = fmaxf(v, xshf<4>(v)); v = fmaxf(v, xshf<2>(v)); v = fmaxf(v, xshf<1>(v));
+    return v;
+}
+static __device__ __forceinline__ void act_quant(float v, int8_t * q, float * d, int i) {   // == model.hip wave_quant
+    const float amax = act_wmax(fabsf(v));
+    const float dd = amax / 127.f;
+    q[i] = amax == 0.f ? 0 : (int8_t) roundf(v / dd);
+    if ((threadIdx.x & 31) == 0) d[i / 32] = dd;
+}
+static __device__ __forceinline__ float ld_agent(const float * p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+template <class TA, int TPRA, int UNRA, class TB, int TPRB, int UNRB, int NW, int NB, bool DD>
+static __device__ __forceinline__ void gemv_fused_act_impl(
+        const uint8_t * WA, const int8_t * xqA, const float * xdA, float * yA, int KA, int nrowsA, long long esA,
+        const int * idsA, int xsA, int xshA, int nslotsA,
+        const uint8_t * WB, const int8_t * xqB, const float * xdB, float * yB, int KB, int nrowsB, int xtok, int ytok,
+        int8_t * aq, float * ad, int8_t * aqs, float * ads, unsigned * cnt) {
+    if constexpr (DD) gemv_fused_dd_impl<TA, TPRA, UNRA, TB, TPRB, UNRB, NW, NB>(WA, xqA, xdA, yA, KA, nrowsA, esA, idsA, xsA, xshA, nslotsA,
+                                                                                  WB, xqB, xdB, yB, KB, nrowsB, xtok, ytok);
+    else gemv_fused_impl<TA, TPRA, UNRA, TB, TPRB, UNRB, NW, NB>(WA, xqA, xdA, yA, KA, nrowsA, esA, idsA, xsA, xshA, nslotsA,
+                                                                 WB, xqB, xdB, yB, KB, nrowsB, xtok, ytok);
+    // the 32-value group (of the 512 swiglu outputs) whose gate or up rows this workgroup produced, the outputs it
+    // produced (counter c*16 + group) and the number of producer workgroups per group (gate + up row groups)
+    constexpr int RA = NW * (32 / TPRA), RB = NW * (32 / TPRB);
+    static_assert(32 % RA == 0 && 32 % RB == 0, "row groups must tile the 32-value groups");
+    int c0 = -1, c1 = -1, total, grp;
+    const int slot = blockIdx.y;
+    if (slot < nslotsA) {
+        if ((int) blockIdx.x * RA >= nrowsA) return;
+        total = 2 * (32 / RA);
+        grp = ((int) blockIdx.x * RA % 512) / 32;
+        if constexpr (DD) {
+            const int e = idsA[slot], l = threadIdx.x & 31;
+            const unsigned long long m = (unsigned long long)(uint32_t) __builtin_amdgcn_ballot_w32(l < nslotsA && idsA[l] == e)
+                | ((unsigned long long)(uint32_t) __builtin_amdgcn_ballot_w32(l + 32 < nslotsA && idsA[l + 32] == e) << 32);
+            if (__builtin_popcountll(m & ((1ull << slot) - 1)) % 2) return;
+            const unsigned long long rest = m & ~((2ull << slot) - 1);
+            c0 = slot; c1 = rest ? __builtin_ctzll(rest) : -1;
+        } else c0 = slot;
+    } else {
+        const int bx = ((int) blockIdx.y - nslotsA) * (int) gridDim.x + (int) blockIdx.x;
+        if (bx * RB >= nrowsB) return;
+        total = 2 * (32 / RB);
+        grp = (bx * RB % 512) / 32;
+        c0 = nslotsA;
+    }
+    __shared__ int last[2];
+    __syncthreads();                                   // every wave's outputs are written
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last[0] = atomicAdd(cnt + c0 * 16 + grp, 1u) == (unsigned) total - 1;
+        last[1] = c1 >= 0 && atomicAdd(cnt + c1 * 16 + grp, 1u) == (unsigned) total - 1;
+    }
+    __syncthreads();
+    if ((!last[0] && !last[1]) || threadIdx.x >= 32) return;
+    __threadfence();
+    const int i = grp * 32 + threadIdx.x;              // wave 0: the group's 32 values (lane = value % 32, as moe_act)
+    if (last[0]) {
+        if (c0 < nslotsA) {
+            const float * src = yA + (long long) c0 * nrowsA;
+            act_quant(act_silu(ld_agent(src + i)) * ld_agent(src + 512 + i), aq, ad, c0 * 512 + i);
+        } else {
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const float * src = yB + (long long) b * ytok;
+                act_quant(act_silu(ld_agent(src + i)) * ld_agent(src + 512 + i), aqs, ads, b * 512 + i);
+            }
+        }
+        if (threadIdx.x == 0) cnt[c0 * 16 + grp] = 0;
+    }
+    if (last[1]) {
+        const float * src = yA + (long long) c1 * nrowsA;
+        act_quant(act_silu(ld_agent(src + i)) * ld_agent(src + 512 + i), aq, ad, c1 * 512 + i);
+        if (threadIdx.x == 0) cnt[c1 * 16 + grp] = 0;
+    }
+}
+#define GEMVFA_ONE(X, DD, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, NB) \
+    extern "C" __global__ void __launch_bounds__(NW * 32) gemvfa##X##NB##_##nA##_t##TPRA##_w##NW##_u##UNRA##__##nB##_t##TPRB##_w##NW##_u##UNRB( \
+        const uint8_t * WA, const int8_t * xqA, const float * xdA, float * yA, int KA, int nrowsA, long long esA, \
+        const int * idsA, int xsA, int xshA, int nslotsA, \
+        const uint8_t * WB, const int8_t * xqB, const float * xdB, float * yB, int KB, int nrowsB, int xtok, int ytok, \
+        int8_t * aq, float * ad, int8_t * aqs, float * ads, unsigned * cnt) { \
+        gemv_fused_act_impl<TA, TPRA, UNRA, TB, TPRB, UNRB, NW, NB, DD>(WA, xqA, xdA, yA, KA, nrowsA, esA, idsA, xsA, xshA, nslotsA, \
+            WB, xqB, xdB, yB, KB, nrowsB, xtok, ytok, aq, ad, aqs, ads, cnt); }
+#define GEMVFA(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 1) \
+    GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) \
+    GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5) \
+    GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) \
+    GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5)
+// the gate/up combinations (routed K = 2048, shared Q6_K gate+up)
+GEMVFA(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
+GEMVFA(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
+GEMVFA(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 
 // batched f32-activation GEMV (F32/BF16 router and ssm_alpha/beta weights): same order as gemv_f32_impl per token
 template <class T, int NB>
@@ -479,7 +588,8 @@ static __device__ __forceinline__ void gemvfb_impl(const uint8_t * __restrict__ 
 #define GEMVFB(name, T) \
     extern "C" __global__ void __launch_bounds__(128) gemvfb2_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 2>(W, x, y, K, n, xt, yt); } \
     extern "C" __global__ void __launch_bounds__(128) gemvfb3_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 3>(W, x, y, K, n, xt, yt); } \
-    extern "C" __global__ void __launch_bounds__(128) gemvfb4_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 4>(W, x, y, K, n, xt, yt); }
+    extern "C" __global__ void __launch_bounds__(128) gemvfb4_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 4>(W, x, y, K, n, xt, yt); } \
+    extern "C" __global__ void __launch_bounds__(128) gemvfb5_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 5>(W, x, y, K, n, xt, yt); }
 XTX_FOR_FLOAT_TYPES(GEMVFB)
 
 // ---------------------------------------------------------------- calibration: pure streaming read (bench-read)
@@ -489,6 +599,21 @@ extern "C" __global__ void __launch_bounds__(256) read_bw(const uint4 * __restri
     for (long long i = (long long) blockIdx.x * 256 + threadIdx.x; i < n16; i += (long long) gridDim.x * 256) {
         const uint4 v = p[i];
         acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x9e3779b9u) out[0] = acc;
+}
+
+// Opt 9 C: Infinity Cache prefetch of a weight range (n16 uint4): coalesced uint4 loads, 8 in flight per thread (few
+// workgroups reach a useful read rate), the xor of the loaded words stored only if it hits an impossible value
+extern "C" __global__ void __launch_bounds__(256) xtx_prefetch(const uint4 * __restrict__ p, long long n16, unsigned * __restrict__ out) {
+    uint32_t acc = 0;
+    const long long stride = (long long) gridDim.x * 256;
+    for (long long i = (long long) blockIdx.x * 256 + threadIdx.x; i < n16; i += 8 * stride) {
+        uint4 v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) { const long long j = i + u * stride; v[u] = j < n16 ? p[j] : make_uint4(0, 0, 0, 0); }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
     }
     if (acc == 0x9e3779b9u) out[0] = acc;
 }

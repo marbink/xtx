@@ -10,6 +10,7 @@ use crate::{flag, model_opts, opt};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::time::Instant;
+use crate::ndpol::NdPolicy;
 
 pub fn tokenize_cmd(a: &[String], path: &str) -> Result<()> {
     let g = Gguf::open(path)?;
@@ -97,11 +98,20 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let m = Model::new_full(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub, nd.map(|n| n + 1).unwrap_or(0), opt(a, "--vocab-limit").map(|v| v.parse().unwrap()))?;
     let margins = flag(a, "--margins");
     let stops = if flag(a, "--ignore-eos") { vec![] } else { eog(&tk) };
+    // --profile F / XTX_PROFILE: every prompt runs twice, unprofiled then profiled; the generated ids must be identical
+    let profiling = match crate::prof::path_from(a) { Some(pp) => { crate::prof::init(&h, &pp, a)?; true } None => false };
+    let npass = if profiling { 2 } else { 1 };
+    let mut ident = (0usize, 0usize);
+    let mut passes: Vec<Value> = vec![];
     if let Some(nd) = nd {
         // speculative path (nd = 0: batched decode rounds without drafts)
         m.draft_vocab_args(&h, a)?;
-        let mut sp = Spec::new(&m, &h, nd)?;
+        let mut sp = Spec::new(&m, &h, nd)?.with_policy(a, "off", m.dhead.borrow().is_some() || m.draft_vocab.get() > 0)?;
+        if sp.pol.on() { println!("mtp policy: {}", sp.pol.describe()); }
         for (f, toks) in files.iter().zip(&prompts) {
+          let mut outs: Vec<Vec<i32>> = vec![];
+          for pass in 0..npass {
+            if pass == 1 { crate::prof::enable(true); crate::prof::gap_label("generate"); println!("(profiled pass)"); }
             m.reset(&h)?;
             println!("=== prompt {f}: {} tokens", toks.len());
             println!("prompt ids: {}", toks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
@@ -112,20 +122,38 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
             let pp_s = t0.elapsed().as_secs_f64();
             m.reset_stats(&h)?;
             let t1 = Instant::now();
+            sp.pol.reset_stats();
             let (out, rounds) = sp.run(&m, &h, first, n, &stops)?;
             let tg_s = t1.elapsed().as_secs_f64();
             let (dr, ac) = m.spec_stats(&h)?;
             println!("generated ids: {}", out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
             println!("generated text: {:?}", tk.decode(&out));
             println!("prefill: {} tokens in {:.3} s = {:.1} tok/s (ub {ub}, includes the first token)", toks.len(), pp_s, toks.len() as f64 / pp_s);
-            println!("decode: {} tokens after the first in {:.3} s = {:.1} tok/s ({} rounds, mtp {nd}: drafted {dr} accepted {ac} = {:.1}%{})",
+            println!("decode: {} tokens after the first in {:.3} s = {:.1} tok/s ({} rounds, mtp {nd}: drafted {dr} accepted {ac} = {:.1}%{}{})",
                      out.len() - 1, tg_s, (out.len() - 1) as f64 / tg_s, rounds, 100.0 * ac as f64 / dr.max(1) as f64,
-                     if sp.graphs { ", hipGraph" } else { "" });
+                     if sp.graphs { ", hipGraph" } else { "" }, if sp.pol.on() { format!(", rounds per nd {}", sp.pol.hist_str()) } else { String::new() });
+            if profiling {
+                if pass == 0 && !sp.pol.on() { crate::prof::seg_ref(&m.round_label(nd), 1e3 * tg_s / rounds.max(1) as f64, "generate: unprofiled decode wall per round (incl. host)"); }
+                passes.push(json!({"prompt": f, "pass": if pass == 0 { "unprofiled" } else { "profiled" }, "prompt_tokens": toks.len(), "pp_s": pp_s, "tg_s": tg_s, "rounds": rounds, "gen": out.len()}));
+                if pass == 1 { crate::prof::harvest(&h)?; crate::prof::enable(false); }
+            }
+            outs.push(out);
+          }
+          if outs.len() == 2 { ident.1 += 1; if outs[0] == outs[1] { ident.0 += 1; } else { println!("PROFILER IDENTITY FAILURE: profiled ids differ for {f}"); } }
         }
+        if profiling { gen_prof_finish(&h, ident, passes)?; }
         return Ok(());
     }
-    let graph = if m.stream { None } else { h.begin_capture()?; m.step(&h, None)?; Some(h.end_capture()?) };
+    let graph0 = if m.stream { None } else { h.begin_capture()?; m.step(&h, None)?; Some(h.end_capture()?) };
+    let mut graph_p: Option<Graph> = None;
     for (f, toks) in files.iter().zip(&prompts) {
+      let mut outs: Vec<Vec<i32>> = vec![];
+      for pass in 0..npass {
+        if pass == 1 {
+            crate::prof::enable(true); crate::prof::gap_label("generate"); println!("(profiled pass)");
+            if graph_p.is_none() && !m.stream { graph_p = Some({ h.begin_capture()?; m.step(&h, None)?; h.end_capture()? }); }
+        }
+        let graph = if pass == 1 { &graph_p } else { &graph0 };
         m.reset(&h)?;
         println!("=== prompt {f}: {} tokens", toks.len());
         println!("prompt ids: {}", toks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
@@ -159,7 +187,28 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
             println!("decode: {steps} steps in {:.3} s = {:.1} tok/s (greedy, per-token host readback{}{})", tg_s, steps as f64 / tg_s,
                      if margins { ", logits readback: not a speed measurement" } else { "" }, if graph.is_some() { ", hipGraph" } else { "" });
         }
+        if profiling {
+            if pass == 0 && steps > 0 { crate::prof::seg_ref("decode step", 1e3 * tg_s / steps as f64, "generate: unprofiled decode wall per step (incl. readback)"); }
+            passes.push(json!({"prompt": f, "pass": if pass == 0 { "unprofiled" } else { "profiled" }, "prompt_tokens": toks.len(), "pp_s": pp_s, "tg_s": tg_s, "steps": steps}));
+            if pass == 1 { crate::prof::harvest(&h)?; crate::prof::enable(false); }
+        }
+        outs.push(out);
+      }
+      if outs.len() == 2 { ident.1 += 1; if outs[0] == outs[1] { ident.0 += 1; } else { println!("PROFILER IDENTITY FAILURE: profiled ids differ for {f}"); } }
     }
+    if profiling { gen_prof_finish(&h, ident, passes)?; }
+    Ok(())
+}
+
+/// generate --profile: identity of the profiled pass, per-pass wall times (prefill / decode, unprofiled vs profiled)
+fn gen_prof_finish(h: &Hip, ident: (usize, usize), passes: Vec<Value>) -> Result<()> {
+    println!("profiler identity: generated ids identical with the profiler on/off for {}/{} prompts", ident.0, ident.1);
+    let tot = |p: &str, k: &str| passes.iter().filter(|x| x["pass"] == p).map(|x| x[k].as_f64().unwrap_or(0.0)).sum::<f64>();
+    let (pu, pp, tu, tp) = (tot("unprofiled", "pp_s"), tot("profiled", "pp_s"), tot("unprofiled", "tg_s"), tot("profiled", "tg_s"));
+    println!("profiler wall: prefill {pu:.3} -> {pp:.3} s (x{:.3}), decode {tu:.3} -> {tp:.3} s (x{:.3}) (unprofiled -> profiled)", pp / pu.max(1e-9), tp / tu.max(1e-9));
+    crate::prof::note("identity_profiled_vs_unprofiled", json!({"identical": ident.0, "prompts": ident.1}));
+    crate::prof::note("wall_unprofiled_vs_profiled", json!({"prefill_s": [pu, pp], "decode_s": [tu, tp], "passes": passes}));
+    crate::prof::finish(h)?;
     Ok(())
 }
 
@@ -167,12 +216,23 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
 /// The graph cache is keyed by Model::round_key (draft count + draft-vocabulary configuration + forced buffer): a key
 /// change (another nd, set_draft_vocab, swap_draft, set_forced) captures a new graph instead of replaying a stale one;
 /// a graph superseded for the same nd is destroyed.
-pub struct Spec { pub nd: usize, cache: Vec<(crate::model::spec::RoundKey, Graph)>, pub graphs: bool, pub captures: usize }
+/// Opt 7: `pol` chooses the draft count of each round (default fixed = nd; nd is the maximum).
+pub struct Spec { pub nd: usize, cache: Vec<(crate::model::spec::RoundKey, Graph)>, pub graphs: bool, pub captures: usize, pub pol: NdPolicy }
 impl Spec {
     pub fn new(m: &Model, h: &Hip, nd: usize) -> Result<Self> {
         let _ = h;
         let graphs = !m.stream;
-        Ok(Spec { nd, cache: vec![], graphs: graphs && std::env::var("XTX_NO_GRAPH").is_err(), captures: 0 })
+        Ok(Spec { nd, cache: vec![], graphs: graphs && std::env::var("XTX_NO_GRAPH").is_err(), captures: 0, pol: NdPolicy::fixed(nd) })
+    }
+    /// Opt 7 policy from --mtp-adaptive / --mtp-* flags (default `def`); compact = a reduced draft head is configured
+    pub fn with_policy(mut self, a: &[String], def: &str, compact: bool) -> Result<Self> {
+        self.pol = NdPolicy::from_args(a, self.nd, def, compact)?;
+        Ok(self)
+    }
+    /// draft count of the next round at position pos (policy, clamped to the context end); None = context full
+    pub fn next_nd(&self, pos: usize, ctx: usize) -> Option<usize> {
+        let nd = self.pol.choose(pos).min(self.nd);
+        if pos + nd + 1 <= ctx { Some(nd) } else if pos < ctx { Some(0) } else { None }
     }
     /// one round with `nd` drafts (graph replay when possible); returns (n accepted, emitted tokens)
     pub fn round(&mut self, m: &Model, h: &Hip, nd: usize) -> Result<(usize, Vec<i32>)> {
@@ -191,6 +251,16 @@ impl Spec {
                     self.cache.len() - 1
                 }
             };
+            if crate::prof::on() {
+                let t0 = Instant::now();
+                h.graph_launch(&self.cache[i].1)?;
+                let t1 = Instant::now();
+                let r = m.round_result(h, nd)?;
+                crate::prof::host_ms("round: graph launch call", (t1 - t0).as_secs_f64() * 1e3);
+                crate::prof::host_ms("round: result wait + read", t1.elapsed().as_secs_f64() * 1e3);
+                crate::prof::maybe_harvest(h)?;
+                return Ok(r);
+            }
             h.graph_launch(&self.cache[i].1)?;
         } else { m.spec_round(h, nd)?; }
         m.round_result(h, nd)
@@ -200,9 +270,11 @@ impl Spec {
         let mut out = vec![first];
         let mut rounds = 0;
         let mut pos = m.pos(h)?;
+        self.pol.reset();
         while out.len() < n && !stops.contains(out.last().unwrap()) {
-            let nd = if pos + self.nd + 1 <= m.ctx { self.nd } else if pos < m.ctx { 0 } else { break };
+            let Some(nd) = self.next_nd(pos, m.ctx) else { break };
             let (na, em) = self.round(m, h, nd)?;
+            self.pol.observe(nd, na);
             rounds += 1;
             pos += na + 1;
             for t in em { if out.len() < n && !stops.contains(out.last().unwrap()) { out.push(t); } }
@@ -285,10 +357,15 @@ pub fn depth_bench(a: &[String], path: &str) -> Result<()> {
         let name = if n == 0 { "full".to_string() } else { format!("{}{}k{}", if first || dfile.is_none() { "first" } else { "" }, n / 1024,
                                                                        if k > 0 { format!("@{k}") } else { String::new() }) };
         if n > 0 { println!("draft variant {name}: N {n}, full-head draft steps {k}, compact head {:.1} MB", bytes as f64 / 1e6); }
-        vars.push((name, m.swap_draft(Default::default()), match nd { Some(x) => Some(Spec::new(&m, &h, x)?), None => None }));
+        vars.push((name, m.swap_draft(Default::default()), match nd { Some(x) => Some(Spec::new(&m, &h, x)?.with_policy(a, "off", n > 0)?), None => None }));
     }
     let multi = vars.len() > 1;
     let graph = if stream || nd.is_some() { None } else { h.begin_capture()?; m.step(&h, None)?; Some(h.end_capture()?) };
+    // --profile F / XTX_PROFILE: after the timed reps of each depth, one more rep per variant runs profiled (segments
+    // suffixed " @d<bucket>"; the unprofiled medians of the same depth are the reference)
+    let profiling = match crate::prof::path_from(a) { Some(pp) => { crate::prof::init(&h, &pp, a)?; true } None => false };
+    let mut graph_p: Option<Graph> = None;
+    let mut prof_runs: Vec<Value> = vec![];
     // --forced-gen FILE: the generated tokens of another engine per depth and rep ({"<depth>": [[ids], ..]}, warmup rep
     // first, as tools/llama_depth.py --save-gen); the MTP drafts are scored against that text ("forced acceptance")
     let forced: Option<Value> = match opt(a, "--forced-gen") { Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f)?)?), None => None };
@@ -300,6 +377,7 @@ pub fn depth_bench(a: &[String], path: &str) -> Result<()> {
     println!("depth-bench: chunk {chunk}, gen {gen}, reps {reps} (+{warmup} warmup), ub {ub}, ctx {ctx}, mtp {}{}{}",
              nd.map(|n| n.to_string()).unwrap_or("off".into()), if multi { format!(", draft variants {}", vars.iter().map(|v| v.0.as_str()).collect::<Vec<_>>().join(" ")) } else { String::new() },
              if partial { "  [PARTIAL/STREAMED MODEL: not model speeds]" } else { "" });
+    for v in &vars { if let Some(sp) = &v.2 { if sp.pol.on() { println!("mtp policy [{}]: {}", v.0, sp.pol.describe()); } } }
     for &d in &depths {
         m.reset(&h)?;
         let mut fill_s = 0.0;
@@ -342,6 +420,7 @@ pub fn depth_bench(a: &[String], path: &str) -> Result<()> {
                     m.set_pending(&h, first)?;
                 }
                 m.reset_stats(&h)?;
+                spx.pol.reset_stats();
                 let t1 = Instant::now();
                 let glen = fgen.as_ref().map(|f| f.len()).unwrap_or(gen).min(gen);
                 let (out, rounds) = spx.run(&m, &h, first, glen, &[])?;
@@ -355,7 +434,7 @@ pub fn depth_bench(a: &[String], path: &str) -> Result<()> {
                 let tg = (out.len() - 1) as f64 / tg_s;
                 let (dr, ac) = m.spec_stats(&h)?;
                 acc = Some(ac as f64 / dr.max(1) as f64);
-                rinfo = Some((rounds, 1e3 * tg_s / rounds.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64));
+                rinfo = Some((rounds, 1e3 * tg_s / rounds.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64, if spx.pol.on() { format!(", rounds per nd {}", spx.pol.hist_str()) } else { String::new() }));
                 if vi == 0 {
                     saved.entry(d.to_string()).or_insert_with(|| json!([])).as_array_mut().unwrap().push(json!(out));
                     gens.push(out);
@@ -376,9 +455,61 @@ pub fn depth_bench(a: &[String], path: &str) -> Result<()> {
             let lab = if multi { format!(" [{}]", var.0) } else { String::new() };
             println!("  d={d} rep {i}{lab}{}: pp {pp:.0} tok/s, tg {tg:.1} tok/s{} (pos after {endpos}){}", if i < warmup { " (warmup)" } else { "" },
                      acc.map(|x| format!(", {}draft acceptance {:.1}%", if forced.is_some() { "forced-text " } else { "" }, 100.0 * x)).unwrap_or_default(),
-                     rinfo.map(|(r, ms, tpr)| format!(", {r} rounds, {ms:.3} ms/round, {tpr:.2} tok/round")).unwrap_or_default());
-            if i >= warmup { pps[vi].push(pp); tgs[vi].push(tg); if let Some(x) = acc { accs[vi].push(x); } if let Some(r) = rinfo { rms[vi].push(r.1); } }
+                     rinfo.as_ref().map(|(r, ms, tpr, nh)| format!(", {r} rounds, {ms:.3} ms/round, {tpr:.2} tok/round{nh}")).unwrap_or_default());
+            if i >= warmup { pps[vi].push(pp); tgs[vi].push(tg); if let Some(x) = acc { accs[vi].push(x); } if let Some(r) = &rinfo { rms[vi].push(r.1); } }
           }
+        }
+        if profiling {
+            crate::prof::set_suffix(&format!(" @d{}", crate::prof::depth_bucket(d)));
+            for (vi, var) in vars.iter_mut().enumerate() {
+                let cfg = std::mem::take(&mut var.1);
+                var.1 = m.swap_draft(cfg);
+                m.restore(&h, &snap)?;
+                if let Some(pd) = &pend { m.write_pend(&h, pd)?; }
+                let off = d + (warmup + reps + 1) * chunk;
+                if graph.is_some() && graph_p.is_none() {
+                    crate::prof::enable(true);
+                    graph_p = Some({ h.begin_capture()?; m.step(&h, None)?; h.end_capture()? });
+                    crate::prof::enable(false);
+                }
+                h.sync()?;
+                crate::prof::enable(true);
+                crate::prof::gap_label("depth-bench");
+                let t0 = Instant::now();
+                m.prefill(&h, &toks[off..off + chunk], None)?;
+                let (pp, tg, rounds) = if let Some(spx) = var.2.as_mut() {
+                    m.set_sampling(&h, &Sampling::default())?;
+                    let first = m.spec_start(&h, &toks[..off + chunk])?;
+                    let pp = chunk as f64 / t0.elapsed().as_secs_f64();
+                    m.reset_stats(&h)?;
+                    let t1 = Instant::now();
+                    let (out, rounds) = spx.run(&m, &h, first, gen, &[])?;
+                    h.sync()?;
+                    (pp, (out.len() - 1) as f64 / t1.elapsed().as_secs_f64(), rounds)
+                } else {
+                    h.sync()?;
+                    let pp = chunk as f64 / t0.elapsed().as_secs_f64();
+                    let t1 = Instant::now();
+                    for _ in 0..gen - 1 { match &graph_p { Some(gr) => h.graph_launch(gr)?, None => m.step(&h, None)? } }
+                    h.sync()?;
+                    (pp, (gen - 1) as f64 / t1.elapsed().as_secs_f64(), gen - 1)
+                };
+                crate::prof::harvest(&h)?;
+                crate::prof::enable(false);
+                let (ppm, tgm) = (med(&mut pps[vi].clone()).0, med(&mut tgs[vi].clone()).0);
+                if chunk <= ub { crate::prof::seg_ref(&format!("prefill ub {chunk} d{}", crate::prof::depth_bucket(d)), 1e3 * chunk as f64 / ppm,
+                                                      "depth-bench median PP of the timed reps (wall: incl. MTP KV, last-token head, first sample)"); }
+                match var.2.as_ref() {
+                    Some(spx) if !spx.pol.on() => { let rm = med(&mut rms[vi].clone()).0; crate::prof::seg_ref(&m.round_label(spx.nd), rm, "depth-bench median ms/round of the timed reps (wall incl. host)"); }
+                    None => crate::prof::seg_ref("decode step", 1e3 / tgm, "depth-bench median TG of the timed reps (graph, wall)"),
+                    _ => {}
+                }
+                println!("  d={d} [{}] (profiled): pp {pp:.0} tok/s (unprofiled median {ppm:.0}), tg {tg:.1} tok/s (unprofiled median {tgm:.1}), {rounds} rounds", var.0);
+                prof_runs.push(json!({"depth": d, "variant": var.0, "pp_prof": pp, "pp_unprof_median": ppm, "tg_prof": tg, "tg_unprof_median": tgm, "rounds": rounds}));
+                let cfg = std::mem::take(&mut var.1);
+                var.1 = m.swap_draft(cfg);
+            }
+            crate::prof::set_suffix("");
         }
         h.sync()?; h.free(snap.0)?; h.free(snap.1)?;   // the per-depth snapshot (DevBuf has no Drop)
         for vi in 0..nv {
@@ -395,6 +526,7 @@ pub fn depth_bench(a: &[String], path: &str) -> Result<()> {
         }
     }
     if let Some(f) = opt(a, "--save-gen") { std::fs::write(f, serde_json::to_string(&Value::Object(saved))?)?; }
+    if profiling { crate::prof::note("depth_bench_profiled_reps", json!(prof_runs)); crate::prof::finish(&h)?; }
     println!("VRAM: device used before load {} MB, peak during bench {} MB (all processes, hipMemGetInfo); xtx share ~{} MB",
              (total - free0) >> 20, peak >> 20, (peak - (total - free0)) >> 20);
     Ok(())
@@ -492,6 +624,87 @@ pub fn kv_eval(a: &[String], path: &str) -> Result<()> {
         let med = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
         println!("SUMMARY vs {dir}: {np} prompts | prompt end: median relL2 {:.3e}, median KL {:.3e}, top-1 {e_top}/{np} | all {a_rows} rows: mean relL2 {:.3e}, mean KL {:.3e}, max KL {:.3e}, top-1 agreement {:.1}% | greedy: {same_all}/{np} prompts identical over n, mean identical prefix {:.1} tokens",
                  med(&mut e_rel), med(&mut e_kl), a_rel / a_rows as f64, a_kl / a_rows as f64, max_kl, 100.0 * a_top as f64 / a_rows as f64, pref_sum as f64 / np as f64);
+    }
+    Ok(())
+}
+
+/// Opt 7: per-position MTP draft acceptance trace (aggregates only: accepted-draft counts, no text or ids are written).
+/// xtx spec-trace <gguf> (--prompt-file F1,.. | --replay SET.json --parity odd|even|all [--limit N]) --n N --mtp K
+///                [--draft-variants 0,32768 --draft-vocab-file F] [--ignore-eos] [--stream] [--out FILE]
+/// Greedy generation one token per round (nd = 0 rounds); before each round every draft variant runs K draft steps
+/// from the current position (Model::draft_only). L(p) = leading drafts equal to the generated continuation
+/// (0..K, truncated at the end of the text). The drafts made from p do not depend on how earlier rounds were cut
+/// (draft step i reads only committed MTP KV and its own steps' entries), so L(p) gives the accepted count of a round
+/// with nd drafts starting at p for every nd <= K: min(L(p), nd) - the input of an offline draft-count policy
+/// simulation (xtx mtp-sim). Replay items are rendered like opt6_replay.py's request (tools, thinking off); read by path.
+pub fn spec_trace(a: &[String], path: &str) -> Result<()> {
+    let g = Gguf::open(path)?;
+    let tk = Tokenizer::from_gguf(&g)?;
+    let k: usize = opt(a, "--mtp").map(|v| v.parse().unwrap()).unwrap_or(4);
+    let n: usize = opt(a, "--n").map(|v| v.parse().unwrap()).unwrap_or(128);
+    let mut items: Vec<(String, Vec<i32>)> = vec![];
+    if let Some(f) = opt(a, "--prompt-file") {
+        for f in f.split(',') { items.push((f.rsplit('/').next().unwrap().to_string(), build_prompt(a, &tk, f)?)); }
+    }
+    if let Some(f) = opt(a, "--replay") {
+        let d: Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+        let par = opt(a, "--parity").unwrap_or("odd");
+        let lim: usize = opt(a, "--limit").map(|v| v.parse().unwrap()).unwrap_or(usize::MAX);
+        let its = d["items"].as_array().context("items")?;
+        for (i, it) in its.iter().enumerate() {
+            if !(par == "all" || (i % 2 == 1) == (par == "odd")) { continue; }
+            if items.iter().filter(|x| x.0.starts_with("replay")).count() >= lim { break; }
+            let body = json!({"messages": it["messages"], "tools": d["tools"], "chat_template_kwargs": {"enable_thinking": false}});
+            items.push((format!("replay{i}"), tk.encode(&chat::render(&body, true)?, true)));
+        }
+    }
+    let (layers, ctx, budget) = model_opts(a);
+    let maxp = items.iter().map(|p| p.1.len()).max().context("no prompts")?;
+    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(2048).min(maxp);
+    if maxp + n + k + 1 > ctx { bail!("prompt {maxp} + n {n} > ctx {ctx}"); }
+    let h = Hip::new()?;
+    let m = Model::new_full(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub, k + 1, opt(a, "--vocab-limit").map(|v| v.parse().unwrap()))?;
+    let dfile = opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
+    let mut vars: Vec<(String, crate::model::DraftCfg)> = vec![];
+    for vs in opt(a, "--draft-variants").unwrap_or("0").split(',') {
+        let nv: usize = vs.parse()?;
+        m.set_draft_vocab(&h, nv, dfile.as_deref(), 0)?;
+        vars.push((if nv == 0 { "full".into() } else { format!("{}k", nv / 1024) }, m.swap_draft(Default::default())));
+    }
+    let stops = if flag(a, "--ignore-eos") { vec![] } else { eog(&tk) };
+    let mut res = vec![];
+    for (label, toks) in &items {
+        let t0 = Instant::now();
+        m.reset(&h)?;
+        m.prefill(&h, toks, None)?;
+        m.set_sampling(&h, &Sampling::default())?;
+        let mut out = vec![m.spec_start(&h, toks)?];
+        let mut drafts: Vec<Vec<Vec<i32>>> = vec![vec![]; vars.len()];
+        while out.len() < n && !stops.contains(out.last().unwrap()) {
+            for (vi, v) in vars.iter_mut().enumerate() {
+                let cfg = std::mem::take(&mut v.1);
+                v.1 = m.swap_draft(cfg);
+                let d = m.draft_only(&h, k);
+                let cfg = std::mem::take(&mut v.1);
+                v.1 = m.swap_draft(cfg);
+                drafts[vi].push(d?);
+            }
+            m.spec_round(&h, 0)?;
+            let (_, em) = m.round_result(&h, 0)?;
+            out.extend(em);
+        }
+        let mut ls = serde_json::Map::new();
+        let mut summ = vec![];
+        for (vi, v) in vars.iter().enumerate() {
+            let l: Vec<usize> = drafts[vi].iter().enumerate().map(|(p, d)| d.iter().zip(&out[p + 1..]).take_while(|(x, y)| x == y).count()).collect();
+            let mut hist = vec![0usize; k + 1];
+            for &x in &l { hist[x] += 1; }
+            summ.push(format!("{} L-hist {:?}", v.0, hist));
+            ls.insert(v.0.clone(), json!(l));
+        }
+        println!("trace {label}: prompt {} tokens, generated {} in {:.0} s; {}", toks.len(), out.len(), t0.elapsed().as_secs_f64(), summ.join("; "));
+        res.push(json!({"label": label, "prompt_len": toks.len(), "gen": out.len(), "eog": stops.contains(out.last().unwrap()), "L": ls}));
+        if let Some(f) = opt(a, "--out") { std::fs::write(f, serde_json::to_string(&json!({"K": k, "variants": vars.iter().map(|v| v.0.clone()).collect::<Vec<_>>(), "items": res}))?)?; }
     }
     Ok(())
 }

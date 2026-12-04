@@ -1,6 +1,6 @@
 mod gguf;
 mod hip;
-mod model;
+pub(crate) mod model;
 mod qk;
 mod prefill;
 mod tokenizer;
@@ -13,6 +13,8 @@ mod grammar;
 mod toolparse;
 mod dvocab;
 mod adapt;
+mod ndpol;
+mod prof;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
 use hip::{DevBuf, Hip};
@@ -27,8 +29,11 @@ const USAGE: &str = "usage:
   variant = base + 100*wide: base 1|2|4 direct kernel with that unroll, 11|13 LDS-staged pipelined (prefetch 1|3),
             99 load-only probe; wide 0|1|2 = 32|128|64-weight units per lane step (see src/qk.rs)
   xtx bench-read [--mb-per-call MB] [--set-mb MB] [--blocks N]     (streaming-read ceiling, same rotation protocol)
+  xtx prof-calib [--out F.json] [--read-mb 256] [--set-mb 768]      (profiler ceilings: read GB/s, WMMA peak, boundary / stamp / event costs)
+  xtx prof-summary F.json                                           (human summary of a --profile JSON)
+  PROFILE (decode-bench, depth-bench, spec-check --bench, generate, serve): --profile F.json or env XTX_PROFILE=F.json
   xtx forward <gguf> --tokens id0 id1 .. [--stream] [--layers 0,3,..] [--ctx N] [--dump DIR] [--top N] [--budget-mb MB]
-  xtx decode-bench <gguf> [--prompt id0,id1,..] [--n N] [--layers ..] [--ctx N] [--budget-mb MB] [--no-graph] [--check]
+  xtx decode-bench <gguf> [--prompt id0,id1,..] [--n N] [--layers ..] [--vocab-limit V] [--ctx N] [--budget-mb MB] [--no-graph] [--check]
   xtx tokenize <gguf> (--text T | --file F) [--no-special]
   xtx chat-render <gguf> --json REQUEST.json [--no-gen]             (OpenAI-style body: messages, tools, chat_template_kwargs)
   xtx generate <gguf> --prompt-file F [--chat|--json] [--no-think] --n N [--ctx C] [--ub U] [--ignore-eos] [--margins] [--budget-mb MB] [--mtp N] [DRAFT]
@@ -68,14 +73,19 @@ fn main() -> Result<()> {
         Some("gemv") => gemv(&a, pos[2], pos[3], pos[4], pos[5]),
         Some("bench-gemv") => bench_gemv(&a, pos[2], pos[3]),
         Some("bench-read") => bench_read(&a),
+        Some("prof-calib") => prof::calib_cmd(&a),
+        Some("prof-summary") => prof::summary_cmd(&a),
         Some("forward") => forward(&a, &a[2]),
         Some("decode-bench") => decode_bench(&a, &a[2]),
         Some("tokenize") => gen::tokenize_cmd(&a, &a[2]),
         Some("chat-render") => gen::chat_render_cmd(&a, &a[2]),
         Some("generate") => gen::generate(&a, &a[2]),
         Some("depth-bench") => gen::depth_bench(&a, &a[2]),
+        Some("spec-trace") => gen::spec_trace(&a, &a[2]),
+        Some("mtp-sim") => ndpol::mtp_sim(&a),
         Some("kv-eval") => gen::kv_eval(&a, &a[2]),
         Some("prefill-check") => prefill_check(&a, &a[2]),
+        Some("prefill-split") => prefill_split(&a, &a[2]),
         Some("wmma-test") => ktest::wmma_test(&a),
         Some("gemm-test") => ktest::gemm_test(&a, pos[2], pos[3]),
         Some("gemm-bench") => ktest::gemm_bench(&a, pos[2], pos[3]),
@@ -86,6 +96,9 @@ fn main() -> Result<()> {
         Some("route-bench") => ktest::route_bench(&a),
         Some("gdn-bench") => ktest::gdn_bench(&a),
         Some("moe-bench") => ktest::moe_bench(&a, &a[2]),
+        Some("launch-bench") => ktest::launch_bench(&a),
+        Some("nr-bench") => ktest::nr_bench(&a),
+        Some("pf-bench") => ktest::pf_bench(&a),
         Some("serve") => server::serve(&a, &a[2]),
         Some("draft-vocab") => dvocab::cmd(&a, &a[2]),
         Some("draft-vocab-sim") => adapt::sim(&a, &a[2]),
@@ -94,6 +107,7 @@ fn main() -> Result<()> {
         Some("grammar-dump") | Some("grammar-test") => grammar::cmd(&a),
         Some("parse-stream") => toolparse::stream_cmd(&a),
         Some("spec-check") => model::spec::spec_check(&a, &a[2]),
+        Some("sample-test") => model::spec::sample_test(&a),
         Some("gemvb-test") => model::spec::gemvb_test(&a, &a[2]),
         _ => bail!("{USAGE}"),
     }
@@ -103,7 +117,7 @@ fn main() -> Result<()> {
 fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
-        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
+        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
         v.push(a[i].as_str()); i += 1;
     }
     v
@@ -407,7 +421,8 @@ fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let h = Hip::new()?;
     let (layers, ctx, budget) = model_opts(a);
     let partial = layers.is_some();
-    let m = model::Model::new(&h, &g, layers, ctx, false, budget)?;
+    let m = model::Model::new_full(&h, &g, layers, ctx, false, budget, 0, 0, opt(a, "--vocab-limit").map(|v| v.parse().unwrap()))?;
+    let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let prompt = { let p = tokens_arg(a, "--prompt"); if p.is_empty() { vec![760] } else { p } };
     let n: usize = opt(a, "--n").map(|v| v.parse().unwrap()).unwrap_or(64);
     if prompt.len() + n + 8 > ctx { bail!("ctx too small"); }
@@ -457,6 +472,26 @@ fn decode_bench(a: &[String], path: &str) -> Result<()> {
     println!("decode {} tokens after a {}-token prompt ({}): median of 3 runs {:.3} ms/token GPU-event, {:.3} ms/token wall -> {:.1} tok/s{}",
              n, prompt.len(), if use_graph { "hipGraph" } else { "eager launches" }, ms / n as f64, wall / n as f64, 1000.0 * n as f64 / ms,
              if partial { "  [PARTIAL MODEL]" } else { "" });
+    if profiling {
+        // one more run of the same protocol with the profiler (a graph captured with stamps, or eager steps)
+        feed(&m)?;
+        prof::enable(true);
+        let gp = if use_graph { h.begin_capture()?; m.step(&h, None)?; Some(h.end_capture()?) } else { None };
+        let onep = |m: &model::Model| -> Result<()> { match &gp { Some(gr) => h.graph_launch(gr), None => m.step(&h, None) } };
+        for _ in 0..4.min(n) { onep(&m)?; }
+        prof::discard(&h)?;
+        h.record(&e0)?;
+        for _ in 0..n { onep(&m)?; }
+        h.record(&e1)?;
+        let pms = h.elapsed(&e0, &e1)? as f64 / n as f64;
+        prof::harvest(&h)?;
+        prof::enable(false);
+        prof::seg_ref("decode step", ms / n as f64, &format!("decode-bench median of 3 runs x {n} steps ({}), hip events, no profiler", if use_graph { "graph" } else { "eager" }));
+        prof::seg_prof_ms("decode step", pms);
+        println!("decode (profiled): {pms:.3} ms/token GPU-event (unprofiled {:.3}, x{:.3})", ms / n as f64, pms * n as f64 / ms);
+        if let Some(gr) = gp { h.graph_destroy(gr)?; }
+        prof::finish(&h)?;
+    }
     Ok(())
 }
 
@@ -493,6 +528,7 @@ fn prefill_check(a: &[String], path: &str) -> Result<()> {
     let m = model::Model::new_ub(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub)?;
     let dir = opt(a, "--dump").unwrap_or("out/pcheck").to_string();
     let t0 = std::time::Instant::now();
+    if flag(a, "--reset") { m.reset(&h)?; }
     { let mut f = dumper(&h, format!("{dir}/prefill")); m.prefill(&h, &toks, Some(&mut f))?; }
     h.sync()?;
     let lp = m.logits(&h)?;
@@ -509,5 +545,81 @@ fn prefill_check(a: &[String], path: &str) -> Result<()> {
     std::fs::write(format!("{dir}/decode/logits.f32"), as_bytes(&ld))?;
     println!("decode argmax {}", m.read_i32(&h, "tok")?);
     println!("last-token logits prefill vs decode: {}", logit_cmp(&lp, &ld));
+    Ok(())
+}
+
+/// Opt 10: prefill split invariance. Prefill a prompt from token 0 (pieces of --piece tokens, default 4*ub, as the server)
+/// vs. with stops at --at a1,a2,... where the recurrent state is snapshotted and restored (restore_from + set_pos +
+/// write_pend, exactly as a prompt-cache resume), then compare the last-token logits, every GDN layer's state + conv
+/// ring, the MTP pending h and the KV bytes of every attention layer (first differing key position per layer).
+///   xtx prefill-split MODEL --text-file F | --filler N [--at A,B] [--piece P] [--ub U] [--ctx C] [--layers L] [--stream] [--mtp]
+fn prefill_split(a: &[String], path: &str) -> Result<()> {
+    let g = Gguf::open(path)?;
+    let tk = tokenizer::Tokenizer::from_gguf(&g)?;
+    let mut toks = match opt(a, "--text-file") { Some(f) => tk.encode(&std::fs::read_to_string(f)?, true), None => vec![] };
+    if let Some(n) = opt(a, "--filler") { let n: usize = n.parse()?; toks = (0..n).map(|i| 1000 + ((i * 7919) % 100_000) as i32).collect(); }
+    if let Some(n) = opt(a, "--n") { toks.truncate(n.parse()?); }
+    if toks.len() < 2 { bail!("--text-file or --filler required"); }
+    let n = toks.len();
+    let h = Hip::new()?;
+    let (layers, ctx, budget) = model_opts(a);
+    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(512);
+    let piece: usize = opt(a, "--piece").map(|v| v.parse().unwrap()).unwrap_or(4 * ub);
+    let mtp = flag(a, "--mtp");
+    let m = model::Model::new_full(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub, if mtp { 4 } else { 1 }, opt(a, "--vocab-limit").map(|v| v.parse().unwrap()))?;
+    let cuts: Vec<usize> = opt(a, "--at").map(|v| v.split(',').map(|x| x.parse().unwrap()).filter(|&c: &usize| c > 0 && c < n - 1).collect()).unwrap_or_default();
+    let sc = h.alloc(m.n_gdn.max(1) * model::RING * 8192 * 4)?; let ss = h.alloc(m.n_gdn.max(1) * model::GSTATE * 4)?;
+    let ddir = opt(a, "--dump").map(|s| s.to_string());
+    let run = |cuts: &[usize], prekv: Option<&Vec<Vec<u8>>>| -> Result<(Vec<f32>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<Vec<u8>>)> {
+        m.reset(&h)?;
+        // --prekv: the KV cache starts with the scratch run's values (as a server's stale KV past the resume point)
+        if let Some(kv) = prekv { for ((p, _), v) in m.kv_regions(n).into_iter().zip(kv) { h.h2d_ptr(p, v)?; } }
+        let mut at = 0;
+        let tag = if cuts.is_empty() { "scratch" } else { "resumed" };
+        for &c in cuts.iter().chain([n - 1].iter()) {
+            for p in toks[at..c].chunks(piece) {
+                match &ddir { Some(d) => { let mut f = dumper(&h, format!("{d}/{tag}")); m.prefill(&h, p, Some(&mut f))?; } None => m.prefill(&h, p, None)? }
+            }
+            at = c;
+            if c < n - 1 {
+                let pend = if m.has_mtp() { m.read_pend(&h)? } else { vec![] };
+                m.snapshot_into(&h, &sc, &ss)?;
+                // (the live state is never reused: a resume restores the snapshot; KV before c stays)
+                m.restore_from(&h, &sc, &ss)?; m.set_pos(&h, c)?;
+                if m.has_mtp() { m.write_pend(&h, &pend)?; }
+            }
+        }
+        m.prefill(&h, &toks[n - 1..], None)?;
+        h.sync()?;
+        let lg = m.logits(&h)?;
+        let pend = if m.has_mtp() { m.read_pend(&h)? } else { vec![] };
+        m.snapshot_into(&h, &sc, &ss)?;
+        let mut c = vec![0u8; sc.bytes]; h.d2h(&mut c, &sc)?;
+        let mut s = vec![0u8; ss.bytes]; h.d2h(&mut s, &ss)?;
+        let kv = m.kv_regions(n).into_iter().map(|(p, len)| { let mut v = vec![0u8; len]; h.d2h_ptr(&mut v, p).map(|_| v) }).collect::<Result<Vec<_>>>()?;
+        Ok((lg, c, s, pend, kv))
+    };
+    let t0 = std::time::Instant::now();
+    let r0 = run(&[], None)?;
+    let t1 = t0.elapsed().as_secs_f64();
+    // --stale: the resumed run starts on a cache full of other (finite, realistic) values: the scratch KV rotated by
+    // 4 KiB (as a server's KV holding an earlier, longer conversation past the resume point)
+    let stale: Vec<Vec<u8>> = r0.4.iter().map(|v| { let mut w = v.clone(); let k = 4096.min(w.len()); w.rotate_left(k); w }).collect();
+    let r1 = run(&cuts, if flag(a, "--prekv") { Some(&r0.4) } else if flag(a, "--stale") { Some(&stale) } else { None })?;
+    println!("prefill-split: {n} tokens, ub {ub}, piece {piece}, cuts {cuts:?}, {} GDN + {} attention layers{} ({t1:.1} s per prefill)", m.n_gdn, m.n_attn, if m.has_mtp() { " + MTP" } else { "" });
+    let ne = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
+    let gl = model::GSTATE * 4; let cl = model::RING * 8192 * 4;
+    let bad_s: Vec<usize> = (0..m.n_gdn).filter(|&l| r0.2[l * gl..(l + 1) * gl] != r1.2[l * gl..(l + 1) * gl]).collect();
+    // conv ring: only the slots of the last 3 positions are ever read (gdn_ring_b writes 3 per call; older slots are stale)
+    let slot = |l: usize, q: usize| (l * cl + (q & 7) * 8192 * 4)..(l * cl + ((q & 7) + 1) * 8192 * 4);
+    let bad_c: Vec<usize> = (0..m.n_gdn).filter(|&l| (1..=3).any(|d| r0.1[slot(l, n - d)] != r1.1[slot(l, n - d)])).collect();
+    println!("logits identical: {} ({})", r0.0 == r1.0, logit_cmp(&r0.0, &r1.0));
+    println!("GDN state differs in GDN layers {bad_s:?}; conv ring differs in {bad_c:?}; MTP pending identical: {}", r0.3 == r1.3);
+    let per = r0.4.len() / (m.n_attn + m.has_mtp() as usize).max(1);
+    for (i, (x, y)) in r0.4.iter().zip(&r1.4).enumerate() {
+        if let Some(o) = ne(x, y) { println!("KV region {i} (attention layer {}, part {}): first difference at byte {o} (16-key tile from key {})", i / per.max(1), i % per.max(1), o / 8192 * 16); }
+    }
+    let ok = r0.0 == r1.0 && bad_s.is_empty() && bad_c.is_empty() && r0.3 == r1.3 && r0.4 == r1.4;
+    println!("prefill-split: {}", if ok { "IDENTICAL" } else { "DIFFERENT" });
     Ok(())
 }

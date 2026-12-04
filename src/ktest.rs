@@ -169,7 +169,7 @@ pub fn fattn_test(a: &[String]) -> Result<()> {
     let up = |f: &str| -> Result<crate::hip::DevBuf> { let b = rd(&format!("{dir}/{f}"))?; let d = h.alloc(b.len())?; h.h2d(&d, &b)?; Ok(d) };
     let (q, kc, vc) = (up("q.f16")?, up("k.bin")?, up("v.bin")?);
     let pos = h.alloc(4)?; h.h2d(&pos, &(pos0 as i32).to_le_bytes())?;
-    let po = h.alloc(nsplit * t * 16 * 256 * 4)?; let pml = h.alloc(nsplit * t * 16 * 2 * 4)?;
+    let po = h.alloc(nsplit * t * 16 * 256 * 4)?; let pml = h.alloc(nsplit * t * 16 * 3 * 4)?;
     let gate = h.alloc(t * 9216 * 4)?; h.memset(&gate, 0)?;
     let out = h.alloc(t * 4096 * 4)?;
     if std::env::var("XTX_TEST_NANFILL").is_ok() { h.memset(&po, 0xFF)?; h.memset(&pml, 0xFF)?; }
@@ -181,7 +181,7 @@ pub fn fattn_test(a: &[String]) -> Result<()> {
         match chunk {
             Some(c) => {
                 let (ks, vs) = (h.alloc(2 * c * 512)?, h.alloc(2 * c * 512)?);
-                let (po2, pml2) = (h.alloc(t * 16 * 256 * 4)?, h.alloc(t * 16 * 2 * 4)?);
+                let (po2, pml2) = (h.alloc(t * 16 * 256 * 4)?, h.alloc(t * 16 * 3 * 4)?);
                 pk.fattn_q8(&h, kv, q.ptr, kc.ptr, vc.ptr, ctx, t, pos.ptr, pos0 + t, po.ptr, pml.ptr, ks.ptr, vs.ptr, c, po2.ptr, pml2.ptr)?;
             }
             None => pk.fattn(&h, kv, q.ptr, kc.ptr, vc.ptr, ctx, t, pos.ptr, nsplit, po.ptr, pml.ptr)?,
@@ -232,8 +232,8 @@ pub fn fattn_bench(a: &[String]) -> Result<()> {
     if depth + t > ctx { bail!("ctx too small"); }
     let kv = crate::prefill::kv_fmt();
     let h = Hip::new()?;
-    let pk = PK::load(&h)?;
-    let mut seed = 5u64;
+    let mut pk = PK::load(&h)?;
+    let mut seed = 5u64 + depth as u64;
     let rnd: Vec<f32> = (0..(1 << 20)).map(|_| lcg(&mut seed)).collect();
     let rb = f16_bytes(&rnd);
     let fill = |n: usize, q8: bool| -> Result<crate::hip::DevBuf> {
@@ -252,15 +252,42 @@ pub fn fattn_bench(a: &[String]) -> Result<()> {
     let q = fill(t * 16 * 256 * 2, false)?;
     let ri = std::cell::Cell::new(0usize);
     let chunk: Option<usize> = opt(a, "--chunk").map(|v| v.parse().unwrap());
-    let scr = match chunk { Some(c) => Some((h.alloc(2 * c * 512)?, h.alloc(2 * c * 512)?, h.alloc(t * 16 * 256 * 4)?, h.alloc(t * 16 * 2 * 4)?)), None => None };
+    let scr = match chunk { Some(c) => Some((h.alloc(2 * c * 512)?, h.alloc(2 * c * 512)?, h.alloc(t * 16 * 256 * 4)?, h.alloc(t * 16 * 3 * 4)?)), None => None };
     let pos = h.alloc(4)?; h.h2d(&pos, &(depth as i32).to_le_bytes())?;
-    let po = h.alloc(nsplit * t * 16 * 256 * 4)?; let pml = h.alloc(nsplit * t * 16 * 2 * 4)?;
+    let po = h.alloc(nsplit * t * 16 * 256 * 4)?; let pml = h.alloc(nsplit * t * 16 * 3 * 4)?;
     let gate = h.alloc(t * 9216 * 4)?; h.memset(&gate, 0)?;
     let out = h.alloc(t * 4096 * 4)?;
+    // Opt 9: --ident [--vs fdw]: decode attention of the default kernel (XTX_DEC_ATTN, fdx) vs --vs, merged outputs and the
+    // (max, sum) of every split compared bitwise (po/pml pre-filled with 0xff so a split written by one kernel only shows)
+    if dec.is_some() && flag(a, "--ident") {
+        let vs = opt(a, "--vs").unwrap_or("fdw").to_string();
+        let mine = pk.dec_attn.clone();
+        let mut res = vec![];
+        for which in [mine.clone(), vs.clone()] {
+            pk.dec_attn = which;
+            h.memset(&po, 0xFF)?; h.memset(&pml, 0xFF)?; h.memset(&out, 0)?;
+            let (kc, vc) = &kvs[0];
+            pk.fdq(&h, kv, q.ptr, kc.ptr, vc.ptr, ctx, t, pos.ptr, nsplit, po.ptr, pml.ptr)?;
+            h.run(&pk.merge_b, (16, t as u32, 1), 256, &mut Args::new().buf(&po).buf(&pml).i32(nsplit as i32).buf(&pos).buf(&gate).i32(9216)
+                .buf(&out).ptr(null()).ptr(null()).ptr(null()).i32(kv.vrot as i32))?;
+            h.sync()?;
+            let mut o = vec![0u8; out.bytes]; h.d2h(&mut o, &out)?;
+            let mut ml = vec![0u8; pml.bytes]; h.d2h(&mut ml, &pml)?;
+            res.push((o, ml));
+        }
+        pk.dec_attn = mine.clone();
+        let d_out = res[0].0.chunks_exact(4).zip(res[1].0.chunks_exact(4)).filter(|(x, y)| x != y).count();
+        let d_ml = res[0].1.chunks_exact(4).zip(res[1].1.chunks_exact(4)).filter(|(x, y)| x != y).count();
+        println!("fattn-ident {} vs {vs} {} depth={depth} T={t} nsplit={nsplit} ctx={ctx}: differing outputs {d_out} of {}, differing split (max,sum) {d_ml}",
+                 mine, kv.describe(), t * 4096, );
+        return Ok(());
+    }
+    let no_merge = flag(a, "--no-merge");
     let run = || -> Result<()> {
         let (kc, vc) = &kvs[ri.get() % nrot]; ri.set(ri.get() + 1);
         if dec.is_some() {
             pk.fdq(&h, kv, q.ptr, kc.ptr, vc.ptr, ctx, t, pos.ptr, nsplit, po.ptr, pml.ptr)?;
+            if no_merge { return Ok(()); }
             h.run(&pk.merge_b, (16, t as u32, 1), 256, &mut Args::new().buf(&po).buf(&pml).i32(nsplit as i32).buf(&pos).buf(&gate).i32(9216)
                 .buf(&out).ptr(null()).ptr(null()).ptr(null()).i32(kv.vrot as i32))
         } else {
@@ -570,15 +597,52 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
     let (aqs, ads) = (h.alloc(bmax * 512)?, h.alloc(bmax * 16 * 4)?);
     h.h2d(&aqs, &rq(bmax * 512, &mut sd))?; h.h2d(&ads, &rs(bmax * 16, &mut sd))?;
     let outs: Vec<crate::hip::DevBuf> = [8 * 1024, 1024, 8 * 2048, 2048].iter().map(|n| h.alloc(bmax * n * 4)).collect::<Result<_>>()?;
+    // Opt 9 --act: the swiglu between gate/up and down is part of the pair (moe_act_b launch, or with the default
+    // XTX_OPT9_OFF unset the gemvfa* epilogue); identity of aq/ad/aqs/ads and all outputs fused vs XTX_OPT9_OFF=act
+    let with_act = flag(a, "--act");
+    let mm = h.load_module(&rd("kernels/model.hsaco")?)?;
+    let kact = h.kernel(&mm, "moe_act_b")?;
+    let acnt = h.alloc(41 * 16 * 4)?; h.memset(&acnt, 0)?;
     let pair = |l: &L, ids: *mut std::ffi::c_void, nb: usize| -> Result<()> {
         let ga = GemvArgs { w: l.gu.ptr, k: 2048, nrows: 1024, expert_stride: l.egu, ids, nslots: 8 * nb, x_stride: 2048 };
-        ks.gemv_moe_shared(&h, l.qgu, &ga, xq.ptr, xd.ptr, outs[0].ptr, 3, l.qgsh, l.gsh.ptr, 2048, 1024, xq.ptr, xd.ptr, outs[1].ptr, nb, 2048, 1024)?;
+        let fused = if with_act && !crate::model::opt9_off("act") {
+            ks.gemv_moe_shared_act(&h, l.qgu, &ga, xq.ptr, xd.ptr, outs[0].ptr, 3, l.qgsh, l.gsh.ptr, 2048, 1024, xq.ptr, xd.ptr, outs[1].ptr,
+                                   nb, 2048, 1024, aq.ptr, ad.ptr, aqs.ptr, ads.ptr, acnt.ptr)?.is_some()
+        } else { false };
+        if !fused {
+            ks.gemv_moe_shared(&h, l.qgu, &ga, xq.ptr, xd.ptr, outs[0].ptr, 3, l.qgsh, l.gsh.ptr, 2048, 1024, xq.ptr, xd.ptr, outs[1].ptr, nb, 2048, 1024)?;
+            if with_act {
+                h.run(&kact, (9, 2, nb as u32), 256, &mut Args::new().buf(&outs[0]).buf(&outs[1]).buf(&aq).buf(&ad).buf(&aqs).buf(&ads))?;
+            }
+        }
         let ga = GemvArgs { w: l.dn.ptr, k: 512, nrows: 2048, expert_stride: l.edn, ids, nslots: 8 * nb, x_stride: 512 };
         ks.gemv_moe_shared(&h, l.qdn, &ga, aq.ptr, ad.ptr, outs[2].ptr, 0, l.qdsh, l.dsh.ptr, 512, 2048, aqs.ptr, ads.ptr, outs[3].ptr, nb, 512, 2048)?;
         Ok(())
     };
     let snap = || -> Result<Vec<Vec<u8>>> { h.sync()?; outs.iter().map(|b| { let mut v = vec![0u8; b.bytes]; h.d2h(&mut v, b)?; Ok(v) }).collect() };
     let set = |k: &str, v: &str| std::env::set_var(k, v);
+    if with_act {
+        let dids = h.alloc(5 * 32)?;
+        for l in &ls {
+            for nb in 1..=5 {
+                let rounds = ids_of(l.il, nb);
+                let mut nbad = 0usize;
+                for r in rounds.iter().take(8) {
+                    h.h2d(&dids, &r.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                    let mut v = vec![];
+                    for off in ["act", "none"] {
+                        set("XTX_OPT9_OFF", off);
+                        for o in outs.iter().chain([&aq, &ad, &aqs, &ads]) { h.memset(o, 0xA5)?; }
+                        pair(l, dids.ptr, nb)?; h.sync()?;
+                        v.push(outs.iter().chain([&aq, &ad, &aqs, &ads]).map(|b| { let mut x = vec![0u8; b.bytes]; h.d2h(&mut x, b).unwrap(); x }).collect::<Vec<_>>());
+                    }
+                    for (x, y) in v[0].iter().zip(&v[1]) { nbad += x.chunks(4).zip(y.chunks(4)).filter(|(p, q)| p != q).count(); }
+                }
+                println!("ident act layer {} B={nb}: fused vs moe_act_b, differing words {nbad} (8 rounds)", l.il);
+            }
+        }
+        set("XTX_OPT9_OFF", "none");
+    }
     // identity
     if !flag(a, "--no-ident") {
         for l in &ls {
@@ -635,10 +699,14 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
     } else { 0.0 };
     let alt = if flag(a, "--same") { "every token = token 0's experts" } else { "duplicates -> distinct" };
     // graphs captured once per mode, then timed in 3 interleaved passes (the GPU may be shared): best per mode
-    let modes = [("8B slots (old)", "1", false), ("dedup", "0", false), ("old, alt ids", "1", true), ("dedup, alt ids", "0", true)];
+    let modes: Vec<(&str, &str, &str, bool)> = if with_act {
+        vec![("moe_act_b launch", "0", "act", false), ("swiglu in gate/up (Opt 9)", "0", "none", false), ("moe_act_b launch (2)", "0", "act", false), ("swiglu in gate/up (2)", "0", "none", false)]
+    } else {
+        vec![("8B slots (old)", "1", "none", false), ("dedup", "0", "none", false), ("old, alt ids", "1", "none", true), ("dedup, alt ids", "0", "none", true)]
+    };
     let mut graphs = vec![];
-    for (_, off, dist) in modes {
-        set("XTX_OPT4_OFF", off);
+    for &(_, off, o9, dist) in &modes {
+        set("XTX_OPT4_OFF", off); set("XTX_OPT9_OFF", o9);
         h.sync()?; h.begin_capture()?;
         for i in 0..64 {
             let li = i % ls.len(); let ri = (i / ls.len()) % nrounds;
@@ -650,9 +718,195 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
     }
     let mut best = vec![f32::MAX; modes.len()];
     for _ in 0..3 { for (i, gr) in graphs.iter().enumerate() { for _ in 0..3 { best[i] = best[i].min(h.timed(|| h.graph_launch(gr))? / 64.0); } } }
-    for (i, (name, _, dist)) in modes.iter().enumerate() {
+    for (i, (name, _, _, dist)) in modes.iter().enumerate() {
         println!("  {name:30} {:.2} us per layer (gate/up + down launches){}", (best[i] - fl_us) * 1e3, if *dist { format!(" [alt ids: {alt}]") } else { String::new() });
     }
     set("XTX_OPT4_OFF", "0");
+    Ok(())
+}
+
+/// Opt 8: per-launch cost of a serial chain of no-op kernels (one stream; graph replay vs eager launches).
+/// xtx launch-bench [--n 64,256,1024] [--grids 1,96,1024]: us per kernel = time of the chain / N (hip events, best of 5;
+/// the graph replays 10 times per measurement). This is the floor a dependent kernel pays on top of its own work.
+pub fn launch_bench(a: &[String]) -> Result<()> {
+    let h = Hip::new()?;
+    let m = h.load_module(&rd("kernels/model.hsaco")?)?;
+    let k = h.kernel(&m, "xtx_noop")?;
+    let p = h.alloc(64)?;
+    let ns: Vec<usize> = opt(a, "--n").unwrap_or("64,256,1024").split(',').map(|v| v.parse().unwrap()).collect();
+    let grids: Vec<u32> = opt(a, "--grids").unwrap_or("1,96,1024").split(',').map(|v| v.parse().unwrap()).collect();
+    let (e0, e1) = (h.event()?, h.event()?);
+    for &g in &grids {
+        for &n in &ns {
+            let chain = || -> Result<()> { for _ in 0..n { h.run(&k, (g, 1, 1), 256, &mut Args::new().buf(&p).i32(1))?; } Ok(()) };
+            h.begin_capture()?; chain()?; let gr = h.end_capture()?;
+            let (mut best_g, mut best_e) = (f64::MAX, f64::MAX);
+            for _ in 0..5 {
+                h.graph_launch(&gr)?; h.sync()?;
+                h.record(&e0)?; for _ in 0..10 { h.graph_launch(&gr)?; } h.record(&e1)?;
+                best_g = best_g.min(h.elapsed(&e0, &e1)? as f64 * 1e3 / (10 * n) as f64);
+                chain()?; h.sync()?;
+                h.record(&e0)?; chain()?; h.record(&e1)?;
+                best_e = best_e.min(h.elapsed(&e0, &e1)? as f64 * 1e3 / n as f64);
+            }
+            println!("launch-bench: grid {g:5} x 256, chain {n:5}: graph {best_g:6.2} us/kernel, eager {best_e:6.2} us/kernel");
+            h.graph_destroy(gr)?;
+        }
+    }
+    Ok(())
+}
+
+/// Opt 9: fused norm + router + routing kernels (norm_router_<t>_b<NB>_w<NW>) on random data: identity of every output
+/// (x, hf, hq, hd, logits, ids, wts) vs norm_router_<t>_b<NB>_w8, and GPU time per launch with the router weights cold
+/// (hipGraph of 64 launches over --copies weight copies, default 64 x 2.1 MB > the 96 MB Infinity Cache; best of 5).
+/// xtx nr-bench [--nb 1,4] [--copies 64] [--bf16]
+pub fn nr_bench(a: &[String]) -> Result<()> {
+    let h = Hip::new()?;
+    let m = h.load_module(&rd("kernels/model.hsaco")?)?;
+    let ty = if flag(a, "--bf16") { "bf16" } else { "f32" };
+    let wb = if ty == "bf16" { 2 } else { 4 };
+    let copies: usize = opt(a, "--copies").map(|v| v.parse().unwrap()).unwrap_or(64);
+    let nbs: Vec<usize> = opt(a, "--nb").unwrap_or("1,4").split(',').map(|v| v.parse().unwrap()).collect();
+    let mut seed = 11u64;
+    let wbytes = 257 * 2048 * wb;
+    let w = h.alloc(wbytes * copies)?;
+    {
+        let v: Vec<u8> = (0..wbytes / 4).flat_map(|_| { let f = lcg(&mut seed) * 0.05; if wb == 4 { f.to_le_bytes() } else { let b = (f.to_bits() >> 16) as u16; let c = (lcg(&mut seed).to_bits() >> 16) as u16 & 0x3fff; [b as u8, (b >> 8) as u8, c as u8, (c >> 8) as u8] } }).collect();
+        for c in 0..copies { h.h2d_at(&w, c * wbytes, &v)?; }
+    }
+    let f32b = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+    let nw: Vec<f32> = (0..2048).map(|_| 1.0 + lcg(&mut seed) * 0.2).collect();
+    let dnw = h.alloc(2048 * 4)?; h.h2d(&dnw, &f32b(&nw))?;
+    let eps = 1e-6f32;
+    for &nb in &nbs {
+        let x0: Vec<f32> = (0..nb * 2048).map(|_| lcg(&mut seed) * 2.0).collect();
+        let ya: Vec<f32> = (0..nb * 2048).map(|_| lcg(&mut seed)).collect();
+        let (dx, dya) = (h.alloc(nb * 2048 * 4)?, h.alloc(nb * 2048 * 4)?);
+        h.h2d(&dya, &f32b(&ya))?;
+        let (hf, hq, hd) = (h.alloc(nb * 2048 * 4)?, h.alloc(nb * 2048)?, h.alloc(nb * 64 * 4)?);
+        let (lg, ids, wts, cnt) = (h.alloc(nb * 257 * 4)?, h.alloc(nb * 8 * 4)?, h.alloc(nb * 9 * 4)?, h.alloc(64)?);
+        h.memset(&cnt, 0)?;
+        // (Opt 9 also measured a weight-prefetch variant and NW 1/2 here: no gain, not kept, see DESIGN.md Opt 9)
+        let names = vec![format!("norm_router_{ty}_b{nb}_w8"), format!("norm_router_{ty}_b{nb}_w4")];
+        let mut refo: Option<Vec<Vec<u8>>> = None;
+        for name in &names {
+            let k = h.kernel(&m, name)?;
+            let nwv: u32 = name.rsplit("_w").next().unwrap().parse()?;
+            let launch = |c: usize| h.run(&k, (257u32.div_ceil(2 * nwv), 1, 1), nwv * 32, &mut Args::new().buf(&dx).buf(&dya).buf(&dnw)
+                .buf(&hf).buf(&hq).buf(&hd).i64(eps.to_bits() as i64).ptr(unsafe { (w.ptr as *mut u8).add(c * wbytes) as *mut std::ffi::c_void })
+                .buf(&lg).buf(&ids).buf(&wts).buf(&cnt));
+            h.h2d(&dx, &f32b(&x0))?;
+            for b in [&hf, &hq, &hd, &lg, &ids, &wts] { h.memset(b, 0xEE)?; }
+            launch(0)?; h.sync()?;
+            let outs: Vec<Vec<u8>> = [&dx, &hf, &hq, &hd, &lg, &ids, &wts].iter().map(|b| { let mut o = vec![0u8; b.bytes]; h.d2h(&mut o, b).unwrap(); o }).collect();
+            let diff = match &refo { None => { refo = Some(outs); 0 }, Some(r) => r.iter().zip(&outs).map(|(p, q)| p.chunks(4).zip(q.chunks(4)).filter(|(u, v)| u != v).count()).sum() };
+            h.sync()?; h.begin_capture()?;
+            for i in 0..64 { launch(i % copies)?; }
+            let g = h.end_capture()?;
+            for _ in 0..3 { h.graph_launch(&g)?; }
+            let mut best = f32::MAX;
+            for _ in 0..5 { best = best.min(h.timed(|| h.graph_launch(&g))? / 64.0); }
+            println!("nr-bench nb {nb} {name:26} {:6.2} us/launch (cold weights, graph), differing output words vs w8: {diff}", best * 1e3);
+            h.graph_destroy(g)?;
+        }
+    }
+    Ok(())
+}
+
+/// Opt 9 C: can a side-stream read pull the next GEMV's weights into the Infinity Cache while a latency-bound kernel
+/// runs? Chain per step: spin(T us, 1 workgroup) -> Q6_K GEMV (qkvz shape 12288 x 2048, 20.6 MB, copy i of --copies,
+/// default 12 = 247 MB > IC). Modes: cold (no prefetch), hot (always copy 0), prefetch (fork: read_bw of copy i with G
+/// workgroups on a second stream parallel to the spin, join before the GEMV), plus the spin / GEMV alone.
+/// hipGraph of 48 steps, best of 5. xtx pf-bench [--spin 5,10,20] [--wgs 16,32,96] [--copies 12]
+pub fn pf_bench(a: &[String]) -> Result<()> {
+    use crate::qk::{GemvArgs, QKernels};
+    let h = Hip::new()?;
+    let ks = QKernels::load(&h)?;
+    let mm = h.load_module(&rd("kernels/model.hsaco")?)?;
+    let gm = h.load_module(&rd("kernels/gemv.hsaco")?)?;
+    let (kspin, krd0, kpf) = (h.kernel(&mm, "xtx_spin")?, h.kernel(&gm, "read_bw")?, h.kernel(&gm, "xtx_prefetch")?);
+    // --rdbw: the plain streaming read (one uint4 per thread per iteration) instead of xtx_prefetch (8 in flight)
+    let rdbw = flag(a, "--rdbw");
+    let krd = if rdbw { krd0 } else { kpf };
+    let pfn = |bytes: usize| -> i64 { (bytes / 16) as i64 };
+    let side = h.new_stream()?;
+    let copies: usize = opt(a, "--copies").map(|v| v.parse().unwrap()).unwrap_or(12);
+    let rows: usize = opt(a, "--rows").map(|v| v.parse().unwrap()).unwrap_or(12288);
+    let spins: Vec<f64> = opt(a, "--spin").unwrap_or("5,10,20").split(',').map(|v| v.parse().unwrap()).collect();
+    let wgs: Vec<u32> = opt(a, "--wgs").unwrap_or("8,16,32,96").split(',').map(|v| v.parse().unwrap()).collect();
+    let wb = rows * 8 * 210;
+    let w = h.alloc(wb * copies)?;
+    let mut seed = 3u64;
+    let v: Vec<u8> = (0..wb).map(|_| (lcg(&mut seed) * 127.0) as i8 as u8).collect();
+    for c in 0..copies { h.h2d_at(&w, c * wb, &v)?; }
+    let (xq, xd, y, o) = (h.alloc(2048)?, h.alloc(64 * 4)?, h.alloc(rows * 4)?, h.alloc(64)?);
+    h.memset(&xq, 1)?; h.memset(&xd, 0)?;
+    let wp = |c: usize| unsafe { (w.ptr as *mut u8).add(c * wb) as *mut std::ffi::c_void };
+    let gemv = |c: usize| { let ga = GemvArgs { w: wp(c), k: 2048, nrows: rows, expert_stride: 0, ids: crate::qk::null(), nslots: 1, x_stride: 0 };
+                            ks.gemv_raw(&h, QType::Q6K, QKernels::default_cfg(QType::Q6K, 2048), &ga, xq.ptr, xd.ptr, y.ptr) };
+    let spin = |us: f64| h.run(&kspin, (1, 1, 1), 64, &mut Args::new().i64((us * 100.0) as i64).buf(&o));
+    let (e1, e2) = (h.event()?, h.event()?);
+    let n = 48;
+    let time = |f: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+        h.sync()?; h.begin_capture()?;
+        for i in 0..n { f(i)?; }
+        let g = h.end_capture()?;
+        for _ in 0..3 { h.graph_launch(&g)?; }
+        let mut best = f32::MAX;
+        for _ in 0..5 { best = best.min(h.timed(|| h.graph_launch(&g))?); }
+        h.graph_destroy(g)?;
+        Ok(best as f64 * 1e3 / n as f64)
+    };
+    let tg = time(&|i| gemv(1 + i % (copies - 1)))?;
+    let th = time(&|_| gemv(0))?;
+    println!("pf-bench: GEMV {rows} x 2048 Q6_K ({:.1} MB) alone: cold {tg:.2} us, hot {th:.2} us per step", wb as f64 / 1e6);
+    for &sp in &spins {
+        let ts = time(&|_| spin(sp))?;
+        let cold = time(&|i| { spin(sp)?; gemv(1 + i % (copies - 1)) })?;
+        let hot = time(&|_| { spin(sp)?; gemv(0) })?;
+        let mut line = format!("spin {sp:4.1} us (alone {ts:.2}): cold {cold:.2}, hot {hot:.2}");
+        for &g in &wgs {
+            let pf = time(&|i| {
+                let c = 1 + i % (copies - 1);
+                h.record(&e1)?; h.wait_on(side, &e1)?;
+                h.run_on(side, &krd, (g, 1, 1), 256, &mut Args::new().ptr(wp(c)).i64(pfn(wb)).buf(&o))?;
+                spin(sp)?;
+                h.record_on(&e2, side)?; h.wait_on(h.stream, &e2)?;
+                gemv(c)
+            })?;
+            line += &format!(", prefetch {g} WG {pf:.2}");
+        }
+        println!("{line} us per step");
+    }
+    // layer-like chain (GDN decode layer shape): target GEMV (copy i) -> spin 10 (gdn_bw) -> GEMV 4096 rows (ssm_out) ->
+    // spin 5 (norm_router) -> GEMV 3584 rows (gate/up) -> GEMV 2400 rows (down) -> spin 5 (norm9_ab); with prefetch the
+    // read of copy i+1 is forked right after the target GEMV of step i and joined before the target GEMV of step i+1
+    let ob = 4096 * 8 * 210; let ocop = 16;
+    let ow = h.alloc(ob * ocop)?;
+    for c in 0..ocop { h.h2d_at(&ow, c * ob, &v[..ob])?; }
+    let og = |c: usize, r: usize| { let ga = GemvArgs { w: unsafe { (ow.ptr as *mut u8).add((c % ocop) * ob) as *mut std::ffi::c_void }, k: 2048, nrows: r,
+                                      expert_stride: 0, ids: crate::qk::null(), nslots: 1, x_stride: 0 };
+                                    ks.gemv_raw(&h, QType::Q6K, QKernels::default_cfg(QType::Q6K, 2048), &ga, xq.ptr, xd.ptr, y.ptr) };
+    let rest = |i: usize| -> Result<()> { spin(10.0)?; og(3 * i, 4096)?; spin(5.0)?; og(3 * i + 1, 3584)?; og(3 * i + 2, 2400)?; spin(5.0) };
+    let tl = time(&|i| { gemv(1 + i % (copies - 1))?; rest(i) })?;
+    let tlh = time(&|i| { gemv(0)?; rest(i) })?;
+    let mut line = format!("layer chain: cold {tl:.2}, target hot {tlh:.2}");
+    for &g in &wgs {
+        let ev: Vec<(crate::hip::Event, crate::hip::Event)> = (0..n).map(|_| Ok((h.event()?, h.event()?))).collect::<Result<_>>()?;
+        let pf = time(&|i| {
+            let c = 1 + i % (copies - 1);
+            if i > 0 { h.wait_on(h.stream, &ev[i - 1].1)?; }
+            gemv(c)?;
+            if i + 1 < n {
+                let cn = 1 + (i + 1) % (copies - 1);
+                h.record(&ev[i].0)?; h.wait_on(side, &ev[i].0)?;
+                h.run_on(side, &krd, (g, 1, 1), 256, &mut Args::new().ptr(wp(cn)).i64(pfn(wb)).buf(&o))?;
+                h.record_on(&ev[i].1, side)?;
+            }
+            rest(i)
+        })?;
+        line += &format!(", prefetch {g} WG {pf:.2}");
+    }
+    println!("{line} us per step");
     Ok(())
 }

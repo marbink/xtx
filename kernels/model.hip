@@ -1075,7 +1075,11 @@ extern "C" __global__ void __launch_bounds__(256) copy_f(const float * __restric
 // sp: sampling parameters (floats): [0] greedy flag, [1] temperature, [2] top_k, [3] top_p, [4] min_p,
 // [5] repeat penalty, [6] frequency penalty, [7] presence penalty, [8] penalty window (last N tokens), [9] seed lo,
 // [10] seed hi (as float bit patterns of u32), [11] round counter (u32 bits, incremented by the host per call).
-// Penalty history for row r: hist (ring of the last 64 committed tokens: hist[64] = count) followed by vt[0..r].
+// Penalty history for row r: hist (ring of the last hmask+1 committed tokens, a power of two >= the context;
+// hist[hmask+1] = count) followed by vt[0..r]; the window is its last sp[8] entries (llama.cpp penalty_last_n).
+// Occurrences are counted with atomics in cnt (per row, n ints, all zero between calls: the counting pass adds, the
+// applying pass takes each count back with atomicExch, so exactly one thread per distinct token applies the penalty
+// with its count and the scratch is zero again afterwards).
 // Order as llama.cpp's default chain: penalties -> top_k -> top_p -> min_p -> temperature -> dist. Candidates are the
 // top min(top_k, 1024) logits (top_k <= 0: the top 1024; this caps top_p/min_p to 1024 candidates).
 #define SCAND 1024
@@ -1084,39 +1088,43 @@ static __device__ __forceinline__ uint64_t mix64(uint64_t z) {
     z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31);
 }
 extern "C" __global__ void __launch_bounds__(1024) sample_b(float * __restrict__ logits, int n, const float * __restrict__ sp,
-        const int * __restrict__ hist, const int * __restrict__ vt, const int * __restrict__ posp, int * __restrict__ out) {
+        const int * __restrict__ hist, int hmask, const int * __restrict__ vt, const int * __restrict__ posp, int * __restrict__ out,
+        int * __restrict__ pcnt) {
     __shared__ uint32_t hcnt[256];
     __shared__ float cv[SCAND];
     __shared__ int ci[SCAND];
     __shared__ int ncand, sel_prefix_sh;
     __shared__ float bv[32];
     __shared__ int bi[32];
-    __shared__ int pen_tok[80];
     const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
     float * x = logits + (long long) r * n;
     // penalties
     const float rep = sp[5], fpen = sp[6], ppen = sp[7];
     const int win = (int) sp[8];
     if ((rep != 1.f || fpen != 0.f || ppen != 0.f) && win > 0) {
-        const int hc = hist[64];
-        const int nh = min(hc, 64);
+        const int hc = hist[hmask + 1];
+        const int nh = min(hc, hmask + 1);
         const int tot = nh + r + 1;
         const int start = max(0, tot - win);
-        if (t < 80) pen_tok[t] = -1;
+        int * c = pcnt + (long long) r * n;
+        for (int j = start + t; j < tot; j += 1024) {
+            const int tok = j < nh ? hist[(hc - nh + j) & hmask] : vt[j - nh];
+            if (tok >= 0 && tok < n) atomicAdd(&c[tok], 1);
+        }
+        __threadfence();
         __syncthreads();
-        if (t < tot && t >= start) pen_tok[t] = t < nh ? hist[(hc - nh + t) & 63] : vt[t - nh];
-        __syncthreads();
-        if (t < tot && t >= start) {
-            const int tok = pen_tok[t];
-            bool first = true; int cnt = 0;
-            for (int j = start; j < tot; ++j) { if (pen_tok[j] == tok) { cnt++; if (j < t) first = false; } }
-            if (first && tok >= 0 && tok < n) {
+        for (int j = start + t; j < tot; j += 1024) {
+            const int tok = j < nh ? hist[(hc - nh + j) & hmask] : vt[j - nh];
+            if (tok < 0 || tok >= n) continue;
+            const int cnt = atomicExch(&c[tok], 0);
+            if (cnt > 0) {
                 float l = x[tok];
                 if (rep != 1.f) l = l <= 0.f ? l * rep : l / rep;
                 l -= (float) cnt * fpen + (cnt > 0 ? ppen : 0.f);
                 x[tok] = l;
             }
         }
+        __threadfence();
         __syncthreads();
     }
     if (sp[0] != 0.f) {   // greedy: argmax (ties -> lower index)
@@ -1228,14 +1236,14 @@ extern "C" __global__ void spec_accept(const int * __restrict__ vt, const int * 
 // pos += n+1, dpos = pos (draft position), par ^= 1
 extern "C" __global__ void __launch_bounds__(256) spec_finish(const float * __restrict__ hrows, float * __restrict__ pend,
         int * __restrict__ vt, const int * __restrict__ st, const int * __restrict__ nacc, int * __restrict__ pos,
-        int * __restrict__ dpos, int * __restrict__ par, int * __restrict__ hist) {
+        int * __restrict__ dpos, int * __restrict__ par, int * __restrict__ hist, int hmask) {
     const int n = nacc[0];
     for (int i = threadIdx.x; i < D_EMBD; i += 256) pend[i] = hrows[(long long) n * D_EMBD + i];
     __syncthreads();
     if (threadIdx.x == 0) {
-        int hc = hist[64];
-        for (int i = 0; i <= n; ++i) { hist[hc & 63] = vt[i]; ++hc; }
-        hist[64] = hc;
+        int hc = hist[hmask + 1];
+        for (int i = 0; i <= n; ++i) { hist[hc & hmask] = vt[i]; ++hc; }
+        hist[hmask + 1] = hc;
         vt[0] = st[n];
         pos[0] += n + 1;
         dpos[0] = pos[0];
@@ -1266,4 +1274,18 @@ extern "C" __global__ void __launch_bounds__(128) gather_rows(const uint32_t * _
     const uint32_t * s = src + (size_t) map[blockIdx.x] * row_words;
     uint32_t * d = dst + (size_t) blockIdx.x * row_words;
     for (int i = threadIdx.x; i < row_words; i += 128) d[i] = s[i];
+}
+
+// Opt 8 launch-overhead probe (xtx launch-bench): does nothing but keep its argument alive
+extern "C" __global__ void xtx_noop(int* p, int n) {
+    if (n < 0 && blockIdx.x == 0 && threadIdx.x == 0) p[0] = n;
+}
+
+// Opt 9 pf-bench: one workgroup busy for `ticks` of wall_clock64 (100 MHz) (a latency-bound kernel that leaves
+// DRAM and the other CUs idle)
+extern "C" __global__ void xtx_spin(long long ticks, int * out) {
+    const long long t0 = wall_clock64();
+    long long t = t0;
+    while (t - t0 < ticks) t = wall_clock64();
+    if (threadIdx.x == 0 && t == 0) out[0] = 1;
 }

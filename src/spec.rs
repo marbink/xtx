@@ -14,6 +14,7 @@
 //! (causal mask by position); the conv ring has 8 slots so the rejected tokens never overwrite a needed column.
 use super::*;
 use crate::hip::Graph;
+use crate::prof::{self, Op};
 
 pub struct SK {
     _m: Module,
@@ -30,6 +31,9 @@ pub struct SBufs {
     yr: DevBuf, ysh: DevBuf, q16: DevBuf, po: DevBuf, pml: DevBuf, pub logits: DevBuf, st: DevBuf, pub vt: DevBuf, th: DevBuf,
     sav: DevBuf, nacc: DevBuf, res: DevBuf, stats: DevBuf, dpos: DevBuf, pub pend: DevBuf, hist: DevBuf, sp: DevBuf,
     cq: DevBuf, cd: DevBuf,
+    /// penalty history ring (hmask + 1 entries, a power of two >= ctx, + count) and the per-row occurrence counters of
+    /// sample_b (bmax x vocab ints, kept zero by the kernel)
+    hmask: usize, pcnt: DevBuf,
     /// grammar fix-up: allowed-token bits, resampled token, RNG position, sampling parameters without penalties
     mbits: DevBuf, fout: DevBuf, fpos: DevBuf, spfix: DevBuf,
     /// forced continuation (set_forced): token ids, (count, position of the first)
@@ -38,18 +42,28 @@ pub struct SBufs {
 
 /// identity of a captured round graph (see Model::round_key)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RoundKey { pub nd: usize, first_n: usize, full_steps: usize, head: (usize, usize, usize), forced: (usize, usize, usize) }
+pub struct RoundKey { pub nd: usize, first_n: usize, full_steps: usize, head: (usize, usize, usize), forced: (usize, usize, usize), prof: u32 }
+
+/// Opt 8: the round result (accepted count + emitted ids) lives in host-pinned mapped memory; XTX_PINNED_RES=0 restores the
+/// device buffer + hipMemcpy readback (same values)
+fn pinned_res() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("XTX_PINNED_RES").map(|v| v != "0").unwrap_or(true))
+}
 
 const SAV: usize = 32 * 258; // floats per (token, GDN layer) of saved update operands
 
 impl SBufs {
-    pub fn bytes(bm: usize, nsplit: usize, vocab: usize, n_gdn: usize) -> usize {
+    /// ring size of the penalty history for a context of ctx tokens
+    pub fn hring(ctx: usize) -> usize { ctx.next_power_of_two().max(64) }
+    pub fn bytes(bm: usize, nsplit: usize, vocab: usize, n_gdn: usize, ctx: usize) -> usize {
         let f = 4;
         bm * (2048 * f * 4 + 2048 + 64 * f + 12288 * f + 64 * f + 4096 * (1 + 4 + 4) + 257 * f + 8 * 4 + 9 * f + 8 * 1024 * f
               + 1024 * f + 8 * 512 + 8 * 16 * f + 512 + 16 * f + 8 * 2048 * f + 2048 * f + 4096 * 2 + nsplit * 16 * 258 * f
               + vocab * f + 4 + 4 + 2048 * f + 4096 + 128 * f + n_gdn * SAV * f) + 4096 * 4 + vocab.div_ceil(32) * 4 + 1024
+              + (Self::hring(ctx) + 1) * 4 + bm * vocab * 4
     }
-    pub fn new(h: &Hip, bm: usize, nsplit: usize, vocab: usize, n_gdn: usize) -> Result<Self> {
+    pub fn new(h: &Hip, bm: usize, nsplit: usize, vocab: usize, n_gdn: usize, ctx: usize) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/model.hsaco")?)?;
         let kk = |n: &str| h.kernel(&m, n);
         let k = SK {
@@ -68,9 +82,10 @@ impl SBufs {
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * 16 * f)?, aqs: a(bm * 512)?, ads: a(bm * 16 * f)?, yr: a(bm * 8 * 2048 * f)?,
             ysh: a(bm * 2048 * f)?, q16: a(bm * 4096 * 2)?, po: a(bm * nsplit * 16 * 256 * f)?, pml: a(bm * nsplit * 16 * 2 * f)?,
             logits: a(bm * vocab * f)?, st: a(bm * 4)?, vt: a(bm * 4)?, th: a(bm * 2048 * f)?,
-            sav: a(n_gdn.max(1) * bm * SAV * f)?, nacc: a(4)?, res: a((bm + 1) * 4)?, stats: a(8)?, dpos: a(4)?,
-            pend: a(2048 * f)?, hist: a(65 * 4)?, sp: a(16 * f)?, cq: a(bm * 4096)?, cd: a(bm * 128 * f)?,
+            sav: a(n_gdn.max(1) * bm * SAV * f)?, nacc: a(4)?, res: if pinned_res() { h.host_alloc((bm + 1) * 4)? } else { a((bm + 1) * 4)? }, stats: a(8)?, dpos: a(4)?,
+            pend: a(2048 * f)?, hist: a((Self::hring(ctx) + 1) * 4)?, sp: a(16 * f)?, cq: a(bm * 4096)?, cd: a(bm * 128 * f)?,
             mbits: a(vocab.div_ceil(32) * 4)?, fout: a(4)?, fpos: a(4)?, spfix: a(16 * f)?, fseq: std::cell::RefCell::new(None),
+            hmask: Self::hring(ctx) - 1, pcnt: { let c = a(bm * vocab * 4)?; h.memset(&c, 0)?; c },
         })
     }
     pub fn reset(&self, h: &Hip) -> Result<()> {
@@ -124,24 +139,35 @@ impl<'g> Model<'g> {
     /// GDN layer's (block base, layer) in the end-of-layer kernel
     #[allow(clippy::too_many_arguments)]
     /// `hf_end`: where the end-of-layer norm writes its f32 rows (sb.hf; sb.th for the last verify layer)
+    /// `pf_ri`: run-layer position of a main-model layer (Opt 9 prefetch fork/join), None for the MTP block
     fn layer_b(&self, h: &Hip, ly: &Layer, base: *mut c_void, nb: usize, posp: *mut c_void, post_norm: usize, next_norm: usize,
-               ab_done: bool, next_ab: Option<(*mut c_void, &Layer)>, hf_end: *mut c_void) -> Result<()> {
+               ab_done: bool, next_ab: Option<(*mut c_void, &Layer)>, hf_end: *mut c_void, pf_ri: Option<usize>) -> Result<()> {
         let (b, c, sb, pk) = (&self.b, &self.c, self.sbufs(), &self.pk);
         let null = crate::qk::null();
         let u = nb as u32;
+        if let Some(ri) = pf_ri { self.pf_join(h, ri)?; }
         if ly.attn {
+            let _o = prof::op(|| wop("attn_qkv", &ly.qkv, nb));
             self.gemvb(h, base, &ly.qkv, sb.hq.ptr, sb.hd.ptr, sb.proj.ptr, nb, 2048)?;
+            if let Some(ri) = pf_ri { self.pf_fork(h, ri)?; }
             let (kcl, vcl) = self.kv_layer(ly.kv_idx);
             let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
             self.launches.set(self.launches.get() + 3);
+            let _o = prof::op(|| Op::new("attn_prep").tok(nb));
             pk.prep(h, self.kv, sb.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, posp, self.ctx, nb, sb.q16.ptr,
                     1.0 / (c.hd as f32).sqrt(), c.eps, theta_scale, c.n_rot)?;
+            let _o = prof::op(|| Op::new("attn").kv(self.kv_per_key(), nb, ATT_FPK, posp));
             pk.fdq(h, self.kv, sb.q16.ptr, kcl, vcl, self.ctx, nb, posp, self.nsplit, sb.po.ptr, sb.pml.ptr)?;
+            let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             h.run(&pk.merge_b, (16, u, 1), 256, &mut Args::new().buf(&sb.po).buf(&sb.pml).i32(self.nsplit as i32).ptr(posp)
                 .buf(&sb.proj).i32(9216).ptr(null).ptr(null).buf(&sb.oq).buf(&sb.od).i32(self.kv.vrot as i32))?;
+            let _o = prof::op(|| wop("attn_out", &ly.wo, nb));
             self.gemvb(h, base, &ly.wo, sb.oq.ptr, sb.od.ptr, sb.y.ptr, nb, 4096)?;
         } else {
+            let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz, nb));
             self.gemvb(h, base, &ly.qkvz, sb.hq.ptr, sb.hd.ptr, sb.proj.ptr, nb, 2048)?;
+            if let Some(ri) = pf_ri { self.pf_fork(h, ri)?; }
+            let _o = prof::op(|| wop("gdn_ab", &ly.ab, nb));
             if !ab_done { self.gemvfb(h, base, &ly.ab, sb.hf.ptr, sb.ab.ptr, nb)?; }
             let gi = ly.gdn_idx;
             // Opt 3: gdn_bw (1024-thread workgroups, cooperative prologue; bit-identical to gdn_b)
@@ -150,11 +176,14 @@ impl<'g> Model<'g> {
                 .ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
                 .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(2 * GSTATE))).buf(&b.par).i64(GSTATE as i64)
                 .ptr(posp).i32(nb as i32).buf(&sb.of).buf(&sb.oq).buf(&sb.od).ptr(p(sb.sav.ptr, gi * sz(sb.bmax * SAV))).i64(fb(c.eps));
+            let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
             if old { self.run(h, &sb.k.gdn_b, (32, 1, 1), 256, &mut { args })?; }
             else { self.run(h, &sb.k.gdn_bw, (32, 1, 1), 1024, &mut args.i32(0))?; }
+            let _o = prof::op(|| wop("gdn_out", &ly.ssm_out, nb));
             self.gemvb(h, base, &ly.ssm_out, sb.oq.ptr, sb.od.ptr, sb.y.ptr, nb, 4096)?;
         }
         // residual + post-attention norm, MoE router + routing
+        let _o = prof::op(|| wop("router", &ly.router, nb).lt("moe"));
         if opt2_off("router") {
             self.rnb(h, nb, sb.y.ptr, null, null, 1, post_norm)?;
             self.gemvfb(h, base, &ly.router, sb.hf.ptr, sb.router.ptr, nb)?;
@@ -164,13 +193,25 @@ impl<'g> Model<'g> {
                              sb.ids.ptr, sb.wts.ptr)?;
         }
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: sb.ids.ptr, nslots: 8 * nb, x_stride: xs };
-        let n = self.ks.gemv_moe_shared(h, ly.gu.q.unwrap(), &ga(&ly.gu, 2048), sb.hq.ptr, sb.hd.ptr, sb.gu.ptr, 3,
-            ly.gu_sh.q.unwrap(), p(base, ly.gu_sh.off), ly.gu_sh.k, ly.gu_sh.nrows, sb.hq.ptr, sb.hd.ptr, sb.gus.ptr, nb, 2048, ly.gu_sh.nrows)?;
-        self.launches.set(self.launches.get() + n);
-        self.run(h, &sb.k.moe_act_b, (9, 2, u), 256, &mut Args::new().buf(&sb.gu).buf(&sb.gus).buf(&sb.aq).buf(&sb.ad).buf(&sb.aqs).buf(&sb.ads))?;
+        // Opt 9: swiglu + q8 (moe_act_b) as the epilogue of the gate/up launch where a fused kernel exists
+        let _o = prof::op(|| eop("moe_gate_up", &ly.gu, sb.ids.ptr, 8 * nb, Some(&ly.gu_sh), nb));
+        let fused = if opt9_off("act") { None } else {
+            self.ks.gemv_moe_shared_act(h, ly.gu.q.unwrap(), &ga(&ly.gu, 2048), sb.hq.ptr, sb.hd.ptr, sb.gu.ptr, 3,
+                ly.gu_sh.q.unwrap(), p(base, ly.gu_sh.off), ly.gu_sh.k, ly.gu_sh.nrows, sb.hq.ptr, sb.hd.ptr, sb.gus.ptr, nb, 2048,
+                ly.gu_sh.nrows, sb.aq.ptr, sb.ad.ptr, sb.aqs.ptr, sb.ads.ptr, p(b.amx.ptr, AMX_CNT_ACT))?
+        };
+        if let Some(n) = fused { self.launches.set(self.launches.get() + n); } else {
+            let n = self.ks.gemv_moe_shared(h, ly.gu.q.unwrap(), &ga(&ly.gu, 2048), sb.hq.ptr, sb.hd.ptr, sb.gu.ptr, 3,
+                ly.gu_sh.q.unwrap(), p(base, ly.gu_sh.off), ly.gu_sh.k, ly.gu_sh.nrows, sb.hq.ptr, sb.hd.ptr, sb.gus.ptr, nb, 2048, ly.gu_sh.nrows)?;
+            self.launches.set(self.launches.get() + n);
+            let _o = prof::op(|| Op::new("moe_act").lt("moe").tok(nb));
+            self.run(h, &sb.k.moe_act_b, (9, 2, u), 256, &mut Args::new().buf(&sb.gu).buf(&sb.gus).buf(&sb.aq).buf(&sb.ad).buf(&sb.aqs).buf(&sb.ads))?;
+        }
+        let _o = prof::op(|| eop("moe_down", &ly.down, sb.ids.ptr, 8 * nb, Some(&ly.down_sh), nb));
         let n = self.ks.gemv_moe_shared(h, ly.down.q.unwrap(), &ga(&ly.down, 512), sb.aq.ptr, sb.ad.ptr, sb.yr.ptr, 0,
             ly.down_sh.q.unwrap(), p(base, ly.down_sh.off), ly.down_sh.k, ly.down_sh.nrows, sb.aqs.ptr, sb.ads.ptr, sb.ysh.ptr, nb, 512, ly.down_sh.nrows)?;
         self.launches.set(self.launches.get() + n);
+        let _o = prof::op(|| match next_ab { Some((_, nly)) => wop("combine_norm_ab", &nly.ab, nb).lt("moe"), None => Op::new("combine_norm").lt("moe").tok(nb) });
         match next_ab {
             Some((nbase, nly)) => self.norm9_ab(h, nb, sb.x.ptr, sb.yr.ptr, sb.ysh.ptr, sb.wts.ptr, next_norm, sb.hf.ptr, sb.hq.ptr, sb.hd.ptr,
                                                 nbase, &nly.ab, sb.ab.ptr),
@@ -185,20 +226,26 @@ impl<'g> Model<'g> {
         let nl = self.c.n_layer;
         let base = self.block(h, nl + 1)?;
         let ek = if self.g.tensor("token_embd.weight")?.qtype == QType::Q6K { &self.pk.embed_q6 } else { &self.pk.embed_q8 };
+        let _ph = prof::phase("verify");
+        let _o = prof::op(|| Op::new("embed").tok(nb));
         self.run(h, ek, (nb as u32, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&sb.vt).buf(&sb.x))?;
+        let _o = prof::op(|| Op::new("norm").tok(nb));
         self.rnb(h, nb, null, null, null, 0, self.norm_attn[self.first_layer])?;
         let mut ab_done = false;
         for (ri, &il) in self.run_layers.iter().enumerate() {
             let base = self.block(h, il)?;
+            let _l = prof::layer(il as i32, if self.layers[il].attn { "attn" } else { "gdn" });
             let next = if ri + 1 < self.run_layers.len() { self.norm_attn[self.run_layers[ri + 1]] } else { self.norm_out };
             let next_ab = self.next_gdn(h, ri)?;
             // the last layer's output norm goes straight to th (the target h rows of the round; was a copy_f of hf)
             let hf_end = if ri + 1 == self.run_layers.len() { sb.th.ptr } else { sb.hf.ptr };
-            self.layer_b(h, &self.layers[il], base, nb, b.pos.ptr, self.norm_post[il], next, ab_done, next_ab, hf_end)?;
+            self.layer_b(h, &self.layers[il], base, nb, b.pos.ptr, self.norm_post[il], next, ab_done, next_ab, hf_end, Some(ri))?;
             route_dump(h, 0, il, sb.ids.ptr, nb)?;
             ab_done = next_ab.is_some();
         }
         let base = self.block(h, nl)?;
+        let _ph = prof::phase("lm-head");
+        let _o = prof::op(|| wop("lm_head", &self.head, nb).lt("head"));
         self.gemvb(h, base, &self.head, sb.hq.ptr, sb.hd.ptr, sb.logits.ptr, nb, 2048)
     }
 
@@ -210,23 +257,47 @@ impl<'g> Model<'g> {
         let be = self.block(h, nl + 1)?;
         let mk = if self.g.tensor("token_embd.weight")?.qtype == QType::Q6K { &sb.k.mtp_in_q6 } else { &sb.k.mtp_in_q8 };
         let h0 = if i == 0 { sb.pend.ptr } else { sb.hf.ptr };
+        let _ph = prof::phase(prof::DRAFT[i.min(5)]);
+        let _l = prof::layer(nl as i32, "mtp");
+        let _o = prof::op(|| Op::new("mtp_in"));
         self.run(h, mk, (1, 1, 1), 256, &mut Args::new().ptr(p(be, self.embd.off)).ptr(p(sb.vt.ptr, 4 * i)).ptr(h0).ptr(null)
             .ptr(p(self.b.smalls.ptr, m.enorm)).ptr(p(self.b.smalls.ptr, m.hnorm)).i64(fb(self.c.eps)).buf(&sb.cq).buf(&sb.cd).ptr(null))?;
         let base = self.block(h, nl + 2)?;
+        let _o = prof::op(|| wop("mtp_eh", &m.eh, 1));
         self.gemvb(h, base, &m.eh, sb.cq.ptr, sb.cd.ptr, sb.x.ptr, 1, 4096)?;
+        let _o = prof::op(|| Op::new("norm"));
         self.rnb(h, 1, null, null, null, 0, m.attn_norm)?;
-        self.layer_b(h, &m.ly, base, 1, sb.dpos.ptr, m.post_norm, m.head_norm, false, None, sb.hf.ptr)?;
+        self.layer_b(h, &m.ly, base, 1, sb.dpos.ptr, m.post_norm, m.head_norm, false, None, sb.hf.ptr, None)?;
         let reduced = i >= self.draft_full_steps.get();
+        drop(_l);
         // Opt 5: compact head of the ranked draft vocabulary (argmax row -> token id through the map)
         if let (true, Some(dh)) = (reduced, self.dhead.borrow().as_ref()) {
+            let _o = prof::op(|| wop("lm_head", &dh.mat, 1).lt("head"));
             self.gemvb(h, dh.w.ptr, &dh.mat, sb.hq.ptr, sb.hd.ptr, sb.logits.ptr, 1, 2048)?;
+            let _o = prof::op(|| Op::new("argmax").lt("head"));
             return self.argmax_map(h, sb.logits.ptr, dh.n, p(sb.vt.ptr, 4 * (i + 1)), sb.dpos.ptr, crate::qk::null(), dh.map.ptr);
         }
         let base = self.block(h, nl)?;
         let dv = match self.draft_vocab.get() { 0 => self.c.vocab, v if reduced => v.min(self.c.vocab), _ => self.c.vocab };
         let head = Mat { nrows: dv, ..self.head };
+        let _o = prof::op(|| wop("lm_head", &head, 1).lt("head"));
         self.gemvb(h, base, &head, sb.hq.ptr, sb.hd.ptr, sb.logits.ptr, 1, 2048)?;
+        let _o = prof::op(|| Op::new("argmax").lt("head"));
         self.argmax(h, sb.logits.ptr, dv, p(sb.vt.ptr, 4 * (i + 1)), sb.dpos.ptr, crate::qk::null())
+    }
+
+    /// Opt 7 trace: k draft steps from the current round state (vt[0] pending, dpos = pos) -> the drafts vt[1..=k];
+    /// dpos is reset to pos, so an ordinary round can follow (the MTP KV entries the steps wrote at pos.. are rewritten
+    /// by that round's own draft steps / ingest before any query reads them, as for rejected drafts)
+    pub fn draft_only(&self, h: &Hip, k: usize) -> Result<Vec<i32>> {
+        let sb = self.sbufs();
+        for i in 0..k { self.draft_step(h, i)?; }
+        h.sync()?;
+        let mut v = vec![0u8; (k + 1) * 4];
+        h.d2h(&mut v, &sb.vt)?;
+        let pos = self.read_i32(h, "pos")?;
+        h.h2d(&sb.dpos, &pos.to_le_bytes())?;
+        Ok(v.chunks_exact(4).skip(1).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect())
     }
 
     /// MTP KV of vt[0..nb) at positions pos.. paired with (pend, th rows): only the attention K/V are needed
@@ -236,15 +307,22 @@ impl<'g> Model<'g> {
         let nl = c.n_layer;
         let be = self.block(h, nl + 1)?;
         let mk = if self.g.tensor("token_embd.weight")?.qtype == QType::Q6K { &sb.k.mtp_in_q6 } else { &sb.k.mtp_in_q8 };
+        let _ph = prof::phase("ingest");
+        let _l = prof::layer(nl as i32, "mtp");
+        let _o = prof::op(|| Op::new("mtp_in").tok(nb));
         self.run(h, mk, (nb as u32, 1, 1), 256, &mut Args::new().ptr(p(be, self.embd.off)).buf(&sb.vt).buf(&sb.pend).buf(&sb.th)
             .ptr(p(b.smalls.ptr, m.enorm)).ptr(p(b.smalls.ptr, m.hnorm)).i64(fb(c.eps)).buf(&sb.cq).buf(&sb.cd).ptr(null))?;
         let base = self.block(h, nl + 2)?;
+        let _o = prof::op(|| wop("mtp_eh", &m.eh, nb));
         self.gemvb(h, base, &m.eh, sb.cq.ptr, sb.cd.ptr, sb.x.ptr, nb, 4096)?;
+        let _o = prof::op(|| Op::new("norm").tok(nb));
         self.rnb(h, nb, null, null, null, 0, m.attn_norm)?;
+        let _o = prof::op(|| wop("attn_qkv", &m.ly.qkv, nb));
         self.gemvb(h, base, &m.ly.qkv, sb.hq.ptr, sb.hd.ptr, sb.proj.ptr, nb, 2048)?;
         let (kcl, vcl) = self.kv_layer(m.ly.kv_idx);
         let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
         self.launches.set(self.launches.get() + 1);
+        let _o = prof::op(|| Op::new("attn_prep").tok(nb));
         self.pk.prep(h, self.kv, sb.proj.ptr, 9216, p(base, m.ly.qn), p(base, m.ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, sb.q16.ptr,
                      1.0 / (c.hd as f32).sqrt(), c.eps, theta_scale, c.n_rot)
     }
@@ -257,19 +335,26 @@ impl<'g> Model<'g> {
         let nl = c.n_layer;
         let be = self.block(h, nl + 1)?;
         let mk = if self.g.tensor("token_embd.weight")?.qtype == QType::Q6K { &sb.k.mtp_in_q6 } else { &sb.k.mtp_in_q8 };
+        let _l = prof::layer(nl as i32, "mtp");
+        let _o = prof::op(|| Op::new("mtp_in").tok(u));
         self.run(h, mk, (u as u32, 1, 1), 256, &mut Args::new().ptr(p(be, self.embd.off)).buf(&pb.tok).buf(&sb.pend).buf(&pb.hf)
             .ptr(p(b.smalls.ptr, m.enorm)).ptr(p(b.smalls.ptr, m.hnorm)).i64(fb(c.eps)).ptr(null).ptr(null).buf(&pb.q16))?;
+        let _o = prof::op(|| Op::new("copy_pend"));
         self.run(h, &sb.k.copy_f, (1, 1, 1), 256, &mut Args::new().ptr(p(pb.hf.ptr, (u - 1) * 2048 * 4)).buf(&sb.pend).i32(2048).ptr(null).ptr(null))?;
         let base = self.block(h, nl + 2)?;
         let bm = if u >= 512 { 128 } else { 64 };
         self.launches.set(self.launches.get() + 2);
+        let _o = prof::op(|| wop("mtp_eh", &m.eh, u));
         pk.gemm(h, m.eh.q.unwrap(), p(base, m.eh.off), 0, m.eh.k, m.eh.nrows, pb.q16.ptr, 4096, null, pb.y.ptr, 2048, u, null, null, 0, bm)?;
+        let _o = prof::op(|| Op::new("norm").tok(u));
         self.run(h, &pk.rn_b, (u as u32, 1, 1), 256, &mut Args::new().buf(&pb.y).ptr(null).ptr(null).ptr(null).ptr(null).ptr(null)
             .ptr(p(b.smalls.ptr, m.attn_norm)).buf(&pb.hf).buf(&pb.h16).i64(fb(c.eps)))?;
+        let _o = prof::op(|| wop("attn_qkv", &m.ly.qkv, u));
         pk.gemm(h, m.ly.qkv.q.unwrap(), p(base, m.ly.qkv.off), 0, m.ly.qkv.k, m.ly.qkv.nrows, pb.h16.ptr, 2048, null, pb.proj.ptr, m.ly.qkv.nrows, u, null, null, 0, bm)?;
         let (kcl, vcl) = self.kv_layer(m.ly.kv_idx);
         let theta_scale = c.rope_base.powf(-2.0 / c.n_rot as f32);
         self.launches.set(self.launches.get() + 1);
+        let _o = prof::op(|| Op::new("attn_prep").tok(u));
         pk.prep(h, self.kv, pb.proj.ptr, 9216, p(base, m.ly.qn), p(base, m.ly.kn), kcl, vcl, b.pos.ptr, self.ctx, u, pb.q16.ptr,
                 1.0 / (c.hd as f32).sqrt(), c.eps, theta_scale, c.n_rot)
     }
@@ -282,6 +367,7 @@ impl<'g> Model<'g> {
         let (b, sb) = (&self.b, self.sbufs());
         let null = crate::qk::null();
         if nb > sb.bmax { bail!("B {nb} > bmax {}", sb.bmax); }
+        if prof::on() { prof::seg(h, &self.round_label(nd)); }
         match forced {
             Some(d) => { h.sync()?; h.h2d_at(&sb.vt, 4, &i32s(&d[..nd]))?; }
             None => {
@@ -290,29 +376,43 @@ impl<'g> Model<'g> {
             }
         }
         self.verify(h, nb)?;
+        let _ph = prof::phase("sample");
+        let _o = prof::op(|| Op::new("sample").tok(nb));
         self.run(h, &sb.k.sample_b, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&sb.logits).i32(self.c.vocab as i32).buf(&sb.sp)
-            .buf(&sb.hist).buf(&sb.vt).buf(&b.pos).buf(&sb.st))?;
+            .buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt).buf(&b.pos).buf(&sb.st).buf(&sb.pcnt))?;
         if let Some((fb_, nf, base)) = sb.fseq.borrow().as_ref() {
+            let _o = prof::op(|| Op::new("force"));
             self.run(h, &sb.k.force, (1, 1, 1), 32, &mut Args::new().buf(&sb.st).i32(nb as i32).buf(fb_).i32(*nf as i32).i32(*base as i32).buf(&b.pos))?;
         }
+        let _o = prof::op(|| Op::new("accept"));
         self.run(h, &sb.k.accept, (1, 1, 1), 32, &mut Args::new().buf(&sb.vt).buf(&sb.st).i32(nb as i32).buf(&sb.nacc).buf(&sb.res).buf(&sb.stats))?;
         if self.mtp.is_some() { self.mtp_ingest(h, nb)?; }
         if nb > 1 && self.n_gdn > 0 {
+            let _ph = prof::phase("gdn replay");
+            let _o = prof::op(|| Op::new("gdn_replay").lt("gdn").tok(nb).bytes((self.n_gdn as u64) * (8 * GSTATE as u64 + (nb * SAV * 4) as u64)));
             self.run(h, &sb.k.gdn_replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64)
                 .i64(GSTATE as i64).buf(&b.par).buf(&sb.nacc).i32(nb as i32).buf(&sb.sav).i64((sb.bmax * SAV) as i64))?;
         }
+        let _o = prof::op(|| Op::new("finish"));
         self.run(h, &sb.k.finish, (1, 1, 1), 256, &mut Args::new().buf(&sb.th).buf(&sb.pend).buf(&sb.vt).buf(&sb.st).buf(&sb.nacc)
-            .buf(&b.pos).buf(&sb.dpos).buf(&b.par).buf(&sb.hist))
+            .buf(&b.pos).buf(&sb.dpos).buf(&b.par).buf(&sb.hist).i32(sb.hmask as i32))
     }
 
     /// everything a captured round graph depends on besides device-side scalars: the draft count, the draft-vocabulary
     /// configuration (first-N limit, compact head buffers and size, full-head steps) and the forced-continuation buffer
     /// (spec_round_x adds the force kernel only when one is set). A graph may only be replayed while this is unchanged.
+    /// profiler segment label of a round with nd drafts ("round nd 3", "round nd 3 h32k" with a compact draft head)
+    pub fn round_label(&self, nd: usize) -> String {
+        let dh = self.dhead.borrow().as_ref().map(|d| d.n);
+        format!("round nd {nd}{}", dh.map(|n| format!(" h{}k", n / 1024)).unwrap_or_default())
+    }
     pub fn round_key(&self, nd: usize) -> RoundKey {
         let dh = self.dhead.borrow();
         RoundKey { nd, first_n: self.draft_vocab.get(), full_steps: self.draft_full_steps.get(),
                    head: dh.as_ref().map(|d| (d.w.ptr as usize, d.map.ptr as usize, d.n)).unwrap_or_default(),
-                   forced: self.sbufs().fseq.borrow().as_ref().map(|f| (f.0.ptr as usize, f.1, f.2)).unwrap_or_default() }
+                   forced: self.sbufs().fseq.borrow().as_ref().map(|f| (f.0.ptr as usize, f.1, f.2)).unwrap_or_default(),
+                   // a graph captured with profiler stamps is replayed only while profiling (and vice versa)
+                   prof: prof::session_key() }
     }
     pub fn capture_round(&self, h: &Hip, nd: usize) -> Result<Graph> {
         h.sync()?;
@@ -328,9 +428,15 @@ impl<'g> Model<'g> {
     /// result of the last round: (n accepted drafts, emitted tokens st[0..=n])
     pub fn round_result(&self, h: &Hip, nd: usize) -> Result<(usize, Vec<i32>)> {
         let sb = self.sbufs();
-        let mut v = vec![0u8; (nd + 2) * 4];
-        h.d2h(&mut v, &sb.res)?;
-        let r: Vec<i32> = v.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        let r: Vec<i32> = if pinned_res() {
+            // host-mapped result (Opt 8): wait for the stream, read the bytes spec_accept wrote (no blit copy kernel)
+            h.stream_sync()?;
+            (0..nd + 2).map(|i| unsafe { std::ptr::read_volatile((sb.res.ptr as *const i32).add(i)) }).collect()
+        } else {
+            let mut v = vec![0u8; (nd + 2) * 4];
+            h.d2h(&mut v, &sb.res)?;
+            v.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
         let n = r[0] as usize;
         Ok((n, r[1..2 + n].to_vec()))
     }
@@ -344,7 +450,7 @@ impl<'g> Model<'g> {
 
     pub fn set_sampling(&self, h: &Hip, s: &Sampling) -> Result<()> {
         let v: [f32; 12] = [if s.greedy() { 1.0 } else { 0.0 }, s.temp, s.top_k as f32, s.top_p, s.min_p, s.rep, s.freq, s.pres,
-                            s.last_n.max(0) as f32, f32::from_bits(s.seed as u32), f32::from_bits((s.seed >> 32) as u32), 0.0];
+                            (if s.last_n < 0 { self.sbufs().hmask as i32 + 1 } else { s.last_n.min(self.sbufs().hmask as i32 + 1) }) as f32, f32::from_bits(s.seed as u32), f32::from_bits((s.seed >> 32) as u32), 0.0];
         h.sync()?;
         h.h2d(&self.sbufs().sp, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         // the grammar fix-up resamples a row whose penalties were already applied in place by sample_b
@@ -370,9 +476,11 @@ impl<'g> Model<'g> {
         h.sync()?;
         h.h2d(&sb.mbits, &bits[..n.div_ceil(32)].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         h.h2d(&sb.fpos, &pos.to_le_bytes())?;
+        prof::seg(h, "grammar resample");
+        let _ph = prof::phase("sample");
         h.run(&sb.k.mask, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(row).buf(&sb.mbits).i32(n as i32))?;
-        h.run(&sb.k.sample_b, (1, 1, 1), 1024, &mut Args::new().ptr(row).i32(n as i32).buf(&sb.spfix).buf(&sb.hist).buf(&sb.vt)
-            .buf(&sb.fpos).buf(&sb.fout))?;
+        h.run(&sb.k.sample_b, (1, 1, 1), 1024, &mut Args::new().ptr(row).i32(n as i32).buf(&sb.spfix).buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt)
+            .buf(&sb.fpos).buf(&sb.fout).buf(&sb.pcnt))?;
         h.sync()?;
         let mut v = [0u8; 4];
         h.d2h(&mut v, &sb.fout)?;
@@ -391,6 +499,8 @@ impl<'g> Model<'g> {
         let rd = |bf: &DevBuf, off: usize| -> Result<i32> { let mut v = [0u8; 4]; h.d2h_ptr(&mut v, p(bf.ptr, off))?; Ok(i32::from_le_bytes(v)) };
         let wr = |bf: &DevBuf, off: usize, x: i32| -> Result<()> { h.h2d_ptr(p(bf.ptr, off), &x.to_le_bytes()) };
         let back = (n - k) as i32;
+        prof::seg(h, "fixup");
+        let _ph = prof::phase("gdn replay");
         if self.n_gdn > 0 {
             let par_new = rd(&b.par, 0)?;
             wr(&b.par, 0, 1 - par_new)?;
@@ -404,16 +514,16 @@ impl<'g> Model<'g> {
         let pos = rd(&b.pos, 0)? - back;
         wr(&b.pos, 0, pos)?;
         wr(&sb.dpos, 0, pos)?;
-        wr(&sb.hist, 64 * 4, rd(&sb.hist, 64 * 4)? - back)?;
+        wr(&sb.hist, (sb.hmask + 1) * 4, rd(&sb.hist, (sb.hmask + 1) * 4)? - back)?;
         wr(&sb.stats, 4, rd(&sb.stats, 4)? - back)?;
         wr(&sb.vt, 0, tok)
     }
+    /// penalty history = the last ring-size tokens of toks (entry i at ring index i, count = their number)
     fn set_hist(&self, h: &Hip, toks: &[i32]) -> Result<()> {
-        let tail = &toks[toks.len().saturating_sub(64)..];
-        let mut hist = vec![0i32; 65];
-        for (i, &t) in tail.iter().enumerate() { hist[i] = t; }
-        hist[64] = tail.len() as i32;
-        h.h2d(&self.sbufs().hist, &i32s(&hist))
+        let sb = self.sbufs();
+        let tail = &toks[toks.len().saturating_sub(sb.hmask + 1)..];
+        if !tail.is_empty() { h.h2d(&sb.hist, &i32s(tail))?; }
+        h.h2d_ptr(p(sb.hist.ptr, (sb.hmask + 1) * 4), &(tail.len() as i32).to_le_bytes())
     }
 
     /// after prefill(prompt): sample the first token from the prefill logits (penalty history = the prompt), then set up
@@ -425,8 +535,10 @@ impl<'g> Model<'g> {
         self.set_hist(h, &prompt[..prompt.len() - 1])?;
         h.h2d(&sb.vt, &last.to_le_bytes())?;
         // b.pos = P after prefill; the RNG counter uses pos + row, here P (the position of the sampled token)
+        prof::seg(h, "spec start");
+        let _ph = prof::phase("sample");
         self.run(h, &sb.k.sample_b, (1, 1, 1), 1024, &mut Args::new().buf(&b.logits).i32(self.c.vocab as i32).buf(&sb.sp)
-            .buf(&sb.hist).buf(&sb.vt).buf(&b.pos).buf(&sb.st))?;
+            .buf(&sb.hist).i32(sb.hmask as i32).buf(&sb.vt).buf(&b.pos).buf(&sb.st).buf(&sb.pcnt))?;
         h.sync()?;
         let mut v = [0u8; 4];
         h.d2h(&mut v, &sb.st)?;
@@ -469,6 +581,9 @@ pub fn spec_check(a: &[String], path: &str) -> Result<()> {
     let m = Model::new_full(&h, &g, layers, ctx, flag(a, "--stream"), budget, toks.len().min(2048), nd + 1, vl)?;
     m.draft_vocab_args(&h, a)?;
     let vocab = m.c.vocab;
+    // --profile F / XTX_PROFILE: the correctness loop below runs with the profiler ON (segments " [check]"; every logit
+    // row must still be bit-identical to the unprofiled step() reference), --bench adds profiled replays of each graph
+    let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let (free, total) = h.mem_info()?;
     println!("VRAM after load: used by all processes {} MB of {} MB", (total - free) >> 20, total >> 20);
     // reference: prefill + step()
@@ -523,6 +638,7 @@ pub fn spec_check(a: &[String], path: &str) -> Result<()> {
     if vary.iter().any(|&x| x > nd) { bail!("--vary-nd values must be <= --mtp {nd}"); }
     let revocab: usize = opt(a, "--revocab-at").map(|v| v.parse().unwrap()).unwrap_or(0);
     let mut n_regather = 0usize;
+    if profiling { prof::set_suffix(" [check]"); prof::enable(true); prof::gap_label("check"); }
     for mode in 0..if flag(a, "--force") { 2 } else { 1 } {
         m.reset(&h)?;
         m.set_sampling(&h, &Sampling::default())?;
@@ -592,31 +708,135 @@ pub fn spec_check(a: &[String], path: &str) -> Result<()> {
         if flag(a, "--fixup") { println!("mode {}: {nfix} grammar-style roll-backs (spec_fixup with k < n)", if mode == 0 { "mtp-drafts" } else { "forced-drafts" }); }
         m.reset_stats(&h)?;
     }
+    if profiling { prof::harvest(&h)?; prof::enable(false); prof::set_suffix(""); }
     if flag(a, "--bench") && !m.stream {
         // per-call GPU time: plain decode step (graph) vs rounds with 0..nd drafts (graphs), 100 calls each
         let (e0, e1) = (h.event()?, h.event()?);
+        let l0 = m.launches.get();
         let gstep = { h.begin_capture()?; m.step(&h, None)?; h.end_capture()? };
+        println!("captured decode step graph: {} kernel launches", m.launches.get() - l0);
+        let wmax = (m.ctx.saturating_sub(toks.len() + 110 * 5) / 5).max(10);   // positions stay inside the context
         let mut time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
-            for _ in 0..10 { f()?; }
+            // warm-up: >= 10 calls and >= 300 ms of back-to-back work, so the timed calls run at load clocks (Opt 8:
+            // the first bench item of a window could otherwise be measured on a GPU still ramping up)
+            let t0 = std::time::Instant::now(); let mut nw = 0;
+            while nw < 10 || (t0.elapsed().as_secs_f64() < 0.3 && nw < wmax) { f()?; nw += 1; if nw % 20 == 0 { h.sync()?; } }
             h.record(&e0)?; for _ in 0..100 { f()?; } h.record(&e1)?;
             Ok(h.elapsed(&e0, &e1)? as f64 / 100.0)
         };
         m.reset(&h)?; m.prefill(&h, &toks, None)?;
         let ts = time(&mut || h.graph_launch(&gstep))?;
         println!("bench: decode step {ts:.3} ms");
+        // profiler: the same graph captured with stamps, warm-up, then 100 back-to-back replays (hip events) harvested
+        let mut ptime = |label: &str, unprof: f64, g: &Graph| -> Result<f64> {
+            let t0 = std::time::Instant::now(); let mut nw = 0;
+            while nw < 10 || (t0.elapsed().as_secs_f64() < 0.3 && nw < wmax) { h.graph_launch(g)?; nw += 1; if nw % 20 == 0 { h.sync()?; } }
+            prof::discard(&h)?;
+            prof::gap_label("b2b");
+            h.record(&e0)?; for _ in 0..100 { h.graph_launch(g)?; } h.record(&e1)?;
+            let ms = h.elapsed(&e0, &e1)? as f64 / 100.0;
+            prof::harvest(&h)?;
+            prof::seg_ref(label, unprof, "spec-check --bench: hip events, 100 back-to-back graph replays without the profiler");
+            prof::seg_prof_ms(label, ms);
+            println!("bench (profiled): {label} {ms:.3} ms per call (unprofiled {unprof:.3}, x{:.3})", ms / unprof);
+            Ok(ms)
+        };
+        let mut eager = serde_json::Map::new();
+        if profiling {
+            m.reset(&h)?; m.prefill(&h, &toks, None)?;
+            prof::enable(true);
+            let gp = { h.begin_capture()?; m.step(&h, None)?; h.end_capture()? };
+            ptime("decode step", ts, &gp)?;
+            prof::enable(false);
+            h.graph_destroy(gp)?;
+            // eager vs graph (no profiler): the same step launched eagerly
+            m.reset(&h)?; m.prefill(&h, &toks, None)?;
+            for _ in 0..10 { m.step(&h, None)?; }
+            h.record(&e0)?; for _ in 0..50 { m.step(&h, None)?; } h.record(&e1)?;
+            let te = h.elapsed(&e0, &e1)? as f64 / 50.0;
+            println!("bench: decode step eager {te:.3} ms vs graph {ts:.3} ms (x{:.3})", te / ts);
+            eager.insert("decode step".into(), serde_json::json!({"graph_ms": ts, "eager_ms": te}));
+        }
         for k in 0..=nd {
             m.reset(&h)?; m.prefill(&h, &toks, None)?; m.spec_start(&h, &toks)?;
             let g = m.capture_round(&h, k)?;
             let tr = time(&mut || h.graph_launch(&g))?;
             println!("bench: round with {k} drafts (B={}) {tr:.3} ms = {:.2} x step", k + 1, tr / ts);
+            if profiling {
+                h.graph_destroy(g)?;
+                m.reset(&h)?; m.prefill(&h, &toks, None)?; m.spec_start(&h, &toks)?;
+                prof::enable(true);
+                let gp = m.capture_round(&h, k)?;
+                ptime(&m.round_label(k), tr, &gp)?;
+                prof::enable(false);
+                h.graph_destroy(gp)?;
+                m.reset(&h)?; m.prefill(&h, &toks, None)?; m.spec_start(&h, &toks)?;
+                for _ in 0..5 { m.spec_round(&h, k)?; }
+                h.record(&e0)?; for _ in 0..30 { m.spec_round(&h, k)?; } h.record(&e1)?;
+                let te = h.elapsed(&e0, &e1)? as f64 / 30.0;
+                println!("bench: round with {k} drafts eager {te:.3} ms vs graph {tr:.3} ms (x{:.3})", te / tr);
+                eager.insert(m.round_label(k), serde_json::json!({"graph_ms": tr, "eager_ms": te}));
+            }
+        }
+        if profiling { prof::note("eager_vs_graph", serde_json::Value::Object(eager)); }
+        // Opt 8: the generation loop as Spec::run drives it (graph launch, then the blocking result readback that the
+        // host needs before the next round): wall time per round incl. launch + sync + copy latency, nd = max drafts
+        if nd > 0 {
+            m.reset(&h)?; m.prefill(&h, &toks, None)?; m.spec_start(&h, &toks)?;
+            let g = m.capture_round(&h, nd)?;
+            let mut walls = vec![];
+            for _ in 0..3 {
+                for _ in 0..10 { h.graph_launch(&g)?; m.round_result(&h, nd)?; }
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 { h.graph_launch(&g)?; m.round_result(&h, nd)?; }
+                walls.push(t0.elapsed().as_secs_f64() * 10.0);
+            }
+            walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("bench: loop round with {nd} drafts + readback {:.3} ms wall (median of 3 x 100; min {:.3})", walls[1], walls[0]);
+            if profiling {
+                // the same loop profiled: the GPU idle time before each round (gaps "loop+readback") = host round trip
+                h.graph_destroy(g)?;
+                m.reset(&h)?; m.prefill(&h, &toks, None)?; m.spec_start(&h, &toks)?;
+                prof::enable(true);
+                let gp = m.capture_round(&h, nd)?;
+                for _ in 0..10 { h.graph_launch(&gp)?; m.round_result(&h, nd)?; }
+                prof::discard(&h)?;
+                prof::gap_label("loop+readback");
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 {
+                    let t1 = std::time::Instant::now();
+                    h.graph_launch(&gp)?;
+                    let t2 = std::time::Instant::now();
+                    m.round_result(&h, nd)?;
+                    prof::host_ms("loop: graph launch call", (t2 - t1).as_secs_f64() * 1e3);
+                    prof::host_ms("loop: result wait + read", t2.elapsed().as_secs_f64() * 1e3);
+                }
+                let w = t0.elapsed().as_secs_f64() * 10.0;
+                prof::harvest(&h)?;
+                prof::enable(false);
+                prof::note("loop_round_wall_ms", serde_json::json!({"unprofiled_median": walls[1], "profiled": w, "nd": nd}));
+                println!("bench (profiled): loop round with {nd} drafts + readback {w:.3} ms wall (unprofiled {:.3})", walls[1]);
+                h.graph_destroy(gp)?;
+            }
+            m.reset(&h)?; m.prefill(&h, &toks, None)?;
+            let mut walls = vec![];
+            for _ in 0..3 {
+                for _ in 0..10 { h.graph_launch(&gstep)?; m.read_i32(&h, "tok")?; }
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 { h.graph_launch(&gstep)?; m.read_i32(&h, "tok")?; }
+                walls.push(t0.elapsed().as_secs_f64() * 10.0);
+            }
+            walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("bench: loop decode step + readback {:.3} ms wall (median of 3 x 100; min {:.3})", walls[1], walls[0]);
         }
     }
     let (free, total) = h.mem_info()?;
     println!("VRAM at end: used by all processes {} MB of {} MB", (total - free) >> 20, total >> 20);
+    if profiling { prof::finish(&h)?; }
     Ok(())
 }
 
-/// bitwise check: batched dense GEMV (NB 2..4) vs the batch-1 kernel, per token. xtx gemvb-test <gguf> <tensor>..
+/// bitwise check: batched dense GEMV (NB 2..5) vs the batch-1 kernel, per token. xtx gemvb-test <gguf> <tensor>..
 pub fn gemvb_test(a: &[String], path: &str) -> Result<()> {
     let g = Gguf::open(path)?;
     let h = Hip::new()?;
@@ -627,7 +847,7 @@ pub fn gemvb_test(a: &[String], path: &str) -> Result<()> {
         let t = g.tensor(name)?;
         let (k, nrows) = (t.dims[0] as usize, t.dims[1] as usize);
         let w = h.alloc(t.n_bytes() as usize)?; h.h2d(&w, g.bytes(t))?;
-        let nb = 4;
+        let nb = 5;
         let x: Vec<f32> = (0..nb * k).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 40) as f32 / 16777216.0 - 0.5) * 0.2 }).collect();
         let dx = h.alloc(x.len() * 4)?; h.h2d(&dx, crate::as_bytes(&x))?;
         let xq = ks.alloc_xq(&h, x.len())?;
@@ -652,5 +872,66 @@ pub fn gemvb_test(a: &[String], path: &str) -> Result<()> {
             println!("{name} {:?} K={k} rows={nrows} cfg={:?} NB={nbt}: {} of {} values differ (max |d| {md:e})", t.qtype, QKernels::default_cfg(t.qtype, k), nd, a1.len());
         }
     }
+    Ok(())
+}
+
+/// sample_b penalty test (no model): random logits rows, a wrapped penalty ring and verify tokens, windows from 1 to
+/// beyond the ring; the penalised logits (greedy mode leaves them in place) are compared with a host reference of
+/// llama.cpp's penalties sampler (each distinct token of the window once: repeat, then frequency * count + presence),
+/// the greedy pick with the host argmax, and the occurrence counters must be zero again. xtx sample-test
+pub fn sample_test(_a: &[String]) -> Result<()> {
+    let h = Hip::new()?;
+    let md = h.load_module(&std::fs::read("kernels/model.hsaco")?)?;
+    let k = h.kernel(&md, "sample_b")?;
+    let (n, nb, ring) = (248320usize, 4usize, 4096usize);
+    let mut s = 0x9E3779B97F4A7C15u64;
+    let mut rnd = |m: u64| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s % m };
+    let (rep, fpen, ppen) = (1.3f32, 0.2f32, 0.4f32);
+    let lg: Vec<f32> = (0..nb * n).map(|_| (rnd(20000) as f32 - 10000.0) / 1000.0).collect();
+    let hc = 5000usize;   // wrapped: entries hc-ring..hc are live
+    let mut ringv = vec![0i32; ring + 1];
+    let mut seq = vec![];   // committed tokens in order (global index g -> ring[g & (ring-1)])
+    for g in 0..hc { let t = if rnd(4) == 0 { rnd(n as u64) } else { rnd(3000) } as i32; seq.push(t); ringv[g & (ring - 1)] = t; }
+    ringv[ring] = hc as i32;
+    let vt: Vec<i32> = (0..nb).map(|_| rnd(3000) as i32).collect();
+    let (dl, dh, dv, dp, dout, dc, dsp) = (h.alloc(nb * n * 4)?, h.alloc((ring + 1) * 4)?, h.alloc(nb * 4)?, h.alloc(4)?, h.alloc(nb * 4)?, h.alloc(nb * n * 4)?, h.alloc(16 * 4)?);
+    h.h2d(&dh, &i32s(&ringv))?; h.h2d(&dv, &i32s(&vt))?; h.h2d(&dp, &i32s(&[7]))?; h.memset(&dc, 0)?;
+    let mut bad = 0;
+    for &win in &[0usize, 1, 64, 65, 100, 1000, 4096, 4100, 9999] {
+        h.h2d(&dl, &lg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        let sp: [f32; 16] = [1.0, 0.0, 40.0, 1.0, 0.0, rep, fpen, ppen, win as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        h.h2d(&dsp, &sp.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        h.run(&k, (nb as u32, 1, 1), 1024, &mut Args::new().buf(&dl).i32(n as i32).buf(&dsp).buf(&dh).i32((ring - 1) as i32).buf(&dv).buf(&dp).buf(&dout).buf(&dc))?;
+        h.sync()?;
+        let mut got = vec![0u8; nb * n * 4]; h.d2h(&mut got, &dl)?;
+        let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut picks = vec![0u8; nb * 4]; h.d2h(&mut picks, &dout)?;
+        let mut cz = vec![0u8; nb * n * 4]; h.d2h(&mut cz, &dc)?;
+        let nonzero = cz.iter().filter(|&&b| b != 0).count();
+        let (mut maxd, mut nd, mut npen) = (0f32, 0usize, 0usize);
+        for r in 0..nb {
+            // window: last `win` of (live ring entries, vt[0..=r])
+            let mut w: Vec<i32> = seq[hc - ring.min(hc)..].to_vec();
+            w.extend_from_slice(&vt[..=r]);
+            let w = &w[w.len().saturating_sub(win)..];
+            let mut cnt = std::collections::HashMap::new();
+            for &t in w { *cnt.entry(t).or_insert(0usize) += 1; }
+            let mut want = lg[r * n..(r + 1) * n].to_vec();
+            for (&t, &c) in &cnt {
+                let mut l = want[t as usize];
+                l = if l <= 0.0 { l * rep } else { l / rep };
+                l -= c as f32 * fpen + ppen;
+                want[t as usize] = l;
+            }
+            npen += cnt.len();
+            for i in 0..n { let d = (got[r * n + i] - want[i]).abs(); if d > 2e-6 * want[i].abs().max(1.0) { nd += 1; } maxd = maxd.max(d); }
+            let am = want.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+            if i32::from_le_bytes(picks[r * 4..r * 4 + 4].try_into().unwrap()) as usize != am { nd += 1; }
+        }
+        println!("window {win:>5}: {npen} penalised (row, token) pairs, {nd} values/picks differ from the host reference (max |d| {maxd:e}), counters non-zero after: {nonzero} bytes");
+        if nd > 0 || nonzero > 0 { bad += 1; }
+    }
+    println!("sample-test: {}", if bad == 0 { "PASS" } else { "FAIL" });
+    if bad > 0 { bail!("sample-test failed"); }
     Ok(())
 }

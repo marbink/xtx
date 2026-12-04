@@ -12,9 +12,13 @@ pub struct PK {
     gemmf: HashMap<QType, Kernel>,
     /// prefill flash attention per KV format (key: KvFmt::tag), decode/verify attention per (format, tokens 1..=5)
     fattn: HashMap<&'static str, Kernel>,
+    /// Opt 10: the masked tail pass of each fattn kernel
+    fattn_t: HashMap<&'static str, Kernel>,
     fdq: HashMap<(&'static str, usize), Kernel>,
     fdw: HashMap<&'static str, Kernel>,
-    /// decode / verify attention kernel: "fdw" WMMA (default), "fdq" dot2 (the M3-M5 fdec arithmetic); env XTX_DEC_ATTN
+    fdx: HashMap<&'static str, Kernel>,
+    /// decode / verify attention kernel: "fdx" WMMA, 4 waves per (token, split) (Opt 9, default), "fdw" WMMA one wave per
+    /// split (Opt 8 and before; same results), "fdq" dot2 (the M3-M5 fdec arithmetic); env XTX_DEC_ATTN
     pub dec_attn: String,
     pub merge: Kernel,
     pub merge_b: Kernel,
@@ -92,15 +96,17 @@ impl PK {
         gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
         gemmf.insert(QType::BF16, h.kernel(&m, "gemmf_bf16")?);
         let k = |n: &str| h.kernel(&m, n);
-        let (mut fattn, mut fdq, mut fdw) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut fattn, mut fattn_t, mut fdq, mut fdw, mut fdx) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         for tag in ["hh", "qh", "hq", "qq"] {
             fattn.insert(tag, k(&format!("fattn_{tag}"))?);
-            if tag == "hh" { fattn.insert("chunk", k("fattn_chunk")?); }
+            fattn_t.insert(tag, k(&format!("fattn_{tag}_t"))?);
+            if tag == "hh" { fattn.insert("chunk", k("fattn_chunk")?); fattn_t.insert("chunk", k("fattn_chunk_t")?); }
             fdw.insert(tag, k(&format!("fdw_{tag}"))?);
+            fdx.insert(tag, k(&format!("fdx_{tag}"))?);
             for nt in 1..=5 { fdq.insert((tag, nt), k(&format!("fdq_{tag}_{nt}"))?); }
         }
         Ok(Self {
-            gemm, gemmf, fattn, fdq, fdw, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdw".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
+            gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
@@ -142,9 +148,15 @@ impl PK {
         let nct = t.div_ceil(2);
         let cw: usize = if nsplit >= 4 { 1 } else { 4 };
         let (gx, gz) = if cw == 4 { (nct.div_ceil(4), nsplit) } else { (nct, nsplit.div_ceil(4)) };
-        h.run(&self.fattn[tag], (gx as u32, 2, gz as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64)
-            .i64(hsv as i64).i32(ctx as i32).i32(t as i32).ptr(posp).i32(cw as i32).i32(nsplit as i32).ptr(po).ptr(pml)
-            .i32(jlo.min(i32::MAX as usize) as i32).i32(jhi.min(i32::MAX as usize) as i32).i32(cont as i32))
+        // Opt 10: hot pass then masked tail pass (exact per-token masking); the hot pass leaves the hi-half sums l after
+        // the (max, sum) pairs: pml holds nsplit * t * 16 * 3 floats (PML_PER_ROW)
+        let plh = unsafe { (pml as *mut f32).add(nsplit * t * 16 * 2) } as *mut c_void;
+        for k in [&self.fattn[tag], &self.fattn_t[tag]] {
+            h.run(k, (gx as u32, 2, gz as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64)
+                .i64(hsv as i64).i32(ctx as i32).i32(t as i32).ptr(posp).i32(cw as i32).i32(nsplit as i32).ptr(po).ptr(pml)
+                .i32(jlo.min(i32::MAX as usize) as i32).i32(jhi.min(i32::MAX as usize) as i32).i32(cont as i32).ptr(plh))?;
+        }
+        Ok(())
     }
     /// prefill attention over a q8_0 cache: keys in chunks of `chunk` dequantised into the f16 scratch (kscr/vscr, head
     /// stride chunk*512 bytes), the f16 kernel continues its online softmax chunk by chunk (nsplit 1). total = keys seen
@@ -170,7 +182,7 @@ impl PK {
             // one chunk holds every key: the plain f16 kernel (faster code than the range-limited one)
             let tag = if total <= chunk { "hh" } else { "chunk" };
             self.fattn_x(h, tag, q16, kp, vp, hsk, hsv, ctx, t, posp, 1, o, ml, k0, k0 + chunk, false)?;
-            n += 1;
+            n += 2;
             if ci > 0 { h.run(&self.attn_acc, (16, t as u32, 1), 256, &mut Args::new().ptr(po).ptr(pml).ptr(po2).ptr(pml2))?; n += 1; }
         }
         Ok(n)
@@ -180,6 +192,11 @@ impl PK {
     pub fn fdq(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
                nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
         if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
+        if self.dec_attn == "fdx" {
+            return h.run(&self.fdx[kv.tag()], (nt as u32, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
+                .ptr(kc).ptr(vc).i64(kv.hsk(ctx) as i64).i64(kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp)
+                .i32(nsplit as i32).ptr(po).ptr(pml));
+        }
         if self.dec_attn == "fdw" {
             let cw = match nt { 1 => 1, 2 => 2, _ => 4 };
             return h.run(&self.fdw[kv.tag()], (nt.div_ceil(cw) as u32, 2, (nsplit * cw).div_ceil(4) as u32), 128, &mut Args::new().ptr(q16)

@@ -9,13 +9,15 @@ without learning; never sent unless --no-learn, so llama-server and non-adaptive
 name_match, all_names_match, args_exact, args_sim, leaked_markup, text_ok); summary keys as replay_eval.py ([rate, n]).
 The replay set is read by path; nothing of its contents or of the responses is printed or stored: only per-request
 timings / counts / booleans and the aggregate summary.
-  opt6_replay.py --set REPLAY.json --label L --out DIR [--parity odd|even|all] [--no-learn] [--eval] [--url URL]"""
-import argparse, json, os, re, time, urllib.request
+--hash (Opt 10): a sha256 digest of every response message (tool-call ids removed) per row, for identity checks.
+  opt6_replay.py --set REPLAY.json --label L --out DIR [--parity odd|even|all] [--no-learn] [--eval] [--hash] [--url URL]"""
+import argparse, hashlib, json, os, re, time, urllib.request
 ap = argparse.ArgumentParser()
 ap.add_argument('--url', default='http://localhost:8080'); ap.add_argument('--label', required=True)
 ap.add_argument('--out', required=True); ap.add_argument('--set', required=True)
 ap.add_argument('--limit', type=int, default=0); ap.add_argument('--parity', choices=['odd', 'even', 'all'], default='all'); ap.add_argument('--no-learn', action='store_true')
-ap.add_argument('--eval', action='store_true')
+ap.add_argument('--eval', action='store_true'); ap.add_argument('--max-tokens', type=int, default=1024, help='per request (dev identity runs on partial models)')
+ap.add_argument('--hash', action='store_true', help='store a sha256 of each response message (tool-call ids removed) for identity checks')
 a = ap.parse_args()
 d = json.load(open(a.set))
 tools, items = d['tools'], d['items'][:a.limit or None]
@@ -63,7 +65,7 @@ def score(row, r, rec):   # identical to replay_eval.py
 rows = []
 for n in sel:
     body = {'model': 'x', 'messages': items[n]['messages'], 'tools': tools, 'tool_choice': 'auto', 'temperature': 0,
-            'max_tokens': 1024, 'stream': False, 'chat_template_kwargs': {'enable_thinking': False}}
+            'max_tokens': a.max_tokens, 'stream': False, 'chat_template_kwargs': {'enable_thinking': False}}
     if a.no_learn: body['xtx_draft_learn'] = False
     t0 = time.perf_counter()
     try:
@@ -74,6 +76,9 @@ for n in sel:
     t = r.get('timings') or {}
     row = {'i': n, 'wall': time.perf_counter() - t0, 'pn': t.get('prompt_n'), 'pms': t.get('prompt_ms'), 'cache': t.get('cache_n'),
            'gn': t.get('predicted_n'), 'gms': t.get('predicted_ms'), 'dn': t.get('draft_n'), 'da': t.get('draft_n_accepted')}
+    if a.hash:   # identity across engines/builds: a digest only (no content stored)
+        msg = dict(r['choices'][0]['message']); msg['tool_calls'] = [c['function'] for c in msg.get('tool_calls') or []]
+        row['h'] = hashlib.sha256(json.dumps([msg, r['choices'][0].get('finish_reason')], sort_keys=True).encode()).hexdigest()[:16]
     if a.eval:
         try: score(row, r, items[n]['recorded'])
         except (KeyError, IndexError, TypeError) as e: row['eval_error'] = type(e).__name__
@@ -84,7 +89,8 @@ pn, pms = sum(r['pn'] or 0 for r in ok), sum(r['pms'] or 0 for r in ok)
 dn, da = sum(r['dn'] or 0 for r in ok), sum(r['da'] or 0 for r in ok)
 s = {'label': a.label, 'parity': a.parity, 'learn': not a.no_learn, 'turns': len(ok), 'errors': len(rows) - len(ok),
      'tg_tps': gn / gms * 1000 if gms else None, 'pp_tps': pn / pms * 1000 if pms else None, 'draft_acc': da / dn if dn else None,
-     'wall_s': sum(r['wall'] for r in ok), 'gen_tokens': gn, 'prompt_tokens': pn}
+     'wall_s': sum(r['wall'] for r in ok), 'gen_tokens': gn, 'prompt_tokens': pn,
+     'cache_tokens': sum(r['cache'] or 0 for r in ok), 'prompt_ms': pms, 'gen_ms': gms}
 if a.eval:
     def rate(key, pool):
         v = [r[key] for r in pool if r.get(key) is not None]

@@ -11,11 +11,15 @@
 //! speculative round is cut there (Model::spec_fixup), so drafts never carry a token the grammar rejects.
 //! Prompt cache: device snapshots of the recurrent state (a fixed pool allocated at load), the KV cache of the current
 //! sequence stays on the device; a diverging prompt saves the current sequence to host RAM within --cache-ram MB (LRU).
+//! Opt 10: anchor snapshots (end of the system/tools message, divergence points, optional intervals) taken during the
+//! prefill, so that a request sharing only a prefix with the device sequence resumes from the longest live snapshot at or
+//! before the divergence; snapshots are keyed by their token prefix (live while the device KV holds it).
 use crate::chat;
 use crate::gen::Spec;
 use crate::gguf::{Gguf, Val};
 use crate::grammar::{GVocab, ToolGrammar};
 use crate::hip::{DevBuf, Hip};
+use std::ffi::c_void;
 use crate::model::spec::Sampling;
 use crate::model::{Model, GSTATE, RING};
 use crate::tokenizer::Tokenizer;
@@ -32,7 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 enum Out { Chunk(String), Done(u16, String) }
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Chat, Native, OaiText, DvReload, DvReset }
+enum Kind { Chat, Native, OaiText, DvReload, DvReset, Prof }
 struct Job { kind: Kind, body: Value, tx: Sender<Out>, cancel: Arc<AtomicBool> }
 
 const LOADING: u8 = 0; const READY: u8 = 1; const FATAL: u8 = 2;
@@ -41,6 +45,8 @@ struct Shared {
     queued: AtomicUsize, busy: AtomicBool, defaults: Sampling,
     /// Opt 6: GET /draft-vocab (aggregates only, updated by the engine thread)
     dv: Mutex<Value>,
+    /// profiler status (GET /profile), updated by the engine thread
+    prof: Mutex<Value>,
 }
 
 /// SIGTERM / SIGINT: the engine thread saves the draft-vocabulary state (if any) and exits between requests
@@ -139,8 +145,20 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
                 "is_sleeping": false, "build_info": "xtx"}).to_string())
         }
         ("GET", "/slots") => respond(&mut st, 200, &json!([{"id": 0, "n_ctx": sh.ctx, "speculative": true, "is_processing": sh.busy.load(Ordering::SeqCst),
-            "n_queued": sh.queued.load(Ordering::SeqCst)}]).to_string()),
+            "n_queued": sh.queued.load(Ordering::SeqCst), "prompt_cache": sh.info.lock().unwrap().get("prompt_cache").cloned().unwrap_or(json!({}))}]).to_string()),
         ("GET", "/draft-vocab") => respond(&mut st, 200, &sh.dv.lock().unwrap().to_string()),
+        ("GET", "/profile") => respond(&mut st, 200, &sh.prof.lock().unwrap().to_string()),
+        ("POST", "/profile") => {
+            // {"action": "start", "file": NAME, "requests": N, "seconds": S} | {"action": "stop"} (writes the JSON) | {"action": "status"}
+            if state != READY { return respond(&mut st, 503, &err_json(503, "Loading model", "unavailable_error")); }
+            let b = match parse() { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
+            let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
+            sh.queued.fetch_add(1, Ordering::SeqCst);
+            if tx.send(Job { kind: Kind::Prof, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)) }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            loop {
+                match orx.recv() { Ok(Out::Done(code, body)) => return respond(&mut st, code, &body), Ok(_) => continue, Err(_) => return Ok(()) }
+            }
+        }
         ("POST", "/draft-vocab/reload") | ("POST", "/draft-vocab/reset") => {
             if state != READY { return respond(&mut st, 503, &err_json(503, "Loading model", "unavailable_error")); }
             let b = match parse() { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
@@ -209,8 +227,29 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
 }
 
 // ------------------------------------------------------------------------------------------------ engine
-/// a device snapshot slot of the prompt cache (allocated once at load)
-struct DevSnap { pos: usize, valid: bool, conv: DevBuf, state: DevBuf, pend: Vec<u8>, used: u64 }
+/// Opt 10: why a device snapshot was taken (eviction priority and statistics). End = the last prompt token of a request
+/// (continuation of the conversation); Head = end of the first message (system + tools); Branch = the point where the
+/// request left the previous sequence (a prefix shared by >= 2 sequences); Interval = every --anchor-interval tokens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SnapKind { End, Head, Branch, Interval }
+impl SnapKind {
+    fn name(self) -> &'static str { match self { SnapKind::End => "end", SnapKind::Head => "head", SnapKind::Branch => "branch", SnapKind::Interval => "interval" } }
+    fn anchor(self) -> bool { matches!(self, SnapKind::Head | SnapKind::Branch) }
+    fn rank(self) -> u8 { match self { SnapKind::Head => 3, SnapKind::Branch => 2, SnapKind::Interval => 1, SnapKind::End => 0 } }
+}
+/// a device snapshot slot of the prompt cache (allocated once at load). `toks` = the token prefix whose recurrent state it
+/// holds (pos tokens); it is usable while the device KV holds that prefix, i.e. while toks is a prefix of `cur` (live)
+struct DevSnap { pos: usize, valid: bool, conv: DevBuf, state: DevBuf, pend: Vec<u8>, used: u64, toks: Vec<i32>, kind: SnapKind }
+/// Opt 10 anchor policy (--anchors, --anchor-*)
+struct AnchorCfg { on: bool, head_min: usize, branch_min: usize, interval: usize, save_min: usize }
+/// Opt 10 prompt-cache counters (GET /slots, /health "prompt_cache")
+#[derive(Default)]
+struct CacheStats {
+    requests: u64, prompt_tokens: u64, cache_tokens: u64, prefill_tokens: u64,
+    hit_end: u64, hit_anchor: u64, hit_host: u64, miss: u64, anchor_tokens: u64,
+    taken: [u64; 4], host_saves: u64, host_restores: u64, evicted_live: u64,
+    snap_ms: f64, save_ms: f64, restore_ms: f64,
+}
 struct HostEntry { toks: Vec<i32>, conv: Vec<u8>, state: Vec<u8>, pend: Vec<u8>, kv: Vec<u8>, used: u64 }
 impl HostEntry { fn bytes(&self) -> usize { self.conv.len() + self.state.len() + self.pend.len() + self.kv.len() } }
 
@@ -238,10 +277,16 @@ fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { 
 struct Engine<'a, 'g> {
     m: &'a Model<'g>, h: &'a Hip, tk: &'a Tokenizer, spec: Spec, gv: GVocab, trigger: i32, protect: chat::Protect,
     cur: Vec<i32>, snaps: Vec<DevSnap>, host: Vec<HostEntry>, host_budget: usize, clock: u64, eog: Vec<i32>,
+    /// Opt 10: anchor snapshots (policy, <|im_start|> id, counters, device MB per snapshot)
+    ac: AnchorCfg, im_start: Option<i32>, cs: CacheStats, snap_mb: f64,
+    /// pinned host staging buffer for the host prompt cache copies (None with --cache-ram 0)
+    stage: Option<(DevBuf, [crate::hip::Event; 2])>,
     vram_base: usize, vram_peak: usize, total: usize, sh: Arc<Shared>, log: bool,
     n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
     /// Opt 6: adaptive draft vocabulary (None: full head or the static Opt 5 head)
     dv: Option<crate::adapt::Adapt>,
+    /// profiler session: (file, stop after N requests, stop at this time, requests so far, started), directory for /profile files
+    prof: Option<(String, usize, Option<Instant>, usize, Instant)>, prof_dir: String, cmd: Vec<String>,
 }
 
 struct GenReq { prompt: Vec<i32>, samp: Sampling, max_new: usize, stops: Vec<String>, ignore_eos: bool, n_probs: usize, test_delay_ms: u64, learn: bool }
@@ -267,20 +312,51 @@ fn row_probs(row: &[f32], tok: i32, n: usize) -> TokProb {
 }
 
 impl<'a, 'g> Engine<'a, 'g> {
+    /// device segments (ptr, bytes, output index) -> host vectors, through the pinned staging buffer when there is one
+    /// (pageable hipMemcpy d2h ran at ~1 GB/s): pieces of up to half the buffer, double-buffered (the DMA of piece i
+    /// overlaps the host copy-out of piece i-1)
+    fn d2h_segments(&self, segs: &[(*mut c_void, usize, usize)], outs: &mut [&mut Vec<u8>]) -> Result<()> {
+        let Some((st, ev)) = self.stage.as_ref() else {
+            for &(dp, len, k) in segs { let v = &mut *outs[k]; let o = v.len(); v.resize(o + len, 0); self.h.d2h_ptr(&mut v[o..], dp)?; }
+            return Ok(());
+        };
+        let half = st.bytes / 2;
+        let pieces: Vec<(*mut c_void, usize, usize)> = segs.iter().flat_map(|&(dp, len, k)| (0..len).step_by(half)
+            .map(move |o| (unsafe { (dp as *mut u8).add(o) } as *mut c_void, (len - o).min(half), k))).collect();
+        let hb = |i: usize| unsafe { (st.ptr as *mut u8).add((i % 2) * half) };
+        for i in 0..=pieces.len() {
+            if i < pieces.len() { self.h.d2h_async(hb(i) as *mut c_void, pieces[i].0, pieces[i].1)?; self.h.record(&ev[i % 2])?; }
+            if i > 0 {
+                let (_, n, k) = pieces[i - 1];
+                self.h.event_sync(&ev[(i - 1) % 2])?;
+                outs[k].extend_from_slice(unsafe { std::slice::from_raw_parts(hb(i - 1), n) });
+            }
+        }
+        Ok(())
+    }
+    fn h2d_staged(&self, dp: *mut c_void, src: &[u8]) -> Result<()> {
+        let Some((st, _)) = self.stage.as_ref() else { return self.h.h2d_ptr(dp, src); };
+        for (k, c) in src.chunks(st.bytes).enumerate() {
+            let buf = unsafe { std::slice::from_raw_parts_mut(st.ptr as *mut u8, c.len()) };
+            buf.copy_from_slice(c);
+            self.h.h2d_ptr(unsafe { (dp as *mut u8).add(k * st.bytes) } as *mut c_void, buf)?;
+        }
+        Ok(())
+    }
     fn kv_copy(&self, pos: usize, host: Option<&mut Vec<u8>>, src: Option<&[u8]>) -> Result<()> {
         // KV of positions [0, pos) of every KV layer and kv head (format-dependent regions, Model::kv_regions)
         let mut off = 0;
         let mut hv = host;
         for (dp, len) in self.m.kv_regions(pos) {
-            if let Some(v) = hv.as_deref_mut() { let o = v.len(); v.resize(o + len, 0); self.h.d2h_ptr(&mut v[o..], dp)?; }
-            if let Some(s) = src { self.h.h2d_ptr(dp, &s[off..off + len])?; off += len; }
+            if let Some(v) = hv.as_deref_mut() { self.d2h_segments(&[(dp, len, 0)], &mut [v])?; }
+            if let Some(s) = src { self.h2d_staged(dp, &s[off..off + len])?; off += len; }
         }
         Ok(())
     }
     fn host_bytes(&self) -> usize { self.host.iter().map(|e| e.bytes()).sum() }
     fn save_to_host(&mut self) -> Result<()> {
         // the longest valid device snapshot of the current sequence
-        let Some(si) = (0..self.snaps.len()).filter(|&i| self.snaps[i].valid).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
+        let Some(si) = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
         let pos = self.snaps[si].pos;
         if std::env::var("XTX_DEBUG_CACHE").is_ok() { println!("save_to_host: snapshot pos {pos}, cur {}, host entries {}", self.cur.len(), self.host.len()); }
         if pos < 512 || pos > self.cur.len() || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.cur[..pos]) { return Ok(()); }
@@ -290,52 +366,141 @@ impl<'a, 'g> Engine<'a, 'g> {
             let i = (0..self.host.len()).min_by_key(|&i| self.host[i].used).unwrap();
             self.host.remove(i);
         }
-        let mut kv = Vec::with_capacity(need);
+        let t0 = Instant::now();
         self.h.sync()?;
-        self.kv_copy(pos, Some(&mut kv), None)?;
+        // one pipelined pass over the KV regions [0, pos), the snapshot's conv ring and state
         let s = &self.snaps[si];
-        let mut conv = vec![0u8; s.conv.bytes]; self.h.d2h(&mut conv, &s.conv)?;
-        let mut state = vec![0u8; s.state.bytes]; self.h.d2h(&mut state, &s.state)?;
+        let mut segs: Vec<(*mut c_void, usize, usize)> = self.m.kv_regions(pos).into_iter().map(|(dp, len)| (dp, len, 0)).collect();
+        segs.push((s.conv.ptr, s.conv.bytes, 1)); segs.push((s.state.ptr, s.state.bytes, 2));
+        let (mut kv, mut conv, mut state) = (Vec::with_capacity(need), Vec::with_capacity(s.conv.bytes), Vec::with_capacity(s.state.bytes));
+        self.d2h_segments(&segs, &mut [&mut kv, &mut conv, &mut state])?;
         self.clock += 1;
         self.host.push(HostEntry { toks: self.cur[..pos].to_vec(), conv, state, pend: s.pend.clone(), kv, used: self.clock });
+        self.cs.host_saves += 1; self.cs.save_ms += t0.elapsed().as_secs_f64() * 1e3;
         if self.log { println!("prompt cache: saved {pos} tokens to host RAM ({} MB; {} entries, {} MB of {} MB)", need >> 20, self.host.len(), self.host_bytes() >> 20, self.host_budget >> 20); }
         Ok(())
     }
-    /// LRU slot of the pool (an invalid one first)
-    fn snap_slot(&self) -> usize { (0..self.snaps.len()).min_by_key(|&i| (self.snaps[i].valid, self.snaps[i].used)).unwrap() }
-    fn take_snapshot(&mut self, pos: usize) -> Result<()> {
+    /// a snapshot is live while the device KV holds its token prefix (its toks are a prefix of `cur`)
+    fn live(&self, i: usize) -> bool { let s = &self.snaps[i]; s.valid && s.pos <= self.cur.len() && s.toks[..] == self.cur[..s.pos] }
+    /// the pool slot to overwrite (Opt 10 eviction order): never used, dead (the device left its prefix; dead Head/Branch
+    /// anchors after dead End snapshots: a host restore of a sequence through them revives them), Interval anchors
+    /// and End snapshots that a longer live snapshot extends (oldest first), Head/Branch anchors beyond half of the pool
+    /// (LRU; every request whose prompt passes through an anchor refreshes it), then the rest by LRU
+    fn snap_slot(&self) -> usize {
+        let n = self.snaps.len();
+        let live: Vec<bool> = (0..n).map(|i| self.live(i)).collect();
+        let n_anchor = (0..n).filter(|&i| live[i] && self.snaps[i].kind.anchor()).count();
+        let top = (0..n).filter(|&i| live[i]).map(|i| self.snaps[i].pos).max().unwrap_or(0);
+        let tier = |i: usize| -> u8 {
+            let s = &self.snaps[i];
+            if !s.valid { return 0; }
+            if !live[i] { return if s.kind.anchor() { 2 } else { 1 }; }
+            let dom = s.pos < top;
+            match s.kind {
+                SnapKind::Interval => if dom { 3 } else { 6 },
+                SnapKind::End => if dom { 4 } else { 6 },
+                _ => if n_anchor > (n / 2).max(1) { 5 } else { 7 },
+            }
+        };
+        (0..n).min_by_key(|&i| (tier(i), self.snaps[i].used, self.snaps[i].pos)).unwrap()
+    }
+    /// snapshot the recurrent state after `cur` (= the first `pos` prompt tokens, all prefilled)
+    fn take_snapshot(&mut self, pos: usize, kind: SnapKind) -> Result<()> {
         if self.snaps.is_empty() { return Ok(()); }
+        debug_assert_eq!(self.cur.len(), pos);
         self.clock += 1;
+        if let Some(i) = (0..self.snaps.len()).find(|&i| self.snaps[i].pos == pos && self.live(i)) {
+            if kind.rank() > self.snaps[i].kind.rank() { self.snaps[i].kind = kind; }
+            self.snaps[i].used = self.clock;
+            return Ok(());
+        }
+        let t0 = Instant::now();
         let pend = if self.m.has_mtp() { self.m.read_pend(self.h)? } else { vec![] };
         let i = self.snap_slot();
+        if self.live(i) { self.cs.evicted_live += 1; }
         self.m.snapshot_into(self.h, &self.snaps[i].conv, &self.snaps[i].state)?;
+        let toks = self.cur[..pos].to_vec();
         let s = &mut self.snaps[i];
-        s.pos = pos; s.pend = pend; s.used = self.clock; s.valid = true;
+        s.pos = pos; s.pend = pend; s.used = self.clock; s.valid = true; s.toks = toks; s.kind = kind;
+        if kind != SnapKind::End { self.cs.taken[kind.rank() as usize] += 1; }
+        self.cs.snap_ms += t0.elapsed().as_secs_f64() * 1e3;
+        if std::env::var("XTX_DEBUG_CACHE").is_ok() { println!("snapshot: {} at {pos} into slot {i}", kind.name()); }
         Ok(())
+    }
+    /// Opt 10: where the prefill of prompt[reused..p-1] stops for an anchor snapshot (sorted, distinct, inside the range):
+    /// the 2nd <|im_start|> (end of the system/tools message), the divergence point from the previous sequence (l0), and
+    /// every --anchor-interval tokens (absolute positions)
+    fn anchor_cuts(&self, prompt: &[i32], reused: usize, l0: usize) -> Vec<(usize, SnapKind)> {
+        let end = prompt.len() - 1;
+        let mut v: Vec<(usize, SnapKind)> = vec![];
+        if !self.ac.on || self.snaps.len() < 2 { return v; }
+        if let Some(im) = self.im_start {
+            if let Some(hp) = prompt.iter().enumerate().filter(|(_, &t)| t == im).map(|(i, _)| i).nth(1) {
+                if hp >= self.ac.head_min && hp > reused && hp < end { v.push((hp, SnapKind::Head)); }
+            }
+        }
+        if l0 >= reused + self.ac.branch_min.max(1) && l0 < end { v.push((l0, SnapKind::Branch)); }
+        if self.ac.interval > 0 {
+            let mut k = (reused / self.ac.interval + 1) * self.ac.interval;
+            while k < end { v.push((k, SnapKind::Interval)); k += self.ac.interval; }
+        }
+        v.sort_by_key(|&(pos, k)| (pos, std::cmp::Reverse(k.rank())));
+        v.dedup_by_key(|x| x.0);
+        v
+    }
+    fn cache_info(&self) -> Value {
+        let c = &self.cs;
+        let pool: Vec<Value> = (0..self.snaps.len()).filter(|&i| self.snaps[i].valid)
+            .map(|i| json!({"pos": self.snaps[i].pos, "kind": self.snaps[i].kind.name(), "live": self.live(i)})).collect();
+        json!({"anchors": self.ac.on, "anchor_head_min": self.ac.head_min, "anchor_branch_min": self.ac.branch_min, "anchor_interval": self.ac.interval,
+            "anchor_save_min": self.ac.save_min, "snapshots": self.snaps.len(), "snapshot_mb": (self.snap_mb * 10.0).round() / 10.0,
+            "requests": c.requests, "prompt_tokens": c.prompt_tokens, "cache_tokens": c.cache_tokens, "prefill_tokens": c.prefill_tokens,
+            "reuse_rate": if c.prompt_tokens > 0 { c.cache_tokens as f64 / c.prompt_tokens as f64 } else { 0.0 },
+            "hits": {"end": c.hit_end, "anchor": c.hit_anchor, "host": c.hit_host, "miss": c.miss}, "anchor_hit_tokens": c.anchor_tokens,
+            "anchors_taken": {"head": c.taken[3], "branch": c.taken[2], "interval": c.taken[1]},
+            "host_saves": c.host_saves, "host_restores": c.host_restores, "host_entries": self.host.len(), "host_mb": self.host_bytes() >> 20,
+            "evicted_live": c.evicted_live, "snapshot_ms": (c.snap_ms * 10.0).round() / 10.0, "host_save_ms": c.save_ms.round(), "host_restore_ms": c.restore_ms.round(),
+            "pool": pool})
     }
     fn invalidate(&mut self) { for s in self.snaps.iter_mut() { s.valid = false; } }
     /// forget the device sequence (after an error: the next request starts from a clean state)
     fn reset_all(&mut self) -> Result<()> { self.invalidate(); self.cur.clear(); self.m.reset(self.h) }
 
-    /// bring the device to a state that holds a prefix of `prompt` (< prompt.len()); returns the reused length
-    fn prepare(&mut self, prompt: &[i32]) -> Result<usize> {
+    /// bring the device to a state that holds a prefix of `prompt` (< prompt.len()); returns (the reused length, the
+    /// common prefix with the previous device sequence)
+    fn prepare(&mut self, prompt: &[i32]) -> Result<(usize, usize)> {
         let p = prompt.len();
         let l = lcp(prompt, &self.cur).min(p - 1);
-        let dev = self.snaps.iter().enumerate().filter(|(_, s)| s.valid && s.pos <= l && s.pos > 0).max_by_key(|(_, s)| s.pos).map(|(i, s)| (i, s.pos));
-        let hostc = self.host.iter().enumerate().filter(|(_, e)| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).max_by_key(|(_, e)| e.toks.len())
-            .map(|(i, e)| (i, e.toks.len()));
+        self.clock += 1;
+        // every live snapshot on the prompt's path counts as used (LRU: a shared head anchor stays warm)
+        for i in 0..self.snaps.len() { if self.snaps[i].pos <= l && self.live(i) { self.snaps[i].used = self.clock; } }
+        let dev = (0..self.snaps.len()).filter(|&i| self.snaps[i].pos > 0 && self.snaps[i].pos <= l && self.live(i)).max_by_key(|&i| self.snaps[i].pos)
+            .map(|i| (i, self.snaps[i].pos));
         let dpos = dev.map(|d| d.1).unwrap_or(0);
-        if let Some((hi, hpos)) = hostc.filter(|&(_, hp)| hp > dpos + 256) {
+        // Opt 10: the device is about to leave its sequence well before its end: keep that sequence in host RAM (KV +
+        // state of its longest live snapshot) so that a return to it (parent agent after a sub-agent, other branch) is a
+        // restore instead of a re-prefill
+        if self.ac.on {
+            let tip = (0..self.snaps.len()).filter(|&i| self.live(i)).map(|i| self.snaps[i].pos).max().unwrap_or(0);
+            if tip > l && tip - l >= self.ac.save_min { self.save_to_host()?; }
+        }
+        // (after the save: it may evict host entries, so indices are taken only now)
+        let hostc = self.host.iter().enumerate().filter(|(_, e)| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).max_by_key(|(_, e)| e.toks.len())
+            .map(|(_, e)| e.toks.len());
+        if let Some(hpos) = hostc.filter(|&hp| hp > dpos + 256) {
             if !self.snaps.is_empty() {
                 self.save_to_host()?;
-                let hi = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]).unwrap_or(hi);
+                let t0 = Instant::now();
+                // the entry may have been evicted by that save (LRU): then fall through to the device / miss path
+                if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
                 self.m.reset(self.h)?;
-                self.invalidate();
+                // the device KV [0, hpos) becomes the entry's; snapshots whose prefix it holds stay live
+                self.cur = prompt[..hpos].to_vec();
                 // stage the recurrent state through a pool slot (no allocation), which then is a valid snapshot at hpos
                 let si = self.snap_slot();
                 {
                     let e = &self.host[hi];
-                    self.h.h2d(&self.snaps[si].conv, &e.conv)?; self.h.h2d(&self.snaps[si].state, &e.state)?;
+                    self.h2d_staged(self.snaps[si].conv.ptr, &e.conv)?; self.h2d_staged(self.snaps[si].state.ptr, &e.state)?;
                     self.m.restore_from(self.h, &self.snaps[si].conv, &self.snaps[si].state)?;
                     self.m.set_pos(self.h, hpos)?;
                     if self.m.has_mtp() { self.m.write_pend(self.h, &e.pend)?; }
@@ -345,11 +510,13 @@ impl<'a, 'g> Engine<'a, 'g> {
                 self.clock += 1;
                 self.host[hi].kv = kv; self.host[hi].used = self.clock;
                 let pend = self.host[hi].pend.clone();
+                let toks = self.cur.clone();
                 let s = &mut self.snaps[si];
-                s.pos = hpos; s.pend = pend; s.used = self.clock; s.valid = true;
-                self.cur = prompt[..hpos].to_vec();
+                s.pos = hpos; s.pend = pend; s.used = self.clock; s.valid = true; s.toks = toks; s.kind = SnapKind::End;
+                self.cs.hit_host += 1; self.cs.host_restores += 1; self.cs.restore_ms += t0.elapsed().as_secs_f64() * 1e3;
                 if self.log { println!("prompt cache: restored {hpos} tokens from host RAM"); }
-                return Ok(hpos);
+                return Ok((hpos, l));
+                }
             }
         }
         if let Some((i, pos)) = dev {
@@ -359,15 +526,19 @@ impl<'a, 'g> Engine<'a, 'g> {
             if self.m.has_mtp() { self.m.write_pend(self.h, &s.pend.clone())?; }
             self.clock += 1;
             self.snaps[i].used = self.clock;
-            for s in self.snaps.iter_mut() { if s.pos > pos { s.valid = false; } }
+            if self.snaps[i].kind == SnapKind::End { self.cs.hit_end += 1; } else { self.cs.hit_anchor += 1; self.cs.anchor_tokens += pos as u64; }
+            if self.log && self.snaps[i].kind != SnapKind::End { println!("prompt cache: resumed at a {} anchor, {pos} tokens (common prefix {l})", self.snaps[i].kind.name()); }
+            // KV past pos is overwritten by this prompt: snapshots beyond it stop being live when `cur` changes
             self.cur.truncate(pos);
-            return Ok(pos);
+            return Ok((pos, l));
         }
         if l < 512 { self.save_to_host()?; }
         self.m.reset(self.h)?;
-        self.invalidate();
+        // (Opt 10: snapshots stay in the pool keyed by their prefix: a later host restore can make them live again)
+        if !self.ac.on { self.invalidate(); }
         self.cur.clear();
-        Ok(0)
+        self.cs.miss += 1;
+        Ok((0, l))
     }
 
     /// correct a token the grammar rejects: resample the row with the grammar mask (device); returns the new token
@@ -390,15 +561,22 @@ impl<'a, 'g> Engine<'a, 'g> {
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
         let t0 = Instant::now();
-        let reused = self.prepare(&r.prompt)?;
-        // prefill up to the last prompt token in pieces (cancellable), snapshot there (prefix reuse), then the last token
+        let (reused, l0) = self.prepare(&r.prompt)?;
+        self.cs.requests += 1; self.cs.prompt_tokens += p as u64; self.cs.cache_tokens += reused as u64; self.cs.prefill_tokens += (p - reused) as u64;
+        // prefill up to the last prompt token in pieces (cancellable), snapshot there (prefix reuse), then the last token;
+        // Opt 10: the prefill also stops at the anchor positions for a snapshot (prefill results do not depend on the split)
         if reused < p - 1 {
-            for piece in r.prompt[reused..p - 1].chunks(4 * m.ub.max(1)) {
-                if cancel.load(Ordering::SeqCst) { return Ok(self.cancelled(p, reused)); }
-                m.prefill(h, piece, None)?;
+            let cuts = self.anchor_cuts(&r.prompt, reused, l0);
+            let mut at = reused;
+            for (c, kind) in cuts.into_iter().chain([(p - 1, SnapKind::End)]) {
+                for piece in r.prompt[at..c].chunks(4 * m.ub.max(1)) {
+                    if cancel.load(Ordering::SeqCst) { return Ok(self.cancelled(p, reused)); }
+                    m.prefill(h, piece, None)?;
+                }
+                self.cur.extend_from_slice(&r.prompt[at..c]);
+                at = c;
+                self.take_snapshot(c, kind)?;
             }
-            self.cur.extend_from_slice(&r.prompt[reused..p - 1]);
-            self.take_snapshot(p - 1)?;
         }
         m.prefill(h, &r.prompt[p - 1..], None)?;
         self.cur.push(r.prompt[p - 1]);
@@ -426,7 +604,13 @@ impl<'a, 'g> Engine<'a, 'g> {
         let mut pending = vec![first];
         let mut pos = p;
         let mut stop_cut: Option<usize> = None;
+        // incremental text (prefix-stable lossy UTF-8 decode of the token bytes, see Utf8Inc) and stop-string search over
+        // the tail that can hold a new match only (a match found earlier would have stopped generation)
+        let mut dec = Utf8Inc::default();
         let mut n_probs_sent = 0usize;
+        self.spec.pol.reset();
+        self.spec.pol.reset_stats();
+        let mut t_round_end: Option<Instant> = None;
         'outer: loop {
             for &t in &pending {
                 if stops.contains(&t) { finish = "stop"; break 'outer; }
@@ -434,23 +618,27 @@ impl<'a, 'g> Engine<'a, 'g> {
                 bytes.extend(self.tk.token_bytes(t));
                 if out.len() >= r.max_new { break; }
             }
-            let text_now = String::from_utf8_lossy(&bytes[..valid_utf8_len(&bytes)]).into_owned();
-            if let Some((cut, w)) = r.stops.iter().filter(|s| !s.is_empty()).filter_map(|s| text_now.find(s.as_str()).map(|i| (i, s))).min_by_key(|x| x.0) {
+            let old_len = dec.text.len();
+            dec.feed(&bytes);
+            let text_now = dec.text.as_str();
+            if let Some((cut, w)) = first_stop(text_now, old_len, &r.stops) {
                 stop_cut = Some(cut); stop_word = w.clone(); finish = "stop"; break;
             }
             if out.len() >= r.max_new { break; }
             // only EOG can follow a complete tool-call grammar: stop here (llama.cpp samples the EOG token next)
             if grammar.as_ref().map(|g| !g.awaiting && g.g.finished()).unwrap_or(false) { finish = "stop"; break; }
             // hold back text that may become a stop string (streaming)
-            let hold = r.stops.iter().map(|s| partial_stop(&text_now, s)).max().unwrap_or(0);
+            let hold = r.stops.iter().map(|s| partial_stop(text_now, s)).max().unwrap_or(0);
             if !on_step(Step { text: &text_now[..text_now.len() - hold], probs: &probs[n_probs_sent..], n_tokens: out.len() }) || cancel.load(Ordering::SeqCst) {
                 finish = "cancelled"; break;
             }
             n_probs_sent = probs.len();
             if pos >= m.ctx { break; }
             if r.test_delay_ms > 0 { std::thread::sleep(Duration::from_millis(r.test_delay_ms)); }
-            let nd = if pos + self.spec.nd + 1 <= m.ctx { self.spec.nd } else { 0 };
+            let nd = self.spec.next_nd(pos, m.ctx).unwrap_or(0);
+            if crate::prof::on() { if let Some(t) = t_round_end { crate::prof::host_ms("serve: host between rounds (stop / text / grammar / probs)", t.elapsed().as_secs_f64() * 1e3); } }
             let (na, mut em) = self.spec.round(m, h, nd)?;
+            self.spec.pol.observe(nd, na);
             let rows: Vec<Vec<f32>> = if r.n_probs > 0 { (0..=na).map(|k| m.read_row(h, Some(k))).collect::<Result<_>>()? } else { vec![] };
             let mut keep = na;
             if let Some(g) = grammar.as_mut() {
@@ -475,6 +663,7 @@ impl<'a, 'g> Engine<'a, 'g> {
                 }
             }
             if r.n_probs > 0 { for (k, &t) in em.iter().enumerate() { probs.push(row_probs(&rows[k], t, r.n_probs)); } }
+            if crate::prof::on() { t_round_end = Some(Instant::now()); }
             pos += keep + 1;
             all.extend_from_slice(&em);
             pending = em;
@@ -491,10 +680,61 @@ impl<'a, 'g> Engine<'a, 'g> {
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(c) = stop_cut { text.truncate(c); }
         probs.truncate(out.len());
-        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}, grammar {}",
-                               out.len(), match &grammar { None => "off", Some(g) if g.awaiting => "not triggered", _ => "active" }); }
+        if crate::prof::on() {
+            crate::prof::push_note("serve_requests", json!({"prompt_n": p - reused, "cache_n": reused, "prompt_ms": prompt_ms, "gen_n": out.len(), "gen_ms": gen_ms,
+                "draft_n": dr, "draft_acc": ac, "finish": finish}));
+        }
+        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}{}, grammar {}",
+                               out.len(), if self.spec.pol.on() { format!(", rounds per nd {}", self.spec.pol.hist_str()) } else { String::new() }, match &grammar { None => "off", Some(g) if g.awaiting => "not triggered", _ => "active" }); }
         Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs,
             t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac } })
+    }
+    /// profiler control (engine thread): start a session (file under prof_dir, stop after `requests` requests or `seconds`)
+    fn prof_start(&mut self, file: &str, requests: usize, seconds: f64) -> Result<String> {
+        if self.prof.is_some() { bail!("a profiler session is already running"); }
+        if file.is_empty() || file.contains('/') || file.contains("..") || !file.ends_with(".json") { bail!("file: a plain NAME.json (written under {})", self.prof_dir); }
+        let path = format!("{}/{file}", self.prof_dir.trim_end_matches('/'));
+        crate::prof::init(self.h, &path, &self.cmd)?;
+        crate::prof::note("serve", json!({"requests_limit": requests, "seconds_limit": seconds,
+            "reference": "no unprofiled reference for the same requests: compare with an unprofiled replay; expected stamp overhead per segment = launches x d0 (segments[].expected_stamp_overhead_ms)"}));
+        crate::prof::enable(true);
+        crate::prof::gap_label("serve");
+        let until = if seconds > 0.0 { Some(Instant::now() + Duration::from_secs_f64(seconds)) } else { None };
+        self.prof = Some((path.clone(), requests, until, 0, Instant::now()));
+        self.prof_status();
+        Ok(path)
+    }
+    fn prof_stop(&mut self) -> Result<String> {
+        let Some((path, ..)) = self.prof.take() else { bail!("no profiler session running") };
+        crate::prof::finish(self.h)?;
+        self.prof_status();
+        *self.sh.prof.lock().unwrap() = json!({"running": false, "last_file": path});
+        Ok(path)
+    }
+    fn prof_status(&self) {
+        let v = match &self.prof {
+            Some((f, n, until, done, t0)) => json!({"running": true, "file": f, "requests_limit": n, "requests_done": done, "elapsed_s": t0.elapsed().as_secs_f64(),
+                                                     "seconds_left": until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64())}),
+            None => json!({"running": false}),
+        };
+        *self.sh.prof.lock().unwrap() = v;
+    }
+    /// after a request / on idle: count it, harvest, stop when the request count or the time window is reached
+    fn prof_tick(&mut self, request_done: bool) {
+        let Some(p) = self.prof.as_mut() else { return };
+        if request_done { p.3 += 1; let _ = crate::prof::harvest(self.h); }
+        let done = (p.1 > 0 && p.3 >= p.1) || p.2.map(|u| Instant::now() >= u).unwrap_or(false);
+        if done { match self.prof_stop() { Ok(f) => println!("profiler: written {f}"), Err(e) => println!("profiler: stop failed: {e:#}") } } else { self.prof_status(); }
+    }
+    fn prof_admin(&mut self, b: &Value) -> (u16, String) {
+        let r = match b.get("action").and_then(|v| v.as_str()).unwrap_or("status") {
+            "start" => self.prof_start(b.get("file").and_then(|v| v.as_str()).unwrap_or(""), b.get("requests").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                                       b.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0)).map(|f| json!({"started": f})),
+            "stop" => self.prof_stop().map(|f| json!({"written": f})),
+            "status" => Ok(self.sh.prof.lock().unwrap().clone()),
+            x => Err(anyhow::anyhow!("action {x}: start | stop | status")),
+        };
+        match r { Ok(v) => (200, v.to_string()), Err(e) => (400, err_of(400, &format!("{e:#}"))) }
     }
     /// Opt 6: re-rank and re-gather the compact draft head (between requests); returns the stall in ms
     fn dv_rebuild(&mut self, why: &str) -> Result<f64> {
@@ -539,9 +779,9 @@ impl<'a, 'g> Engine<'a, 'g> {
         }
     }
     fn cancelled(&mut self, p: usize, reused: usize) -> GenOut {
-        // the prompt was only partly prefilled: the device sequence no longer matches `cur`
-        self.invalidate();
-        self.cur.clear();
+        // the prompt was only partly prefilled: `cur` holds the completed segments (the KV of [0, cur.len()) is intact and
+        // every request restores a snapshot before it runs, so the half-run live state is never used)
+        if !self.ac.on { self.invalidate(); self.cur.clear(); }
         GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![],
                  t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 } }
     }
@@ -552,6 +792,39 @@ fn partial_stop(text: &str, stop: &str) -> usize {
     let (t, s) = (text.as_bytes(), stop.as_bytes());
     for l in (1..s.len().min(t.len() + 1)).rev() { if t[t.len() - l..] == s[..l] && text.is_char_boundary(text.len() - l) { return l; } }
     0
+}
+
+/// earliest stop string in `text` that ends after byte `old_len` (text[..old_len] was searched before and held none);
+/// equals the earliest match in the whole text under that condition
+fn first_stop<'s>(text: &str, old_len: usize, stops: &'s [String]) -> Option<(usize, &'s String)> {
+    let max_stop = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut from = old_len.min(text.len()).saturating_sub(max_stop.saturating_sub(1));
+    while !text.is_char_boundary(from) { from -= 1; }
+    stops.iter().filter(|s| !s.is_empty()).filter_map(|s| text[from..].find(s.as_str()).map(|i| (from + i, s))).min_by_key(|x| x.0)
+}
+
+/// incremental lossy UTF-8 decoder: `text` = the decode of bytes[..done]; feed() decodes the new bytes up to the last
+/// complete sequence (an incomplete trailing sequence waits for more bytes; invalid bytes become U+FFFD as in
+/// String::from_utf8_lossy). Prefix-stable: text only ever grows, and after the last feed text + the lossy decode of
+/// the remaining bytes == String::from_utf8_lossy(all bytes).
+#[derive(Default)]
+struct Utf8Inc { text: String, done: usize }
+impl Utf8Inc {
+    fn feed(&mut self, bytes: &[u8]) {
+        loop {
+            match std::str::from_utf8(&bytes[self.done..]) {
+                Ok(s) => { self.text.push_str(s); self.done = bytes.len(); return; }
+                Err(e) => {
+                    let v = e.valid_up_to();
+                    self.text.push_str(std::str::from_utf8(&bytes[self.done..self.done + v]).unwrap());
+                    match e.error_len() {
+                        Some(l) => { self.text.push('\u{FFFD}'); self.done += v + l; }
+                        None => { self.done += v; return; }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn valid_utf8_len(b: &[u8]) -> usize {
@@ -568,6 +841,8 @@ fn sampling_of(b: &Value, d: &Sampling) -> Result<Sampling> {
     for (n, v) in [("temperature", s.temp), ("top_p", s.top_p), ("min_p", s.min_p), ("repeat_penalty", s.rep), ("frequency_penalty", s.freq), ("presence_penalty", s.pres)] {
         if !v.is_finite() { return Err(bad(format!("{n} must be finite"))); }
     }
+    // llama.cpp: repeat_last_n -1 = the whole context, 0 = penalties off, < -1 rejected
+    if s.last_n < -1 { return Err(bad("repeat_last_n must be >= -1")); }
     Ok(s)
 }
 /// test hook: sleep per speculative round (makes cancellation testable on fast partial models), capped at 1 s
@@ -772,8 +1047,26 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
   -ub, --ubatch-size, --ub N  prefill ubatch (default 2048)
   -b, --batch-size N          accepted, prefill uses -ub
   --spec-draft-n-max, --mtp N MTP draft tokens per round, 0..4 (default 3); --spec-type draft-mtp|none
+  --mtp-adaptive off|on|step  Opt 7 draft count per round (default {MTPD}): on = the next round's nd in [--mtp-min, n-max]
+                              maximises expected tokens per modelled round cost from moving averages of the per-depth
+                              acceptance of this request (deterministic; outputs never change); off = always n-max
+  --mtp-min N                 smallest draft count of the adaptive policy (default 1)
+  --mtp-cost C0,C1,CPOS       round cost model in ms: C0 + C1 * drafts + CPOS * position/1024 (default 5.0,1.3,0.05 with
+                              the full draft head, 5.0,0.85,0.05 with --draft-vocab; --mtp-cost-compact for the latter
+                              only); --mtp-alpha / --mtp-relax / --mtp-prior
+                              tune the moving averages (0.15 / 0.05 / 0.8)
   --cache-ram MB              host RAM for the prompt cache (default 1024; 0 = off)
-  --snapshots N               device prompt-cache snapshots (default 2, ~76 MB each, allocated at load)
+  --snapshots N               device prompt-cache snapshots (default 4, ~71 MB each on the full model, allocated at load,
+                              counted in --budget-mb)
+  --anchors on|off            Opt 10 anchor snapshots (default on): the prefill also stops for a snapshot of the recurrent
+                              state at the end of the first message (system + tools), at the point where the request left
+                              the previous sequence, and every --anchor-interval tokens; a later request that shares the
+                              prefix resumes there instead of re-prefilling it. A sequence left >= --anchor-save-min tokens
+                              before its end is kept in host RAM (--cache-ram) first. Stats: /slots, /health prompt_cache
+  --anchor-head-min N         smallest first message worth an anchor (default 512 tokens)
+  --anchor-branch-min N       smallest distance from the resume point for a divergence anchor (default 512)
+  --anchor-interval N         anchors every N absolute positions (default 0 = off)
+  --anchor-save-min N         tokens past the divergence that make the left sequence worth a host save (default 2048)
   --budget-mb MB              VRAM guard for the model + buffers (default 22000): load fails above it
   --vram-limit-mb MB          refuse to start if the whole device uses more than MB after load (default 0 = off)
   --draft-vocab N             MTP draft steps use only N vocabulary rows of the LM head (default 0 = all, as llama.cpp).
@@ -801,11 +1094,18 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
   --kv-rot on|off             Hadamard rotation of quantised K/V as llama.cpp (default on; env LLAMA_ATTN_ROT_DISABLE=1 = off)
   --jinja, -ngl N, -fa on, -lm dio      accepted for compatibility (xtx always behaves so)
   --log-requests              one line per request (sizes, finish, drafts; never content)
+  --profile F.json            integrated profiler from load on (also env XTX_PROFILE); --profile-requests N / --profile-seconds S
+                              end the session and write F.json (+ .txt), else POST /profile {\"action\": \"stop\"} or SIGTERM.
+                              POST /profile {\"action\": \"start\", \"file\": NAME.json, \"requests\": N, \"seconds\": S} starts one at
+                              runtime (file under --profile-dir, default the directory of --profile or .); GET /profile = status
   --temp, --top-k, --top-p, --min-p, --repeat-penalty, --repeat-last-n   sampling defaults (else GGUF general.sampling.*, else llama.cpp defaults)
 Endpoints: /v1/chat/completions, /completion, /v1/completions, /tokenize, /detokenize, /apply-template, /health, /v1/models, /props, /slots,
   GET /draft-vocab (adaptive draft vocabulary aggregates: n, coverage of the last 4096 generated tokens, rebuilds, last/max
   rebuild ms, half-life, counts), POST /draft-vocab/reload {\"file\": PATH} (ranked u32 id list as the new seed, re-rank now),
   POST /draft-vocab/reset (forget the counts, re-rank from the seed). Request field \"xtx_draft_learn\": false = not counted.";
+
+/// Opt 7: draft-count policy of `xtx serve` when --mtp-adaptive is not given (env XTX_MTP_ADAPTIVE also applies)
+const MTP_ADAPTIVE_DEFAULT: &str = "off";
 
 fn argv(a: &[String], names: &[&str]) -> Option<String> {
     for (i, x) in a.iter().enumerate() { if names.contains(&x.as_str()) { return a.get(i + 1).cloned(); } }
@@ -815,7 +1115,7 @@ fn gguf_f(g: &Gguf, k: &str) -> Option<f32> { match g.kv.get(k) { Some(Val::F(x)
 
 /// xtx serve [-m] <gguf> [flags]   (see SERVE_HELP)
 pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
-    if flag(a, "--help") || flag(a, "-h") { println!("{SERVE_HELP}"); return Ok(()); }
+    if flag(a, "--help") || flag(a, "-h") { println!("{}", SERVE_HELP.replace("{MTPD}", MTP_ADAPTIVE_DEFAULT)); return Ok(()); }
     let path = argv(a, &["-m", "--model"]).or_else(|| a.get(2).filter(|s| !s.starts_with('-')).cloned()).context("model path (-m)")?;
     let host = argv(a, &["--host"]).or_else(|| std::env::var("LLAMA_ARG_HOST").ok()).unwrap_or_else(|| "0.0.0.0".into());
     let port: u16 = argv(a, &["--port"]).or_else(|| std::env::var("LLAMA_ARG_PORT").ok()).map(|v| v.parse()).transpose()?.unwrap_or(8080);
@@ -824,7 +1124,10 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let ub = num(&["-ub", "--ubatch-size", "--ub"], 2048)?;
     let nd = num(&["--spec-draft-n-max", "--mtp", "--draft-max", "--draft"], 3)?;
     let cache_ram = num(&["--cache-ram", "-cram"], 1024)?;
-    let nsnap = num(&["--snapshots"], 2)?;
+    let nsnap = num(&["--snapshots"], 4)?;
+    let onoff = |n: &str, d: bool| -> Result<bool> { match argv(a, &[n]).as_deref() { None => Ok(d), Some("on") => Ok(true), Some("off") => Ok(false), Some(x) => bail!("{n} {x}: on|off") } };
+    let ac = AnchorCfg { on: onoff("--anchors", true)?, head_min: num(&["--anchor-head-min"], 512)?, branch_min: num(&["--anchor-branch-min"], 512)?,
+                         interval: num(&["--anchor-interval"], 0)?, save_min: num(&["--anchor-save-min"], 2048)? };
     let budget = num(&["--budget-mb"], 22000)?;
     let vram_limit = num(&["--vram-limit-mb"], 0)?;
     if num(&["-np", "--parallel"], 1)? != 1 { bail!("xtx serves one slot (-np 1)"); }
@@ -841,7 +1144,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         rep: fs(&["--repeat-penalty"], "general.sampling.penalty_repeat", 1.0), freq: 0.0, pres: 0.0,
         last_n: fs(&["--repeat-last-n"], "general.sampling.penalty_last_n", 64.0) as i32, seed: 0 };
     let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
-        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})) });
+        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})) });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
     // listen first: /health answers 503 "Loading model" while the weights upload
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
@@ -897,41 +1200,76 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         m.draft_vocab_args(&h, a)?;
         if dvn > 0 { *sh.dv.lock().unwrap() = json!({"enabled": true, "adaptive": false, "n": dvn, "ranked_file": argv(a, &["--draft-vocab-file"])}); }
     }
-    let mut spec = Spec::new(&m, &h, nd)?;
-    // capture the round graphs now so that their memory is part of the load-time figure
-    if spec.graphs { m.reset(&h)?; let _ = spec.round(&m, &h, nd); let _ = spec.round(&m, &h, 0); m.reset(&h)?; }
+    let compact = m.dhead.borrow().is_some() || m.draft_vocab.get() > 0;
+    let spec = Spec::new(&m, &h, nd)?.with_policy(a, MTP_ADAPTIVE_DEFAULT, compact)?;
+    let mut spec = spec;
+    println!("mtp draft count: {}", spec.pol.describe());
+    // capture the round graphs now so that their memory is part of the load-time figure (Opt 7: every nd the policy uses)
+    if spec.graphs {
+        m.reset(&h)?;
+        if spec.pol.on() { for k in (0..=nd).rev() { let _ = spec.round(&m, &h, k); } } else { let _ = spec.round(&m, &h, nd); let _ = spec.round(&m, &h, 0); }
+        m.reset(&h)?;
+    }
     // the prompt-cache snapshot pool: fixed device memory, allocated here once (never freed or reallocated)
+    // (Opt 10: the pool counts against --budget-mb; fewer slots than asked if the model plan leaves no room)
+    let snap_bytes = m.n_gdn.max(1) * (RING * 8192 + GSTATE) * 4;
+    let room = budget.saturating_sub(m.plan_mb) << 20;
+    let nsnap = if nsnap * snap_bytes > room { let k = room / snap_bytes; println!("prompt cache: --snapshots {nsnap} does not fit --budget-mb {budget} (model ~{} MB): {k} snapshots", m.plan_mb); k } else { nsnap };
     let mut snaps = vec![];
     for _ in 0..nsnap {
-        snaps.push(DevSnap { pos: 0, valid: false, conv: h.alloc(m.n_gdn.max(1) * RING * 8192 * 4)?, state: h.alloc(m.n_gdn.max(1) * GSTATE * 4)?, pend: vec![], used: 0 });
+        snaps.push(DevSnap { pos: 0, valid: false, conv: h.alloc(m.n_gdn.max(1) * RING * 8192 * 4)?, state: h.alloc(m.n_gdn.max(1) * GSTATE * 4)?, pend: vec![], used: 0,
+                             toks: vec![], kind: SnapKind::End });
     }
+    let snap_mb = snap_bytes as f64 / 1048576.0;
+    println!("prompt cache: {nsnap} device snapshots x {snap_mb:.1} MB ({} GDN layers: conv ring + delta-rule state), anchors {}{}", m.n_gdn,
+             if ac.on { "on" } else { "off" }, if ac.on { format!(" (head >= {}, branch >= {}, interval {}, host save >= {} tokens)", ac.head_min, ac.branch_min, ac.interval, ac.save_min) } else { String::new() });
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB (incl. {nsnap} prompt-cache snapshots)", used_load >> 20, (used_load - (total - free0)) >> 20);
     if vram_limit > 0 && (used_load >> 20) > vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {vram_limit}", used_load >> 20); }
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
     let trigger = tk.id("<tool_call>").context("vocabulary has no <tool_call> token")?;
+    let e_pol = spec.pol.describe();
     *sh.info.lock().unwrap() = json!({"vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
-        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap, "cache_ram_mb": cache_ram,
+        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap, "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram,
         "kv_type_k": crate::prefill::KvFmt::name(m.kv.kq8), "kv_type_v": crate::prefill::KvFmt::name(m.kv.vq8), "kv_rot": m.kv.krot || m.kv.vrot,
         "decode_attn": m.pk.dec_attn,
         "draft_vocab": m.dhead.borrow().as_ref().map(|d| d.n).unwrap_or(m.draft_vocab.get()), "draft_vocab_ranked": m.dhead.borrow().is_some(),
-        "draft_full_steps": m.draft_full_steps.get(), "draft_vocab_adaptive": dv.is_some()});
+        "draft_full_steps": m.draft_full_steps.get(), "draft_vocab_adaptive": dv.is_some(), "mtp_adaptive": e_pol});
     let protect = chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
+    let im_start = tk.id("<|im_start|>");
     let mut e = Engine { m: &m, h: &h, tk: &tk, spec, gv, trigger, protect, cur: vec![], snaps, host: vec![], host_budget: cache_ram << 20, clock: 0, eog,
-        vram_base: total - free0, vram_peak: used_load, total, sh: sh.clone(), log, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0, dv };
+        ac, im_start, cs: CacheStats::default(), snap_mb, stage: if cache_ram > 0 { Some((h.host_pinned(32 << 20)?, [h.event()?, h.event()?])) } else { None },
+        vram_base: total - free0, vram_peak: used_load, total, sh: sh.clone(), log, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0, dv,
+        prof: None, prof_dir: argv(a, &["--profile-dir"]).unwrap_or_else(|| crate::prof::path_from(a).and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned())).filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into())),
+        cmd: a.to_vec() };
+    // --profile F (or XTX_PROFILE): profile from now on; --profile-requests N / --profile-seconds S end the session (else
+    // POST /profile {"action": "stop"} or the shutdown writes it)
+    if let Some(pp) = crate::prof::path_from(a) {
+        let file = std::path::Path::new(&pp).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let nreq = num(&["--profile-requests"], 0)?;
+        let secs: f64 = argv(a, &["--profile-seconds"]).map(|v| v.parse()).transpose()?.unwrap_or(0.0);
+        let f = e.prof_start(&file, nreq, secs)?;
+        println!("profiler: session started ({f}; requests {nreq}, seconds {secs})");
+    }
     unsafe { signal(15, on_signal); signal(2, on_signal); }
     sh.state.store(READY, Ordering::SeqCst);
     println!("xtx serve: ready (ctx {ctx}, ub {ub}, mtp {nd}, KV {}, prompt cache: {nsnap} device snapshots + {cache_ram} MB host RAM)", m.kv.describe());
     let shutdown = |e: &mut Engine| -> ! {
+        if e.prof.is_some() { match e.prof_stop() { Ok(f) => println!("profiler: written {f}"), Err(x) => println!("profiler: not written: {x:#}") } }
         if let Some(dv) = e.dv.as_mut() { if dv.cfg.state.is_some() { match dv.save() { Ok(()) => println!("draft vocab: state saved"), Err(x) => println!("draft vocab: state not saved: {x:#}") } } }
         println!("xtx serve: stopping (signal)");
         std::process::exit(0);
     };
     loop {
         if STOP.load(Ordering::SeqCst) { shutdown(&mut e); }
-        let job = match jrx.recv_timeout(Duration::from_millis(250)) { Ok(j) => j, Err(RecvTimeoutError::Timeout) => continue, Err(RecvTimeoutError::Disconnected) => break };
+        let job = match jrx.recv_timeout(Duration::from_millis(250)) { Ok(j) => j, Err(RecvTimeoutError::Timeout) => { e.prof_tick(false); continue } Err(RecvTimeoutError::Disconnected) => break };
         sh.queued.fetch_sub(1, Ordering::SeqCst);
+        if job.kind == Kind::Prof {
+            let (code, body) = e.prof_admin(&job.body);
+            job.tx.send(Out::Done(code, body)).ok();
+            continue;
+        }
         if matches!(job.kind, Kind::DvReload | Kind::DvReset) {
             let (code, body) = e.dv_admin(job.kind, &job.body);
             job.tx.send(Out::Done(code, body)).ok();
@@ -944,7 +1282,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
             Kind::Chat => chat_job(&mut e, &job.body, &job.tx, &job.cancel),
             Kind::Native => completion_job(&mut e, &job.body, &job.tx, &job.cancel, false),
             Kind::OaiText => completion_job(&mut e, &job.body, &job.tx, &job.cancel, true),
-            Kind::DvReload | Kind::DvReset => Ok(()),
+            Kind::DvReload | Kind::DvReset | Kind::Prof => Ok(()),
         }));
         let r = match r { Ok(r) => r, Err(p) => Err(anyhow::anyhow!("internal error: {}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())) };
         if let Err(err) = r {
@@ -967,6 +1305,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
             job.tx.send(Out::Done(code, body)).ok();
         }
         e.dv_maintain();
+        e.prof_tick(true);
         sh.busy.store(false, Ordering::SeqCst);
         let now = total - h.mem_info().map(|x| x.0).unwrap_or(0);
         e.vram_peak = e.vram_peak.max(now);
@@ -976,6 +1315,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         info["xtx_vram_now_mb"] = json!(now.saturating_sub(e.vram_base) >> 20);
         info["xtx_vram_peak_mb"] = json!(e.vram_peak.saturating_sub(e.vram_base) >> 20);
         info["host_cache_mb"] = json!(e.host_bytes() >> 20);
+        info["prompt_cache"] = e.cache_info();
         info["requests"] = json!(e.n_req); info["cancelled"] = json!(e.n_cancel); info["errors"] = json!(e.n_err); info["grammar_fixups"] = json!(e.n_fixups); info["grammar_rollbacks"] = json!(e.n_rollbacks);
     }
     Ok(())
@@ -991,4 +1331,70 @@ pub fn parse_cmd(a: &[String]) -> Result<()> {
         println!("{}", json!({"reasoning": p.reasoning, "content": p.content, "calls": p.calls}));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// the incremental decode + tail stop search against the pre-Opt-7 code (whole text rebuilt and searched every round):
+    /// random token byte pieces (ASCII, multi-byte UTF-8 split across pieces, stop strings split across pieces; valid
+    /// UTF-8 overall), stops of 1..6 bytes incl. multi-byte ones; per round: stop position + word, streamed (held back)
+    /// text, final text
+    #[test]
+    fn stop_search_incremental_equals_full() {
+        let stops_sets: Vec<Vec<String>> = vec![vec!["</s>".into(), "\n\n".into()], vec!["é!".into(), "x".into(), "ab€c".into()],
+                                                vec!["STOP".into(), "".into()], vec![]];
+        let alphabet = ["a", "b", "c", "x", "!", "\n", "é", "€", "<", "/", "s", ">", "S", "T", "O", "P", " ", "日本"];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = |m: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % m as u64) as usize };
+        let mut checked = 0;
+        for case in 0..4000 {
+            let stops = &stops_sets[case % stops_sets.len()];
+            // a valid UTF-8 text cut into random byte pieces ("tokens"), several pieces per round
+            let mut full = String::new();
+            for _ in 0..rnd(60) + 1 { full.push_str(alphabet[rnd(alphabet.len())]); }
+            let b = full.as_bytes();
+            let mut cuts = vec![0];
+            while *cuts.last().unwrap() < b.len() { let c = (cuts.last().unwrap() + 1 + rnd(4)).min(b.len()); cuts.push(c); }
+            let (mut bytes, mut dec) = (vec![], Utf8Inc::default());
+            let (mut old_res, mut new_res) = (None, None);
+            let mut i = 1;
+            while i < cuts.len() {
+                let j = (i + rnd(3) + 1).min(cuts.len());
+                bytes.extend_from_slice(&b[cuts[i - 1]..cuts[j - 1]]);
+                i = j;
+                // old
+                let t_old = String::from_utf8_lossy(&bytes[..valid_utf8_len(&bytes)]).into_owned();
+                let o = stops.iter().filter(|s| !s.is_empty()).filter_map(|s| t_old.find(s.as_str()).map(|i| (i, s.clone()))).min_by_key(|x| x.0);
+                // new
+                let ol = dec.text.len();
+                dec.feed(&bytes);
+                assert_eq!(dec.text, t_old, "decoded text");
+                let n = first_stop(&dec.text, ol, stops).map(|(c, w)| (c, w.clone()));
+                assert_eq!(n, o, "stop match");
+                let ho = stops.iter().map(|s| partial_stop(&t_old, s)).max().unwrap_or(0);
+                let hn = stops.iter().map(|s| partial_stop(&dec.text, s)).max().unwrap_or(0);
+                assert_eq!(ho, hn);
+                checked += 1;
+                if o.is_some() { old_res = o; new_res = n; break; }
+            }
+            assert_eq!(old_res, new_res);
+            let mut fin = String::from_utf8_lossy(&bytes).into_owned();
+            if let Some((c, _)) = &new_res { fin.truncate(*c); }
+            let mut fin_new = dec.text.clone();
+            if let Some((c, _)) = &new_res { fin_new.truncate(*c); }
+            assert_eq!(fin, fin_new);
+        }
+        assert!(checked > 10000);
+    }
+    #[test]
+    fn utf8_inc_invalid_bytes() {
+        let b: &[u8] = &[b'a', 0xFF, b'b', 0xE2, 0x82, 0xAC, 0xC3];
+        let mut d = Utf8Inc::default();
+        d.feed(&b[..5]);
+        assert_eq!(d.text, "a\u{FFFD}b");
+        d.feed(b);
+        assert_eq!(d.text, "a\u{FFFD}b€");
+        assert_eq!(format!("{}{}", d.text, String::from_utf8_lossy(&b[d.done..])), String::from_utf8_lossy(b));
+    }
 }

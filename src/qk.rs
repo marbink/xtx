@@ -158,7 +158,7 @@ impl QKernels {
     }
 
     /// Dense GEMV over `nb` tokens (MTP verify) with the default configuration of (q, k): token b reads xq + b*xtok
-    /// (and its scales), writes y + b*ytok. nb = 1 uses the batch-1 kernel; nb > 4 is split into groups of <= 4.
+    /// (and its scales), writes y + b*ytok. nb = 1 uses the batch-1 kernel; nb > 5 is split into groups of <= 5 (5: Opt 7).
     /// Every token's result is bit-identical to the batch-1 kernel (same lane mapping and accumulation order).
     #[allow(clippy::too_many_arguments)]
     pub fn gemvb_raw(&self, h: &Hip, q: QType, w: *mut c_void, k: usize, nrows: usize, xq: *mut c_void, xd: *mut c_void,
@@ -172,7 +172,7 @@ impl QKernels {
         let mut launches = 0;
         let mut b0 = 0;
         while b0 < nb {
-            let n = (nb - b0).min(4);
+            let n = (nb - b0).min(5);
             let off = |p: *mut c_void, bytes: usize| unsafe { (p as *mut u8).add(bytes) as *mut c_void };
             let (xq_b, xd_b, y_b) = (off(xq, b0 * xtok), off(xd, b0 * xtok / 32 * 4), off(y, b0 * ytok * 4));
             if n == 1 {
@@ -204,7 +204,7 @@ impl QKernels {
         let (ca, cb) = (Self::default_cfg(qa, a.k), Self::default_cfg(qb, kb));
         // Opt 4: routed experts deduplicated across the nb tokens (verify batches; slots = 8 per token)
         let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null() && !opt4_off();
-        let fusable = nb <= 4 && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse();
+        let fusable = nb <= 5 && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse();
         let name = format!("gemvf{}{nb}_{}__{}", if dd { "d" } else { "u" }, Self::kernel_name(qa, ca).trim_start_matches("gemv_"),
                            Self::kernel_name(qb, cb).trim_start_matches("gemv_"));
         let kern = if fusable { self.gemv_kernel(h, &name) } else { None };
@@ -223,6 +223,32 @@ impl QKernels {
             .i64(a.expert_stride as i64).ptr(a.ids).i32(a.x_stride as i32).i32(xsha as i32).i32(a.nslots as i32)
             .ptr(wb).ptr(xqb).ptr(xdb).ptr(yb).i32(kb as i32).i32(nrowsb as i32).i32(xtok as i32).i32(ytok as i32))?;
         Ok(1)
+    }
+
+    /// Opt 9: gemv_moe_shared for the gate/up projections with the swiglu + q8 of moe_act(_b) as a ticket epilogue
+    /// (kernels/gemv.hip gemvfa*): routed slot s -> aq/ad + s*512, shared token t -> aqs/ads + t*512; cnt: nslots + 1
+    /// zeroed counters. None (nothing launched) when no fused kernel exists for the configuration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_moe_shared_act(&self, h: &Hip, qa: QType, a: &GemvArgs, xqa: *mut c_void, xda: *mut c_void, ya: *mut c_void, xsha: u32,
+                               qb: QType, wb: *mut c_void, kb: usize, nrowsb: usize, xqb: *mut c_void, xdb: *mut c_void, yb: *mut c_void,
+                               nb: usize, xtok: usize, ytok: usize, aq: *mut c_void, ad: *mut c_void, aqs: *mut c_void, ads: *mut c_void,
+                               cnt: *mut c_void) -> Result<Option<usize>> {   // cnt: (nslots + 1) x 16 zeroed counters
+        let (ca, cb) = (Self::default_cfg(qa, a.k), Self::default_cfg(qb, kb));
+        let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null() && !opt4_off();
+        let fusable = nb <= 5 && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse() && a.nrows == 1024 && nrowsb == 1024
+            && ytok == 1024 && a.nslots <= 40 && !a.ids.is_null();
+        if !fusable { return Ok(None); }
+        let name = format!("gemvfa{}{nb}_{}__{}", if dd { "d" } else { "u" }, Self::kernel_name(qa, ca).trim_start_matches("gemv_"),
+                           Self::kernel_name(qb, cb).trim_start_matches("gemv_"));
+        let Some(kern) = self.gemv_kernel(h, &name) else { return Ok(None) };
+        let ga = a.nrows.div_ceil(Self::rows_per_wg(ca));
+        let gb = nrowsb.div_ceil(Self::rows_per_wg(cb));
+        let grid = (ga as u32, (a.nslots + gb.div_ceil(ga)) as u32, 1);
+        h.run(&kern, grid, ca.1 * 32, &mut Args::new().ptr(a.w).ptr(xqa).ptr(xda).ptr(ya).i32(a.k as i32).i32(a.nrows as i32)
+            .i64(a.expert_stride as i64).ptr(a.ids).i32(a.x_stride as i32).i32(xsha as i32).i32(a.nslots as i32)
+            .ptr(wb).ptr(xqb).ptr(xdb).ptr(yb).i32(kb as i32).i32(nrowsb as i32).i32(xtok as i32).i32(ytok as i32)
+            .ptr(aq).ptr(ad).ptr(aqs).ptr(ads).ptr(cnt))?;
+        Ok(Some(1))
     }
 
     /// Routed-expert GEMV over the 8*nb slots of nb tokens, slots of the same expert paired so that one workgroup reads the
@@ -245,7 +271,7 @@ impl QKernels {
         let mut launches = 0;
         let mut b0 = 0;
         while b0 < nb {
-            let n = (nb - b0).min(4);
+            let n = (nb - b0).min(5);
             let off = |p: *mut c_void, fl: usize| unsafe { (p as *mut u8).add(fl * 4) as *mut c_void };
             if n == 1 {
                 let ga = GemvArgs { w, k, nrows, expert_stride: 0, ids: null(), nslots: 1, x_stride: 0 };
