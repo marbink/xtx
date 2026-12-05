@@ -33,6 +33,8 @@ pub struct VBufs {
     mf: DevBuf, mq: DevBuf, md: DevBuf, proj: DevBuf, ab: DevBuf, q16: DevBuf, of: DevBuf, oq: DevBuf, od: DevBuf,
     y: DevBuf, ysh: DevBuf, ya: DevBuf, router: DevBuf, ids: DevBuf, wts: DevBuf, cnt: DevBuf, gu: DevBuf, gus: DevBuf,
     aq: DevBuf, ad: DevBuf, aqs: DevBuf, ads: DevBuf, amx: DevBuf, sav: DevBuf, logits: DevBuf, cq: DevBuf, cd: DevBuf,
+    /// batched MTP ingest: indexer projections [B][640] and roped indexer queries [B][512] (unused)
+    iproj: DevBuf, qidx: DevBuf,
     /// host-mapped: PLE rows of the B tokens, vt copy after the drafts, round result [n, st[0..B)]
     hrows: DevBuf, hvt: DevBuf, hres: DevBuf,
 }
@@ -55,6 +57,7 @@ impl VBufs {
             ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
             sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
+            iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?,
             hrows: h.host_alloc(bm * 16 * PLE_ROW)?, hvt: h.host_alloc(64)?, hres: h.host_alloc(64)?,
         };
         for b in [&v.vt, &v.st, &v.nacc, &v.res, &v.stats, &v.posv, &v.dpos, &v.par, &v.pend, &v.mr, &v.cnt, &v.amx, &v.ids, &v.wts] { h.memset(b, 0)?; }
@@ -298,7 +301,30 @@ impl<'g> Q4<'g> {
         let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
         let (raw, pool) = (p(b.idxr.ptr, kvl * self.ctx * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
-        // per token with the decode functions (the MTP mixers are Q4_K: no batched fused mixer); K / V + indexer keys only
+        // batched (Q8_0 MTP mixers, the default): the fused mixer, the qkv GEMV and the K / V store over the nb tokens at
+        // once (the verify kernels: per token the decode step's arithmetic), the indexer projections per token, then the
+        // raw indexer keys and the pools completed by the batch with the batched prefill kernels. K / V + indexer keys only.
+        if Self::fusable(&ly.mix_a) && std::env::var("XTX_Q4_INGEST").map(|v| v != "token").unwrap_or(true) {
+            let u = nb as u32;
+            self.mixer_v(h, mb, &ly.mix_a, nb, vb.li_a.ptr, vb.mrv.ptr, 0, null(), null(), 0, null(), null(), false)?;
+            let _o = prof::op(|| Op::new("attn_qkv").tok(nb));
+            self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
+            let _o = prof::op(|| Op::new("attn_prep").tok(nb));
+            self.launches.set(self.launches.get() + 1);
+            self.pk.prep(h, self.kv, vb.proj.ptr, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
+                         1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+            if self.qsa {
+                let _o = prof::op(|| Op::new("idx_proj").lt("qsa").tok(nb));
+                for t in 0..nb { self.gemv_f32(h, mb, &ly.idx, p(vb.mf.ptr, t * sz(D)), p(vb.iproj.ptr, t * sz(640)))?; }
+                let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
+                self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
+                    .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                    .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            }
+            return Ok(());
+        }
+        // per token with the decode functions (XTX_Q4_INGEST=token, or Q4_K mixers with XTX_Q4_MTP_Q8=0)
         for t in 0..nb {
             let post = p(vb.posv.ptr, 4 * t);
             self.mixer(h, mb, &ly.mix_a, &b.li_a, p(vb.mrv.ptr, t * sz(HD)), 0, null(), null())?;
