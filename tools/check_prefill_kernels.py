@@ -27,7 +27,21 @@ GEMM_CASES = [  # (tensor, expert, M)
     ('blk.0.ffn_gate_inp.weight', 0, 77),       # F32    2048 -> 256 (gemmf)
     ('blk.0.ssm_alpha.weight', 0, 65),          # F32    2048 -> 32 (gemmf, partial tile)
 ]
-which = sys.argv[1:] or ['gemm', 'fattn']
+# Qwen4 (qwen4exp) types: ./run.sh python3 tools/check_prefill_kernels.py gemm --qwen4
+AS_K = {}
+if '--qwen4' in sys.argv:
+    MODEL = '/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf'
+    GEMM_CASES = [
+        ('blk.0.ffn_gate_exps.weight', 3, 100),     # IQ3_XXS 2048 -> 512
+        ('blk.40.attn_q.weight', 0, 70),            # Q4_K    2048 -> 8192
+        ('blk.40.ffn_down_exps.weight', 5, 129),    # Q4_K    512 -> 2048
+        ('token_embd.weight', 0, 33),               # IQ4_NL  2048 -> 248320
+        ('blk.3.attn_q.weight', 0, 50),             # Q8_0    2048 -> 8192
+        ('blk.1.ple_conv1d.weight', 0, 65),         # F16     viewed as 32 -> 1024 (gemmf)
+        ('blk.3.indexer.q_proj.weight', 0, 64),     # BF16    2048 -> 512 (gemmf)
+    ]
+    AS_K = {'blk.1.ple_conv1d.weight': 32}
+which = [w for w in sys.argv[1:] if not w.startswith('--')] or ['gemm', 'fattn']
 os.makedirs('out/kt', exist_ok=True)
 rng = np.random.default_rng(42)
 ok = True
@@ -44,15 +58,17 @@ if 'gemm' in which:
     for name, e, m in GEMM_CASES:
         t = find(MODEL, name)
         w = dequant_rows(t, e).astype(np.float64)
+        if name in AS_K:
+            w = w.reshape(-1, AS_K[name])
         n, k = w.shape
-        isf = t.tensor_type.name in ('F32', 'BF16')
+        isf = t.tensor_type.name in ('F32', 'BF16', 'F16')
         x = (rng.standard_normal((m, k)) * 0.5).astype(np.float32 if isf else np.float16)
         x.tofile('out/kt/x.bin')
         ref = x.astype(np.float64) @ w.T
         ref16 = x.astype(np.float64) @ w.astype(np.float16).astype(np.float64).T
         for bm, grouped in ([(64, False)] if isf else [(64, False), (128, False), (64, True), (128, True)]):
             run(['gemm-test', MODEL, name, '--x', 'out/kt/x.bin', '--m', str(m), '--out', 'out/kt/y.f32', '--expert', str(e),
-                 '--bm', str(bm)] + (['--grouped'] if grouped else []))
+                 '--bm', str(bm)] + (['--grouped'] if grouped else []) + (['--as-k', str(AS_K[name])] if name in AS_K else []))
             y = np.fromfile('out/kt/y.f32', np.float32).reshape(m, n).astype(np.float64)
             if grouped:
                 y = y[::-1]   # row r of the output holds X row m-1-r

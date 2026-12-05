@@ -159,6 +159,17 @@ fn shape(t: &TensorInfo) -> Shape {
     Shape { k, nrows, nexp, row_bytes, exp_bytes: row_bytes * nrows }
 }
 
+/// shape() with an optional `--as-k K` override: a 2-D view of the tensor as rows of K elements (small tensors whose
+/// row length is not a multiple of the block, e.g. the F16 PLE conv kernel [4, 8192], checked as [32, 1024])
+fn shape_as(a: &[String], t: &TensorInfo) -> Result<Shape> {
+    let Some(k) = opt(a, "--as-k") else { return Ok(shape(t)) };
+    let k: usize = k.parse()?;
+    let n = t.n_elems() as usize;
+    if k == 0 || n % k != 0 || k % t.qtype.block().0 != 0 { bail!("--as-k {k} does not divide {n} elements into whole blocks"); }
+    let row_bytes = k / t.qtype.block().0 * t.qtype.block().1;
+    Ok(Shape { k, nrows: n / k, nexp: 1, row_bytes, exp_bytes: row_bytes * (n / k) })
+}
+
 fn read_f32(path: &str) -> Result<Vec<f32>> {
     let b = std::fs::read(path).with_context(|| format!("read {path}"))?;
     Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
@@ -200,7 +211,7 @@ fn upload(h: &Hip, g: &Gguf, t: &TensorInfo) -> Result<DevBuf> {
 fn gemv(a: &[String], path: &str, name: &str, xpath: &str, out: &str) -> Result<()> {
     let g = Gguf::open(path)?;
     let t = g.tensor(name)?;
-    let s = shape(t);
+    let s = shape_as(a, t)?;
     let experts: Vec<i32> = match opt(a, "--experts") { Some(e) => e.split(',').map(|v| v.parse().unwrap()).collect(), None => vec![] };
     let nslots = experts.len().max(1);
     if experts.iter().any(|&e| e < 0 || e as usize >= s.nexp) { bail!("expert index out of range (n_expert={})", s.nexp); }
@@ -219,7 +230,7 @@ fn gemv(a: &[String], path: &str, name: &str, xpath: &str, out: &str) -> Result<
     let def = QKernels::default_cfg(t.qtype, s.k);
     let cfg = (opt(a, "--tpr").map(|v| v.parse().unwrap()).unwrap_or(def.0), opt(a, "--nw").map(|v| v.parse().unwrap()).unwrap_or(def.1),
                opt(a, "--variant").map(|v| v.parse().unwrap()).unwrap_or(def.2));
-    if flag(a, "--f32x") || matches!(t.qtype, QType::F32 | QType::BF16) {
+    if flag(a, "--f32x") || qk::is_float(t.qtype) {
         ks.gemv_f32x(&h, t.qtype, &ga, &dx, &dy)?;
     } else {
         let xq = ks.alloc_xq(&h, x.len())?;
@@ -250,7 +261,7 @@ fn bench_gemv(a: &[String], path: &str, name: &str) -> Result<()> {
     let t = g.tensor(name)?;
     let s = shape(t);
     let q = t.qtype;
-    let f32x = flag(a, "--f32x") || matches!(q, QType::F32 | QType::BF16);
+    let f32x = flag(a, "--f32x") || qk::is_float(q);
     let nslots: usize = if s.nexp > 1 { opt(a, "--experts").map(|v| v.parse().unwrap()).unwrap_or(8) } else { 1 };
     if s.nexp > 1 && (nslots == 0 || s.nexp % nslots != 0) { bail!("--experts must divide n_expert={}", s.nexp); }
     let hot = flag(a, "--hot");

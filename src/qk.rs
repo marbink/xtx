@@ -33,8 +33,11 @@ pub struct QKernels {
     pub lds_wgs: usize,
 }
 
-pub const QUANT_TYPES: [QType; 7] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS];
-pub const FLOAT_TYPES: [QType; 2] = [QType::F32, QType::BF16];
+pub const QUANT_TYPES: [QType; 10] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
+                                      QType::IQ3XXS, QType::Q4K, QType::IQ4NL];
+pub const FLOAT_TYPES: [QType; 3] = [QType::F32, QType::BF16, QType::F16];
+/// weights read through the f32-activation path only (no int8 kernels)
+pub fn is_float(q: QType) -> bool { FLOAT_TYPES.contains(&q) }
 
 /// Device buffers of the q8 activations: int8 values + one f32 scale per 32 values.
 pub struct Xq { pub q: DevBuf, pub d: DevBuf, pub n: usize }
@@ -99,6 +102,12 @@ impl QKernels {
             (QType::Q6K, ..=1024) => (16, 4, 1),
             (QType::Q6K, _) => (32, 4, 2),
             (QType::Q8_0, 4096..) | (QType::Q8_0, ..=1024) => (16, 2, 1),
+            // Qwen4 types (Q0, untuned: correctness first; the verify batch kernels exist for exactly these)
+            (QType::IQ3XXS, _) => (16, 4, 201),                       // 64-weight units, as IQ3_S K=2048
+            (QType::Q4K, ..=1024) => (4, 4, 101),                      // 128-weight units
+            (QType::Q4K, _) => (16, 4, 101),
+            (QType::IQ4NL, ..=1024) => (16, 4, 2),
+            (QType::IQ4NL, _) => (32, 4, 2),
             _ => {
                 let (qk, _) = q.block();
                 let units = k / qk * if qk == 256 { 8 } else { 1 };
@@ -158,7 +167,7 @@ impl QKernels {
             }
             let total = ngroups * a.nslots;
             let per = total.div_ceil(self.lds_wgs.max(1));
-            let tab = match q { QType::IQ2S => 8192, QType::IQ3S => 2048, _ => 0 };
+            let tab = match q { QType::IQ2S => 8192, QType::IQ3S => 2048, QType::IQ3XXS => 1024, _ => 0 };  // = T::TAB_BYTES (kernels/qtypes.h)
             let nx = if a.x_stride != 0 { a.nslots } else { 1 };
             let shm = (tab + nx * (a.k + a.k / 32 * 4)) as u32;
             if shm > 64 * 1024 { anyhow::bail!("pipelined gemv: {shm} bytes of LDS needed"); }

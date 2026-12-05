@@ -228,6 +228,7 @@ XTX_FOR_TYPES(GEMV_KERNELS)
 XTX_FOR_WIDE_TYPES(GEMV_WIDE_KERNELS)
 XTX_FOR_TYPES(PROBE_KERNEL)
 XTX_FOR_FLOAT_TYPES(GEMVF_KERNELS)
+GEMVF_KERNELS(f16, T_F16)
 
 
 // ---------------------------------------------------------------- batched dense GEMV (MTP verify, NB = 2..5 tokens; 5: Opt 7)
@@ -290,6 +291,12 @@ GEMVB(q8_0, T_Q8_0, 16, 2, 1)
 GEMVB(q8_0, T_Q8_0, 32, 4, 2)
 GEMVB(q8_0, T_Q8_0, 16, 4, 2)
 GEMVB(q8_0, T_Q8_0, 8, 4, 2)
+// Qwen4 types at their src/qk.rs default configurations (MTP verify batches)
+GEMVB(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)
+GEMVB(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
+GEMVB(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
+GEMVB(iq4_nl, T_IQ4_NL, 16, 4, 2)
+GEMVB(iq4_nl, T_IQ4_NL, 32, 4, 2)
 
 // ---------------------------------------------------------------- MoE slots + dense GEMV in one launch (Opt 1)
 // The routed-expert GEMV (type TA, nslots expert slots = blockIdx.y < nslots) and the shared-expert dense GEMV over NB
@@ -591,6 +598,7 @@ static __device__ __forceinline__ void gemvfb_impl(const uint8_t * __restrict__ 
     extern "C" __global__ void __launch_bounds__(128) gemvfb4_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 4>(W, x, y, K, n, xt, yt); } \
     extern "C" __global__ void __launch_bounds__(128) gemvfb5_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 5>(W, x, y, K, n, xt, yt); }
 XTX_FOR_FLOAT_TYPES(GEMVFB)
+GEMVFB(f16, T_F16)
 
 // ---------------------------------------------------------------- calibration: pure streaming read (bench-read)
 // Every thread reads uint4 with a grid-stride loop; the xor-reduction is stored only if it hits an impossible value.

@@ -25,6 +25,7 @@ impl QType {
         Some(match self {
             Self::Q8_0 => "q8_0", Self::Q2K => "q2_k", Self::Q3K => "q3_k", Self::Q6K => "q6_k",
             Self::IQ2S => "iq2_s", Self::IQ3S => "iq3_s", Self::IQ4XS => "iq4_xs", Self::F32 => "f32", Self::BF16 => "bf16",
+            Self::IQ3XXS => "iq3_xxs", Self::Q4K => "q4_k", Self::IQ4NL => "iq4_nl", Self::F16 => "f16",
             _ => return None,
         })
     }

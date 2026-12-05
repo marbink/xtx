@@ -79,7 +79,8 @@ static KV_FMT: std::sync::OnceLock<KvFmt> = std::sync::OnceLock::new();
 pub fn set_kv_fmt(k: KvFmt) { let _ = KV_FMT.set(k); }
 pub fn kv_fmt() -> KvFmt { KV_FMT.get().copied().unwrap_or_default() }
 
-pub const GEMM_TYPES: [QType; 7] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS];
+pub const GEMM_TYPES: [QType; 10] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
+                                     QType::IQ3XXS, QType::Q4K, QType::IQ4NL];
 
 /// f32 bits as a kernel argument
 pub fn fb(v: f32) -> i64 { v.to_bits() as i64 }
@@ -95,6 +96,7 @@ impl PK {
         let mut gemmf = HashMap::new();
         gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
         gemmf.insert(QType::BF16, h.kernel(&m, "gemmf_bf16")?);
+        gemmf.insert(QType::F16, h.kernel(&m, "gemmf_f16")?);
         let k = |n: &str| h.kernel(&m, n);
         let (mut fattn, mut fattn_t, mut fdq, mut fdw, mut fdx) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         for tag in ["hh", "qh", "hq", "qq"] {
@@ -125,7 +127,7 @@ impl PK {
     pub fn gemm(&self, h: &Hip, q: QType, w: *mut c_void, estride: usize, k: usize, nrows: usize, x: *mut c_void, ldx: usize,
                 xrows: *mut c_void, y: *mut c_void, ldy: usize, m: usize, tiles: *mut c_void, ntiles: *mut c_void, max_tiles: usize,
                 bm: u32) -> Result<()> {
-        if matches!(q, QType::F32 | QType::BF16) { bail!("gemm: use gemmf for {q:?}"); }
+        if crate::qk::is_float(q) { bail!("gemm: use gemmf for {q:?}"); }
         if nrows % 128 != 0 || k % 64 != 0 { bail!("gemm: nrows {nrows} % 128 or K {k} % 64 != 0"); }
         let kern = self.gemm.get(&(q, bm)).with_context(|| format!("no gemm kernel for {q:?} bm {bm}"))?;
         let gx = if tiles.is_null() { m.div_ceil(bm as usize) } else { max_tiles };

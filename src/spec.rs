@@ -924,7 +924,7 @@ pub fn gemvb_test(a: &[String], path: &str) -> Result<()> {
         let xq = ks.alloc_xq(&h, x.len())?;
         ks.quantize(&h, &dx, &xq)?;
         let y1 = h.alloc(nb * nrows * 4)?; let y2 = h.alloc(nb * nrows * 4)?;
-        let float = matches!(t.qtype, QType::F32 | QType::BF16);
+        let float = crate::qk::is_float(t.qtype);
         let off = |pp: *mut c_void, bytes: usize| unsafe { (pp as *mut u8).add(bytes) as *mut c_void };
         for nbt in 2..=nb {
             for bt in 0..nbt {

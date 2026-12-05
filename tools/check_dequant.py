@@ -23,10 +23,30 @@ CASES = [
     ('blk.40.ffn_gate_inp.weight', 0, 'all'),            # BF16
 ]
 
+# Qwen4 (qwen4exp) types: ./run.sh python3 tools/check_dequant.py --qwen4
+Q4 = '/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-0000{}-of-00002.gguf'
+if '--qwen4' in sys.argv:
+    MODEL = Q4.format(1)
+    CASES = [
+        ('blk.0.ffn_gate_exps.weight', 0, 32768),            # IQ3_XXS, expert 0 (512 x 2048)
+        ('blk.0.ffn_gate_exps.weight', 255 * 32768, 32768),  # IQ3_XXS, expert 255
+        ('blk.20.ffn_up_exps.weight', 100 * 32768, 32768),   # IQ3_XXS
+        ('blk.40.ffn_gate_exps.weight', 7 * 32768, 65536),   # Q4_K (MTP block)
+        ('blk.40.attn_q.weight', 0, 'all'),                  # Q4_K 2048 x 8192
+        ('blk.40.hc_attn_down_inject.weight', 0, 'all'),     # Q4_K 8192 x 260
+        ('token_embd.weight', 0, 65536),                     # IQ4_NL
+        ('token_embd.weight', 15800000, 'all'),              # IQ4_NL, end of the tensor
+        ('per_layer_token_embd.weight', 0, 65536),           # IQ4_NL, PLE table (second split)
+        ('per_layer_token_embd.weight', 640000000, 'all'),   # IQ4_NL, end of the 160M-row table
+        ('blk.1.ple_conv1d.weight', 0, 'all'),               # F16
+        ('blk.1.ple_key.weight', 0, 65536),                  # BF16
+        ('blk.3.attn_q.weight', 0, 'all'),                   # Q8_0
+        ('output.weight', 15000000, 65536),                  # Q6_K
+    ]
 os.makedirs('out', exist_ok=True)
 ok = True
 for name, start, ng in CASES:
-    t = find(MODEL, name)
+    t = find(Q4.format(2) if name == 'per_layer_token_embd.weight' else MODEL, name)
     total = int(np.prod([int(d) for d in t.shape])) // 32
     n = total - start if ng == 'all' else min(ng, total - start)
     subprocess.run(['./target/release/xtx', 'dequant', MODEL, name, 'out/deq.f32', str(n), str(start)], check=True, capture_output=True)

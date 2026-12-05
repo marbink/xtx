@@ -216,6 +216,7 @@ static __device__ __forceinline__ void gemmf_impl(const uint8_t * __restrict__ W
 }
 extern "C" __global__ void __launch_bounds__(256) gemmf_f32(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_F32>(W, K, N, X, ldx, Y, ldy, M); }
 extern "C" __global__ void __launch_bounds__(256) gemmf_bf16(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_BF16>(W, K, N, X, ldx, Y, ldy, M); }
+extern "C" __global__ void __launch_bounds__(256) gemmf_f16(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_F16>(W, K, N, X, ldx, Y, ldy, M); }
 
 // ---------------------------------------------------------------- flash attention (prefill and decode), GQA 8:1, D = 256
 // KV cache formats (per layer, per kv head; K and V buffers are separate and each has its own format):

@@ -51,12 +51,15 @@ pub fn wmma_test(_a: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// gemm-test <gguf> <tensor> --x X.f16 --m M --out Y.f32 [--expert E] [--bm 64|128] [--grouped]
+/// gemm-test <gguf> <tensor> --x X.f16 --m M --out Y.f32 [--expert E] [--bm 64|128] [--grouped] [--as-k K]
 /// --grouped: rows gathered in reverse order through xrows, tiles (0..37, 37..M) from a device tile list
 pub fn gemm_test(a: &[String], path: &str, name: &str) -> Result<()> {
     let g = Gguf::open(path)?;
     let t = g.tensor(name)?;
-    let k = t.dims[0] as usize; let n = t.dims[1] as usize;
+    let (k, n) = match opt(a, "--as-k") {   // 2-D view as rows of K elements (see `xtx gemv --as-k`)
+        Some(v) => { let k: usize = v.parse()?; (k, t.n_elems() as usize / k) }
+        None => (t.dims[0] as usize, t.dims[1] as usize),
+    };
     let ne = t.dims.get(2).copied().unwrap_or(1) as usize;
     let e: usize = opt(a, "--expert").map(|v| v.parse().unwrap()).unwrap_or(0);
     let m: usize = opt(a, "--m").unwrap().parse()?;
@@ -67,7 +70,7 @@ pub fn gemm_test(a: &[String], path: &str, name: &str) -> Result<()> {
     let data = g.bytes(t);
     let w = h.alloc(eb)?; h.h2d(&w, &data[e * eb..(e + 1) * eb])?;
     let xb = rd(opt(a, "--x").unwrap())?;
-    let float = matches!(t.qtype, QType::F32 | QType::BF16);
+    let float = crate::qk::is_float(t.qtype);
     let x = h.alloc(xb.len())?; h.h2d(&x, &xb)?;
     let y = h.alloc(m * n * 4)?;
     if float {
@@ -109,7 +112,7 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let mut seed = 11u64;
     let rows = if ne > 1 { m * 8 } else { m };
     let xs: Vec<f32> = (0..m * k).map(|_| lcg(&mut seed)).collect();
-    let isf = matches!(t.qtype, QType::F32 | QType::BF16);
+    let isf = crate::qk::is_float(t.qtype);
     let x = if isf { let b: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect(); let d = h.alloc(b.len())?; h.h2d(&d, &b)?; d }
             else { let d = h.alloc(m * k * 2)?; h.h2d(&d, &f16_bytes(&xs))?; d };
     let y = h.alloc(rows * n * 4)?;
@@ -138,7 +141,7 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
             Box::new(move || { let _ = &keep; pkr.gemm(hr, q, wp, eb, k, n, xp, k, st.ptr, yp, n, rows, tiles.ptr, ntb.ptr, max_tiles, bm) })
         } else {
             let q = t.qtype; let (wp, xp, yp) = (w.ptr, x.ptr, y.ptr); let pkr = &pk; let hr = &h;
-            Box::new(move || if matches!(q, QType::F32 | QType::BF16) { pkr.gemmf(hr, q, wp, k, n, xp, k, yp, n, m) }
+            Box::new(move || if crate::qk::is_float(q) { pkr.gemmf(hr, q, wp, k, n, xp, k, yp, n, m) }
                              else { pkr.gemm(hr, q, wp, 0, k, n, xp, k, null(), yp, n, m, null(), null(), 0, bm) })
         };
         for _ in 0..3 { run()?; }
