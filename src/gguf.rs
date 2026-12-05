@@ -1,8 +1,15 @@
 //! Minimal GGUF v3 reader (mmap). Only what the engine needs: metadata + tensor directory.
+//! Split models (llama.cpp gguf-split naming `<prefix>-00001-of-0000N.gguf`) are opened as one: the metadata comes from
+//! the first split, the tensors of every split are merged into one directory (TensorInfo::file = split index). Extra
+//! shards (llama.cpp `--shard` / `--ple`: a GGUF holding only `per_layer_token_embd.weight`) can be appended and replace
+//! a tensor of the same name, as llama.cpp's loader does.
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
+
+/// the per-layer (n-gram hash) embedding table of qwen4exp, usually alone in the last split
+pub const PLE_TABLE: &str = "per_layer_token_embd.weight";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QType {
@@ -54,6 +61,7 @@ pub struct TensorInfo {
     pub dims: Vec<u64>,
     pub qtype: QType,
     pub offset: u64, // relative to data start
+    pub file: usize, // 0 = the file given to open(), 1.. = further splits / extra shards (Gguf::extra[file - 1])
 }
 
 impl TensorInfo {
@@ -70,6 +78,45 @@ pub struct Gguf {
     pub tensors: Vec<TensorInfo>,
     pub index: HashMap<String, usize>,
     pub data_start: usize,
+    /// further split files and extra shards: (path, mmap, data start)
+    pub extra: Vec<(String, Mmap, usize)>,
+    /// split files declared by split.count that were not found (llama.cpp accepts a missing split only when it holds
+    /// the per-layer embedding table alone; see Gguf::open)
+    pub missing: Vec<String>,
+}
+
+/// one parsed file: metadata, tensor directory (file index 0), mmap, data start
+fn parse(path: &str) -> Result<(Mmap, HashMap<String, Val>, Vec<TensorInfo>, usize)> {
+    let f = File::open(path).with_context(|| format!("open {path}"))?;
+    let mmap = unsafe { Mmap::map(&f)? };
+    let mut c = Cur { b: &mmap, p: 0 };
+    if c.take(4)? != b"GGUF" { bail!("{path}: not a GGUF file"); }
+    let ver = c.u32()?; if ver != 3 { bail!("{path}: GGUF version {ver} unsupported"); }
+    let nt = c.u64()? as usize; let nkv = c.u64()? as usize;
+    let mut kv = HashMap::new();
+    for _ in 0..nkv {
+        let k = c.string()?; let t = c.u32()?; kv.insert(k, c.val(t)?);
+    }
+    let mut tensors = Vec::with_capacity(nt);
+    for _ in 0..nt {
+        let name = c.string()?; let nd = c.u32()? as usize;
+        let mut dims = Vec::new(); for _ in 0..nd { dims.push(c.u64()?); }
+        let qt = QType::from_id(c.u32()?).with_context(|| format!("tensor {name}"))?;
+        let offset = c.u64()?;
+        tensors.push(TensorInfo { name, dims, qtype: qt, offset, file: 0 });
+    }
+    let align = match kv.get("general.alignment") { Some(Val::U(a)) => *a as usize, _ => 32 };
+    let data_start = (c.p + align - 1) / align * align;
+    Ok((mmap, kv, tensors, data_start))
+}
+
+/// path of split `idx` (0-based) of `n` for a split path, llama.cpp naming: <prefix>-%05d-of-%05d.gguf
+pub fn split_path(path: &str, idx: usize, n: usize) -> Option<String> {
+    let tail = format!("-of-{n:05}.gguf");
+    let stem = path.strip_suffix(&tail)?;
+    let (prefix, num) = stem.rsplit_once('-')?;
+    if num.len() != 5 || !num.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    Some(format!("{prefix}-{:05}{tail}", idx + 1))
 }
 
 struct Cur<'a> { b: &'a [u8], p: usize }
@@ -110,36 +157,77 @@ impl<'a> Cur<'a> {
 }
 
 impl Gguf {
-    pub fn open(path: &str) -> Result<Self> {
-        let f = File::open(path).with_context(|| format!("open {path}"))?;
-        let mmap = unsafe { Mmap::map(&f)? };
-        let mut c = Cur { b: &mmap, p: 0 };
-        if c.take(4)? != b"GGUF" { bail!("not a GGUF file"); }
-        let ver = c.u32()?; if ver != 3 { bail!("GGUF version {ver} unsupported"); }
-        let nt = c.u64()? as usize; let nkv = c.u64()? as usize;
-        let mut kv = HashMap::new();
-        for _ in 0..nkv {
-            let k = c.string()?; let t = c.u32()?; kv.insert(k, c.val(t)?);
+    /// Open a GGUF; for split.count > 1 (path = the first split) the other splits are opened from the same directory.
+    pub fn open(path: &str) -> Result<Self> { Self::open_with(path, &[]) }
+
+    /// Open with extra shards appended after the splits (llama.cpp --shard / --ple). A PLE-only shard
+    /// (one tensor, per_layer_token_embd.weight) replaces the model's tensor of that name and makes a missing split
+    /// acceptable, as in llama.cpp.
+    pub fn open_with(path: &str, shards: &[String]) -> Result<Self> {
+        let (mmap, kv, tensors, data_start) = parse(path)?;
+        let mut g = Self { mmap, kv, tensors, index: HashMap::new(), data_start, extra: vec![], missing: vec![] };
+        let n_split = g.get_u("split.count").unwrap_or(1) as usize;
+        if n_split > 1 {
+            if g.get_u("split.no").unwrap_or(0) != 0 { bail!("{path}: load the model with its first split"); }
+            for i in 1..n_split {
+                let sp = split_path(path, i, n_split).with_context(|| format!("{path}: split name does not follow <prefix>-NNNNN-of-NNNNN.gguf"))?;
+                if !std::path::Path::new(&sp).exists() { g.missing.push(sp); continue; }
+                g.append(&sp, Some(i))?;
+            }
         }
-        let mut tensors = Vec::with_capacity(nt);
-        for _ in 0..nt {
-            let name = c.string()?; let nd = c.u32()? as usize;
-            let mut dims = Vec::new(); for _ in 0..nd { dims.push(c.u64()?); }
-            let qt = QType::from_id(c.u32()?).with_context(|| format!("tensor {name}"))?;
-            let offset = c.u64()?;
-            tensors.push(TensorInfo { name, dims, qtype: qt, offset });
+        for sh in shards { g.append(sh, None)?; }
+        g.index = g.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+        if g.index.len() != g.tensors.len() { bail!("duplicated tensor names across the model files"); }
+        if n_split > 1 {
+            let declared = g.get_u("split.tensors.count").unwrap_or(0) as usize;
+            let (n, m) = (g.tensors.len(), g.missing.len());
+            // complete; or one split missing whose only tensor was the PLE table (absent: PLE off, or given as a shard)
+            let ok = (m == 0 && (n == declared || !shards.is_empty())) || (m == 1 && (n + 1 == declared || n == declared));
+            if !ok { bail!("{path}: incomplete model: missing splits {:?}, {n} of {declared} tensors found", g.missing); }
         }
-        let align = match kv.get("general.alignment") { Some(Val::U(a)) => *a as usize, _ => 32 };
-        let data_start = (c.p + align - 1) / align * align;
-        let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Self { mmap, kv, tensors, index, data_start })
+        Ok(g)
     }
+
+    /// add the tensors of another file: split number `split`, or None = an extra shard (a PLE-only shard replaces the
+    /// model's table)
+    fn append(&mut self, path: &str, split: Option<usize>) -> Result<()> {
+        let shard = split.is_none();
+        let (mmap, kv, tensors, data_start) = parse(path)?;
+        let file = self.extra.len() + 1;
+        let ple_only = tensors.len() == 1 && tensors[0].name == PLE_TABLE;
+        if let Some(want) = split {
+            let no = match kv.get("split.no") { Some(Val::U(n)) => *n as usize, _ => bail!("{path}: no split.no") };
+            if no != want { bail!("{path}: split.no {no}, expected {want}"); }
+        }
+        for mut t in tensors {
+            if let Some(i) = self.tensors.iter().position(|o| o.name == t.name) {
+                if !(shard && ple_only) { bail!("tensor {} is duplicated ({path})", t.name); }
+                self.tensors.remove(i);
+            }
+            t.file = file;
+            self.tensors.push(t);
+        }
+        self.extra.push((path.to_string(), mmap, data_start));
+        Ok(())
+    }
+
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
         Ok(&self.tensors[*self.index.get(name).with_context(|| format!("no tensor {name}"))?])
     }
     pub fn bytes(&self, t: &TensorInfo) -> &[u8] {
-        let s = self.data_start + t.offset as usize;
-        &self.mmap[s..s + t.n_bytes() as usize]
+        let (m, ds) = if t.file == 0 { (&self.mmap, self.data_start) } else { let e = &self.extra[t.file - 1]; (&e.1, e.2) };
+        let s = ds + t.offset as usize;
+        &m[s..s + t.n_bytes() as usize]
+    }
+    /// path of the file holding tensor t
+    pub fn file_path<'a>(&'a self, t: &TensorInfo, first: &'a str) -> &'a str { if t.file == 0 { first } else { &self.extra[t.file - 1].0 } }
+    pub fn get_f(&self, k: &str) -> Option<f64> { match self.kv.get(k) { Some(Val::F(x)) => Some(*x), Some(Val::U(x)) => Some(*x as f64), Some(Val::I(x)) => Some(*x as f64), _ => None } }
+    /// unsigned integer array (bool arrays as 0/1)
+    pub fn get_arr_u(&self, k: &str) -> Option<Vec<u64>> {
+        match self.kv.get(k) {
+            Some(Val::Arr(v)) => v.iter().map(|x| match x { Val::U(u) => Some(*u), Val::I(i) => Some(*i as u64), Val::B(b) => Some(*b as u64), _ => None }).collect(),
+            _ => None,
+        }
     }
     pub fn get_u(&self, k: &str) -> Option<u64> { match self.kv.get(k) { Some(Val::U(x)) => Some(*x), Some(Val::I(x)) => Some(*x as u64), _ => None } }
     pub fn get_s(&self, k: &str) -> Option<&str> { match self.kv.get(k) { Some(Val::S(s)) => Some(s), _ => None } }

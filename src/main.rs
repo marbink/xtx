@@ -17,6 +17,7 @@ mod ndpol;
 mod prof;
 mod anom;
 mod ic;
+mod qwen4;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
 use hip::{DevBuf, Hip};
@@ -24,10 +25,13 @@ use qk::{GemvArgs, QKernels};
 use std::collections::BTreeMap;
 
 const USAGE: &str = "usage:
-  xtx info <gguf>
-  xtx ls <gguf> [substring]
+  xtx info <gguf> [--kv] [--ple SHARD]          (split GGUFs: give the first split, the others are opened from its directory)
+  xtx ls <gguf> [substring] [--ple SHARD]
+  xtx q4-check <gguf> [--ple SHARD]                 (Qwen4 / qwen4exp: hparams + tensor map check)
+  xtx ple-rows <gguf> --tokens a,b,.. [--out E.f32] (Qwen4 PLE n-gram hash rows per token; --out: gathered f32 embedding)
+  xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--no-mmap]   (PLE row gather latency: O_DIRECT reads, mmap)
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]      (group = 32 elements)
-  xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
+  xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
   variant = base + 100*wide: base 1|2|4 direct kernel with that unroll, 11|13 LDS-staged pipelined (prefetch 1|3),
             99 load-only probe; wide 0|1|2 = 32|128|64-weight units per lane step (see src/qk.rs)
   xtx bench-read [--mb-per-call MB] [--set-mb MB] [--blocks N]     (streaming-read ceiling, same rotation protocol)
@@ -69,8 +73,11 @@ fn main() -> Result<()> {
     prefill::set_kv_fmt(prefill::KvFmt::from_args(&a)?);
     let pos: Vec<&str> = positional(&a);
     match pos.get(1).copied() {
-        Some("info") => info(pos[2]),
-        Some("ls") => ls(pos[2], pos.get(3).copied().unwrap_or("")),
+        Some("info") => info(&a, pos[2]),
+        Some("ls") => ls(&a, pos[2], pos.get(3).copied().unwrap_or("")),
+        Some("q4-check") => qwen4::check_cmd(&a, pos[2]),
+        Some("ple-rows") => qwen4::rows_cmd(&a, pos[2]),
+        Some("ple-bench") => qwen4::bench_cmd(&a, pos[2]),
         Some("dequant") => dequant(pos[2], pos[3], pos[4], pos.get(5).copied().unwrap_or("all"), pos.get(6).map(|s| s.parse().unwrap()).unwrap_or(0)),
         Some("gemv") => gemv(&a, pos[2], pos[3], pos[4], pos[5]),
         Some("bench-gemv") => bench_gemv(&a, pos[2], pos[3]),
@@ -121,7 +128,7 @@ fn main() -> Result<()> {
 fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
-        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
+        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
         v.push(a[i].as_str()); i += 1;
     }
     v
@@ -131,19 +138,38 @@ pub(crate) fn opt<'a>(a: &'a [String], name: &str) -> Option<&'a str> {
 }
 pub(crate) fn flag(a: &[String], name: &str) -> bool { a.iter().any(|x| x == name) }
 
-fn info(path: &str) -> Result<()> {
-    let g = Gguf::open(path)?;
+fn open_model(a: &[String], path: &str) -> Result<Gguf> {
+    let shards: Vec<String> = opt(a, "--ple").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
+    Gguf::open_with(path, &shards)
+}
+
+fn info(a: &[String], path: &str) -> Result<()> {
+    let g = open_model(a, path)?;
     println!("arch={} tensors={} data_start={}", g.get_s("general.architecture").unwrap_or("?"), g.tensors.len(), g.data_start);
+    for (p, _, ds) in &g.extra { println!("  + file {p} (data_start={ds})"); }
+    for p in &g.missing { println!("  missing split {p}"); }
     let mut by: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for t in &g.tensors { let e = by.entry(format!("{:?}", t.qtype)).or_default(); e.0 += 1; e.1 += t.n_bytes(); }
     for (k, (n, b)) in by { println!("  {k:8} {n:4} tensors {:.2} GiB", b as f64 / (1u64 << 30) as f64); }
+    if flag(a, "--kv") {
+        let mut keys: Vec<&String> = g.kv.keys().collect();
+        keys.sort();
+        for k in keys {
+            let v = match &g.kv[k] {
+                gguf::Val::Arr(x) if x.len() > 64 => format!("[array of {}]", x.len()),
+                gguf::Val::S(s) if s.len() > 120 => format!("<string of {} bytes>", s.len()),
+                v => format!("{v:?}"),
+            };
+            println!("  {k} = {v}");
+        }
+    }
     Ok(())
 }
 
-fn ls(path: &str, filt: &str) -> Result<()> {
-    let g = Gguf::open(path)?;
+fn ls(a: &[String], path: &str, filt: &str) -> Result<()> {
+    let g = open_model(a, path)?;
     for t in g.tensors.iter().filter(|t| t.name.contains(filt)) {
-        println!("{:48} {:6?} {:?} {} bytes", t.name, t.qtype, t.dims, t.n_bytes());
+        println!("{:48} {:6?} {:?} {} bytes{}", t.name, t.qtype, t.dims, t.n_bytes(), if t.file > 0 { format!(" [file {}]", t.file) } else { String::new() });
     }
     Ok(())
 }
