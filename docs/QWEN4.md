@@ -714,3 +714,23 @@ positions of a 12k-token prompt, QSA active) bitwise identical to c10108f (with 
   Full-model PP: not measured (window).
 - decode-bench `--profile` with `--pp-reps` now also profiles one prefill (segments `prefill ub U d<depth>`);
   `q4-forward --decode --last N` keeps the last N logits rows (was: all, then an index panic).
+
+### 13.4 Tried, not kept; open
+- Prefill `fattn_qsa` per-block overheads (mask word loaded a word ahead and tested from registers, no softmax / exp
+  work for skipped tiles, no `o *= corr` when no column's maximum moved): exact, but 54.7k -> 50.5k tok/s (all) and
+  54.3k (prefetch + mask from registers only) on the 48k partial run: the kept tiles' WMMA work dominates, not the
+  block loop. Packing kept tiles of different blocks into full 4-tile steps would change the online-softmax grouping
+  (not bit-identical to the current prefill) for no gain in WMMA work: not done.
+- `q4b_idx_score` (~9 % of a 256-token ubatch at 96k in the partial model) is fp32 FMA work; a WMMA version would round
+  the indexer query to f16 and change the selection: not done.
+- Decode at depth, remaining QSA cost per attention layer at 128k (partial model, synthetic depth): select 28.8 us,
+  `q4_kv_gather` 22 us (V tiles are dim-major: a 4-cell group is 8 bytes per dim, so each group touches 16 x 512 bytes of
+  lines for 2 KB of data; bandwidth-bound at ~640 GB/s of lines), `q4_idx_score` 13.7 us (pooled keys at ~760 GB/s).
+- MTP: the per-draft cost (~1.7 ms at 2k) is mostly the verify row (the extra token's routed experts), the draft step
+  itself ~0.21 ms; Q4_K GEMVs (~470 GB/s) are ~0.16 ms of it. Not changed in this pass.
+
+### 13.5 Window
+`tools/q4opt_window.sh` (base c10108f = 13.1, in out/opt/base): ident (XTX_CHECK=1, 21 prompts: forced drafts + verify
+rows, MTP2 / MTP3 / adaptive 3 / full-head MTP3, base plain), tg at 2k / 32k / 128k (HEAD plain + MTP1/2/3/a3 x full /
+32768 heads, base plain + MTP2/3/a3 with the 32768 head; PP median of warm prefills, `--pp-reps`), optional llama.
+Command: `LLAMA=1 tools/q4opt_window.sh` (~40 min + 7 for llama.cpp).
