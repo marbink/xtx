@@ -17,6 +17,10 @@
 //                                                                  (all positions) -> OUTDIR/<name>.f32; a name without the
 //                                                                  "-<layer>" suffix selects every layer (e.g. l_last)
 //        llama_q4_probe MODEL.gguf gen N id0 id1 ...               greedy: prompt, then N tokens; top-1/top-2 per step
+//        llama_q4_probe MODEL.gguf tokf TEXTFILE OUTFILE [MAX]     token ids of a text file (no BOS, special tokens as text)
+//        llama_q4_probe MODEL.gguf evaltail OUTDIR NLAST IDFILE     long prompt (ids in a text file, whitespace separated) in
+//                                                                  ubatches of 512 (env UB), logits of the last NLAST only
+//                                                                  -> OUTDIR/logits.f32 [NLAST, n_vocab]
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -99,6 +103,19 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int nv = llama_vocab_n_tokens(vocab);
     const std::string mode = argv[2];
+    if (mode == "tokf") {   // tokf TEXTFILE OUTFILE [MAXTOK]: token ids of a text file (no BOS), whitespace separated
+        std::string text;
+        { FILE * fi = std::fopen(argv[3], "rb"); if (!fi) return 6; char buf[65536]; size_t r; while ((r = std::fread(buf, 1, sizeof buf, fi)) > 0) text.append(buf, r); std::fclose(fi); }
+        std::vector<llama_token> ids(text.size() + 16);
+        int n = llama_tokenize(vocab, text.c_str(), (int) text.size(), ids.data(), (int) ids.size(), false, false);
+        if (n < 0) return 7;
+        if (argc > 5) n = std::min(n, std::atoi(argv[5]));
+        FILE * fo = std::fopen(argv[4], "w");
+        for (int i = 0; i < n; ++i) std::fprintf(fo, "%d\n", ids[i]);
+        std::fclose(fo);
+        std::printf("%d tokens\n", n);
+        return 0;
+    }
     if (mode == "tok") {
         std::vector<llama_token> ids(65536);
         const int n = llama_tokenize(vocab, argv[3], (int) std::strlen(argv[3]), ids.data(), (int) ids.size(), false, true);
@@ -108,7 +125,7 @@ int main(int argc, char ** argv) {
     }
     auto make_ctx = [&](int n_ctx, int n_ub, Dump * d) {
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = std::getenv("CTX") ? std::atoi(std::getenv("CTX")) : n_ctx;
+        cp.n_ctx = std::getenv("CTX") && *std::getenv("CTX") ? std::atoi(std::getenv("CTX")) : n_ctx;   // empty = unset (0 would mean the 1M training context)
         cp.n_batch = n_ub; cp.n_ubatch = n_ub; cp.n_seq_max = 1;
         cp.n_threads = nthr; cp.n_threads_batch = nthr;
         cp.type_k = GGML_TYPE_F16; cp.type_v = GGML_TYPE_F16;
@@ -168,6 +185,39 @@ int main(int argc, char ** argv) {
             std::fwrite(lg, sizeof(float), nv, f);
             int b1, b2; double p1, p2; top2(lg, nv, b1, b2, p1, p2);
             std::printf("pos %d id %d -> top1 %d (p %.3f) top2 %d (p %.3f)\n", i, toks[i], b1, p1, b2, p2);
+        }
+        std::fclose(f);
+        llama_batch_free(b);
+        return 0;
+    }
+    if (mode == "evaltail") {
+        const std::string outdir = argv[3];
+        const int nlast = std::atoi(argv[4]);
+        std::vector<llama_token> toks;
+        { FILE * fi = std::fopen(argv[5], "r"); if (!fi) return 6; int v; while (std::fscanf(fi, "%d", &v) == 1) toks.push_back(v); std::fclose(fi); }
+        const int n = (int) toks.size();
+        if (nlast < 1 || nlast > n) return 7;
+        mkdir(outdir.c_str(), 0755);
+        const int ub = std::getenv("UB") && *std::getenv("UB") ? std::atoi(std::getenv("UB")) : 512;
+        llama_context * ctx = make_ctx(((n + 255) / 256 + 1) * 256, ub, nullptr);
+        if (!ctx) return 4;
+        llama_batch b = llama_batch_init(ub, 0, 1);
+        FILE * f = std::fopen((outdir + "/logits.f32").c_str(), "wb");
+        for (int i0 = 0; i0 < n; i0 += ub) {
+            const int m = std::min(ub, n - i0);
+            for (int i = 0; i < m; ++i) {
+                b.token[i] = toks[i0 + i]; b.pos[i] = i0 + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = i0 + i >= n - nlast;
+            }
+            b.n_tokens = m;
+            if (llama_decode(ctx, b) != 0) { std::fprintf(stderr, "decode failed at %d\n", i0); return 5; }
+            for (int i = 0; i < m; ++i) {
+                if (i0 + i < n - nlast) continue;
+                const float * lg = llama_get_logits_ith(ctx, i);
+                std::fwrite(lg, sizeof(float), nv, f);
+                int b1, b2; double p1, p2; top2(lg, nv, b1, b2, p1, p2);
+                std::printf("pos %d id %d -> top1 %d (p %.3f) top2 %d (p %.3f)\n", i0 + i, toks[i0 + i], b1, p1, b2, p2);
+            }
+            std::fflush(stdout);
         }
         std::fclose(f);
         llama_batch_free(b);
