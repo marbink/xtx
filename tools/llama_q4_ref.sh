@@ -4,6 +4,7 @@
 # and runs it there. CPU only unless NGL is set (then the GPU devices are passed; keep NGL small on a shared GPU).
 #   tools/llama_q4_ref.sh build
 #   tools/llama_q4_ref.sh tok "text"
+#   tools/llama_q4_ref.sh tokf TEXTFILE OUTFILE [MAX]     (container paths; the CORPUS files are mounted at /corpus/<i>.txt)
 #   tools/llama_q4_ref.sh run OUTDIR names id0 id1 ...     (OUTDIR relative to the repository root, e.g. out/q4ref/x)
 #   tools/llama_q4_ref.sh eval OUTDIR id0 id1 ...          (one ubatch, logits of every position)
 #   tools/llama_q4_ref.sh evald OUTDIR names id0 id1 ...   (same + named graph tensors of every position, e.g. l_last)
@@ -21,7 +22,7 @@ XTX_Q4_MODEL=${XTX_Q4_MODEL:-/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4
 GPU=""; [ -n "${NGL:-}" ] && GPU="$XTX_GPU"
 D="docker run --rm --name xtx-q4ref-$$ --entrypoint= $GPU --user $(id -u):$(id -g) -e HOME=/tmp -e LD_LIBRARY_PATH=/app -e GGML_BACKEND_DIR=/app
    -e NGL=${NGL:-0} -e THREADS=${THREADS:-8} -e SHARDS=${SHARDS:-} -e CTX=${CTX:-} -e UB=${UB:-}
-   -v $PWD:/w -v $XTX_MODELS:/models:ro -v $LLAMA_Q4_SRC/include:/lli:ro -v $LLAMA_Q4_SRC/ggml/include:/li:ro -w /w $LLAMA_Q4_IMAGE"
+   -v $PWD:/w -v $XTX_MODELS:/models:ro $CORPUS_VOLS -v $LLAMA_Q4_SRC/include:/lli:ro -v $LLAMA_Q4_SRC/ggml/include:/li:ro -w /w $LLAMA_Q4_IMAGE"
 cmd=${1:-}; shift || true
 mkdir -p out/q4
 case "$cmd" in

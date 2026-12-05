@@ -1,0 +1,1 @@
+A train leaves at 9:40 and arrives at 13:15. The trip has two stops of 12 minutes each. How long is the train actually moving? Explain step by step.

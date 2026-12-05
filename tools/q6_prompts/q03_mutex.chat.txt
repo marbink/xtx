@@ -1,0 +1,1 @@
+Explain the difference between a mutex and a semaphore, with a short example in C.
