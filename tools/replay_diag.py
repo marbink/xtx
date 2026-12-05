@@ -64,7 +64,11 @@ for it in items:
     try:
         r = post(body)
     except urllib.error.HTTPError as e:
-        C[f'error_http_{e.code}'] += 1; continue
+        C[f'error_http_{e.code}'] += 1
+        try: ty = re.sub(r'[^a-z_]', '', str(json.loads(e.read()).get('error', {}).get('type', '')))[:40]   # the error TYPE only
+        except Exception: ty = ''
+        if ty: C[f'error_http_{e.code}_{ty}'] += 1
+        continue
     except Exception as e:
         C[f'error_{type(e).__name__}'] += 1; continue
     ch = r['choices'][0]; msg = ch.get('message') or {}

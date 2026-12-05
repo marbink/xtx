@@ -2,7 +2,7 @@
 
 Status (2026-12-05): phase 3b. Q0-Q3 done, Q4 QSA done (section 10), launch fusion done, batched prefill (Q5) in the
 code; MTP (Q6) implemented; a first full-GPU window found a Q4_K exactness bug in the verify path (fixed, verified on
-partial / streamed models; the full-model re-check is pending, section 11); the server path (Q7) open. Numbers are marked **measured** or
+partial / streamed models; the full-model re-check is pending, section 11); the server path (Q7) implemented and checked against the upstream oracle and on partial models (section 14); the Q8 window script ready (section 15). Numbers are marked **measured** or
 **estimated**; everything else is read from the reference implementation (llama.cpp with qwen4exp support,
 `src/models/qwen4exp.cpp`, `src/llama-memory-hybrid-idx.*`, commit 1579b02) and from the UD-IQ3_XXS GGUF.
 
@@ -258,7 +258,7 @@ indexer k_proj (128 rows) and the PLE conv need a padded or small-N path.
 - **Q6 MTP** (2) - IMPLEMENTED, exactness verified (section 11); acceptance / TG vs llama.cpp pending the full-GPU
   window. Plan: hc MTP block, QSA in the draft, rollback of indexer cells, pooled keys and the PLE conv history,
   draft-token PLE rows (section 5). Go: acceptance equal to llama.cpp's MTP; spec-check identity.
-- **Q7 server / template** (1) - Qwen4 template, compact-think tool-call parser, reasoning effort. Go: tool-call
+- **Q7 server / template** (1) - DONE except the full-model checks (section 14). Qwen4 template, compact-think tool-call parser, reasoning effort. Go: tool-call
   replay parity with llama.cpp.
 - **Q8 full-GPU window** - TG / PP / depth / replay vs llama.cpp on the whole GPU.
 
@@ -801,3 +801,95 @@ gathered scratch (fdx) 20.8 us; pool scoring 13.7 us.
 - 4b (int8 WMMA prefill): on gfx1100 the iu8 WMMA has the f16 rate (datasheet, not measured here), and the largest
   prefill GEMM (Q8_0 attn_qkv) already runs near that rate by its operation count (estimate); the gain would be the
   dequant only, with activation quantisation error: not done.
+
+## 14. Q7: chat template, tool calls and `xtx serve` (as llama.cpp upstream master)
+
+Reference: llama.cpp upstream master (the oracle image of `tools/llama_chat_oracle_up.sh`; `common/chat.cpp`,
+`common/parsers/qwen3-coder.cpp` with compact think, `common/peg-parser.cpp`, `tools/server/server-common.cpp`).
+Everything here is checked against that oracle by `tools/check_q4_chat.py` (apply / mask / parse modes).
+
+### 14.1 Template and request handling (src/chat4.rs)
+- The GGUF's Jinja template written out by hand: system block "Reasoning effort is set to {effort}." (+ tools), assistant
+  turns as `<think>{reasoning}</think>{content}{calls}`, tool results reordered by tool_call_id within a run of tool
+  messages, generation prompt `<|im_start|>assistant\n<think>` (+ `</think>` when the effort is off).
+- Server inputs as upstream: `enable_thinking` (default true), `chat_template_kwargs`, top-level `reasoning_effort`
+  ("none" / "off" -> thinking off; "minimal" / "medium" / "max" -> 400; low / high / xhigh passed to the template),
+  conflicting settings -> 400, `preserve_reasoning` / `preserve_thinking`, string tool-call arguments parsed into
+  objects, a trailing assistant message continued. No tool-text protection (upstream tokenizes the whole prompt with
+  parse_special).
+- Check: 46 template cases (thinking on / off, every effort level, continuation, tool reordering, error messages):
+  prompt text identical to the oracle.
+
+### 14.2 Grammar (src/grammar4.rs, grammar.rs token rules)
+- Not lazy: tool_choice auto = a token-level trigger automaton over the whole output (`root ::= trigger`, Aho-Corasick
+  over characters and special-token ids); required / named function = the whole output constrained from the generation
+  prompt on (free content is still allowed before the first `<tool_call>`, as upstream). Special tokens are token rules
+  (`<[id]>`), opaque to the character matcher.
+- The sampler feeds the generation-prompt tokens to the grammar before the first sampled token (upstream
+  `common/sampling.cpp` prefill): tokenized without BOS with parse_special, a leading-space first piece skipped.
+- The "until" rules are named by PEG arena ids, so the grammar text depends on the node count of everything built
+  before them. Model (matches the oracle on every case): reasoning until id 8, xml until id 32; content until id =
+  63 + parallel + sum over tools of (22 + 14 per string argument, 18 per JSON argument, 22 + 2 (alternatives - 1) per
+  mixed-type argument, 3 per optional group, PERMUTE_NODES[n required] = 0, 0, 18, 47, 112, 257, 578) + the JSON
+  primitives created on first use (number 24, bool 6, null 4, any 85 minus the ones already created).
+- Check: 18 grammars (auto, required, named, parallel on / off, every argument kind) byte-identical to the oracle, and
+  the allowed-token masks identical along the oracle's token sequences.
+- The JSON-schema code runs in upstream mode for Qwen4 (`grammar::with_upstream`: boolean schemas, repetition with
+  min > max); the Qwen3.6 grammars are unchanged (tools/grammar_check.py 481/481 steps, tools/parse_check.py 695/695 states after the change).
+
+### 14.3 Output parser (src/toolparse.rs, Qwen4 mode)
+- Token-level delimiters (`<tool_call>`, `</tool_call>`, `<think>`, `</think>` as noncharacters U+FDD2..FDD5 in the
+  generated text, toolparse::q4_push); the parser sees parse_prefix + output with thinking on (prefix: reasoning
+  [+ `</think>` + content] of a continuation, `</think>` when the effort is off).
+- As upstream: the call is opened at `<function=NAME>`, argument names restricted to the ones the grammar allows
+  (unseen required first, then optional), a partial mismatch drops the calls from the failing one on, mixed-type
+  parameters emitted only after `name>\n`. Check: 12 parse cases (partial and final) identical to the oracle.
+
+### 14.4 `xtx serve` with a Qwen4 GGUF (src/server4.rs)
+- `xtx serve -m Qwen4.gguf` dispatches on `general.architecture == qwen4exp` to its own engine behind the same HTTP
+  layer, handlers, SSE, cancellation and error mapping as Qwen3.6 (an `Eng` trait in server.rs). The llama-server flags
+  of the window scripts are accepted: `-ngl -fa -t -lm -np 1 -b -ctk -ctv --jinja` (no effect: same semantics),
+  `-c -ub --spec-type none|draft-mtp --spec-draft-n-max N` (MTP drafts, default 2), `--cache-ram` (accepted, ignored).
+- Decoding: greedy only (sampling fields accepted and ignored). MTP rounds (q4spec.rs) or plain decode steps (nd 0).
+  Every emitted token is checked by the grammar: a draft the grammar rejects is replaced by the masked argmax of its
+  verify row and the round is rolled back to it (`Q4::spec_fixup`: parity / position restored, replay with the
+  accepted count, `set_pending`); a rejected next token by the masked argmax of its row. Greedy identity with the
+  grammar: the MTP2 and MTP0 forced-grammar outputs must be equal (tools/q7_serve_test.sh full).
+- Prompt cache: device snapshots of the recurrent state (GDN conv + state, PLE ring, MTP pending row:
+  `Q4::state_regions`, 4.8 MB each) taken where the prompt prefill ends; a prompt that extends a live snapshot's prefix
+  resumes there (KV, MTP KV, indexer and pooled-key caches are position-indexed). No host-RAM cache, no anchors yet.
+- /health `xtx` fields: VRAM now / peak, prompt cache hits / reuse, grammar fix-ups / roll-backs, cancelled, errors.
+- Tests: `tools/q7_serve_test.sh` (port of m5_serve_test: protocol, SSE, stops, logprobs, errors, cancellation,
+  concurrency, forced tool calls with fix-ups inside MTP rounds, VRAM soak). Dev mode: partial model (layers 0 + 3
+  streamed, 16k test LM head, ctx 8192, MTP2, XTX_CHECK=1), <= 1.2 GiB next to other GPU workloads.
+- Result (dev mode, 2026-12-05, **measured**): 32/32 checks pass, XTX_CHECK=1 guards silent; forced tool calls through
+  132 grammar fix-ups, 12 of them roll-backs inside MTP rounds; soak 30 requests, 0 errors, VRAM flat (5 samples equal);
+  xtx 988 MB after load. The test hook forces the first token to `<tool_call>` (required mode allows content first and
+  a partial model never emits it); the real LM head is needed (the 16k test head cannot emit the special tokens, and
+  the XTX_CHECK guard stops a round whose pending token is outside it). Speed is meaningless on the partial model.
+- Not verified yet (needs the full GPU, section 15): full-model protocol run, MTP2-vs-MTP0 forced-grammar identity,
+  the 300-request soak, replay quality vs llama.cpp.
+
+## 15. Q8 window preparation (tools/q8_window.sh)
+
+One script for the whole-GPU window (it never stops other containers; aborts above 3 GiB of VRAM in use at start),
+summary by tools/q8_summary.py into `out/q8w/window-<date>/summary.md`. Steps (each with a timeout; a failure is
+logged and the window goes on; hard cap 240 min; estimated ~2.5 h):
+- ident: XTX_CHECK=1 `generate` on the 21 prompts, 128 greedy tokens: `--mtp 2 --mtp-force` (forced drafts, verify rows
+  vs decode steps) and `--mtp 2`, every prompt's ids vs plain greedy.
+- depth: real text ids (first CORPUS file, llama.cpp tokenizer, the same ids for every engine): xtx `decode-bench`
+  plain + MTP2 at 2k / 32k / 128k (median of runs, PP median of warm prefills), and tools/llama_depth.py at 2k / 32k /
+  ~127k against xtx serve (MTP2), llama-server `--spec-type none` and `draft-mtp`.
+- serve: tools/q7_serve_test.sh full (protocol tests, 300-request flat-VRAM soak, MTP2 vs MTP0 grammar identity).
+- replay: `$BENCH_DIR` replay_speed.py + replay_eval.py x3 and tools/replay_diag.py per engine; xtx serve and
+  llama-server (upstream master image) with the same flags: `-ngl 99 -fa on -c 131072 -t 4 -lm dio -np 1 -ub 2048 -b
+  2048 -ctk f16 -ctv f16 --cache-ram 1024 --jinja --spec-type draft-mtp --spec-draft-n-max 2`.
+- summary: ratios with spread (median [worst-best]), quality deltas (made_call, schema_ok, name_match, args_exact,
+  text_ok), replay_diag categories side by side, a parse-health line per engine (markup in content, missing calls,
+  request errors: flags upstream failing to parse Qwen4 tool calls too), VRAM peak per step.
+`WINDOW_TEST=1` runs the same plumbing on partial models within 1.2 GiB (numbers meaningless).
+Plumbing check (2026-12-05, WINDOW_TEST=1, partial models next to other GPU workloads, **measured**): ident (forced
+drafts 2/2 identical, verify rows 34 compared / 0 differing; MTP2 2/2), decode-bench, the three depth servers and the
+summary tables ran through; the replay path ran against xtx serve (Qwen4, ctx 32768: 4 items, 0 request errors; the
+test-mode ctx 8192 was too small for the replay prompts, now 32768). A streamed partial model needs ~30 min per replay
+pass, so the test mode now replays 1 item. The upstream llama-server path itself (image, flags) runs only in the real window.
