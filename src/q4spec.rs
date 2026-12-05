@@ -70,7 +70,14 @@ impl VBufs {
 /// w = Some: the head rows of the first N distinct ids of a ranked list gathered into a compact matrix of the same
 /// quantisation, map = those ids on the device (argmax row -> token id); w = None: the first N rows of the head (no copy).
 /// full_steps: draft steps 0..full_steps keep the full head (hybrid).
-pub struct DHead { w: Option<DevBuf>, map: Option<DevBuf>, mat: Mat, pub n: usize, pub full_steps: usize, pub bytes: usize, pub label: String }
+pub struct DHead { w: Option<DevBuf>, map: Option<DevBuf>, mat: Mat, pub n: usize, pub full_steps: usize, pub bytes: usize, pub label: String,
+                  /// prompt mode: the base id order (ranked file or 0..vocab) and the installed selection (draft_head_prompt)
+                  base: Option<Vec<u32>>, sel: Vec<i32> }
+
+/// --draft-vocab-prompt on|off (default on): the compact draft head mixes in the prompt's tokens (13.6)
+pub fn draft_prompt(a: &[String]) -> Result<bool> {
+    match crate::opt(a, "--draft-vocab-prompt").unwrap_or("on") { "on" => Ok(true), "off" => Ok(false), x => bail!("--draft-vocab-prompt {x}: on|off") }
+}
 
 /// XTX_Q4_MTP_NT=0: the MTP block's weights keep the default cache policy (else they follow XTX_IC like the trunk)
 fn mtp_nt() -> bool { std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true) }
@@ -228,7 +235,7 @@ impl<'g> Q4<'g> {
         if n == 0 || n >= v { return Ok(None); }
         let mat0 = Mat { off: 0, q: self.head.q, k: self.head.k, nrows: n, estride: 0 };
         let Some(ids) = ids else {
-            return Ok(Some(DHead { w: None, map: None, mat: Mat { off: self.head.off, ..mat0 }, n, full_steps, bytes: 0, label: format!("first {n}") }));
+            return Ok(Some(DHead { w: None, map: None, mat: Mat { off: self.head.off, ..mat0 }, n, full_steps, bytes: 0, label: format!("first {n}"), base: None, sel: vec![] }));
         };
         let mut seen = vec![false; v];
         let mut sel: Vec<i32> = Vec::with_capacity(n);
@@ -237,25 +244,70 @@ impl<'g> Q4<'g> {
         }
         // bounds: every map entry is a row of the full head (< vocab), the compact matrix has exactly n rows
         if sel.len() != n || sel.iter().any(|&i| i < 0 || i as usize >= v) { bail!("draft head: id selection invalid"); }
+        let buf = self.head_rows(&sel)?;
+        let w = h.alloc(buf.len())?;
+        h.h2d(&w, &buf)?;
+        let map = h.alloc(n * 4)?;
+        h.h2d(&map, &i32s(&sel))?;
+        Ok(Some(DHead { w: Some(w), map: Some(map), mat: mat0, n, full_steps, bytes: buf.len() + 4 * n, label: format!("top {n} ranked"), base: None, sel }))
+    }
+    /// the LM-head rows of `sel` (every id < vocab, checked by the callers), concatenated (host bytes)
+    fn head_rows(&self, sel: &[i32]) -> Result<Vec<u8>> {
         let t = self.g.tensor("output.weight")?;
         let rb = t.n_bytes() as usize / t.dims[1] as usize;
         let (be, bb) = self.head.q.context("head type")?.block();
         if rb != self.head.k / be * bb { bail!("draft head: row size {rb} != {}", self.head.k / be * bb); }
         let src = self.g.bytes(t);
-        let mut buf = Vec::with_capacity(n * rb);
-        for &i in &sel { let i = i as usize; buf.extend_from_slice(&src[i * rb..(i + 1) * rb]); }
-        let w = h.alloc(buf.len())?;
-        h.h2d(&w, &buf)?;
-        let map = h.alloc(n * 4)?;
-        h.h2d(&map, &i32s(&sel))?;
-        Ok(Some(DHead { w: Some(w), map: Some(map), mat: mat0, n, full_steps, bytes: buf.len() + 4 * n, label: format!("top {n} ranked") }))
+        let mut buf = Vec::with_capacity(sel.len() * rb);
+        for &i in sel { let i = i as usize; buf.extend_from_slice(&src[i * rb..(i + 1) * rb]); }
+        Ok(buf)
+    }
+    /// prompt-mixed compact draft head (13.6): a gathered head of n rows whose set is chosen per prompt by
+    /// draft_head_prompt (until then: the first n ids of `ids` / of the id order)
+    pub fn draft_head_mixed(&self, h: &Hip, n: usize, ids: Option<&[u32]>, full_steps: usize) -> Result<Option<DHead>> {
+        let v = self.vocab();
+        if n == 0 || n >= v { return Ok(None); }
+        let base: Vec<u32> = match ids { Some(x) => x.to_vec(), None => (0..v as u32).collect() };
+        let mut d = self.draft_head(h, n, Some(&base), full_steps)?.context("draft head")?;
+        d.label = format!("prompt+{} {n}", if ids.is_some() { "ranked" } else { "first" });
+        d.base = Some(base);
+        Ok(Some(d))
+    }
+    /// prompt mode: the first n / 2 ids of the base order, then the prompt's tokens by count (ties: lower id), then the
+    /// rest of the base order, n in all; rewrites the head rows + map in place (same buffers: captured round graphs stay
+    /// valid). Outputs never change (the verify uses the full head), only which drafts can be accepted. No-op for other heads.
+    pub fn draft_head_prompt(&self, h: &Hip, d: Option<&mut DHead>, prompt: &[i32]) -> Result<()> {
+        let Some(d) = d else { return Ok(()) };
+        let Some(base) = &d.base else { return Ok(()) };
+        let (v, n) = (self.vocab(), d.n);
+        let mut cnt: HashMap<i32, u32> = HashMap::new();
+        for &t in prompt { if t >= 0 && (t as usize) < v { *cnt.entry(t).or_insert(0) += 1; } }
+        let mut pt: Vec<(i32, u32)> = cnt.into_iter().collect();
+        pt.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut seen = vec![false; v];
+        let mut sel: Vec<i32> = Vec::with_capacity(n);
+        let mut take = |i: usize, sel: &mut Vec<i32>| { if i < v && !seen[i] && sel.len() < n { seen[i] = true; sel.push(i as i32); } };
+        for &i in base.iter().take(n / 2) { take(i as usize, &mut sel); }
+        for &(t, _) in &pt { take(t as usize, &mut sel); }
+        for i in base.iter().map(|&i| i as usize).chain(0..v) { if sel.len() == n { break; } take(i, &mut sel); }
+        // bounds: exactly n rows, every map entry a row of the full head
+        if sel.len() != n || sel.iter().any(|&i| i < 0 || i as usize >= v) { bail!("draft head: prompt selection invalid"); }
+        if sel == d.sel { return Ok(()); }
+        let buf = self.head_rows(&sel)?;
+        let (w, map) = (d.w.as_ref().context("draft head rows")?, d.map.as_ref().context("draft head map")?);
+        if buf.len() != w.bytes || 4 * n != map.bytes { bail!("draft head: buffer sizes changed"); }
+        h.sync()?;
+        h.h2d(w, &buf)?;
+        h.h2d(map, &i32s(&sel))?;
+        d.sel = sel;
+        Ok(())
     }
     /// --draft-vocab N [--draft-vocab-file F] [--draft-full-steps K]
     pub fn draft_head_args(&self, h: &Hip, a: &[String]) -> Result<Option<DHead>> {
         let n: usize = crate::opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(DRAFT_VOCAB_DEF);
         let k: usize = crate::opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0);
         let ids = crate::opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
-        self.draft_head(h, n, ids.as_deref(), k)
+        if draft_prompt(a)? { self.draft_head_mixed(h, n, ids.as_deref(), k) } else { self.draft_head(h, n, ids.as_deref(), k) }
     }
 
     /// MTP draft step i: token vt[i] at dpos, h = pend (i = 0) or the MTP residual -> greedy vt[i + 1], dpos += 1

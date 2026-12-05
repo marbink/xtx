@@ -272,14 +272,19 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     // --draft-variants V1,V2,..: V = N[@K] (draft vocabulary N, 0 = full head; K full-head draft steps), each measured
     // with its own Spec (compact head + round graphs) on the same prompt; default: one variant from the DRAFT flags
     let dfile = opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
-    let variants: Vec<(usize, usize)> = match opt(a, "--draft-variants") {
-        Some(v) => v.split(',').map(|x| { let (n, k) = x.split_once('@').unwrap_or((x, "0")); Ok((n.parse()?, k.parse()?)) }).collect::<Result<_>>()?,
-        None => vec![(opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(crate::q4model::DRAFT_VOCAB_DEF), opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
+    // V = [p]N[@K]: p = prompt-mixed head (13.6); without --draft-variants: --draft-vocab-prompt (default on)
+    let variants: Vec<(bool, usize, usize)> = match opt(a, "--draft-variants") {
+        Some(v) => v.split(',').map(|x| {
+            let (pm, x) = match x.strip_prefix('p') { Some(r) => (true, r), None => (false, x) };
+            let (n, k) = x.split_once('@').unwrap_or((x, "0")); Ok((pm, n.parse()?, k.parse()?)) }).collect::<Result<_>>()?,
+        None => vec![(crate::q4model::draft_prompt(a)?, opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(crate::q4model::DRAFT_VOCAB_DEF),
+                      opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
     };
-    let cfgs: Vec<((usize, bool), (usize, usize))> = mtps.iter().flat_map(|&x| variants.iter().map(move |&v| (x, v))).collect();
-    for &((nd, adaptive), (dvn, dvk)) in &cfgs {
+    let cfgs: Vec<((usize, bool), (bool, usize, usize))> = mtps.iter().flat_map(|&x| variants.iter().map(move |&v| (x, v))).collect();
+    for &((nd, adaptive), (dvp, dvn, dvk)) in &cfgs {
         let plain: Vec<i32> = seq[prompt.len()..].to_vec();
-        let dh = m.draft_head(&h, dvn, dfile.as_deref(), dvk)?;
+        let mut dh = if dvp { m.draft_head_mixed(&h, dvn, dfile.as_deref(), dvk)? } else { m.draft_head(&h, dvn, dfile.as_deref(), dvk)? };
+        m.draft_head_prompt(&h, dh.as_mut(), &prompt)?;
         let mut vtag = match &dh { Some(d) => format!(" [draft head {} @{}, {:.1} MB]", d.label, d.full_steps, d.bytes as f64 / 1e6), None => String::new() };
         let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?.with_policy(a, if adaptive { "on" } else { "off" })?;
         if sp.pol.on() { vtag += &format!(" [adaptive: {}]", sp.pol.describe()); }
@@ -352,7 +357,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         let nd = mtps.iter().filter(|x| !x.1).map(|x| x.0).max().unwrap_or(0);
         if nd > 0 {
             let s = feed(&m)?;
-            let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(m.draft_head_args(&h, a)?)?;
+            let mut dhp = m.draft_head_args(&h, a)?;
+            m.draft_head_prompt(&h, dhp.as_mut(), &prompt)?;
+            let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dhp)?;
             let (mut hist, mut pending) = (s[..s.len() - 1].to_vec(), *s.last().unwrap());
             m.spec_start(&h)?;
             prof::enable(true);
@@ -466,6 +473,8 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
             m.reset(&h)?;
             if let Some(gt) = &m.ple { gt.reset_stats(); }
             dec.clear();
+            // prompt-mixed draft head (13.6): its set follows the prompt (outside the timed region)
+            if let Some(sp) = spec.as_mut() { m.draft_head_prompt(&h, sp.dh.as_mut(), toks)?; }
             println!("=== prompt {f}: {} tokens", toks.len());
             println!("prompt ids: {}", toks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
             let t0 = Instant::now();

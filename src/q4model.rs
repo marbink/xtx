@@ -316,7 +316,7 @@ fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(
 
 #[path = "q4spec.rs"]
 mod q4spec;
-pub use q4spec::Spec;
+pub use q4spec::{draft_prompt, Spec};
 /// default MTP draft head: the first 32768 rows of the LM head (--draft-vocab N, 0 = the full head; --draft-vocab-file
 /// takes the top N of a ranked id list instead). Window 2026-12-05: fastest head at 2k / 32k / 128k for MTP1/2/3 and
 /// adaptive; outputs never change (the verify uses the full head). On Qwen4's own outputs the first 32768 ids cover

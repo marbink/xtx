@@ -6,10 +6,12 @@
 #   build  tools/build_rev.sh $BASE_REV out/opt/base (CPU only; can run before the GPU is free: `... q4opt_window.sh build`)
 #   ident  XTX_CHECK=1 generate on the 21 prompts (tools/m4_prompts + tools/q6_prompts, *.txt), 128 greedy tokens:
 #          HEAD --mtp 3 --mtp-force (plain decode + forced drafts with rejections, verify rows bitwise vs the decode steps),
-#          HEAD --mtp 2 / --mtp 3 (default draft head, first 32768 rows), --mtp 3 --mtp-adaptive on, --mtp 3 with the
+#          HEAD --mtp 2 / --mtp 3 (default draft head: 32768 rows mixed with the prompt's tokens, 13.6), --mtp 2 with the
+#          first 32768 rows (mtp2f), --mtp 3 --mtp-adaptive on, --mtp 3 with the
 #          full head, base plain (BASE_IDENT=0 skips): every output must equal HEAD plain; acceptance + median tok/s
 #   tg     decode-bench on a real text prompt (token ids of the first CORPUS file) of 2048 / 32768 / 131072 tokens, PLE on,
-#          128 tokens: HEAD plain + MTP 1/2/3/a3 (deeper: 2/3/a3) x draft heads full / $DVN; base plain + MTP 2/3/a3
+#          128 tokens: HEAD plain + MTP 1/2/3/a3 (deeper: 2/3/a3) x draft heads full / first $DVN / prompt-mixed $DVN;
+#          base plain + MTP 2/3/a3
 #          (deeper: 2/a3) with the $DVN head; PP = median of PPR warm prefills (--pp-reps; 3, 2 at depth > 40k)
 #   ic     same-binary A/B of the opt-in IC policy: HEAD with XTX_Q4_IC=1, plain + MTP2 at the first two depths
 #   llama  llama.cpp upstream llama-server --spec-type none / draft-mtp on the same depth prompts (tools/q6_window.sh llama)
@@ -76,6 +78,7 @@ if has ident; then
   }
   run_ident force3 "--mtp 3 --mtp-force"
   run_ident mtp2 "--mtp 2"
+  run_ident mtp2f "--mtp 2 --draft-vocab-prompt off"
   run_ident mtp3 "--mtp 3"
   run_ident ada3 "--mtp 3 --mtp-adaptive on"
   run_ident full3 "--mtp 3 --draft-vocab 0"
@@ -114,7 +117,7 @@ n = len(plain)
 rows = [v.get("rows", (0, 0)) for v in f.values()]
 print(f"ident HEAD forced drafts: {sum(v.get('ids') == plain[k] for k, v in f.items())}/{n} identical to plain; verify rows vs decode steps: "
       f"{sum(r[0] for r in rows)} compared, {sum(r[1] for r in rows)} differing")
-for m in ("mtp2", "mtp3", "ada3", "full3"):
+for m in ("mtp2", "mtp2f", "mtp3", "ada3", "full3"):
     r = runs(f"{o}/ident_{m}.txt")
     if not r: continue
     same = sum(v.get("ids") == plain.get(k) for k, v in r.items())
@@ -148,7 +151,7 @@ if has tg; then
       *) R=${RUNSD:-2}; PR=${PPR:-3}; [ $d -gt 40000 ] && { R=1; PR=${PPR:-2}; }; HM=${HMD:-2,3,a3}; BM=${BMD:-2,a3} ;;
     esac
     # draft heads: full + the default (first $DVN rows); base: the default head only; PP: median of $PR warm prefills
-    dbench head head $d $R --pp-reps $PR --mtp $HM --draft-variants 0,$DVN
+    dbench head head $d $R --pp-reps $PR --mtp $HM --draft-variants 0,$DVN,p$DVN
     dbench base base $d $R --pp-reps $PR --mtp $BM --draft-variants $DVN
   done
 fi

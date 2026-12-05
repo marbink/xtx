@@ -59,6 +59,7 @@ const USAGE: &str = "usage:
                   and rep every variant runs on the same snapshot, generated text compared with the first variant's)
   DRAFT = MTP draft vocabulary (Opt 5; outputs never change, only acceptance/speed): --draft-vocab N (0 = full, default; Qwen4: 32768)
           [--draft-vocab-file IDS.bin: top N of a ranked u32 id list, else the first N ids] [--draft-full-steps K]
+          [Qwen4: --draft-vocab-prompt on|off (default on): N/2 ids of that order + the prompt's tokens by count + the rest]
   xtx draft-vocab <gguf> --count F1,F2 [--prio-cases C.json] [--out IDS.bin] [--cover name=heldout|gen:F|json:F|cases:F,..] [--ns ..]
                   (frequency-ranked draft vocabulary + offline coverage; text files by path, aggregates only) [--out-heldout F]
   xtx draft-vocab-sim <gguf> --src name=gen:F|json:F|cases:F|text:F1+..,.. [--seed-file IDS.bin] [--scenario mix|shift:A+B>C]

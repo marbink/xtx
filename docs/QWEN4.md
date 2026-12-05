@@ -734,3 +734,23 @@ positions of a 12k-token prompt, QSA active) bitwise identical to c10108f (with 
 rows, MTP2 / MTP3 / adaptive 3 / full-head MTP3, base plain), tg at 2k / 32k / 128k (HEAD plain + MTP1/2/3/a3 x full /
 32768 heads, base plain + MTP2/3/a3 with the 32768 head; PP median of warm prefills, `--pp-reps`), optional llama.
 Command: `LLAMA=1 tools/q4opt_window.sh` (~40 min + 7 for llama.cpp).
+
+### 13.6 Prompt-mixed draft head (item 1 of pass 3)
+Window 2 (2026-12-05 15:53, HEAD 13c54f8 vs c10108f): 21 / 21 identical in every mode, 2709 verify rows 0 differing;
+plain 151.6 / 143.6 / 135.4 tok/s at 2k / 32k / 128k (base 148.9 / 141.6 / 133.6), PP (warm median) 5092 / 3968 /
+3284 (base 5089 / 3906 / 2949); MTP2 first-32768 head 254.4 / 220.3 / 161.0, full head 233.7 / 213.5 / 163.9, a3 242.1 /
+208.9 / 166.7; 21-prompt medians mtp2 236.2, ada3 229.9, mtp3 219.3. The first-32768 head lost acceptance with depth on
+the tg prompt (MTP2 71.7 -> 65.2 % at 32k, 50.0 -> 40.1 % at 128k vs the full head), where the corpus-ranked head of
+window 1 had kept it (128k: 50.0 %, 174.6 tok/s): the continuation of a long document uses the document's own tokens.
+Now (default `--draft-vocab-prompt on`): the compact head's 32768 rows = the first 16384 ids of the order (ranked file
+or id order) + the prompt's tokens by count + the rest of the order, gathered per prompt (55 MB, rewritten in place
+before the prefill when the set changes; the captured round graphs stay valid). Exact: the verify uses the full head.
+- Coverage (offline; continuation tokens inside the set): this repository's docs + sources (prefix 75 % -> next 25 %)
+  first 94.5 %, corpus-ranked 97.5 %, prompt-mixed 98.3 %; the 21 ident prompts (prompt -> 128 generated tokens) 89.3 /
+  89.1 / 90.5 %. Full-model acceptance / speed at depth: window (tg variants full / first / prompt-mixed `p32768`;
+  ident mtp2 default vs `mtp2f` = `--draft-vocab-prompt off`).
+- Checks (1 layer: `--layers none`, test head 65536 rows, XTX_CHECK=1): generate MTP2 == plain on 3 prompts with the
+  head re-selected per prompt; prompt-mixed head of 65535 rows -> the same 48 draft ids as the full head; decode-bench
+  `--draft-variants 32768,p32768` identical to plain.
+- If the window shows a residual loss at 128k, the alternative is the full head above a context threshold (decided by
+  the tg rows full vs p32768 per depth).
