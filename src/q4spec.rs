@@ -484,6 +484,41 @@ impl<'g> Q4<'g> {
         h.h2d(&b.tok, &v)?;
         h.sync()
     }
+    /// replace the pending token (vt[0]) after spec_start or a round (grammar correction of the next token)
+    pub fn set_pending(&self, h: &Hip, tok: i32) -> Result<()> { h.sync()?; h.h2d_at(&self.vb().vt, 0, &tok.to_le_bytes()) }
+    /// grammar correction after a round of nd drafts that accepted n: keep only k < n accepted drafts (commit the pending
+    /// token + k drafts) and make `tok` the pending token. The round's tail is re-run with nacc = k from the state it
+    /// left: pos / parity back to their values before q4_spec_finish, gdn_replay of k + 1 tokens from the base slot (the
+    /// saved operands of the round are intact), q4_spec_finish (pend = verify row k, pos += k + 1, dpos, parity), then
+    /// vt[0] = tok. KV, MTP KV, indexer / pooled keys, GDN conv and PLE rings past the new position are stale and get
+    /// rewritten before any later token reads them (the same argument as for rejected drafts).
+    pub fn spec_fixup(&self, h: &Hip, nd: usize, n: usize, k: usize, tok: i32) -> Result<()> {
+        if k >= n { return self.set_pending(h, tok); }
+        if nd == 0 || n > nd { bail!("spec_fixup: n {n} > nd {nd}"); }
+        let (b, vb) = (&self.b, self.vb());
+        h.sync()?;
+        let rd = |bf: &DevBuf, i: usize| -> Result<i32> { Ok(rd_i32(h, bf, i + 1)?[i]) };
+        let wr = |bf: &DevBuf, i: usize, x: i32| -> Result<()> { h.h2d_at(bf, i * 4, &x.to_le_bytes()) };
+        let par = rd(&vb.par, 0)?;
+        let pos = rd(&b.pos, 0)?;
+        wr(&vb.par, 0, 1 - par)?;
+        wr(&b.pos, 0, pos - n as i32 - 1)?;
+        wr(&vb.nacc, 0, k as i32)?;
+        let nb = nd + 1;
+        if self.n_gdn > 0 {
+            self.run(h, &vb.k.replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64).i64(GSTATE as i64)
+                .buf(&vb.par).buf(&vb.nacc).i32(nb as i32).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
+        }
+        self.run(h, &vb.k.finish, (1, 1, 1), 256, &mut Args::new().buf(&vb.r).buf(&vb.pend).buf(&vb.vt).buf(&vb.st).buf(&vb.nacc)
+            .buf(&b.pos).buf(&vb.dpos).buf(&vb.par))?;
+        h.sync()?;
+        wr(&vb.stats, 1, rd(&vb.stats, 1)? - (n - k) as i32)?;
+        if xcheck() {
+            let (p2, par2) = (rd(&b.pos, 0)?, rd(&vb.par, 0)?);
+            if p2 != pos - (n - k) as i32 || par2 != par { bail!("XTX_CHECK: spec_fixup pos {p2} (expected {}), parity {par2} (expected {par})", pos - (n - k) as i32); }
+        }
+        self.set_pending(h, tok)
+    }
     /// logits row t of the last verify batch (test: compared bitwise with the 1-token decode step's logits)
     pub fn verify_logits(&self, h: &Hip, t: usize) -> Result<Vec<f32>> {
         let n = self.vocab();
@@ -514,13 +549,15 @@ pub struct Spec {
     g: HashMap<(usize, bool, u32), Graph>,
     pub gather_us: Vec<f64>,
     ev: crate::hip::Event,
+    /// draft count of the last round (spec_fixup needs it)
+    pub last_nd: usize,
 }
 impl Spec {
     pub fn new(m: &Q4, h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()? })
+        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0 })
     }
     /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
@@ -642,6 +679,7 @@ impl Spec {
         }
         let n = res[0] as usize;
         self.pol.observe(nd, n);
+        self.last_nd = nd;
         let mut out = vec![pending];
         out.extend_from_slice(&res[1..1 + n]);
         Ok((out, res[1 + n]))

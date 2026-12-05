@@ -289,7 +289,49 @@ struct Engine<'a, 'g> {
     prof: Option<(String, usize, Option<Instant>, usize, Instant)>, prof_dir: String, cmd: Vec<String>,
 }
 
-struct GenReq { prompt: Vec<i32>, samp: Sampling, max_new: usize, stops: Vec<String>, ignore_eos: bool, n_probs: usize, test_delay_ms: u64, learn: bool }
+/// q4text: the text keeps the Qwen4 special-token delimiters as the parser's notation (toolparse::q4_push; chat only)
+struct GenReq { prompt: Vec<i32>, samp: Sampling, max_new: usize, stops: Vec<String>, ignore_eos: bool, n_probs: usize, test_delay_ms: u64, learn: bool, q4text: bool }
+
+/// what a chat request becomes before generation (model specific: Qwen3.6 = chat.rs + the lazy grammar, Qwen4 =
+/// chat4.rs + the non-lazy upstream grammar, already prefilled)
+struct ChatSetup { prompt: Vec<i32>, thinking: bool, info: Option<ToolsInfo>, grammar: Option<ToolGrammar>, q4_prefix: Option<String> }
+impl ChatSetup {
+    fn parse(&self, text: &str, partial: bool) -> Msg {
+        match &self.q4_prefix {
+            None => parse_msg(text, self.thinking, self.info.as_ref(), partial),
+            Some(pre) => crate::toolparse::parse_fmt(&format!("{pre}{text}"), true, self.info.as_ref(), partial, &crate::toolparse::QWEN4).untext(),
+        }
+    }
+}
+/// the engine side of the request handlers (Qwen3.6: Engine, Qwen4: q4srv::Engine4)
+trait Eng<'a> {
+    fn tk(&self) -> &'a Tokenizer;
+    fn sh(&self) -> &Arc<Shared>;
+    fn count_cancel(&mut self);
+    fn chat_setup(&mut self, b: &Value) -> Result<ChatSetup>;
+    fn gen(&mut self, r: &GenReq, g: Option<ToolGrammar>, cancel: &AtomicBool, on_step: &mut dyn FnMut(Step) -> bool) -> Result<GenOut>;
+}
+impl<'a, 'g> Eng<'a> for Engine<'a, 'g> {
+    fn tk(&self) -> &'a Tokenizer { self.tk }
+    fn sh(&self) -> &Arc<Shared> { &self.sh }
+    fn count_cancel(&mut self) { self.n_cancel += 1; }
+    fn chat_setup(&mut self, b: &Value) -> Result<ChatSetup> {
+        let gbnf = crate::grammar::request_gbnf(b).map_err(|x| bad(format!("{x:#}")))?;
+        // tool text protection (as llama-server): special-token strings quoted in tool results / arguments stay text
+        let marked = chat::render(&self.protect.body(b), true).map_err(|x| bad(format!("{x:#}")))?;
+        let prompt = self.protect.encode(self.tk, &marked);
+        let prompt_text = chat::unmark(&marked);
+        let thinking = prompt_thinking(&prompt_text);
+        let info = ToolsInfo::from_request(b);
+        let mut grammar = match &gbnf { Some(g) => Some(ToolGrammar::new(g, self.trigger)?), None => None };
+        // test hook (partial models never emit <tool_call>): grammar active from the first token
+        if b.get("xtx_test_grammar_active").and_then(|v| v.as_bool()).unwrap_or(false) { if let Some(g) = grammar.as_mut() { g.awaiting = false; } }
+        Ok(ChatSetup { prompt, thinking, info, grammar, q4_prefix: None })
+    }
+    fn gen(&mut self, r: &GenReq, g: Option<ToolGrammar>, cancel: &AtomicBool, on_step: &mut dyn FnMut(Step) -> bool) -> Result<GenOut> {
+        self.generate(r, g, cancel, on_step)
+    }
+}
 #[derive(Clone)]
 struct TokProb { id: i32, lp: f32, top: Vec<(i32, f32)> }
 struct GenOut { toks: Vec<i32>, text: String, finish: &'static str, stop_word: String, t: Timing, probs: Vec<TokProb> }
@@ -550,7 +592,7 @@ impl<'a, 'g> Engine<'a, 'g> {
         Ok(t)
     }
 
-    fn generate(&mut self, r: &GenReq, mut grammar: Option<ToolGrammar>, cancel: &AtomicBool, mut on_step: impl FnMut(Step) -> bool) -> Result<GenOut> {
+    fn generate(&mut self, r: &GenReq, mut grammar: Option<ToolGrammar>, cancel: &AtomicBool, on_step: &mut dyn FnMut(Step) -> bool) -> Result<GenOut> {
         let (m, h) = (self.m, self.h);
         let p = r.prompt.len();
         if p == 0 { return Err(bad("empty prompt")); }
@@ -908,25 +950,18 @@ fn prompt_thinking(prompt: &str) -> bool {
     prompt.contains("<|im_start|>assistant\n") && tail.contains("<think>") && !tail.contains("</think>")
 }
 
-fn chat_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
+fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
     let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     if !b.get("messages").map(|m| m.is_array()).unwrap_or(false) { return Err(bad("'messages' is required")); }
     if let Some(t) = b.get("tools") { if !t.is_array() && !t.is_null() { return Err(bad("Expected 'tools' to be an array")); } }
-    let gbnf = crate::grammar::request_gbnf(b).map_err(|x| bad(format!("{x:#}")))?;
-    // tool text protection (as llama-server): special-token strings quoted in tool results / arguments stay text
-    let marked = chat::render(&e.protect.body(b), true).map_err(|x| bad(format!("{x:#}")))?;
-    let prompt = e.protect.encode(e.tk, &marked);
-    let prompt_text = chat::unmark(&marked);
-    let thinking = prompt_thinking(&prompt_text);
-    let info = ToolsInfo::from_request(b);
-    let mut grammar = match &gbnf { Some(g) => Some(ToolGrammar::new(g, e.trigger)?), None => None };
-    // test hook (partial models never emit <tool_call>): grammar active from the first token
-    if b.get("xtx_test_grammar_active").and_then(|v| v.as_bool()).unwrap_or(false) { if let Some(g) = grammar.as_mut() { g.awaiting = false; } }
+    let mut cs = e.chat_setup(b)?;
+    let grammar = cs.grammar.take();
     let max_new = max_new_of(b, &["max_completion_tokens", "max_tokens", "n_predict"]);
     let n_probs = n_probs_of(b, true)?;
-    let req = GenReq { prompt, samp: sampling_of(b, &e.sh.defaults)?, max_new, stops: stops_of(b), ignore_eos: b.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false), n_probs, test_delay_ms: test_delay(b), learn: learn_of(b) };
+    let req = GenReq { prompt: std::mem::take(&mut cs.prompt), samp: sampling_of(b, &e.sh().defaults)?, max_new, stops: stops_of(b), ignore_eos: b.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false), n_probs, test_delay_ms: test_delay(b), learn: learn_of(b),
+                       q4text: cs.q4_prefix.is_some() };
     let id = format!("chatcmpl-{}", rand_id(32));
-    let model = e.sh.model_name.clone();
+    let model = e.sh().model_name.clone();
     let created = now_s();
     let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
     let chunk = |delta: Value, finish: Value| json!({"choices": [{"finish_reason": finish, "index": 0, "delta": delta}], "created": created, "id": id,
@@ -934,11 +969,11 @@ fn chat_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) ->
     let mut prev = Msg::default();
     let mut ids: Vec<String> = vec![];
     let mut first = true;
-    let tk = e.tk;
-    let res = e.generate(&req, grammar, cancel, |s| {
+    let tk = e.tk();
+    let res = e.gen(&req, grammar, cancel, &mut |s| {
         if !stream { return true; }
         let mut sent = true;
-        let msg = parse_msg(s.text, thinking, info.as_ref(), true);
+        let msg = cs.parse(s.text, true);
         let mut ds = diffs(&prev, &msg, &mut ids);
         if first && s.n_tokens > 0 { ds.insert(0, json!({"role": "assistant", "content": null})); first = false; }
         let n = ds.len();
@@ -950,9 +985,9 @@ fn chat_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) ->
         prev = msg;
         sent
     })?;
-    if res.finish == "cancelled" { e.n_cancel += 1; return Ok(()); }
-    let fin = parse_msg(&res.text, thinking, info.as_ref(), false);
-    let msg = if fin.failed && stream { let mut l = parse_msg(&res.text, thinking, info.as_ref(), true); l.failed = true; l } else { fin };
+    if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
+    let fin = cs.parse(&res.text, false);
+    let msg = if fin.failed && stream { let mut l = cs.parse(&res.text, true); l.failed = true; l } else { fin };
     let finish = if res.finish == "length" { "length" } else if !msg.calls.is_empty() { "tool_calls" } else { "stop" };
     while ids.len() < msg.calls.len() { ids.push(rand_id(32)); }
     let usage = json!({"completion_tokens": res.toks.len(), "prompt_tokens": req.prompt.len(), "total_tokens": res.toks.len() + req.prompt.len(),
@@ -975,19 +1010,19 @@ fn chat_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) ->
             m["tool_calls"] = Value::Array(msg.calls.iter().enumerate().map(|(i, (n, a))| json!({"type": "function", "function": {"name": n, "arguments": a}, "id": ids[i]})).collect());
         }
         let mut choice = json!({"finish_reason": finish, "index": 0, "message": m});
-        if !res.probs.is_empty() { choice["logprobs"] = json!({"content": probs_json(e.tk, &res.probs)}); }
+        if !res.probs.is_empty() { choice["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
         let v = json!({"choices": [choice], "created": created, "model": model, "system_fingerprint": "xtx", "object": "chat.completion", "usage": usage, "id": id, "timings": res.t.json()});
         tx.send(Out::Done(200, v.to_string())).ok();
     }
     Ok(())
 }
 
-fn prompt_of(e: &Engine, b: &Value) -> Result<Vec<i32>> {
+fn prompt_of<'a>(e: &dyn Eng<'a>, b: &Value) -> Result<Vec<i32>> {
     let mut prompt = vec![];
     let mut add = |v: &Value| -> Result<()> {
         match v {
-            Value::String(s) => prompt.extend(e.tk.encode(s, true)),
-            Value::Number(n) => { let t = n.as_i64().unwrap_or(-1); if t < 0 || t as usize >= e.tk.n_vocab() { return Err(bad(format!("invalid token id {t}"))); } prompt.push(t as i32) }
+            Value::String(s) => prompt.extend(e.tk().encode(s, true)),
+            Value::Number(n) => { let t = n.as_i64().unwrap_or(-1); if t < 0 || t as usize >= e.tk().n_vocab() { return Err(bad(format!("invalid token id {t}"))); } prompt.push(t as i32) }
             _ => return Err(bad("\"prompt\" must be a string, token ids or an array of them")),
         }
         Ok(())
@@ -1000,16 +1035,16 @@ fn prompt_of(e: &Engine, b: &Value) -> Result<Vec<i32>> {
     Ok(prompt)
 }
 
-fn completion_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool, oai: bool) -> Result<()> {
+fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool, oai: bool) -> Result<()> {
     let prompt = prompt_of(e, b)?;
     let max_new = max_new_of(b, &["n_predict", "max_tokens"]);
     let ignore_eos = b.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
-    let req = GenReq { prompt, samp: sampling_of(b, &e.sh.defaults)?, max_new, stops: stops_of(b), ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms: test_delay(b), learn: learn_of(b) };
+    let req = GenReq { prompt, samp: sampling_of(b, &e.sh().defaults)?, max_new, stops: stops_of(b), ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms: test_delay(b), learn: learn_of(b), q4text: false };
     let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (id, created, model) = (format!("cmpl-{}", rand_id(32)), now_s(), e.sh.model_name.clone());
+    let (id, created, model) = (format!("cmpl-{}", rand_id(32)), now_s(), e.sh().model_name.clone());
     let mut sent = 0usize;
-    let tk = e.tk;
-    let res = e.generate(&req, None, cancel, |s| {
+    let tk = e.tk();
+    let res = e.gen(&req, None, cancel, &mut |s| {
         if !stream || s.text.len() <= sent { return true; }
         let d = &s.text[sent..];
         sent = s.text.len();
@@ -1017,12 +1052,12 @@ fn completion_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBo
                 else { let mut v = json!({"content": d, "stop": false, "id_slot": 0}); if !s.probs.is_empty() { v["completion_probabilities"] = probs_json(tk, s.probs); } v };
         tx.send(Out::Chunk(v.to_string())).is_ok()
     })?;
-    if res.finish == "cancelled" { e.n_cancel += 1; return Ok(()); }
+    if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     let rest = if stream { res.text.get(sent..).unwrap_or("").to_string() } else { res.text.clone() };
     let finish = if res.finish == "length" { "length" } else { "stop" };
     let v = if oai {
         let mut c = json!({"text": rest, "index": 0, "logprobs": null, "finish_reason": finish});
-        if !res.probs.is_empty() && !stream { c["logprobs"] = json!({"content": probs_json(e.tk, &res.probs)}); }
+        if !res.probs.is_empty() && !stream { c["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
         json!({"choices": [c], "created": created, "model": model, "system_fingerprint": "xtx", "object": "text_completion", "id": id,
                "usage": {"completion_tokens": res.toks.len(), "prompt_tokens": req.prompt.len(), "total_tokens": res.toks.len() + req.prompt.len()}, "timings": res.t.json()})
     } else {
@@ -1030,11 +1065,20 @@ fn completion_job(e: &mut Engine, b: &Value, tx: &Sender<Out>, cancel: &AtomicBo
             "tokens_predicted": res.toks.len(), "tokens_evaluated": req.prompt.len(), "tokens_cached": res.t.cache_n,
             "stop_type": if res.finish == "length" { "limit" } else if !res.stop_word.is_empty() { "word" } else { "eos" }, "stopping_word": res.stop_word,
             "truncated": false, "timings": res.t.json()});
-        if !res.probs.is_empty() && !stream { v["completion_probabilities"] = probs_json(e.tk, &res.probs); }
+        if !res.probs.is_empty() && !stream { v["completion_probabilities"] = probs_json(tk, &res.probs); }
         v
     };
     if stream { tx.send(Out::Chunk(v.to_string())).ok(); tx.send(Out::Done(200, String::new())).ok(); } else { tx.send(Out::Done(200, v.to_string())).ok(); }
     Ok(())
+}
+
+#[path = "server4.rs"]
+mod q4srv;
+
+/// Qwen4 draft count: --spec-draft-n-max N (default 2), 0 with --spec-type none
+fn nd_q4(a: &[String]) -> Result<usize> {
+    if argv(a, &["--spec-type"]).as_deref() == Some("none") { return Ok(0); }
+    Ok(argv(a, &["--spec-draft-n-max", "--mtp", "--draft-max", "--draft"]).map(|v| v.parse()).transpose()?.unwrap_or(2))
 }
 
 // ------------------------------------------------------------------------------------------------ CLI
@@ -1138,6 +1182,8 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let nd = if argv(a, &["--spec-type"]).as_deref() == Some("none") { 0 } else { nd };
     let log = flag(a, "--log-requests") || flag(a, "--log-prompts");
     let g = Gguf::open(&path)?;
+    // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/server4.rs)
+    if g.get_s("general.architecture") == Some("qwen4exp") { drop(g); return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log); }
     let tk = Tokenizer::from_gguf(&g)?;
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned());
     // sampling defaults: flags > GGUF general.sampling.* > llama.cpp defaults
@@ -1284,9 +1330,9 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         sh.busy.store(true, Ordering::SeqCst);
         e.n_req += 1;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.kind {
-            Kind::Chat => chat_job(&mut e, &job.body, &job.tx, &job.cancel),
-            Kind::Native => completion_job(&mut e, &job.body, &job.tx, &job.cancel, false),
-            Kind::OaiText => completion_job(&mut e, &job.body, &job.tx, &job.cancel, true),
+            Kind::Chat => chat_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel),
+            Kind::Native => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, false),
+            Kind::OaiText => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, true),
             Kind::DvReload | Kind::DvReset | Kind::Prof => Ok(()),
         }));
         let r = match r { Ok(r) => r, Err(p) => Err(anyhow::anyhow!("internal error: {}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())) };

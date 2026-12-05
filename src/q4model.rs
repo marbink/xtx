@@ -548,6 +548,15 @@ impl<'g> Q4<'g> {
         self.pos_shift.set(0);
         h.sync()
     }
+    /// device regions of the per-sequence state that is not position-indexed: GDN conv rings and delta-rule states (both
+    /// slots), the PLE conv history ring and, with MTP, the pending hidden row. Saved after a prefill and restored with
+    /// the position, they resume the sequence exactly (KV, MTP KV, indexer and pooled-key caches are position-indexed)
+    pub fn state_regions(&self) -> Vec<(*mut c_void, usize)> {
+        let b = &self.b;
+        let mut v = vec![(b.conv.ptr, b.conv.bytes), (b.state.ptr, b.state.bytes), (b.pring.ptr, b.pring.bytes)];
+        if let Some(vb) = &self.vb { v.push((vb.pend.ptr, vb.pend.bytes)); }
+        v
+    }
     pub fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
     pub fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> { h.sync()?; h.h2d(&self.b.pos, &(pos as i32).to_le_bytes()) }
     pub fn read_i32(&self, h: &Hip, which: &str) -> Result<i32> {

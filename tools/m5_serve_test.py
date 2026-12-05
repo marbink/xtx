@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Functional + robustness test of xtx serve (works on a partial model: text is garbage, the protocol is what is tested).
-Synthetic prompts only. Usage: python3 tools/m5_serve_test.py URL [--save F | --compare F] [--soak N] [--vram-tol-mb 16]
+Synthetic prompts only. Usage: python3 tools/m5_serve_test.py URL [--save F | --compare F] [--soak N] [--vram-tol-mb 16] [--greedy-only]
+  --greedy-only   : a greedy-only server (Qwen4): different seeds / temperatures must give the greedy text
   --save/--compare: greedy outputs of the forced-grammar tool-call requests (run once against --mtp 3 and once against
                     --mtp 0: identical tokens prove that grammar fix-ups inside speculative rounds keep greedy identity)
   --soak N        : N varied requests (prefix reuse, divergence, host-cache save/restore, streaming, cancels, errors,
@@ -81,7 +82,10 @@ b = chat(messages=SEEDQ, temperature=1.2, top_k=100, top_p=1.0, min_p=0.0, seed=
 _, x1 = post('/v1/chat/completions', b); _, x2 = post('/v1/chat/completions', b)
 others = [post('/v1/chat/completions', {**b, 'seed': sd})[1]['choices'][0]['message']['content'] for sd in (99, 7, 31337)]
 check('seed determinism', x1['choices'][0]['message']['content'] == x2['choices'][0]['message']['content'])
-check('different seeds differ (any of 3)', any(o != x1['choices'][0]['message']['content'] for o in others), len(set(others)))
+if '--greedy-only' in A:   # Qwen4 serving is greedy: sampling fields are accepted and ignored
+    check('greedy server: seeds / temperature ignored', all(o == x1['choices'][0]['message']['content'] for o in others), len(set(others)))
+else:
+    check('different seeds differ (any of 3)', any(o != x1['choices'][0]['message']['content'] for o in others), len(set(others)))
 
 # logprobs
 s, lp = post('/v1/chat/completions', chat(logprobs=True, top_logprobs=3, max_tokens=4))
