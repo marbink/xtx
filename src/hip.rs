@@ -166,6 +166,14 @@ impl Hip {
     pub fn d2h_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 2, self.stream) }, "memcpy d2h async")
     }
+    /// asynchronous device -> device copy on the stream
+    pub fn d2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 3, self.stream) }, "memcpy d2d async")
+    }
+    /// true if all work before the event's record has completed (hipEventQuery == success), false if not ready yet
+    pub fn event_done(&self, e: &Event) -> Result<bool> {
+        Ok(unsafe { (sym!(self, b"hipEventQuery\0", unsafe extern "C" fn(*mut c_void) -> Err))(e.0) } == 0)
+    }
     pub fn event_sync(&self, e: &Event) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipEventSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(e.0) }, "hipEventSynchronize")
     }

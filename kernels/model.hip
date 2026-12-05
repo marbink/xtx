@@ -665,7 +665,10 @@ static __device__ __forceinline__ float gdn_o(float eg, float dq, float delta, f
 #pragma clang fp contract(off)
     return __builtin_fmaf(eg, dq, delta * kq) * scale;
 }
-extern "C" __global__ void __launch_bounds__(1024) gdn_bw(const float * __restrict__ qkvz, const float * __restrict__ ab,
+// Q4 = false: Qwen3.6 (ab = [alpha 32 | beta 32], output gate silu(z)); Q4 = true: Qwen4 / qwen4exp (ab = [beta 32 |
+// alpha 32] as ssm_beta_alpha, output gate sigmoid(z)); everything else is shared.
+template <bool Q4>
+static __device__ __forceinline__ void gdn_bw_impl(const float * __restrict__ qkvz, const float * __restrict__ ab,
         const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
         const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
         long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
@@ -685,7 +688,7 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw(const float * __restri
     for (int r = 0; r < R; ++r) m[r] = SLD(st_in + (j0 + r) * S + lane * 4);
     // early loads: gate inputs of token `lane`, output-norm operands of token `w`
     float pa = 0.f, pb = 0.f;
-    if (lane < B) { pa = ab[lane * 64 + h]; pb = ab[lane * 64 + 32 + h]; }
+    if (lane < B) { pa = ab[lane * 64 + (Q4 ? 32 : 0) + h]; pb = ab[lane * 64 + (Q4 ? 0 : 32) + h]; }
     const float pdt = dt_bias[h], psa = ssm_a[h];
     float pz[4] = {}, pn[4] = {};
     if (w < B) {
@@ -763,11 +766,18 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw(const float * __restri
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int e = 32 * i + lane;
-            const float y = ov[i] / sqrtf(oss / S + eps) * pn[i] * silu(pz[i]);
+            const float y = ov[i] / sqrtf(oss / S + eps) * pn[i] * (Q4 ? sigm(pz[i]) : silu(pz[i]));
             outf[(long long) tk * 4096 + h * S + e] = y;
             wave_quant(y, outq, outd, tk * 4096 + h * S + e);
         }
     }
+}
+extern "C" __global__ void __launch_bounds__(1024) gdn_bw(const float * __restrict__ qkvz, const float * __restrict__ ab,
+        const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+        const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
+        long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
+        float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace) {
+    gdn_bw_impl<false>(qkvz, ab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, B, outf, outq, outd, sav, eps, inplace);
 }
 // streaming floor for gdn-bench: copy a layer's state slot par -> 1-par (2 MB read + 2 MB written)
 extern "C" __global__ void __launch_bounds__(256) gdn_floor(float * __restrict__ state, long long slot_stride, const int * __restrict__ par) {

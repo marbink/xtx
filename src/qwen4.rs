@@ -258,7 +258,9 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 fn open(a: &[String], path: &str) -> Result<Gguf> {
-    let shards: Vec<String> = opt(a, "--ple").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
+    // PLE-only shard: --ple-file F (--ple F is still accepted when F is not on / off / auto)
+    let f = opt(a, "--ple-file").or_else(|| opt(a, "--ple").filter(|v| !["on", "off", "auto"].contains(v)));
+    let shards: Vec<String> = f.map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
     Gguf::open_with(path, &shards)
 }
 

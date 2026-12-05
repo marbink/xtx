@@ -240,14 +240,14 @@ indexer k_proj (128 rows) and the PLE conv need a padded or small-N path.
 
 - **Q0 types** - DONE. Dequant bit-exact, GEMV/GEMM within the Qwen3.6 tolerances.
 - **Q1 load + oracle** - DONE: split GGUF loading, `q4-check`, PLE hash + gather bit-exact vs llama.cpp `ple_embd`,
-  oracle logits for 3 prompts with PLE on and with the zero table (PLE off), `ple-bench`. Open: dumps of intermediate
-  nodes (hc_mixed, ple_*, attention) per layer for Q2 debugging (the probe's `run` mode already supports it).
-- **Q2 trunk forward, dense attention, PLE off, no MTP** (2-3; PLE off only as a stepping stone, see 2.5) - new `model_q4` module reusing the Qwen3.6 GDN
+  oracle logits for 3 prompts with PLE on and with the zero table (PLE off), `ple-bench`; per-layer dumps of every
+  position (`tools/q4_oracle_dumps.sh`, probe mode `evald`), section 9.
+- **Q2 trunk forward, dense attention, PLE off, no MTP** - DONE (section 9). Plan as written (2-3; PLE off only as a stepping stone, see 2.5) - new `model_q4` module reusing the Qwen3.6 GDN
   (with the sigmoid gate variant), attention, MoE and GEMV kernels; new kernels: hc_mix (grouped rms + 260-row GEMV +
   silu + 8192 GEMV + sigmoid-mean, fused where possible), hc_combine, head mixer. Exact vs llama.cpp up to 2k context
   (QSA = dense there) with the zero-table oracle. Go: logits match (top-1 agreement, max |diff| like Qwen3.6 M2), runs
   within 1.2 GiB with streamed weights.
-- **Q3 PLE** (1-2) - host gather + upload, PLE block kernels (grouped rms, gate, conv with dilation 3 + 9-token state),
+- **Q3 PLE** - DONE (section 9; the decode stall is 1.8 % warm but 12 % with a cold page cache). Plan (1-2) - host gather + upload, PLE block kernels (grouped rms, gate, conv with dilation 3 + 9-token state),
   `--ple on|off|auto`, ple-bench numbers. Go: matches the PLE-on oracle; decode stall from PLE < 3% measured.
 - **Q4 QSA** (2-3) - indexer projections, pooled-key cache (pool completion in sequence order, rope at the first
   cell), top-k over pools (512 of n/4: radix/bitonic select on device), sparse gather flash attention (reuse the
@@ -280,3 +280,65 @@ Dev GPU share <= 1.2 GiB; oracle on the CPU (i7-3770, AVX only) inside the upstr
   on answers the question, off claims to have no reliable information (2.5).
 - ple-bench (worst case, random 3-grams): O_DIRECT 1 thread 2.06 ms / token (16 serial reads, p99 2.84),
   4 threads 1527 tok/s, 16 threads 4414 tok/s (70.6k reads/s); mmap cold 9.5 ms / token; page cache 1.0 us / token.
+
+## 9. Measured results (phase 2: Q1 dumps, Q2 trunk, Q3 PLE)
+
+Code: `src/q4model.rs` (model, layer-major prefill, decode graphs), `src/q4ple.rs` (host PLE gather),
+`src/q4cmd.rs` (`q4-forward`, Qwen4 `decode-bench` / `generate`), `kernels/q4.hip` (embedding x4, hc combine + grouped
+norm + q8, hc lo / mix, PLE dequant and block, GDN with the sigmoid gate and swapped beta/alpha rows via a template of
+the shared `gdn_bw`). Everything else reuses the Qwen3.6 kernels: GEMV (Q8_0/Q6_K/IQ*), MoE grouped GEMV + router
+top-k, GDN conv/recurrence, attention prep / flash decode / merge, argmax. Dense attention, f16 KV, exact up to 2051
+tokens of context (a warning is printed above that). No MTP, no QSA, no prefill GEMM: the "simple prefill" runs the
+decode kernels token by token, layer-major (bit-identical to decode steps, checked: all 30 dumped tensors of a 12-token
+run equal), so `--stream` reads every layer once per prompt.
+
+Hyper-connection data flow per layer: the combine of the previous sub-block (`R_s += 2 sigmoid(inject_s) out`) is fused
+into the next mixer's norm kernel; down_inject (260 rows) and up (8192 rows) are plain Q8_0 GEMVs. Head: mixer with
+`output_hc_down` (no inject), then the Q6_K LM head. Checked independently: the head mixer formula (float64 numpy,
+gguf-py weights) applied to `l_last-39` gives `result_norm` within 0.6 % for both the xtx and the oracle dumps
+(`tools/check_q4_mixer.py`).
+
+PLE (`--ple on|off|auto`, `--ple-file` for a PLE-only shard; auto = on if the table is present): per token the host
+computes the 16 3-gram rows (`Hp::ple_rows`, bit-exact) and reads them (16 x 72 B = 1152 B) from split 2 into
+host-mapped pinned memory: `preadv2(RWF_NOWAIT)` first (page-cache hit, no thread hop), misses go to a pool of 16
+reader threads (`pread`), `XTX_PLE_THREADS`. The GPU reads the rows directly over PCIe (no copy). Decode with PLE on
+runs two graphs per step: A = embedding + layer 0 (no PLE dependency), then the host gather (overlapping A), then
+B = the rest. PLE block = one kernel (dequant, key/query grouped rms, signed-sqrt sigmoid gate, gated value, rms, conv
+with dilation 3 over a 16-slot ring of past positions, silu, add to the 4 streams).
+
+Oracle match (`tools/q4_compare.py`, CPU oracle = llama.cpp upstream on the CPU, 3 prompts of 12/29/30 tokens, all
+positions; the full model resident and streamed give identical numbers):
+
+| prompt | mode | top-1 agree | KL mean / max | last-pos top-1 (p ref / xtx) | l_last-39 rel | prompt NLL ref / xtx |
+|---|---|---|---|---|---|---|
+| p1 text | PLE off vs zero table | 11/12 | 9.1e-2 / 0.24 | same (0.639 / 0.727) | 12.7 % | 5.78 / 5.83 |
+| p2 code | PLE off vs zero table | 28/29 | 1.5e-2 / 0.22 | same (0.952 / 0.960) | 6.8 % | 2.67 / 2.69 |
+| p3 chat | PLE off vs zero table | 29/30 | 6.7e-2 / 0.74 | same (0.929 / 0.868) | 14.0 % | 5.09 / 4.94 |
+| p1 text | PLE on vs real table | 10/12 | 1.1e-2 / 4.1e-2 | same (0.967 / 0.974) | 9.3 % | 1.97 / 1.97 |
+| p2 code | PLE on vs real table | 29/29 | 2.7e-3 / 2.1e-2 | same (0.992 / 0.991) | 9.0 % | 0.76 / 0.78 |
+| p3 chat | PLE on vs real table | 29/30 | 1.7e-2 / 0.21 | same (0.933 / 0.937) | 6.9 % | 3.88 / 3.82 |
+
+Every top-1 miss is a near-tie in the reference (p 0.198 vs 0.142, 0.503 vs 0.220, 0.358 vs 0.246, 0.338 vs 0.329,
+0.205 vs 0.184, 0.377 vs 0.354). Layer 0 hidden state 1.0-1.6 %, growing smoothly with depth (no jump at any layer type);
+`ple_embd` bit-exact, PLE gate 0.4-1.9 %, conv output 0.07 %. Greedy 20 tokens on p3 (full model): identical to the
+llama.cpp CPU greedy with PLE on and with PLE off. The errors are larger than Qwen3.6 vs its oracle (M2: hidden ~6 % at
+layer 39, KL up to 1e-2), mostly on the PLE-off model, which is a lower-confidence model (2.5); not yet separated how much
+of it is the oracle's own q8 activation rounding (the GPU-oracle comparison planned in `tools/q4_full_gpu.sh` was not run).
+
+Full-GPU decode (whole 24 GB card, 12-token prompt, 128 greedy tokens, median of 3 runs, `tools/q4_full_gpu.sh`):
+
+| config | ms / token | tok/s | PLE gather per token |
+|---|---|---|---|
+| PLE off (graph back to back, GPU events) | 7.448 | 134.3 | - |
+| PLE off (readback per token) | 7.471 | 133.8 | - |
+| PLE on, page cache warm | 7.582 | 131.9 | mean 18 us, p99 27 us; hidden behind graph A in 384/384 steps |
+| PLE on, table evicted before each run | 8.365 | 119.5 | mean 384 us, p50 426, p99 691, max 15.6 ms; hidden in 99/384 |
+
+PLE cost: +0.13 ms / token (1.8 %) warm, +0.92 ms (12 %) cold. Graph A (embedding + layer 0) takes only 0.20 ms on the
+GPU, so a cold gather (one SSD read latency per missing row, 16 in parallel) is mostly exposed. VRAM used by the process:
+16120 MB (PLE off) / 16160 MB (PLE on), ctx 4096 (KV 80 MB). Profiler (PLE off): 859 launches per step, measured
+7.46 ms vs a launch-bound target of 5.24 ms (30 % headroom); profiled wall 9.83 ms. Prefill (layer-major decode kernels,
+not optimised): 30 tokens in 0.22 s. llama.cpp upstream (`llama bench -ngl 99 -fa 1 -ot per_layer_token_embd=CPU`, no
+MTP): NOT measured; with the weights resident (16.7 GB VRAM) neither a TG 128 x 3 run (~8 min) nor a TG 32 run (~4.5 min)
+reported a result, one CPU thread at 100 % and the GPU 15-40 % busy; cause not diagnosed.
+

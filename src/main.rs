@@ -18,6 +18,9 @@ mod prof;
 mod anom;
 mod ic;
 mod qwen4;
+mod q4model;
+mod q4ple;
+mod q4cmd;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
 use hip::{DevBuf, Hip};
@@ -30,6 +33,10 @@ const USAGE: &str = "usage:
   xtx q4-check <gguf> [--ple SHARD]                 (Qwen4 / qwen4exp: hparams + tensor map check)
   xtx ple-rows <gguf> --tokens a,b,.. [--out E.f32] (Qwen4 PLE n-gram hash rows per token; --out: gathered f32 embedding)
   xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--no-mmap]   (PLE row gather latency: O_DIRECT reads, mmap)
+  xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
+                  (Qwen4: prefill / decode with the logits of every position and llama.cpp-named per-token dumps)
+  Qwen4 (qwen4exp) models: decode-bench and generate take --ple on|off|auto (default auto = on if the PLE table split is
+  present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers); no MTP / chat server yet
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]      (group = 32 elements)
   xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
   variant = base + 100*wide: base 1|2|4 direct kernel with that unroll, 11|13 LDS-staged pipelined (prefetch 1|3),
@@ -78,6 +85,7 @@ fn main() -> Result<()> {
         Some("q4-check") => qwen4::check_cmd(&a, pos[2]),
         Some("ple-rows") => qwen4::rows_cmd(&a, pos[2]),
         Some("ple-bench") => qwen4::bench_cmd(&a, pos[2]),
+        Some("q4-forward") => q4cmd::forward(&a, pos[2]),
         Some("dequant") => dequant(pos[2], pos[3], pos[4], pos.get(5).copied().unwrap_or("all"), pos.get(6).map(|s| s.parse().unwrap()).unwrap_or(0)),
         Some("gemv") => gemv(&a, pos[2], pos[3], pos[4], pos[5]),
         Some("bench-gemv") => bench_gemv(&a, pos[2], pos[3]),
@@ -85,9 +93,11 @@ fn main() -> Result<()> {
         Some("prof-calib") => prof::calib_cmd(&a),
         Some("prof-summary") => prof::summary_cmd(&a),
         Some("forward") => forward(&a, &a[2]),
+        Some("decode-bench") if q4cmd::is_q4(&a[2]) => q4cmd::decode_bench(&a, &a[2]),
         Some("decode-bench") => decode_bench(&a, &a[2]),
         Some("tokenize") => gen::tokenize_cmd(&a, &a[2]),
         Some("chat-render") => gen::chat_render_cmd(&a, &a[2]),
+        Some("generate") if q4cmd::is_q4(&a[2]) => q4cmd::generate(&a, &a[2]),
         Some("generate") => gen::generate(&a, &a[2]),
         Some("depth-bench") => gen::depth_bench(&a, &a[2]),
         Some("spec-trace") => gen::spec_trace(&a, &a[2]),
@@ -128,7 +138,7 @@ fn main() -> Result<()> {
 fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
-        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
+        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap", "--decode", "--ple-evict"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
         v.push(a[i].as_str()); i += 1;
     }
     v
@@ -409,7 +419,7 @@ pub(crate) fn model_opts(a: &[String]) -> (Option<Vec<usize>>, usize, usize) {
 }
 
 /// token ids after --tokens: space separated until the next --option, or one comma list
-fn tokens_arg(a: &[String], name: &str) -> Vec<i32> {
+pub(crate) fn tokens_arg(a: &[String], name: &str) -> Vec<i32> {
     let Some(i) = a.iter().position(|x| x == name) else { return vec![] };
     a[i + 1..].iter().take_while(|x| !x.starts_with("--")).flat_map(|x| x.split(',').filter(|s| !s.is_empty()).map(|s| s.parse::<i32>().unwrap()).collect::<Vec<_>>()).collect()
 }

@@ -124,12 +124,18 @@ pub struct Tokenizer {
     unmap: HashMap<char, u8>,
     pub eos: i32,
     pub bos: i32,
+    ignore_merges: bool,
 }
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         if g.get_s("tokenizer.ggml.model") != Some("gpt2") { bail!("tokenizer model {:?} not supported (gpt2/BPE only)", g.get_s("tokenizer.ggml.model")); }
-        if g.get_s("tokenizer.ggml.pre") != Some("qwen35") { bail!("pre-tokenizer {:?} not supported (qwen35 only)", g.get_s("tokenizer.ggml.pre")); }
+        // "qwen4" (Qwen4 / qwen4exp) = the qwen35 splitter with ignore_merges (a pre-token that is itself a vocabulary entry
+        // is emitted as is, llama.cpp llm_tokenizer_bpe_session)
+        let ignore_merges = match g.get_s("tokenizer.ggml.pre") {
+            Some("qwen35") => false, Some("qwen4") => true,
+            p => bail!("pre-tokenizer {p:?} not supported (qwen35 / qwen4 only)"),
+        };
         let arr = |k: &str| match g.kv.get(k) { Some(Val::Arr(v)) => Ok(v), _ => bail!("missing {k}") };
         let tokens: Vec<String> = arr("tokenizer.ggml.tokens")?.iter().map(|v| if let Val::S(s) = v { s.clone() } else { String::new() }).collect();
         let types: Vec<i32> = arr("tokenizer.ggml.token_type")?.iter().map(|v| match v { Val::I(x) => *x as i32, Val::U(x) => *x as i32, _ => 1 }).collect();
@@ -146,7 +152,7 @@ impl Tokenizer {
         let unmap = bmap.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let eos = g.get_u("tokenizer.ggml.eos_token_id").unwrap_or(0) as i32;
         let bos = g.get_u("tokenizer.ggml.bos_token_id").unwrap_or(0) as i32;
-        Ok(Self { tokens, types, tok_id, ranks, special, bmap, unmap, eos, bos })
+        Ok(Self { tokens, types, tok_id, ranks, special, bmap, unmap, eos, bos, ignore_merges })
     }
 
     pub fn n_vocab(&self) -> usize { self.tokens.len() }
@@ -191,6 +197,7 @@ impl Tokenizer {
             let word: String = c[start..start + len].iter().map(|&x| char::from_u32(x).unwrap_or('\u{FFFD}')).collect();
             start += len;
             let enc: String = word.bytes().map(|b| self.bmap[b as usize]).collect();
+            if self.ignore_merges { if let Some(&id) = self.tok_id.get(&enc) { out.push(id); continue; } }
             self.bpe_word(&enc, out);
         }
     }
