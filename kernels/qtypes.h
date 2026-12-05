@@ -444,6 +444,9 @@ struct T_Q4_K {
         return r;
     }
     static __device__ __forceinline__ float dotr(const R & r, int u, const int8_t * xq, const float * xd, const uint8_t *) {
+        // no FMA contraction: with contraction the compiler fused the d / dmin products differently in the batch-1 and the
+        // multi-token (verify, dedup) instantiations, so their results differed in the last bits
+#pragma clang fp contract(off)
         const int j = u >> 1, m = u & 1;
         const uint32_t q[4] = {r.qa.x, r.qa.y, r.qb.x, r.qb.y};
         const int4 xl = *(const int4 *)(xq + 64*j + 16*m), xh = *(const int4 *)(xq + 64*j + 32 + 16*m);

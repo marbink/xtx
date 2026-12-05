@@ -919,6 +919,10 @@ pub fn gemvb_test(a: &[String], path: &str) -> Result<()> {
         let (k, nrows) = (t.dims[0] as usize, t.dims[1] as usize);
         let w = h.alloc(t.n_bytes() as usize)?; h.h2d(&w, g.bytes(t))?;
         let nb = 5;
+        if t.dims.len() > 2 && t.dims[2] > 1 {
+            expert_test(&h, &ks, name, t.qtype, w.ptr, k, nrows, t.dims[2] as usize, t.n_bytes() as usize / t.dims[2] as usize, &mut seed)?;
+            continue;
+        }
         let x: Vec<f32> = (0..nb * k).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 40) as f32 / 16777216.0 - 0.5) * 0.2 }).collect();
         let dx = h.alloc(x.len() * 4)?; h.h2d(&dx, crate::as_bytes(&x))?;
         let xq = ks.alloc_xq(&h, x.len())?;
@@ -942,6 +946,41 @@ pub fn gemvb_test(a: &[String], path: &str) -> Result<()> {
             let md = a1.iter().zip(&a2).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
             println!("{name} {:?} K={k} rows={nrows} cfg={:?} NB={nbt}: {} of {} values differ (max |d| {md:e})", t.qtype, QKernels::default_cfg(t.qtype, k), nd, a1.len());
         }
+    }
+    Ok(())
+}
+
+/// routed-expert GEMV over the 8 x NB slots of NB tokens: the dedup kernel (verify, NB >= 2) vs the batch-1 slot kernel
+/// (decode), bitwise per slot; ids with experts shared between tokens (2 and 3 tokens on the same expert)
+#[allow(clippy::too_many_arguments)]
+fn expert_test(h: &Hip, ks: &QKernels, name: &str, q: QType, w: *mut c_void, k: usize, nrows: usize, ne: usize, es: usize, seed: &mut u64) -> Result<()> {
+    let nb = 5;
+    let mut rnd = || { *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *seed >> 33 };
+    let x: Vec<f32> = (0..nb * k).map(|_| ((rnd() >> 7) as f32 / 16777216.0 - 0.5) * 0.2).collect();
+    let dx = h.alloc(x.len() * 4)?; h.h2d(&dx, crate::as_bytes(&x))?;
+    let xq = ks.alloc_xq(h, x.len())?;
+    ks.quantize(h, &dx, &xq)?;
+    let cfg = QKernels::default_cfg(q, k);
+    for nbt in 2..=nb {
+        // token t: experts {0, 1, 2 (t < 3), ...} so experts 0 / 1 are shared by all tokens, 2 by three, the rest random
+        let mut ids = vec![];
+        for t in 0..nbt {
+            let mut v: Vec<i32> = vec![0, 1];
+            if t < 3 { v.push(2); }
+            while v.len() < 8 { let e = 3 + (rnd() as usize % (ne - 3)) as i32; if !v.contains(&e) { v.push(e); } }
+            ids.extend(v);
+        }
+        let did = h.alloc(ids.len() * 4)?; h.h2d(&did, &i32s(&ids))?;
+        let ns = 8 * nbt;
+        let (y1, y2) = (h.alloc(ns * nrows * 4)?, h.alloc(ns * nrows * 4)?);
+        let ga = GemvArgs { w, k, nrows, expert_stride: es, ids: did.ptr, nslots: ns, x_stride: k };
+        ks.gemv_raw_sh(h, q, cfg, &ga, xq.q.ptr, xq.d.ptr, y1.ptr, 3)?;
+        ks.gemv_dedup(h, q, cfg, &ga, xq.q.ptr, xq.d.ptr, y2.ptr, 3, nbt)?;
+        h.sync()?;
+        let (mut v1, mut v2) = (vec![0u8; ns * nrows * 4], vec![0u8; ns * nrows * 4]);
+        h.d2h(&mut v1, &y1)?; h.d2h(&mut v2, &y2)?;
+        let nd = v1.chunks_exact(4).zip(v2.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        println!("{name} {q:?} experts K={k} rows={nrows} cfg={cfg:?} NB={nbt} (dedup vs slot kernel): {nd} of {} values differ", ns * nrows);
     }
     Ok(())
 }
