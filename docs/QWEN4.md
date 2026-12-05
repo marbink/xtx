@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B (GGUF arch `qwen4exp`) in xtx: specification and plan
 
-Status (2026-12-05): phase 3a. Q0-Q3 done, Q4 QSA done (section 10), launch fusion done; prefill GEMM (Q5), MTP
-(Q6) and the server path (Q7) open. Numbers are marked **measured** or
+Status (2026-12-05): phase 3b. Q0-Q3 done, Q4 QSA done (section 10), launch fusion done, batched prefill (Q5) in the
+code; MTP (Q6) implemented and verified for exactness on partial / streamed models (section 11), its full-GPU speed and
+acceptance not yet measured (tools/q6_window.sh); the server path (Q7) open. Numbers are marked **measured** or
 **estimated**; everything else is read from the reference implementation (llama.cpp with qwen4exp support,
 `src/models/qwen4exp.cpp`, `src/llama-memory-hybrid-idx.*`, commit 1579b02) and from the UD-IQ3_XXS GGUF.
 
@@ -254,7 +255,8 @@ indexer k_proj (128 rows) and the PLE conv need a padded or small-N path.
   WMMA decode kernel with an index list), prefill path. Go: matches the oracle beyond 2k (e.g. 8k, 32k prompts on CPU).
 - **Q5 prefill + KV** (1-2) - GEMM paths incl. the 260-row hc down_inject (pad to 384 or a small-N kernel), q8_0 KV,
   context budget per section 4. Go: PP within reach of llama.cpp; max context as estimated.
-- **Q6 MTP** (2) - hc MTP block, QSA in the draft, rollback of indexer cells, pooled keys and the PLE conv history,
+- **Q6 MTP** (2) - IMPLEMENTED, exactness verified (section 11); acceptance / TG vs llama.cpp pending the full-GPU
+  window. Plan: hc MTP block, QSA in the draft, rollback of indexer cells, pooled keys and the PLE conv history,
   draft-token PLE rows (section 5). Go: acceptance equal to llama.cpp's MTP; spec-check identity.
 - **Q7 server / template** (1) - Qwen4 template, compact-think tool-call parser, reasoning effort. Go: tool-call
   replay parity with llama.cpp.
@@ -434,3 +436,75 @@ a dense fast path for n_vis <= 512 would remove it.
 Phase 3b plan: MTP with hyper-connections (Q6: the hc draft block, QSA in the draft, rollback of indexer / pooled-key
 cells and of the PLE conv history), PLE rows for draft tokens prefetched from the drafts, the server path (Qwen4
 template, compact-think tool-call parser, reasoning effort), then Q5 prefill.
+
+## 11. Q6: MTP speculative decoding (phase 3b)
+
+Code: `src/q4spec.rs` (round driver `Spec`, draft step, verify, ingest, round tail), `src/q4model.rs` (MTP block loading,
+two GDN state slots, prompt ingest in the batched prefill), `src/q4cmd.rs` (`generate --mtp N [--mtp-force]`,
+`decode-bench --mtp N [--runs R]`), `kernels/q4.hip` (token-batched hc / router kernels, `q4_mtp_in`, `q4b_mtp_in`,
+`q4v_ab`, `q4_argmax_rows`, `q4_spec_finish`, token-id guard), `kernels/gemv.hip` (batched GEMV / dedup instantiations
+for IQ3_XXS and Q4_K). Window: `tools/q6_window.sh`.
+
+**Design.** Same semantics as the Qwen3.6 MTP (DESIGN.md M4: llama.cpp draft-mtp, greedy drafts, sample-and-match
+acceptance, MTP KV at position p = (token p, target h(p-1))), adapted to the 4-stream residual:
+- Draft step i (token vt[i] at dpos): `q4_mtp_in` = [rms(embd(tok)) * enorm | rms(h) * hnorm] per stream (the RMS of h
+  over all 8192 values), `eh_proj` (Q4_K [4096 -> 2048]) as a 4-row batched GEMV -> R (4 x 2048); then blk.40 as a
+  trunk attention layer (hc mixers, QSA over the MTP layer's own KV + indexer cache, MoE) with the decode functions;
+  head = the MTP's own hc head mixer + the shared LM head; greedy argmax -> vt[i+1]. h = the pending target residual for
+  i = 0, else the MTP's own residual after its head-mixer combine. The MTP mixers are Q4_K, so they take the unfused
+  5-launch mixer path.
+- Verify (B = drafts + 1 <= 5 tokens): every kernel computes per token exactly the arithmetic of the 1-token decode
+  step: the fused hc kernels and `q4_router` take the token from blockIdx.y; dense GEMVs are the batched gemvb kernels
+  (bit-identical to batch 1); routed experts the dedup kernels; `q4v_ab` reproduces the beta/alpha GEMV folded into the
+  decode GDN kernel; GDN through `gdn_bw_q4` with B tokens (reads state slot par, writes 1 - par, saves the per-token
+  operands); attention, the indexer (raw / pooled keys, scores, top-k, gather) and the PLE block run per token with the
+  decode functions, in token order. Greedy targets per row (`q4_argmax_rows`).
+- Accept / rollback: `spec_accept`, `gdn_replay` (Qwen3.6 kernels) for the GDN states; everything else is indexed by
+  position and rewritten before any later query reads it: K/V cells, indexer raw keys and pooled keys (a pool is formed
+  when its 4th cell is written, by that token, so a rejected cell's pool is recomputed by the token that later takes
+  the position), the GDN conv ring (8 slots, 3 taps + 5 tokens) and the PLE conv ring (16 slots, taps at p-3/6/9 + 5
+  tokens). The MTP layer's K/V + indexer keys of the B verify tokens are ingested after the verify with the target rows
+  (h = pend for row 0, verify residual row t-1 for row t); the prompt is ingested per prefill chunk (`q4b_mtp_in`, GEMMs).
+- PLE rows of draft tokens: with PLE on a round is three graphs: D (drafts + copy of vt to host-mapped memory),
+  A (verify embedding + layer 0, no PLE dependency) and B (the rest + round tail); the host gathers the 16 rows of each
+  of the B tokens between D and B while A runs (section 5, option (a)).
+- hipGraphs per (drafts, QSA short path, part), captured on first use; eager with `--stream`.
+
+**Crash during development and guards.** The first real-draft test of the WIP code with streamed weights faulted the
+GPU (`Memory access fault`, and on a later run a GPU page fault that wedged MES and froze the machine). Root cause (found by code analysis, not reproduced on purpose; consistent with
+forced drafts passing and real drafts faulting, and with the fixed build passing with the guards silent):
+with `--stream` there is one staging buffer for all weight blocks, and the MTP input took a pointer into the token
+embedding block and then staged the MTP block over it; the "embedding" read MTP weights, produced NaN logits, the
+draft argmax returned its no-maximum sentinel 0x7fffffff as a token, and the next embedding lookup with that id read
+0x7fffffff x 1152 B (~2.5 TB) past the table. Forced drafts (which skip the draft step) passed. Fixes: (1) with `--stream` and MTP the
+token embedding stays resident (+286 MB); (2) every kernel that indexes token_embd with a device-side token id clamps
+ids outside [0, vocab) to 0 and sets a device error flag (`q4_tok`), checked at the end of speculative decoding and,
+with `XTX_CHECK=1`, after the drafts and after every round together with host checks of the draft list, the device
+position and the round result; the host also validates positions (pos + B <= ctx), pending / forced token ids and the
+round result before using them; (3) the batched-prefill hc down GEMM reads its 260-row weight padded to 384 rows: the
+padding rows are now reserved in the weight plan so those reads stay inside the block (outputs unused, numerics unchanged).
+
+**Evidence (verified; all runs with `XTX_CHECK=1`, no guard fired).** Dev GPU share <= 1.2 GiB (the GPU shared with other work).
+- Forced drafts (`generate --mtp N --mtp-force`: the drafts are the plain greedy continuation with every 3rd draft
+  replaced, so rounds cover full acceptance, partial acceptance with GDN replay, and rejection at every draft slot;
+  the verify logits row of every emitted token is compared bitwise with the 1-token decode step's logits), 24 tokens,
+  streamed weights: layer 1 (GDN + PLE) with N = 1, 2, 3, 4; layers 0-3 (GDN, PLE, QSA attention) N = 3; layers 1 and
+  3 on a 4096-token prompt, ctx 8192 (QSA past the short-context path, pools selected by the indexer) N = 3: tokens
+  identical to plain greedy, 24/24 verify rows bit-identical in every run (0 differing).
+- Real MTP drafts on partial models (all rejected, as expected for a 1-4 layer trunk): `generate --mtp 3` (and 1) equal
+  to plain `generate` for layer 1, layers 0-3 and the 4096-token prompt; `decode-bench --mtp 3` (layers 1 + 3, 2048-
+  token prompt, streamed): "MTP3 identity vs plain greedy (32 tokens): IDENTICAL".
+- hipGraph rounds (resident layer 3 + MTP block with `XTX_Q4_TEST_VOCAB=32768`, a test-only LM head cut to fit the
+  dev share, 1218 MB; the PLE layer is not in this subset): plain == MTP3 real drafts; forced drafts 24/24 rows bit-identical; decode-bench MTP3 IDENTICAL.
+- Full model (40 layers + MTP, streamed weights, PLE on, 12-token prompt "The capital of France is Paris. The capital of
+  Italy is", 16 tokens): plain greedy " Rome. The capital of Spain is Madrid. The capital of Germany is Berlin." and
+  MTP3 identical; MTP3 drafts accepted 11 / 21 (52.4 %, 7 rounds, 2.14 tokens per round). For reference, llama.cpp
+  draft-mtp accepted 76 / 150 (51 %) on a different prompt in section 10: comparable, not yet a same-prompt comparison.
+- Qwen3.6: shared kernels unchanged (gemv.hip only gains instantiations; model.hip / prefill.hip untouched); not re-run.
+
+**Not yet measured / open.** Acceptance and TG of the full model on the whole GPU, MTP1-3 vs plain, depth 2k / 32k /
+128k, VRAM peak, and llama.cpp draft-mtp in the same window: `tools/q6_window.sh` (not run). The draft path has no
+llama.cpp oracle of its own (the probe has no MTP head dump); its correctness evidence is the acceptance rate. The hipGraph
+round path with the PLE layer and the full LM head runs first in the window.
+MTP with `XTX_Q4_PREFILL=layer` and with q8_0 KV is refused; the MTP mixers and the MTP ingest run unfused / per token
+(cost unmeasured).
