@@ -14,13 +14,21 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const RECURSIVE_LIMIT: usize = 128;
+thread_local! {
+    /// llama.cpp master behaviour of the JSON-schema code (Qwen4 path): boolean schemas (true = any, false = error) and
+    /// build_repetition with min > max. Off: the reference build used for Qwen3.6 (grammars stay byte-identical).
+    static UPSTREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn upstream() -> bool { UPSTREAM.with(|u| u.get()) }
+/// run f with the llama.cpp master JSON-schema behaviour
+pub fn with_upstream<T>(f: impl FnOnce() -> T) -> T { UPSTREAM.with(|u| u.set(true)); let r = f(); UPSTREAM.with(|u| u.set(false)); r }
 
 // ================================================================================================ schema (json-schema.cpp)
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Fmt { None, Date, Time, DateTime, Uuid }
+pub(crate) enum Fmt { None, Date, Time, DateTime, Uuid }
 
 #[derive(Clone, Debug)]
-enum S {
+pub(crate) enum S {
     Any,
     Ref(String),
     AnyOf(Vec<S>),
@@ -37,7 +45,7 @@ enum S {
     Object { props: Vec<(String, S, bool)>, add: Option<Box<S>> },
 }
 
-struct Doc { root: S, refs: HashMap<String, Option<S>> }
+pub(crate) struct Doc { pub(crate) root: S, refs: HashMap<String, Option<S>> }
 
 struct SBuild<'a> { root: &'a Value, refs: HashMap<String, Option<S>>, depth: usize }
 
@@ -148,6 +156,9 @@ impl<'a> SBuild<'a> {
         r
     }
     fn build_impl(&mut self, s: &Value, path: &str) -> Result<S> {
+        if upstream() {
+            if let Some(b) = s.as_bool() { return if b { Ok(S::Any) } else { Self::fail(path, "false schema is not supported") }; }
+        }
         if !s.is_object() { return Self::fail(path, "schema must be an object"); }
         if let Some(r) = s.get("$ref") { return self.build_ref(r, path); }
         if s.get("oneOf").is_some() || s.get("anyOf").is_some() {
@@ -194,20 +205,20 @@ impl<'a> SBuild<'a> {
     }
 }
 
-fn schema_doc(v: &Value) -> Result<Doc> {
+pub(crate) fn schema_doc(v: &Value) -> Result<Doc> {
     let mut b = SBuild { root: v, refs: HashMap::new(), depth: 0 };
     let root = b.build(v, "#")?;
     Ok(Doc { root, refs: b.refs })
 }
 
 // value types (bit set)
-const T_NULL: u8 = 1; const T_BOOL: u8 = 2; const T_NUM: u8 = 4; const T_INT: u8 = 8; const T_STR: u8 = 16; const T_ARR: u8 = 32; const T_OBJ: u8 = 64;
+pub(crate) const T_NULL: u8 = 1; pub(crate) const T_BOOL: u8 = 2; pub(crate) const T_NUM: u8 = 4; pub(crate) const T_INT: u8 = 8; pub(crate) const T_STR: u8 = 16; pub(crate) const T_ARR: u8 = 32; pub(crate) const T_OBJ: u8 = 64;
 const T_ALL: u8 = 127;
 fn json_type(v: &Value) -> u8 {
     match v { Value::Null => T_NULL, Value::Bool(_) => T_BOOL, Value::Number(_) if is_int(v) => T_INT, Value::Number(_) => T_NUM,
               Value::String(_) => T_STR, Value::Array(_) => T_ARR, Value::Object(_) => T_OBJ }
 }
-fn value_types(s: &S, d: &Doc, vis: &mut HashSet<String>) -> u8 {
+pub(crate) fn value_types(s: &S, d: &Doc, vis: &mut HashSet<String>) -> u8 {
     match s {
         S::Any => T_ALL, S::Null => T_NULL, S::Bool => T_BOOL, S::Number => T_NUM | T_INT, S::Integer { .. } => T_INT, S::Str { .. } => T_STR,
         S::Array { .. } | S::Tuple(_) => T_ARR, S::Object { .. } => T_OBJ, S::Const(v) => json_type(v),
@@ -265,7 +276,7 @@ pub fn format_literal(s: &str) -> String {
     o
 }
 /// [^a-zA-Z0-9-]+ -> "-"
-fn format_rule_name(name: &str) -> String {
+pub(crate) fn format_rule_name(name: &str) -> String {
     let mut o = String::new(); let mut inv = false;
     for c in name.bytes() {
         if c.is_ascii_alphanumeric() || c == b'-' { o.push(c as char); inv = false; } else if !inv { o.push('-'); inv = true; }
@@ -275,7 +286,8 @@ fn format_rule_name(name: &str) -> String {
 /// nlohmann json dump (compact, UTF-8 kept): serde_json's compact form matches for strings/ints/bools/null
 fn json_dump(v: &Value) -> String { serde_json::to_string(v).unwrap() }
 
-fn build_repetition(item: &str, min: i64, max: i64, sep: &str) -> String {
+fn build_repetition(item: &str, min: i64, mut max: i64, sep: &str) -> String {
+    if upstream() && min > max { max = min; }
     let has_max = max != i32::MAX as i64;
     if max == 0 { return String::new(); }
     if min == 0 && max == 1 { return format!("{item}?"); }
@@ -395,11 +407,11 @@ fn gbnf_escape_length(p: &[u8], pos: usize) -> usize {
 
 enum PatErr { Unsupported(String), Invalid(String) }
 
-struct Conv { rules: BTreeMap<String, String>, resolving: HashSet<String>, errors: Vec<String>, depth: usize }
+pub(crate) struct Conv { rules: BTreeMap<String, String>, resolving: HashSet<String>, pub(crate) errors: Vec<String>, depth: usize }
 
 impl Conv {
-    fn new() -> Self { let mut rules = BTreeMap::new(); rules.insert("space".to_string(), SPACE_RULE.to_string()); Conv { rules, resolving: HashSet::new(), errors: vec![], depth: 0 } }
-    fn add_rule(&mut self, name: &str, rule: &str) -> String {
+    pub(crate) fn new() -> Self { let mut rules = BTreeMap::new(); rules.insert("space".to_string(), SPACE_RULE.to_string()); Conv { rules, resolving: HashSet::new(), errors: vec![], depth: 0 } }
+    pub(crate) fn add_rule(&mut self, name: &str, rule: &str) -> String {
         let esc = format_rule_name(name);
         if self.rules.get(&esc).map(|r| r == rule).unwrap_or(true) { self.rules.insert(esc.clone(), rule.to_string()); return esc; }
         let mut i = 0;
@@ -663,7 +675,7 @@ impl Conv {
         if depth != 0 { return Err(PatErr::Invalid("unbalanced parentheses".into())); }
         Ok(self.add_rule(name, &format!("\"\\\"\" ({rule}) \"\\\"\"")))
     }
-    fn visit(&mut self, d: &Doc, s: &S, name: &str) -> Result<String> {
+    pub(crate) fn visit(&mut self, d: &Doc, s: &S, name: &str) -> Result<String> {
         self.depth += 1;
         if self.depth > RECURSIVE_LIMIT { bail!("JSON schema is nested more than {RECURSIVE_LIMIT} levels deep"); }
         let r = self.visit_impl(d, s, name);
@@ -729,11 +741,11 @@ impl Conv {
             S::Any => { let v = self.add_primitive("value", primitive("value").unwrap()); self.add_rule(&rule_name, &v) }
         })
     }
-    fn format(&self) -> String { self.rules.iter().map(|(k, v)| format!("{k} ::= {v}\n")).collect() }
+    pub(crate) fn format(&self) -> String { self.rules.iter().map(|(k, v)| format!("{k} ::= {v}\n")).collect() }
 }
 
 // ================================================================================================ the Qwen3-Coder tool-call grammar
-const JSON_RULES: [(&str, &str); 7] = [
+pub(crate) const JSON_RULES: [(&str, &str); 7] = [
     ("json-array", "\"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")"),
     ("json-bool", "\"true\" | \"false\""),
     ("json-null", "\"null\""),
@@ -758,7 +770,7 @@ fn esc_class(c: u32) -> String {
         _ => format!("\\U{c:08X}"),
     }
 }
-fn class(chars: &[u32], neg: bool) -> String { format!("[{}{}]", if neg { "^" } else { "" }, chars.iter().map(|&c| esc_class(c)).collect::<String>()) }
+pub(crate) fn class(chars: &[u32], neg: bool) -> String { format!("[{}{}]", if neg { "^" } else { "" }, chars.iter().map(|&c| esc_class(c)).collect::<String>()) }
 
 /// "everything up to and including the first occurrence of `delim`" (gbnf_including_grammar with one delimiter: the
 /// Aho-Corasick automaton of one string = KMP)
@@ -883,7 +895,7 @@ pub fn tool_call_gbnf(tools: &Value, parallel: bool, required: bool) -> Result<S
 
 // ================================================================================================ GBNF parser + matcher (llama-grammar.cpp)
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Ty { End, Alt, RuleRef, Char, CharNot, CharRngUpper, CharAlt, CharAny, Token, TokenNot }
+enum Ty { End, Alt, RuleRef, Char, CharNot, CharRngUpper, CharAlt, CharAny, Token, TokenNot, TokenAlt, TokenRngUpper }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct El { ty: Ty, v: u32 }
 /// position of an element: (rule, index)
@@ -1035,13 +1047,29 @@ impl Parser {
             } else if c == b'<' || c == b'!' {
                 let mut ty = Ty::Token;
                 if c == b'!' { ty = Ty::TokenNot; p += 1; }
-                if Self::at(s, p) != b'<' || Self::at(s, p + 1) != b'[' { bail!("only <[id]> tokens are supported"); }
-                let e = Self::int(s, p + 2)?;
-                let id: u32 = std::str::from_utf8(&s[p + 2..e])?.parse()?;
-                if Self::at(s, e) != b']' || Self::at(s, e + 1) != b'>' { bail!("expecting ]>"); }
+                if Self::at(s, p) != b'<' || Self::at(s, p + 1) != b'[' { bail!("only <[id,...]> token sets are supported"); }
+                // <[id,id-id,...]> (llama-grammar.cpp parse_token): first TOKEN / TOKEN_NOT, then TOKEN_ALT, ranges
+                // with TOKEN_RNG_UPPER
                 last = rule.len(); n_prev = 1;
-                rule.push(El { ty, v: id });
-                p = Self::space(s, e + 2, nested);
+                let start = rule.len();
+                let mut q = p + 2;
+                loop {
+                    let e = Self::int(s, q)?;
+                    let id: u32 = std::str::from_utf8(&s[q..e])?.parse()?;
+                    rule.push(El { ty: if rule.len() == start { ty } else { Ty::TokenAlt }, v: id });
+                    q = e;
+                    if Self::at(s, q) == b'-' {
+                        let e2 = Self::int(s, q + 1)?;
+                        let hi: u32 = std::str::from_utf8(&s[q + 1..e2])?.parse()?;
+                        if hi < id { bail!("invalid token range at {q}"); }
+                        rule.push(El { ty: Ty::TokenRngUpper, v: hi });
+                        q = e2;
+                    }
+                    if Self::at(s, q) != b',' { break; }
+                    q += 1;
+                }
+                if Self::at(s, q) != b']' || Self::at(s, q + 1) != b'>' { bail!("expecting ]> at {q}"); }
+                p = Self::space(s, q + 2, nested);
             } else if is_word(c) {
                 let e = Self::name(s, p)?;
                 let id = self.sym(std::str::from_utf8(&s[p..e])?);
@@ -1114,7 +1142,7 @@ impl Parser {
 
 /// a parsed grammar with its current set of pushdown stacks (llama_grammar without the lazy part)
 #[derive(Clone)]
-pub struct Grammar { rules: std::sync::Arc<Vec<Vec<El>>>, stacks: Vec<Stack>, partial: Partial }
+pub struct Grammar { rules: std::sync::Arc<Vec<Vec<El>>>, stacks: Vec<Stack>, partial: Partial, opaque: std::sync::Arc<Vec<(u32, u32)>> }
 
 impl Grammar {
     pub fn new(src: &str, root: &str) -> Result<Self> {
@@ -1131,28 +1159,40 @@ impl Grammar {
             while !matches!(r[i].ty, Ty::End | Ty::Alt) { i += 1; }
             if r[i].ty == Ty::Alt { i += 1; } else { break; }
         }
-        Ok(Grammar { rules, stacks, partial: Partial::default() })
+        let opaque = std::sync::Arc::new(opaque_tokens(&rules));
+        Ok(Grammar { rules, stacks, partial: Partial::default(), opaque })
     }
     fn el(&self, p: Pos) -> El { self.rules[p.0 as usize][p.1 as usize] }
+    /// llama_grammar_is_opaque: a token named by a token rule (never matches char rules)
+    pub fn is_opaque(&self, id: i32) -> bool {
+        let id = id as u32;
+        let k = self.opaque.partition_point(|r| r.0 <= id);
+        k > 0 && self.opaque[k - 1].1 >= id
+    }
+    pub fn has_tokens(&self) -> bool { !self.opaque.is_empty() }
     pub fn can_end(&self) -> bool { self.stacks.iter().any(|s| s.is_empty()) }
     /// only EOG can follow (every stack is complete)
     pub fn finished(&self) -> bool { !self.stacks.is_empty() && self.stacks.iter().all(|s| s.is_empty()) }
     /// llama_grammar_accept_token (not a token-typed grammar element: all chars of the piece)
     pub fn accept_piece(&mut self, token: i32, piece: &[u8]) -> Result<()> {
         let (cps, part) = decode_utf8(piece, self.partial);
+        // a token grammar (llama.cpp master): the mask rejects a piece that does not continue a partial character
+        if self.has_tokens() && part.n_remain < 0 { bail!("Invalid UTF-8 continuation in piece ({token})"); }
+        let opaque = self.is_opaque(token);
         let mut new: Vec<Stack> = vec![];
         for st in &self.stacks {
             if st.is_empty() { continue; }
             let top = self.el(*st.last().unwrap());
             if matches!(top.ty, Ty::Token | Ty::TokenNot) {
-                if (top.ty == Ty::Token) == (top.v == token as u32) {
+                let (ok, nx) = match_token(&self.rules, *st.last().unwrap(), token);
+                if ok {
                     let mut ns = st[..st.len() - 1].to_vec();
-                    let nx = (st.last().unwrap().0, st.last().unwrap().1 + 1);
                     if !matches!(self.el(nx).ty, Ty::End | Ty::Alt) { ns.push(nx); }
                     advance(&self.rules, ns, &mut new);
                 }
                 continue;
             }
+            if opaque { continue; }
             let mut cur = vec![st.clone()];
             for &c in &cps[..cps.len() - 1] {
                 let mut next = vec![];
@@ -1197,9 +1237,40 @@ impl Grammar {
     }
 }
 
-struct Cand<'a> { cps: &'a [u32], partial: Partial, id: i32 }
+struct Cand<'a> { cps: &'a [u32], partial: Partial, id: i32, opaque: bool }
 
 fn is_end(e: El) -> bool { matches!(e.ty, Ty::End | Ty::Alt) }
+
+/// llama_grammar_match_token: (token in the set == positive, position after the set)
+fn match_token(rules: &[Vec<El>], p: Pos, token: i32) -> (bool, Pos) {
+    let r = &rules[p.0 as usize];
+    let mut i = p.1 as usize;
+    let positive = r[i].ty == Ty::Token;
+    let id = token as u32;
+    let mut found = false;
+    loop {
+        if r[i + 1].ty == Ty::TokenRngUpper { found = found || (r[i].v <= id && id <= r[i + 1].v); i += 2; }
+        else { found = found || r[i].v == id; i += 1; }
+        if r[i].ty != Ty::TokenAlt { break; }
+    }
+    (found == positive, (p.0, i as u32))
+}
+/// llama_grammar_opaque_tokens: every id a token rule names, merged into sorted inclusive ranges
+fn opaque_tokens(rules: &[Vec<El>]) -> Vec<(u32, u32)> {
+    let mut v = vec![];
+    for r in rules {
+        for i in 0..r.len() {
+            if matches!(r[i].ty, Ty::Token | Ty::TokenNot | Ty::TokenAlt) {
+                let hi = if i + 1 < r.len() && r[i + 1].ty == Ty::TokenRngUpper { r[i + 1].v } else { r[i].v };
+                v.push((r[i].v, hi));
+            }
+        }
+    }
+    v.sort();
+    let mut m: Vec<(u32, u32)> = vec![];
+    for x in v { match m.last_mut() { Some(l) if x.0 as u64 <= l.1 as u64 + 1 => l.1 = l.1.max(x.1), _ => m.push(x) } }
+    m
+}
 
 /// llama_grammar_advance_stack: expand rule references until every stack ends at a terminal (or is empty)
 fn advance(rules: &[Vec<El>], stack: Stack, out: &mut Vec<Stack>) {
@@ -1280,14 +1351,17 @@ fn reject_step(rules: &[Vec<El>], st: &Stack, cands: &[Cand], depth: usize, cur:
     if matches!(e.ty, Ty::Token | Ty::TokenNot) {
         for &i in cur {
             let t = &cands[i as usize];
-            if t.cps[depth] == 0 { if t.partial.n_remain != 0 { rejects.push(i); } }
-            else if (e.ty == Ty::Token) != (e.v == t.id as u32) { rejects.push(i); }
+            if depth > 0 {
+                // char rules already consumed part of this token: accept only if they consumed all of it
+                if t.cps[depth] != 0 || t.partial.n_remain != 0 { rejects.push(i); }
+            } else if t.partial.n_remain < 0 || !match_token(rules, top, t.id).0 { rejects.push(i); }
         }
         return false;
     }
     for &i in cur {
         let t = &cands[i as usize];
-        if t.cps[depth] == 0 { if t.partial.n_remain != 0 && !match_partial(rules, top, t.partial) { rejects.push(i); } }
+        if t.opaque { rejects.push(i); }
+        else if t.cps[depth] == 0 { if t.partial.n_remain != 0 && !match_partial(rules, top, t.partial) { rejects.push(i); } }
         else if match_char(rules, top, t.cps[depth]).0 { next.push(i); } else { rejects.push(i); }
     }
     let after = match_char(rules, top, 0).1;
@@ -1333,7 +1407,7 @@ impl ToolGrammar {
         let p = &v.pieces[t];
         if p.is_empty() || p[0] == 0 { return false; }
         let dec = if self.g.partial.n_remain == 0 && self.g.partial.value == 0 { v.dec[t].clone() } else { decode_utf8(p, self.g.partial) };
-        self.g.reject(&[Cand { cps: &dec.0, partial: dec.1, id: tok }]).is_empty()
+        self.g.reject(&[Cand { cps: &dec.0, partial: dec.1, id: tok, opaque: self.g.is_opaque(tok) }]).is_empty()
     }
     /// allowed-token bit set over the whole vocabulary (bit i of word i/32)
     pub fn mask(&self, v: &GVocab) -> Vec<u32> {
@@ -1350,7 +1424,7 @@ impl ToolGrammar {
             let p = &v.pieces[t];
             if p.is_empty() || p[0] == 0 { continue; }
             let d = if plain { &v.dec[t] } else { &owned[t] };
-            cands.push(Cand { cps: &d.0, partial: d.1, id: t as i32 });
+            cands.push(Cand { cps: &d.0, partial: d.1, id: t as i32, opaque: self.g.is_opaque(t as i32) });
             ids.push(t);
         }
         let rej = self.g.reject(&cands);
@@ -1381,7 +1455,7 @@ pub fn request_gbnf(body: &Value) -> Result<Option<String>> {
     Ok(Some(tool_call_gbnf(tools, parallel, matches!(tc, ToolChoice::Required))?))
 }
 
-fn fnv(v: &[i32]) -> u64 {
+pub(crate) fn fnv(v: &[i32]) -> u64 {
     let mut h: u64 = 1469598103934665603;
     for &t in v { for b in 0..4 { h ^= ((t >> (8 * b)) & 0xff) as u64; h = h.wrapping_mul(1099511628211); } }
     h
@@ -1425,6 +1499,8 @@ pub fn cmd(a: &[String]) -> Result<()> {
     for (si, seq) in spec["seqs"].as_array().context("seqs")?.iter().enumerate() {
         let mut tg = ToolGrammar::new(gbnf, trig)?;
         tg.awaiting = lazy;
+        // generation-prompt tokens fed to a non-lazy grammar first (common_sampler_init prefill, Qwen4 path)
+        for t in spec["prefill"].as_array().map(|v| v.as_slice()).unwrap_or(&[]) { tg.accept(&v, t.as_i64().unwrap() as i32)?; }
         let seq: Vec<i32> = seq.as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
         for k in 0..=seq.len() {
             let bits = tg.mask(&v); nmask += 1;

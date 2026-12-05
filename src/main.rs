@@ -10,6 +10,8 @@ mod gen;
 mod ktest;
 mod server;
 mod grammar;
+mod grammar4;
+mod chat4;
 mod toolparse;
 mod dvocab;
 mod adapt;
@@ -132,6 +134,7 @@ fn main() -> Result<()> {
         Some("parse-test") => server::parse_cmd(&a),
         Some("grammar-dump") | Some("grammar-test") => grammar::cmd(&a),
         Some("parse-stream") => toolparse::stream_cmd(&a),
+        Some("chat4") => chat4::cmd(&a),
         Some("spec-check") => model::spec::spec_check(&a, &a[2]),
         Some("sample-test") => model::spec::sample_test(&a),
         Some("gemvb-test") => model::spec::gemvb_test(&a, &a[2]),

@@ -32,6 +32,44 @@ impl ToolsInfo {
         }
         Some(ToolsInfo { tools: out, parallel })
     }
+    /// Qwen4: the schemas read with the llama.cpp master JSON-schema rules (boolean schemas)
+    pub fn from_request_q4(body: &Value) -> Option<ToolsInfo> { crate::grammar::with_upstream(|| Self::from_request(body)) }
+    /// Qwen4: only the tools tool_choice allows (empty = all) are parsed
+    pub fn retain(mut self, allowed: &[String]) -> Self { if !allowed.is_empty() { self.tools.retain(|t| allowed.contains(&t.name)); } self }
+}
+
+/// the delimiters of the output format: Qwen3.6 = text tags; Qwen4 = the special tokens <tool_call>, </tool_call>,
+/// </think> (the upstream parser matches them as tokens: the same text produced by ordinary tokens is plain text), here
+/// as noncharacters standing for those tokens in the parsed string (q4_text), mapped back by q4_untext
+pub struct Fmt { tc: &'static str, tce: &'static str, te: &'static str, name_nl: bool }
+pub const TEXT_TAGS: Fmt = Fmt { tc: "<tool_call>", tce: "</tool_call>", te: "</think>", name_nl: true };
+/// (Qwen4: the call opens at "<function=NAME>", before the newline: name_nl false)
+pub const QWEN4: Fmt = Fmt { tc: "\u{FDD2}", tce: "\u{FDD3}", te: "\u{FDD5}", name_nl: false };
+const Q4_THINK: &str = "\u{FDD4}";
+
+/// Qwen4: the generated text with the four preserved special tokens as their noncharacters
+pub fn q4_text(tk: &crate::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, ids: &[i32]) -> Vec<u8> {
+    let mut b = vec![];
+    for &t in ids { q4_push(tk, k, t, &mut b); }
+    b
+}
+pub fn q4_push(tk: &crate::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, t: i32, b: &mut Vec<u8>) {
+    let s = match t as u32 { x if x == k.tc => QWEN4.tc, x if x == k.tce => QWEN4.tce, x if x == k.think_end => QWEN4.te, x if x == k.think => Q4_THINK, _ => "" };
+    if s.is_empty() { b.extend(tk.token_bytes(t)); } else { b.extend(s.as_bytes()); }
+}
+/// back to the token texts
+pub fn q4_untext(s: &str) -> String {
+    if !s.contains(['\u{FDD2}', '\u{FDD3}', '\u{FDD4}', '\u{FDD5}']) { return s.to_string(); }
+    s.replace(QWEN4.tc, "<tool_call>").replace(QWEN4.tce, "</tool_call>").replace(Q4_THINK, "<think>").replace(QWEN4.te, "</think>")
+}
+impl Msg {
+    /// Qwen4: the noncharacters back to token texts
+    pub fn untext(mut self) -> Msg {
+        self.reasoning = q4_untext(&self.reasoning);
+        self.content = q4_untext(&self.content);
+        for c in self.calls.iter_mut() { c.1 = q4_untext(&c.1); }
+        self
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -85,25 +123,28 @@ fn json_prefix(v: &str, ty: u8) -> bool {
 fn json_ok(v: &str) -> bool { serde_json::from_str::<Value>(v).map(|x| !x.is_string()).unwrap_or(false) }
 
 /// parse tool calls starting at s (which starts with "<tool_call>"); Err(()) = the text does not match the grammar
-fn parse_calls(mut s: &str, info: &ToolsInfo, partial: bool, calls: &mut Vec<(String, String)>) -> Result<(), ()> {
+/// start: set to the number of calls before the call being parsed (the calls of an error are calls[start..])
+fn parse_calls(mut s: &str, info: &ToolsInfo, partial: bool, calls: &mut Vec<(String, String)>, f: &Fmt, start: &mut usize) -> Result<(), ()> {
     let mut first = true;
     loop {
         if !first {
             if !info.parallel || s.is_empty() { return Ok(()); }
-            match lit(s, "<tool_call>") { Lit::Full(_) => {}, Lit::Partial => return Ok(()), Lit::No => return Ok(()) }
+            match lit(s, f.tc) { Lit::Full(_) => {}, Lit::Partial => return Ok(()), Lit::No => return Ok(()) }
         }
         first = false;
+        *start = calls.len();
         // "<tool_call>\n<function=NAME>\n"
-        for l in ["<tool_call>", "\n", "<function="] {
+        for l in [f.tc, "\n", "<function="] {
             match lit(s, l) { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) }
         }
         let Some(tool) = info.tools.iter().filter(|t| s.starts_with(&format!("{}>", t.name))).max_by_key(|t| t.name.len()) else {
             return if info.tools.iter().any(|t| format!("{}>", t.name).starts_with(s)) { Ok(()) } else { Err(()) };
         };
         s = &s[tool.name.len() + 1..];
-        match lit(s, "\n") { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) }
+        if f.name_nl { match lit(s, "\n") { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) } }
         let mut args = String::from("{");
         calls.push((tool.name.clone(), args.clone()));
+        if !f.name_nl { match lit(s, "\n") { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) } }
         let ci = calls.len() - 1;
         let mut seen_req: Vec<bool> = tool.params.iter().map(|_| false).collect();
         let mut in_optional = false;
@@ -114,13 +155,17 @@ fn parse_calls(mut s: &str, info: &ToolsInfo, partial: bool, calls: &mut Vec<(St
                 match lit(s, "</function>\n") { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) }
                 args.push('}');
                 calls[ci].1 = args.clone();
-                match lit(s, "</tool_call>") { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) }
+                match lit(s, f.tce) { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) }
                 s = skip_ws(s);
                 break;
             }
             match lit(s, "<parameter=") { Lit::Full(n) => s = &s[n..], Lit::Partial => return Ok(()), Lit::No => return Err(()) }
-            let Some((pi, p)) = tool.params.iter().enumerate().filter(|(_, p)| s.starts_with(&format!("{}>\n", p.name))).max_by_key(|(_, p)| p.name.len()) else {
-                return if tool.params.iter().any(|p| format!("{}>\n", p.name).starts_with(s)) { Ok(()) } else { Err(()) };
+            // Qwen4 (upstream master): only the arguments the grammar allows here can match (the unseen required ones
+            // while any is missing, else the optional ones), so a wrong name fails at its first character
+            let req_left = tool.params.iter().zip(&seen_req).any(|(q, &sn)| q.required && !sn);
+            let allowed = |pi: usize, p: &Param| f.name_nl || if req_left { p.required && !seen_req[pi] } else { !p.required };
+            let Some((pi, p)) = tool.params.iter().enumerate().filter(|(i, p)| allowed(*i, p) && s.starts_with(&format!("{}>\n", p.name))).max_by_key(|(_, p)| p.name.len()) else {
+                return if tool.params.iter().enumerate().any(|(i, p)| allowed(i, p) && format!("{}>\n", p.name).starts_with(s)) { Ok(()) } else { Err(()) };
             };
             // required args first (each once, any order), then optional ones (any, repeated)
             if p.required { if in_optional || seen_req[pi] { return Err(()); } seen_req[pi] = true; }
@@ -157,18 +202,23 @@ fn parse_calls(mut s: &str, info: &ToolsInfo, partial: bool, calls: &mut Vec<(St
 
 /// parse the generated text. thinking: the prompt ended inside <think> (generation prompt "...<think>\n").
 /// partial: streaming state (hold back possible delimiter prefixes); otherwise the final parse.
-pub fn parse_msg(text: &str, thinking: bool, info: Option<&ToolsInfo>, partial: bool) -> Msg {
+pub fn parse_msg(text: &str, thinking: bool, info: Option<&ToolsInfo>, partial: bool) -> Msg { parse_fmt(text, thinking, info, partial, &TEXT_TAGS) }
+
+/// parse_msg for a format (QWEN4: the text from q4_text; the result still holds the noncharacters, see Msg::untext)
+pub fn parse_fmt(text: &str, thinking: bool, info: Option<&ToolsInfo>, partial: bool, f: &Fmt) -> Msg {
     let mut m = Msg::default();
     let mut rest: &str = skip_ws(text);
     if thinking {
-        const TE: [&str; 3] = ["\n</think>", "</think>", "<tool_call>"];
-        match find_first(rest, &TE) {
+        let nte = format!("\n{}", f.te);
+        let te = [nte.as_str(), f.te, f.tc];
+        let tes = &te;
+        match find_first(rest, tes) {
             Some((i, d)) => {
                 m.reasoning = rest[..i].to_string();
-                rest = if d == "<tool_call>" { &rest[i..] } else { skip_ws(&rest[i + d.len()..]) };
+                rest = if d == f.tc { &rest[i..] } else { skip_ws(&rest[i + d.len()..]) };
             }
             None => {
-                let k = if partial { rest.len() - hold(rest, &TE) } else { rest.len() };
+                let k = if partial { rest.len() - hold(rest, tes) } else { rest.len() };
                 m.reasoning = rest[..k].to_string();
                 return m;
             }
@@ -178,18 +228,24 @@ pub fn parse_msg(text: &str, thinking: bool, info: Option<&ToolsInfo>, partial: 
         m.content = rest.to_string();
         return m;
     };
-    const CE: [&str; 3] = ["\n\n<tool_call>", "\n<tool_call>", "<tool_call>"];
-    match find_first(rest, &CE) {
+    let (c2, c1) = (format!("\n\n{}", f.tc), format!("\n{}", f.tc));
+    let ce = [c2.as_str(), c1.as_str(), f.tc];
+    let ces = &ce;
+    match find_first(rest, ces) {
         None => {
-            let k = if partial { rest.len() - hold(rest, &CE) } else { rest.len() };
+            let k = if partial { rest.len() - hold(rest, ces) } else { rest.len() };
             m.content = rest[..k].to_string();
         }
         Some((i, d)) => {
             m.content = rest[..i].to_string();
-            let calls_text = &rest[i + d.len() - "<tool_call>".len()..];
+            let calls_text = &rest[i + d.len() - f.tc.len()..];
             let mut calls = vec![];
             // partial: what was parsed before a mismatch is kept; final: a mismatch drops the calls
-            if parse_calls(calls_text, info, partial, &mut calls).is_ok() || partial { m.calls = calls; } else { m.failed = true; }
+            let mut start = 0;
+            let r = parse_calls(calls_text, info, partial, &mut calls, f, &mut start);
+            // Qwen4 (upstream master): a call that stops matching the grammar is dropped from the partial message too
+            if r.is_err() && partial && !f.name_nl { calls.truncate(start); }
+            if r.is_ok() || partial { m.calls = calls; } else { m.failed = true; }
         }
     }
     m
@@ -204,9 +260,32 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
     let body: Value = serde_json::from_str(&std::fs::read_to_string(opt(a, "--body").context("--body")?)?)?;
     let text = std::fs::read_to_string(opt(a, "--text").context("--text")?)?;
+    if crate::flag(a, "--q4") {
+        let info = ToolsInfo::from_request_q4(&body);
+        // Qwen4: token-level delimiters, generation prompt from the upstream request handling
+        let k = crate::grammar4::Toks4::from_tokenizer(&tk)?;
+        let ap = crate::chat4::apply(&body, &k)?;
+        let info = if ap.choice_none { None } else { info.map(|i| i.retain(&ap.allowed)) };
+        let ids = tk.encode(&text, true);
+        let pre = ap.parse_prefix.clone();
+        let line = |m: &Msg| {
+            let t: Vec<Value> = m.calls.iter().map(|(n, a)| serde_json::json!([n, a])).collect();
+            println!("{}", serde_json::json!({"r": m.reasoning, "c": m.content, "t": t}));
+        };
+        let mut bytes = vec![];
+        for &t in &ids {
+            q4_push(&tk, &k, t, &mut bytes);
+            let s = String::from_utf8_lossy(&bytes[..crate::server::valid_utf8_len(&bytes)]).into_owned();
+            line(&parse_fmt(&(pre.clone() + &s), true, info.as_ref(), true, &QWEN4).untext());
+        }
+        let s = pre.clone() + &String::from_utf8_lossy(&bytes);
+        let fin = parse_fmt(&s, true, info.as_ref(), false, &QWEN4);
+        if fin.failed { let mut last = parse_fmt(&s, true, info.as_ref(), true, &QWEN4); last.failed = true; line(&last.untext()); } else { line(&fin.untext()); }
+        return Ok(());
+    }
+    let info = ToolsInfo::from_request(&body);
     let prompt = crate::chat::render(&body, true)?;
     let thinking = prompt.ends_with("<think>\n");
-    let info = ToolsInfo::from_request(&body);
     let ids = tk.encode(&text, true);
     let mut bytes = vec![];
     let line = |m: &Msg| {
