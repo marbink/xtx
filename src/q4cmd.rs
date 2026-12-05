@@ -41,7 +41,7 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     let (layers, ctx, budget) = crate::model_opts(a);
     let h = Hip::new()?;
     let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(toks.len()).min(toks.len());
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?)?;
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, mtp_n(a) > 0)?;
     let last: usize = opt(a, "--last").map(|v| v.parse().unwrap()).unwrap_or(toks.len()).min(toks.len());
     let from = toks.len() - last;
     m.logits_from.set(from);
@@ -132,7 +132,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(prompt.len()).min(prompt.len());
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?)?;
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, mtp_n(a) > 0)?;
     let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let evict = flag(a, "--ple-evict");
     let t_pf = Instant::now();
@@ -190,7 +190,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let mut res = vec![];
     let mut gather_all: Vec<f64> = vec![];
     let (mut hidden_all, mut a_all): (Vec<bool>, Vec<f64>) = (vec![], vec![]);
-    for _ in 0..3 {
+    // --runs R: timed runs per configuration (median; default 3)
+    let nruns: usize = opt(a, "--runs").map(|v| v.parse().unwrap()).unwrap_or(3).max(1);
+    for _ in 0..nruns {
         seq = feed(&m)?;
         if let Some(gt) = &m.ple { if evict { gt.evict()?; } gt.reset_stats(); }
         dec.clear();
@@ -212,16 +214,17 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         res.push((wall, gpu_ms));
     }
     res.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-    let (wall, gpu) = res[1];
+    let (wall, gpu) = res[res.len() / 2];
     println!("generated: {:?}", &seq[prompt.len()..(prompt.len() + 16).min(seq.len())]);
     if !m.ple_on() {
         let mut gs: Vec<f64> = res.iter().map(|r| r.1).collect();
         gs.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        println!("decode {n} tokens after a {}-token prompt (PLE off, {}): median of 3 runs {:.3} ms/token GPU-event back-to-back -> {:.1} tok/s{tag}",
-                 prompt.len(), if use_graph { "hipGraph" } else { "eager" }, gs[1] / n as f64, 1000.0 * n as f64 / gs[1]);
+        let g = gs[gs.len() / 2];
+        println!("decode {n} tokens after a {}-token prompt (PLE off, {}): median of {nruns} runs {:.3} ms/token GPU-event back-to-back -> {:.1} tok/s{tag}",
+                 prompt.len(), if use_graph { "hipGraph" } else { "eager" }, g / n as f64, 1000.0 * n as f64 / g);
     }
     let _ = gpu;
-    println!("decode {n} tokens after a {}-token prompt (PLE {}{}, readback per token): median of 3 runs {:.3} ms/token wall -> {:.1} tok/s{tag}",
+    println!("decode {n} tokens after a {}-token prompt (PLE {}{}, readback per token): median of {nruns} runs {:.3} ms/token wall -> {:.1} tok/s{tag}",
              prompt.len(), if m.ple_on() { "on" } else { "off" }, if m.ple_on() { if evict { ", page cache evicted before each run" } else { ", page cache as is" } } else { "" },
              wall / n as f64, 1000.0 * n as f64 / wall);
     if let Some(gt) = &m.ple {
@@ -231,6 +234,53 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
                  pct(&gather_all, 0.99), pct(&gather_all, 1.0));
         println!("PLE overlap: gather finished while part A (embedding + layer 0) was still running on the GPU in {}/{} steps; part A GPU time mean {:.3} ms",
                  hidden_all.iter().filter(|&&x| x).count(), hidden_all.len(), a_all.iter().sum::<f64>() / a_all.len().max(1) as f64);
+    }
+    // --mtp N: speculative decoding with the MTP block (N drafts per round), same prompt / depth, n tokens, median of 3;
+    // the emitted tokens must equal the plain greedy ones above
+    let nd = mtp_n(a);
+    if nd > 0 {
+        let plain: Vec<i32> = seq[prompt.len()..].to_vec();
+        let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?;
+        let mut runs = vec![];
+        let mut last = (vec![], 0usize, 0u64, 0u64);
+        for _ in 0..nruns {
+            let s = feed(&m)?;
+            let mut hist = s[..s.len() - 1].to_vec();
+            let mut pending = *s.last().unwrap();
+            let mut out = vec![];
+            let mut rounds = 0;
+            m.spec_start(&h)?;
+            let t0 = Instant::now();
+            while out.len() < n {
+                let (em, nx) = sp.round(&m, &h, &hist, pending, None)?;
+                rounds += 1;
+                hist.extend_from_slice(&em);
+                out.extend_from_slice(&em);
+                pending = nx;
+            }
+            let wall = t0.elapsed().as_secs_f64() * 1e3;
+            let (dr, ac) = m.spec_stats(&h)?;
+            m.spec_end(&h)?;
+            // tokens emitted per wall time (the last round may emit past n: counted, it was computed)
+            runs.push((wall / out.len() as f64, out.len()));
+            last = (out, rounds, dr, ac);
+        }
+        runs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        let med = runs[runs.len() / 2].0;
+        let (out, rounds, dr, ac) = last;
+        let k = plain.len().min(out.len());
+        let same = out[..k] == plain[..k];
+        println!("MTP{nd} tokens: {:?}", &out[..16.min(out.len())]);
+        println!("MTP{nd} identity vs plain greedy ({k} tokens): {}", if same { "IDENTICAL" } else { "DIFFERENT" });
+        println!("MTP{nd} decode {n} tokens after a {}-token prompt{} (PLE {}, readback per round): median of {nruns} runs {:.3} ms/token wall -> {:.1} tok/s; \
+                  acceptance {ac}/{dr} = {:.1} %, {:.2} tokens per round ({rounds} rounds, last run){tag}",
+                 prompt.len(), if fill > 0 { format!(" + synthetic depth {fill}") } else { String::new() }, if m.ple_on() { "on" } else { "off" },
+                 med, 1000.0 / med, 100.0 * ac as f64 / dr.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64);
+        if !sp.gather_us.is_empty() {
+            let g = &sp.gather_us;
+            println!("MTP PLE host gather per round: mean {:.1} us, p99 {:.1}", g.iter().sum::<f64>() / g.len() as f64, pct(g, 0.99));
+        }
+        sp.destroy(&h)?;
     }
     if profiling {
         seq = feed(&m)?;
@@ -256,6 +306,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     dec.destroy(&h)?;
     Ok(())
 }
+
+/// --mtp N: N MTP drafts per round (0 = plain decode)
+fn mtp_n(a: &[String]) -> usize { opt(a, "--mtp").map(|v| v.parse().unwrap()).unwrap_or(0) }
 
 /// minimal Qwen4 chat rendering of one user message (docs/QWEN4.md 2.8; the full template is phase 3)
 fn chat_q4(text: &str, nothink: bool) -> String {
@@ -287,7 +340,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(512).min(maxp.max(1));
     if maxp + n > ctx { bail!("prompt {maxp} + n {n} > ctx {ctx}"); }
     let h = Hip::new()?;
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?)?;
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, mtp_n(a) > 0)?;
     let stops: Vec<i32> = if flag(a, "--ignore-eos") { vec![] } else {
         let mut v = vec![tk.eos];
         for s in ["<|im_end|>", "<|endoftext|>"] { if let Some(i) = tk.id(s) { if !v.contains(&i) { v.push(i); } } }
@@ -295,8 +348,30 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     };
     let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let mut dec = Decoder::new(&m, &h, !m.stream)?;
+    let nd = mtp_n(a);
+    let mut spec = if nd > 0 { Some(crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?) } else { None };
     let mut ident = (0, 0);
     for (f, toks) in &prompts {
+        // --mtp-force: the plain greedy output first (reference continuation for the forced drafts)
+        // (and the logits of every decode step: the verify rows of the accepted tokens must equal them bit for bit)
+        let mut plain_lg: Vec<Vec<f32>> = vec![];
+        let plain_ref: Option<Vec<i32>> = if spec.is_some() && flag(a, "--mtp-force") {
+            m.reset(&h)?;
+            m.prefill(&h, &[], toks, None, None)?;
+            let mut seq = toks.clone();
+            let mut out = vec![m.read_i32(&h, "tok")?];
+            seq.push(out[0]);
+            while out.len() < n + 8 {
+                dec.step(&m, &h, &seq)?;
+                h.stream_sync()?;
+                let t = m.host_tok();
+                seq.push(t);
+                out.push(t);
+                plain_lg.push(m.logits(&h)?);
+            }
+            println!("plain ids: {}", out[..n].iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+            Some(out)
+        } else { None };
         let mut outs = vec![];
         for pass in 0..(1 + profiling as usize) {
             if pass == 1 { prof::enable(true); prof::gap_label("generate"); println!("(profiled pass)"); }
@@ -314,14 +389,55 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
             seq.push(first);
             let mut out = vec![first];
             let t1 = Instant::now();
-            while out.len() < n && !stops.contains(out.last().unwrap()) {
-                dec.step(&m, &h, &seq)?;
-                h.stream_sync()?;
-                let t = m.host_tok();
-                seq.push(t);
-                out.push(t);
+            let mut rounds = 0;
+            if let Some(sp) = spec.as_mut() {
+                // MTP rounds (forced: --mtp-force = the drafts are the plain greedy continuation with every 3rd one
+                // replaced, a rollback test whose output must still be the plain greedy one)
+                m.spec_start(&h)?;
+                let mut rows_cmp = (0usize, 0usize);
+                let mut pending = first;
+                seq.pop();
+                out.pop();
+                while out.len() < n && !out.iter().any(|t| stops.contains(t)) {
+                    let fd: Option<Vec<i32>> = plain_ref.as_ref().map(|r| (0..sp.nd).map(|i| {
+                        let j = out.len() + 1 + i;
+                        let t = *r.get(j).unwrap_or(&0);
+                        if (rounds + i) % 3 == 2 { (t + 1) % 1000 } else { t }
+                    }).collect());
+                    let (em, nx) = sp.round(&m, &h, &seq, pending, fd.as_deref())?;
+                    // verify row t consumed the token at output index out.len() + t = plain decode step out.len() + t
+                    for t in 0..em.len() {
+                        if let Some(r) = plain_lg.get(out.len() + t) {
+                            let v = m.verify_logits(&h, t)?;
+                            rows_cmp.0 += 1;
+                            if v.iter().zip(r).any(|(x, y)| x.to_bits() != y.to_bits()) { rows_cmp.1 += 1; }
+                        }
+                    }
+                    rounds += 1;
+                    seq.extend_from_slice(&em);
+                    out.extend_from_slice(&em);
+                    pending = nx;
+                }
+                if out.len() < n && !out.iter().any(|t| stops.contains(t)) { out.push(pending); }
+                if let Some(k) = out.iter().position(|t| stops.contains(t)) { out.truncate(k + 1); }
+                out.truncate(n);
+                m.spec_end(&h)?;
+                if !plain_lg.is_empty() { println!("verify logits rows vs decode steps: {} compared, {} differing", rows_cmp.0, rows_cmp.1); }
+            } else {
+                while out.len() < n && !stops.contains(out.last().unwrap()) {
+                    dec.step(&m, &h, &seq)?;
+                    h.stream_sync()?;
+                    let t = m.host_tok();
+                    seq.push(t);
+                    out.push(t);
+                }
             }
             let tg_s = t1.elapsed().as_secs_f64();
+            if spec.is_some() {
+                let (dr, ac) = m.spec_stats(&h)?;
+                println!("MTP: {rounds} rounds, drafted {dr}, accepted {ac} ({:.1} %), {:.2} tokens per round",
+                         100.0 * ac as f64 / dr.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64);
+            }
             println!("generated ids: {}", out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
             println!("generated text: {:?}", tk.decode(&out));
             println!("prefill: {} tokens in {:.3} s = {:.1} tok/s (layer-major, ub {ub}, includes the first token)", toks.len(), pp_s, toks.len() as f64 / pp_s);
@@ -340,5 +456,6 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     }
     if profiling { println!("profiler identity: {}/{} prompts", ident.0, ident.1); prof::finish(&h)?; }
     let _ = HD;
+    if let Some(sp) = spec { sp.destroy(&h)?; }
     dec.destroy(&h)
 }

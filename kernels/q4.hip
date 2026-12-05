@@ -8,11 +8,18 @@
 #define HC 4
 #define HC_D (HC * D_EMBD)
 
+// token id guard (every kernel that indexes token_embd with a device-side token): an id outside [0, nv) (e.g. the
+// 0x7fffffff that argmax returns for all-NaN logits) reads row 0 instead of faulting and sets err[0] (bit 0) for the host
+static __device__ __forceinline__ int q4_tok(int tok, int nv, unsigned * err) {
+    if ((unsigned) tok < (unsigned) nv) return tok;
+    if (err) atomicOr(err, 1u);
+    return 0;
+}
 // ---------------------------------------------------------------- embedding: R = 4 copies of token_embd[tok] (IQ4_NL)
 extern "C" __global__ void __launch_bounds__(64) q4_embed(const uint8_t * __restrict__ W, const int * __restrict__ tok,
-        float * __restrict__ R) {
+        float * __restrict__ R, int nv, unsigned * err) {
     const int g = threadIdx.x;
-    const uint8_t * row = W + (long long) tok[0] * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = W + (long long) q4_tok(tok[0], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
     float o[32];
     T_IQ4_NL::deq(row + g * T_IQ4_NL::BYTES, 0, o);
 #pragma unroll
@@ -109,15 +116,15 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_mix(const float * __rest
 // q4_hc_pre: hc_combine (na > 0: R_s += 2 sigmoid(li[256 + s] / 4) * sum_k wts[k] ya_k, as q4_hc_norm) of one element
 //   per thread, z = R * nw -> zq / zd (q8 per 32), part[i / 32] = sum of the 32 squares. grid 8192 / 256 x 256.
 template <int NA>
-static __device__ __forceinline__ void hc_pre_impl(float * __restrict__ R, const float * __restrict__ ya, const float * __restrict__ wts,
-        const float * __restrict__ li, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
-        float * __restrict__ part) {
+static __device__ __forceinline__ void hc_pre_impl(float * __restrict__ R, const float * __restrict__ ya, const float * __restrict__ ysh,
+        const float * __restrict__ wts, const float * __restrict__ li, const float * __restrict__ nw, int8_t * __restrict__ zq,
+        float * __restrict__ zd, float * __restrict__ part) {
     const int i = blockIdx.x * 256 + threadIdx.x, s = i / D_EMBD, d = i % D_EMBD;
     float a = R[i];
     if (NA > 0) {
         float o = 0.f;
 #pragma unroll
-        for (int k = 0; k < NA; ++k) o += (wts ? wts[k] : 1.f) * ya[k * D_EMBD + d];
+        for (int k = 0; k < NA; ++k) o += (wts ? wts[k] : 1.f) * (k == 8 ? ysh[d] : ya[k * D_EMBD + d]);
         a += o * (li ? 2.f * sigm(li[256 + s] * (1.f / HC)) : 1.f);
         R[i] = a;
     }
@@ -125,12 +132,21 @@ static __device__ __forceinline__ void hc_pre_impl(float * __restrict__ R, const
     const float ss = warp_sum(a * a);
     if ((threadIdx.x & 31) == 0) part[i / 32] = ss;
 }
+// token tk = blockIdx.y (MTP verify: grid.y = B): R / zq + 8192 tk, zd / part + 256 tk, ya + ytok tk (routed rows of the
+// batched MoE GEMV: 8 * 2048; a token-mixer output: 2048), ysh (the shared-expert row; decode: ya + 8 * 2048) + 2048 tk,
+// wts + 9 tk, li + 264 tk
 extern "C" __global__ void __launch_bounds__(256) q4_hc_pre(float * __restrict__ R, const float * __restrict__ ya,
-        const float * __restrict__ wts, int na, const float * __restrict__ li, const float * __restrict__ nw,
-        int8_t * __restrict__ zq, float * __restrict__ zd, float * __restrict__ part) {
-    if (na == 9) hc_pre_impl<9>(R, ya, wts, li, nw, zq, zd, part);
-    else if (na == 1) hc_pre_impl<1>(R, ya, wts, li, nw, zq, zd, part);
-    else hc_pre_impl<0>(R, ya, wts, li, nw, zq, zd, part);
+        const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na, const float * __restrict__ li,
+        const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd, float * __restrict__ part) {
+    const int tk = blockIdx.y;
+    R += (long long) tk * HC_D; zq += (long long) tk * HC_D; zd += tk * (HC_D / 32); part += tk * (HC_D / 32);
+    if (ya) ya += (long long) tk * ytok;
+    if (ysh) ysh += (long long) tk * D_EMBD;
+    if (wts) wts += tk * 9;
+    if (li) li += tk * 264;
+    if (na == 9) hc_pre_impl<9>(R, ya, ysh, wts, li, nw, zq, zd, part);
+    else if (na == 1) hc_pre_impl<1>(R, ya, ysh, wts, li, nw, zq, zd, part);
+    else hc_pre_impl<0>(R, ya, ysh, wts, li, nw, zq, zd, part);
 }
 // per-stream scales from the 256 partials (64 per stream), same order in every workgroup: 128 threads, wave w sums
 // partials 32w.. (stream w / 2) and 128 + 32w.. (stream 2 + w / 2); returns sc[4] in LDS
@@ -150,6 +166,8 @@ static __device__ __forceinline__ void hc_scales(const float * __restrict__ part
 extern "C" __global__ void __launch_bounds__(128) q4_hc_down(const uint8_t * __restrict__ W, int nrows, const int8_t * __restrict__ zq,
         const float * __restrict__ zd, const float * __restrict__ part, float eps, float * __restrict__ out) {
     __shared__ float sc[HC];
+    const int tk = blockIdx.y;   // token (grid.y = B): zq + 8192 tk, zd / part + 256 tk, out + 264 tk
+    zq += (long long) tk * HC_D; zd += tk * (HC_D / 32); part += tk * (HC_D / 32); out += tk * 264;
     hc_scales(part, eps, sc);
     const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= nrows) return;
@@ -176,6 +194,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_up_mix(const float * __rest
     __shared__ float ld[8];
     __shared__ float g[HC][32];
     __shared__ float sc[HC];
+    const int tk = blockIdx.y;   // token (grid.y = B)
+    li += tk * 264; R += (long long) tk * HC_D; part += tk * (HC_D / 32); mf += tk * D_EMBD; mq += tk * D_EMBD; md += tk * (D_EMBD / 32);
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
     wave_quant(silu(li[t] * (1.f / HC)), lq, ld, t);
     hc_scales(part, eps, sc);
@@ -261,6 +281,8 @@ extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __re
     constexpr int NR = 257, TPR = 16, NW = 4;
     __shared__ float lg[NR];
     __shared__ bool last;
+    const int tk = blockIdx.y;   // token (grid.y = B): x + 2048 tk, logits + 264 tk, ids + 8 tk, wts + 9 tk, own ticket
+    x += tk * D_EMBD; logits += tk * 264; ids += tk * 8; wts += tk * 9; cnt += tk;
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
     const int row = (blockIdx.x * NW + wave) * (32 / TPR) + lane / TPR, sub = lane % TPR;
     float acc = 0.f;
@@ -596,9 +618,9 @@ extern "C" __global__ void q4_copy_i32(const int * __restrict__ src, int * __res
 
 // R[t] = 4 copies of token_embd[tok[t]]. grid T x 64
 extern "C" __global__ void __launch_bounds__(64) q4b_embed(const uint8_t * __restrict__ W, const int * __restrict__ tok,
-        float * __restrict__ R) {
+        float * __restrict__ R, int nv, unsigned * err) {
     const int g = threadIdx.x, t = blockIdx.x;
-    const uint8_t * row = W + (long long) tok[t] * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
     float o[32];
     T_IQ4_NL::deq(row + g * T_IQ4_NL::BYTES, 0, o);
     float * Rt = R + (long long) t * HC_D;
@@ -889,4 +911,131 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_idx_select(const float * 
     }
     __syncthreads();
     for (int w = t; w < nw; w += 1024) mrow[w] = bits[w];
+}
+
+// ================================================================ MTP verify / draft kernels (phase 3b, Q6)
+// Verify runs B <= 5 tokens through the trunk with kernels whose per-token arithmetic is that of the batch-1 decode
+// kernels above (same impl functions / same operation order), so every verify row is bit-identical to a decode step.
+// Token t of a launch: blockIdx.y (grid.y = B); per-token operands at fixed strides.
+//
+// posv[t] = pos[0] + t (per-token positions of a verify batch / of an ingest)
+extern "C" __global__ void q4_posv(const int * __restrict__ pos, int * __restrict__ posv, int B) {
+    if (threadIdx.x < B) posv[threadIdx.x] = pos[0] + threadIdx.x;
+}
+// per-row argmax of B rows (greedy verify sampling): one workgroup per row, ties to the lower index (as argmax_mb).
+// grid B x 1024
+extern "C" __global__ void __launch_bounds__(1024) q4_argmax_rows(const float * __restrict__ x, int n, int * __restrict__ out) {
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    const int r = blockIdx.x, t = threadIdx.x;
+    const float * xr = x + (long long) r * n;
+    float v = -INFINITY; int idx = 0x7fffffff;
+    for (int i = t; i < n; i += 1024) { const float a = xr[i]; if (a > v) { v = a; idx = i; } }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    if ((t & 31) == 0) { bv[t >> 5] = v; bi[t >> 5] = idx; }
+    __syncthreads();
+    if (t < 32) {
+        v = bv[t]; idx = bi[t];
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (t == 0) out[r] = idx;
+    }
+}
+// end of a Qwen4 round (grid 1 x 256): pend = th[n] (trunk residual rows of the verify, 8192 floats each), vt[0] = st[n],
+// pos += n + 1, dpos = pos, par ^= 1; hvt (host-mapped, optional) = the round result for the host
+extern "C" __global__ void __launch_bounds__(256) q4_spec_finish(const float * __restrict__ th, float * __restrict__ pend,
+        int * __restrict__ vt, const int * __restrict__ st, const int * __restrict__ nacc, int * __restrict__ pos,
+        int * __restrict__ dpos, int * __restrict__ par) {
+    const int n = nacc[0];
+    for (int i = threadIdx.x; i < HC_D; i += 256) pend[i] = th[(long long) n * HC_D + i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        vt[0] = st[n];
+        pos[0] += n + 1;
+        dpos[0] = pos[0];
+        par[0] ^= 1;
+    }
+}
+// MTP input of nt tokens (draft: nt = 1; ingest: nt = B): token tok[t], hidden h_t = hrow(t) (8192: t = 0 -> h0, else
+// hrows + (t - 1) * 8192). e = rms(embd(tok)) * enorm (2048), hn = rms(h) * hnorm over the whole 8192 (llama.cpp #33778:
+// one RMS over hc * n_embd), per stream s the eh_proj input row [e | hn_s] (4096) -> q8 (xq / xd, row 4t + s).
+// grid nt x 256
+extern "C" __global__ void __launch_bounds__(256) q4_mtp_in(const uint8_t * __restrict__ W, const int * __restrict__ tok,
+        const float * __restrict__ h0, const float * __restrict__ hrows, const float * __restrict__ enorm, const float * __restrict__ hnorm,
+        float eps, int8_t * __restrict__ xq, float * __restrict__ xd, int nv, unsigned * err) {
+    __shared__ float red[32];
+    __shared__ float e[D_EMBD];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float * hr = t == 0 ? h0 : hrows + (long long)(t - 1) * HC_D;
+    const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    if (tid < 64) {
+        float o[32];
+        T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
+    }
+    __syncthreads();
+    float ess = 0.f, hss = 0.f;
+    for (int i = tid; i < D_EMBD; i += 256) ess += e[i] * e[i];
+    for (int i = tid; i < HC_D; i += 256) hss += hr[i] * hr[i];
+    ess = block_sum<256>(ess, red);
+    hss = block_sum<256>(hss, red);
+    const float es = 1.f / sqrtf(ess / D_EMBD + eps), hs = 1.f / sqrtf(hss / HC_D + eps);
+    for (int s = 0; s < HC; ++s) {
+        const long long base = ((long long) t * HC + s) * 2 * D_EMBD;
+        for (int i = tid; i < 2 * D_EMBD; i += 256) {
+            const float v = i < D_EMBD ? e[i] * es * enorm[i] : hr[s * D_EMBD + i - D_EMBD] * hs * hnorm[s * D_EMBD + i - D_EMBD];
+            wave_quant(v, xq, xd, (int)(base + i));
+        }
+    }
+}
+// batched prefill form: f16 rows [T][4][4096] for the eh_proj GEMM; h of token t = R row t - 1 of the batch (t = 0: h0)
+extern "C" __global__ void __launch_bounds__(256) q4b_mtp_in(const uint8_t * __restrict__ W, const int * __restrict__ tok,
+        const float * __restrict__ h0, const float * __restrict__ R, const float * __restrict__ enorm, const float * __restrict__ hnorm,
+        float eps, _Float16 * __restrict__ x16, int nv, unsigned * err) {
+    __shared__ float red[32];
+    __shared__ float e[D_EMBD];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float * hr = t == 0 ? h0 : R + (long long)(t - 1) * HC_D;
+    const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    if (tid < 64) {
+        float o[32];
+        T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
+    }
+    __syncthreads();
+    float ess = 0.f, hss = 0.f;
+    for (int i = tid; i < D_EMBD; i += 256) ess += e[i] * e[i];
+    for (int i = tid; i < HC_D; i += 256) hss += hr[i] * hr[i];
+    ess = block_sum<256>(ess, red);
+    hss = block_sum<256>(hss, red);
+    const float es = 1.f / sqrtf(ess / D_EMBD + eps), hs = 1.f / sqrtf(hss / HC_D + eps);
+    for (int s = 0; s < HC; ++s) {
+        _Float16 * dst = x16 + ((long long) t * HC + s) * 2 * D_EMBD;
+        for (int i = tid; i < 2 * D_EMBD; i += 256)
+            dst[i] = (_Float16)(i < D_EMBD ? e[i] * es * enorm[i] : hr[s * D_EMBD + i - D_EMBD] * hs * hnorm[s * D_EMBD + i - D_EMBD]);
+    }
+}
+// copy n ints (device -> host-mapped round result / vt)
+extern "C" __global__ void q4_copy_n(const int * __restrict__ src, int * __restrict__ dst, int n) {
+    if ((int) threadIdx.x < n) dst[threadIdx.x] = src[threadIdx.x];
+}
+// ssm_beta_alpha GEMV of B tokens with the lane mapping / order of gdn_bw_q4_ab (bit-identical to the decode step):
+// row r of token t -> ab[64 t + r]; x of token t at xq + 2048 t, xd + 64 t. grid (64, B) x 32
+extern "C" __global__ void __launch_bounds__(32) q4v_ab(const uint8_t * __restrict__ Wab, const int8_t * __restrict__ xq,
+        const float * __restrict__ xd, float * __restrict__ ab) {
+    const int lane = threadIdx.x, row = blockIdx.x, tk = blockIdx.y;
+    xq += (long long) tk * D_EMBD; xd += tk * (D_EMBD / 32);
+    const uint8_t * wr = Wab + (long long) row * (D_EMBD / 32) * T_Q8_0::BYTES;
+    float acc = 0.f;
+    acc += dot<T_Q8_0>(wr + lane * T_Q8_0::BYTES, 0, xq + lane * 32, xd + lane, nullptr);
+    acc += dot<T_Q8_0>(wr + (lane + 32) * T_Q8_0::BYTES, 0, xq + (lane + 32) * 32, xd + lane + 32, nullptr);
+    acc += xshf<16>(acc); acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+    if (lane == 0) ab[tk * 64 + row] = acc;
 }

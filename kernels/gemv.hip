@@ -416,6 +416,9 @@ GEMVD(iq3_s_x2, T_IQ3_S_X2, 8, 4, 1)
 GEMVD(iq4_xs, T_IQ4_XS, 16, 4, 2)
 GEMVD(q2_k_x4, T_Q2_K_X4, 16, 4, 1)
 GEMVD(q3_k_x4, T_Q3_K_X4, 4, 4, 1)
+GEMVD(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)     // Qwen4 routed experts (MTP verify)
+GEMVD(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
+GEMVD(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
 // fused with the shared-expert GEMV over NB tokens (as gemvfu, Opt 1): routed part deduplicated
 template <class TA, int TPRA, int UNRA, class TB, int TPRB, int UNRB, int NW, int NB>
 static __device__ __forceinline__ void gemv_fused_dd_impl(

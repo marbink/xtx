@@ -122,6 +122,8 @@ struct Bufs {
     mf: DevBuf, mq: DevBuf, md: DevBuf, proj: DevBuf, ab: DevBuf, of: DevBuf, oq: DevBuf, od: DevBuf, y: DevBuf,
     router: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, gus: DevBuf, aq: DevBuf, ad: DevBuf, af: DevBuf,
     q16: DevBuf, po: DevBuf, pml: DevBuf, logits: DevBuf, tok: DevBuf, pos: DevBuf, zero: DevBuf, amx: DevBuf,
+    /// device guard flags (bit 0: a token id outside the vocabulary was clamped, see q4_tok in kernels/q4.hip)
+    err: DevBuf,
     conv: DevBuf, state: DevBuf, kc: DevBuf, vc: DevBuf,
     // PLE: dequantised embedding, [key | value] projections, conv history ring, debug outputs
     e: DevBuf, pkv: DevBuf, pring: DevBuf, pdbg: DevBuf,
@@ -239,7 +241,21 @@ pub struct Q4<'g> {
     pub qsa_short: Cell<bool>,
     /// device position minus the host token index (non-zero only after fill_depth's synthetic context)
     pub pos_shift: Cell<usize>,
+    /// GDN state floats per layer: one slot, or two with MTP (verify reads slot par, writes 1 - par)
+    gstride: usize,
+    /// MTP block (blk.n_layer: layers[n_layer], weights in plans[n_layer + 2]) and the speculative buffers
+    mtp: Option<MtpW>,
+    vb: Option<q4spec::VBufs>,
 }
+
+/// MTP-only weights: eh_proj Q4_K [4096 -> 2048], enorm [2048], hnorm [8192], the MTP head mixer
+struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
+
+fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
+
+#[path = "q4spec.rs"]
+mod q4spec;
+pub use q4spec::Spec;
 
 /// last position at which every complete pool is selected (n_vis = (pos + 1) / 4 <= 512)
 pub const QSA_SHORT_MAX: usize = 2050;
@@ -251,7 +267,7 @@ impl<'g> Q4<'g> {
     /// `ple`: Some(true) = require the table, Some(false) = off, None = auto (on if the table is present)
     #[allow(clippy::too_many_arguments)]
     pub fn new(h: &Hip, g: &'g Gguf, path: &str, run_layers: Option<Vec<usize>>, ctx: usize, stream: bool, budget_mb: usize,
-               ub: usize, ple: Option<bool>) -> Result<Self> {
+               ub: usize, ple: Option<bool>, mtp: bool) -> Result<Self> {
         let hp = Hp::from_gguf(g)?;
         let nl = hp.n_layer();
         let ok = hp.n_embd == D && hp.hc == HC && hp.hc_rank == 256 && hp.n_head == 16 && hp.n_head_kv == 2 && hp.head_dim == 256
@@ -287,11 +303,19 @@ impl<'g> Q4<'g> {
         };
         if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
         let mixer = |pl: &mut Plan, norm: &str, down: &[String], up: &str| -> Result<Mixer> {
-            Ok(Mixer { norm: pl.raw(g, norm)?, down: pl.rows(g, down)?, up: pl.rows(g, &[up.to_string()])? })
+            let (norm, dm) = (pl.raw(g, norm)?, pl.rows(g, down)?);
+            // the prefill GEMM computes the down rows padded to a multiple of 128 (260 -> 384): reserve the padding rows
+            // in the plan so those weight reads stay inside the block (their outputs are never used)
+            let t0 = g.tensor(&down[0])?;
+            let row_bytes = t0.n_bytes() as usize / t0.dims[1] as usize;
+            pl.place((dm.nrows.div_ceil(128) * 128 - dm.nrows) * row_bytes);
+            Ok(Mixer { norm, down: dm, up: pl.rows(g, &[up.to_string()])? })
         };
         let (mut plans, mut layers) = (vec![], vec![]);
         let (mut nkv, mut ngdn) = (0, 0);
-        for il in 0..nl {
+        let mut mtp_plan: Option<(Plan, MtpW)> = None;
+        if mtp && hp.n_nextn != 1 { bail!("--mtp: the model has no MTP block (nextn_predict_layers = {})", hp.n_nextn); }
+        for il in 0..nl + mtp as usize {
             let n = |s: &str| format!("blk.{il}.{s}");
             let mut pl = Plan::default();
             let attn = !hp.recurrent[il];
@@ -311,7 +335,7 @@ impl<'g> Q4<'g> {
                     ly.ikn = pl.raw(g, &n("indexer.k_norm.weight"))?;
                     ly.iqn = pl.raw(g, &n("indexer.q_norm.weight"))?;
                 }
-                nkv += run_layers.contains(&il) as usize;
+                nkv += (run_layers.contains(&il) || il == nl) as usize;
             } else {
                 ly.qkvz = pl.rows(g, &[n("attn_qkv_gate.weight")])?;
                 ly.ab = pl.rows(g, &[n("ssm_beta_alpha.weight")])?;
@@ -334,25 +358,48 @@ impl<'g> Q4<'g> {
             ly.gu_sh = pl.rows(g, &[n("ffn_gate_shexp.weight"), n("ffn_up_shexp.weight")])?;
             ly.down_sh = pl.rows(g, &[n("ffn_down_shexp.weight")])?;
             if ly.router.nrows != 257 { bail!("router + shared gate: {} rows", ly.router.nrows); }
-            plans.push(pl);
+            if il == nl {
+                if !attn { bail!("MTP block: attention layer expected"); }
+                let w = MtpW { eh: pl.rows(g, &[n("nextn.eh_proj.weight")])?, enorm: pl.raw(g, &n("nextn.enorm.weight"))?,
+                               hnorm: pl.raw(g, &n("nextn.hnorm.weight"))?,
+                               head_mix: mixer(&mut pl, &n("nextn.hc_head_norm.weight"), &[n("nextn.hc_head_down.weight")], &n("nextn.hc_head_up.weight"))? };
+                mtp_plan = Some((pl, w));
+            } else { plans.push(pl); }
             layers.push(ly);
         }
         let mut hpl = Plan::default();
         let head_mix = mixer(&mut hpl, "output_hc_norm.weight", &["output_hc_down.weight".to_string()], "output_hc_up.weight")?;
-        let head = hpl.rows(g, &["output.weight".to_string()])?;
+        let mut head = hpl.rows(g, &["output.weight".to_string()])?;
+        // XTX_Q4_TEST_VOCAB=V (tests only): keep the first V LM-head rows (logits / argmax over V tokens), so that a
+        // resident partial model with the MTP block fits a small VRAM share (graph-mode tests); not the real model
+        if let Some(v) = std::env::var("XTX_Q4_TEST_VOCAB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0 && v < head.nrows) {
+            let t = g.tensor("output.weight")?;
+            let rb = t.n_bytes() as usize / head.nrows;
+            hpl.copies.last_mut().unwrap().3 = v * rb;
+            hpl.bytes = head.off + v * rb;
+            head.nrows = v;
+            println!("q4: XTX_Q4_TEST_VOCAB={v}: LM head truncated to the first {v} rows (TEST MODE, not the real model)");
+        }
         let mut ep = Plan::default();
         let embd = ep.rows(g, &["token_embd.weight".to_string()])?;
         plans.push(hpl);
         plans.push(ep);
+        let mtpw = match mtp_plan { Some((pl, w)) => { plans.push(pl); Some(w) } None => None };
         let (n_gdn, n_attn) = (ngdn, nkv);
         // VRAM plan
-        let used: Vec<usize> = run_layers.iter().copied().chain([nl, nl + 1]).collect();
-        let weights = if stream { used.iter().map(|&i| plans[i].bytes).max().unwrap() } else { used.iter().map(|&i| plans[i].bytes).sum() };
+        let used: Vec<usize> = run_layers.iter().copied().chain([nl, nl + 1]).chain(if mtp { Some(nl + 2) } else { None }).collect();
+        // streamed + MTP: the token embedding stays resident (the MTP input reads it while the MTP block is staged; with a
+        // single staging buffer a pointer into the embedding plan would alias the MTP weights)
+        let pin_embd = stream && mtp;
+        let weights = if stream {
+            used.iter().filter(|&&i| !(pin_embd && i == nl + 1)).map(|&i| plans[i].bytes).max().unwrap() + if pin_embd { plans[nl + 1].bytes } else { 0 }
+        } else { used.iter().map(|&i| plans[i].bytes).sum() };
         let kv = crate::prefill::kv_fmt();
         let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(ctx) + kv.hsv(ctx));
         if qsa && (kv.kq8 || kv.vq8) { bail!("QSA sparse attention: f16 KV cache only (q8_0 KV is not supported with QSA yet)"); }
         let idx_bytes = if qsa { n_attn * (ctx * 256 + ctx / 4 * 256) + ctx + 2 * 2 * kv.hsk(QSA_SCR) } else { 0 };
-        let state_b = n_gdn * (RING * 8192 * 4 + GSTATE * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
+        let gstride = if mtp { 2 * GSTATE } else { GSTATE };
+        let state_b = n_gdn * (RING * 8192 * 4 + gstride * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
         let pbytes = if ub > 0 { ub * (HD * 4 + 8 + 16 * PLE_ROW) + if layer_prefill() { 0 } else { let (a, b2, c2) = PX::sizes(ub, ctx); a + b2 + c2 } } else { 0 };
         let total_mb = (weights + state_b + pbytes + (12 << 20) + nsplit * 16 * 258 * 4 + hp.n_vocab * 4) >> 20;
         let (free, _) = h.mem_info()?;
@@ -368,7 +415,11 @@ impl<'g> Q4<'g> {
             for &(dst, ti, so, len) in &pl.copies { h.h2d_ptr(p(base, dst), &g.bytes(&g.tensors[ti])[so..so + len])?; }
             Ok(())
         };
-        if stream { staging = Some(h.alloc(weights)?); } else {
+        if stream {
+            let pin = if pin_embd { plans[nl + 1].bytes } else { 0 };
+            staging = Some(h.alloc(weights - pin)?);
+            if pin_embd { let bb = h.alloc(pin)?; upload(&plans[nl + 1], bb.ptr)?; blocks[nl + 1] = Some(bb); }
+        } else {
             for &i in &used { let bb = h.alloc(plans[i].bytes)?; upload(&plans[i], bb.ptr)?; blocks[i] = Some(bb); }
         }
         let a = |n: usize| h.alloc(n);
@@ -379,8 +430,8 @@ impl<'g> Q4<'g> {
             gu: a(sz(8 * 1024))?, gus: a(sz(1024))?, aq: a(9 * 512)?, ad: a(sz(9 * 16))?, af: a(sz(9 * 512))?,
             q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit.max(QSA_SCR / 256) * 256))?, pml: a(sz(16 * nsplit.max(QSA_SCR / 256) * 2))?,
             logits: a(sz(hp.n_vocab))?,
-            tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?,
-            conv: a(n_gdn.max(1) * sz(RING * 8192))?, state: a(n_gdn.max(1) * sz(GSTATE))?,
+            tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?, err: a(16)?,
+            conv: a(n_gdn.max(1) * sz(RING * 8192))?, state: a(n_gdn.max(1) * sz(gstride))?,
             kc: a(n_attn.max(1) * hp.n_head_kv * kv.hsk(ctx))?, vc: a(n_attn.max(1) * hp.n_head_kv * kv.hsv(ctx))?,
             e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
             hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, part: a(sz(256))?,
@@ -391,22 +442,26 @@ impl<'g> Q4<'g> {
         let pb = if ub > 0 { Some(PBufs { r: a(ub * sz(HD))?, tok: a(ub * 4)?, pos: a(ub * 4)?, rows: a(ub * 16 * PLE_ROW)?, n: ub,
                                          x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx)?) } }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
+        let vb = if mtp { if !fuse_on() { bail!("--mtp needs the fused kernels (XTX_Q4_FUSE=1)"); } Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx)?) } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
-                      ple: gather, ple_layer, fuse: std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true), qsa,
-                      logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0) };
+                      ple: gather, ple_layer, fuse: fuse_on(), qsa,
+                      logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb };
+        h.memset(&md.b.err, 0)?;
         md.reset(h)?;
         Ok(md)
     }
 
     pub fn ple_on(&self) -> bool { self.ple.is_some() }
-    pub fn vocab(&self) -> usize { self.hp.n_vocab }
+    /// LM-head rows = logits per token (the vocabulary, or XTX_Q4_TEST_VOCAB)
+    pub fn vocab(&self) -> usize { self.head.nrows }
 
     /// zero the recurrent state, KV cache, PLE history and position (new sequence)
     pub fn reset(&self, h: &Hip) -> Result<()> {
         h.sync()?;
         let b = &self.b;
         for bf in [&b.conv, &b.state, &b.kc, &b.vc, &b.pos, &b.tok, &b.zero, &b.amx, &b.pring, &b.e, &b.cnt, &b.idxr, &b.idxp, &b.ks, &b.vs, &b.sel] { h.memset(bf, 0)?; }
+        if let Some(vb) = &self.vb { h.memset(&vb.pend, 0)?; h.memset(&vb.par, 0)?; }
         self.pos_shift.set(0);
         h.sync()
     }
@@ -435,6 +490,17 @@ impl<'g> Q4<'g> {
         }
         Ok(st.ptr)
     }
+    /// device guard flags (kernels/q4.hip q4_tok): error if any guard fired since the model was built
+    pub fn check_err(&self, h: &Hip, at: &str) -> Result<()> {
+        h.sync()?;
+        let mut v = [0u8; 4];
+        h.d2h(&mut v, &self.b.err)?;
+        let e = u32::from_le_bytes(v);
+        if e != 0 { bail!("device guard fired ({at}): flags {e:#x} (bit 0: token id outside the vocabulary, clamped to 0)"); }
+        Ok(())
+    }
+    /// plan / block index of layer il (the MTP block, il = n_layer, is plans[n_layer + 2])
+    fn lblock(&self, il: usize) -> usize { if il == self.hp.n_layer() { il + 2 } else { il } }
     fn run(&self, h: &Hip, k: &Kernel, grid: (u32, u32, u32), block: u32, a: &mut Args) -> Result<()> {
         self.launches.set(self.launches.get() + 1);
         h.run(k, grid, block, a)
@@ -483,11 +549,15 @@ impl<'g> Q4<'g> {
         self.run(h, &self.k.hc_mix, (1, 1, 1), 256, &mut Args::new().buf(&b.xnf).buf(&b.gate).buf(&b.mf).buf(&b.mq).buf(&b.md))
     }
 
+    fn fusable(mx: &Mixer) -> bool {
+        mx.down.q == Some(QType::Q8_0) && mx.up.q == Some(QType::Q8_0) && mx.down.k == HD && mx.up.k == 256 && mx.up.nrows == HD
+    }
     /// a whole mixer: hc_combine of the pending output (na rows of b.y, weights wts, scatter weights from li_prev) + grouped
     /// norm + down(+inject) -> li, then lo / up / sigmoid-gated mean -> b.mf / mq / md. Fused: 2 launches, else 5.
     #[allow(clippy::too_many_arguments)]
     fn mixer(&self, h: &Hip, base: *mut c_void, mx: &Mixer, li: &DevBuf, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void) -> Result<()> {
-        if !self.fuse {
+        // the fused kernels are Q8_0-only (trunk); the MTP block's Q4_K mixers take the 5-launch sequence
+        if !self.fuse || !Self::fusable(mx) {
             {
                 let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
                 self.hc_norm(h, r, na, wts, li_prev, p(base, mx.norm))?;
@@ -495,9 +565,6 @@ impl<'g> Q4<'g> {
             return self.mix_rest(h, base, mx, li);
         }
         let b = &self.b;
-        if mx.down.q != Some(QType::Q8_0) || mx.up.q != Some(QType::Q8_0) || mx.down.k != HD || mx.up.k != 256 || mx.up.nrows != HD {
-            bail!("fused mixer expects Q8_0 down [8192 -> n] / up [256 -> 8192]");
-        }
         self.hc_pre(h, r, na, wts, li_prev, p(base, mx.norm))?;
         {
             let _o = prof::op(|| wop("hc_down", &mx.down).lt("hc"));
@@ -513,12 +580,13 @@ impl<'g> Q4<'g> {
     /// QSA for the token at `pos` of attention layer ly (K / V of the token already stored): indexer projections, raw /
     /// pooled indexer keys + roped query, pool scores, top-k selection -> b.sel, gather of the selected groups -> b.ks / b.vs
     #[allow(clippy::too_many_arguments)]
-    fn qsa_select(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void) -> Result<()> {
+    fn qsa_select(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void,
+                  mf: *mut c_void) -> Result<()> {
         let b = &self.b;
         let (ctx, kvl) = (self.ctx, ly.kv_idx);
         {
             let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa"));
-            self.gemv_f32(h, base, &ly.idx, b.mf.ptr, b.iproj.ptr)?;
+            self.gemv_f32(h, base, &ly.idx, mf, b.iproj.ptr)?;
         }
         let (raw, pool) = (p(b.idxr.ptr, kvl * ctx * 256), p(b.idxp.ptr, kvl * ctx / 4 * 256));
         let _o = prof::op(|| Op::new("idx_prep").lt("qsa"));
@@ -536,11 +604,35 @@ impl<'g> Q4<'g> {
             .i64(self.kv.hsv(ctx) as i64).buf(&b.sel).buf(&b.ks).buf(&b.vs).i64(self.kv.hsk(QSA_SCR) as i64).i64(self.kv.hsv(QSA_SCR) as i64))
     }
 
+    /// attention of one token after its K / V are stored (decode, and per token in the MTP verify): QSA selection (or the
+    /// cache itself), split attention, merge with the output gate -> of / oq / od (mf: the token's mixed input, q16: its
+    /// roped query, proj: its q / gate projection row)
+    #[allow(clippy::too_many_arguments)]
+    fn attn_tok(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void,
+                mf: *mut c_void, q16: *mut c_void, proj: *mut c_void, of: *mut c_void, oq: *mut c_void, od: *mut c_void) -> Result<()> {
+        let b = &self.b;
+        let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
+        // QSA: indexer, top-k pools + tail -> compact K / V scratch; the decode attention runs over the scratch with the
+        // selection's last cell as its position (dense attention: the cache itself, the token position)
+        // short-context fast path: the same keys in the same order (the scratch would be a prefix copy of the cache),
+        // the same split count as the scratch, the token position = the selection's last cell: bit-identical
+        let (akc, avc, actx, apos, ansplit) = if self.qsa {
+            self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl, mf)?;
+            if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, QSA_SCR / 256) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256) }
+        } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
+        let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
+        self.launches.set(self.launches.get() + 1);
+        self.pk.fdq(h, self.kv, q16, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr)?;
+        let _o = prof::op(|| Op::new("attn_merge"));
+        self.run(h, &self.pk.merge, (16, 1, 1), 256, &mut Args::new().buf(&b.po).buf(&b.pml).i32(ansplit as i32).i32(1).ptr(apos)
+            .ptr(proj).i32(0).ptr(of).ptr(null()).ptr(oq).ptr(od).i32(self.kv.vrot as i32))
+    }
+
     /// combine of the pending output into R (na rows of b.y; na = 0: none) + q8 of R * norm + per-wave sums of squares
     fn hc_pre(&self, h: &Hip, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void, nw: *mut c_void) -> Result<()> {
         let b = &self.b;
         let _o = prof::op(|| Op::new("hc_pre").lt("hc"));
-        self.run(h, &self.k.hc_pre, ((HD / 256) as u32, 1, 1), 256, &mut Args::new().ptr(r).buf(&b.y).ptr(wts).i32(na).ptr(li_prev).ptr(nw)
+        self.run(h, &self.k.hc_pre, ((HD / 256) as u32, 1, 1), 256, &mut Args::new().ptr(r).buf(&b.y).ptr(p(b.y.ptr, sz(8 * D))).i32(0).ptr(wts).i32(na).ptr(li_prev).ptr(nw)
             .buf(&b.xnq).buf(&b.xnd).buf(&b.part))
     }
 
@@ -562,7 +654,7 @@ impl<'g> Q4<'g> {
     #[allow(clippy::too_many_arguments)]
     fn layer(&self, h: &Hip, il: usize, r: *mut c_void, pos: *mut c_void, prev: Option<usize>, rows: *mut c_void, d: &mut dyn FnMut(String, *mut c_void, usize) -> Result<()>) -> Result<()> {
         let (b, ly) = (&self.b, &self.layers[il]);
-        let base = self.block(h, il)?;
+        let base = self.block(h, self.lblock(il))?;
         let _l = prof::layer(il as i32, if ly.attn { "attn" } else { "gdn" });
         let na = if prev.is_some() { 9 } else { 0 };
         // PLE (before the attention mixer): complete R first, then the PLE block, then the mixer norm alone
@@ -594,21 +686,7 @@ impl<'g> Q4<'g> {
             self.launches.set(self.launches.get() + 1);
             self.pk.prep(h, self.kv, b.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, pos, self.ctx, 1, b.q16.ptr,
                          1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
-            let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
-            // QSA: indexer, top-k pools + tail -> compact K / V scratch; the decode attention runs over the scratch with the
-            // selection's last cell as its position (dense attention: the cache itself, the token position)
-            // short-context fast path: the same keys in the same order (the scratch would be a prefix copy of the cache),
-            // the same split count as the scratch, the token position = the selection's last cell: bit-identical
-            let (akc, avc, actx, apos, ansplit) = if self.qsa {
-                self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl)?;
-                if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, QSA_SCR / 256) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256) }
-            } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
-            let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
-            self.launches.set(self.launches.get() + 1);
-            self.pk.fdq(h, self.kv, b.q16.ptr, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr)?;
-            let _o = prof::op(|| Op::new("attn_merge"));
-            self.run(h, &self.pk.merge, (16, 1, 1), 256, &mut Args::new().buf(&b.po).buf(&b.pml).i32(ansplit as i32).i32(1).ptr(apos)
-                .buf(&b.proj).i32(0).buf(&b.of).ptr(null()).buf(&b.oq).buf(&b.od).i32(self.kv.vrot as i32))?;
+            self.attn_tok(h, base, ly, pos, theta_scale, kcl, vcl, b.mf.ptr, b.q16.ptr, b.proj.ptr, b.of.ptr, b.oq.ptr, b.od.ptr)?;
             let _o = prof::op(|| wop("attn_out", &ly.wo));
             self.gemv(h, base, &ly.wo, b.oq.ptr, b.od.ptr, b.y.ptr)?;
             d(format!("attn_output-{il}"), b.y.ptr, D)?;
@@ -620,14 +698,14 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + wbytes(&ly.ab)));
                 self.run(h, &self.k.gdn_ab, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).ptr(p(base, ly.ab.off)).buf(&b.mq).buf(&b.md)
                     .ptr(p(base, ly.convw)).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
-                    .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(GSTATE))).buf(&b.zero).i64(GSTATE as i64).ptr(pos)
+                    .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).ptr(pos)
                     .buf(&b.of).buf(&b.oq).buf(&b.od).i64(fb(self.eps)))?;
             } else {
                 let _o = prof::op(|| wop("gdn_ab", &ly.ab));
                 self.gemv(h, base, &ly.ab, b.mq.ptr, b.md.ptr, b.ab.ptr)?;
                 let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES));
                 self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).buf(&b.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
-                    .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(GSTATE)))
+                    .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
                     .buf(&b.zero).i64(GSTATE as i64).ptr(pos).i32(1).buf(&b.of).buf(&b.oq).buf(&b.od).ptr(null()).i64(fb(self.eps)).i32(1))?;
             }
             let _o = prof::op(|| wop("gdn_out", &ly.ssm_out));
@@ -704,7 +782,7 @@ impl<'g> Q4<'g> {
             prof::seg(h, if part == 0 { "decode step" } else { "decode step A" });
             let base = self.block(h, self.hp.n_layer() + 1)?;
             let _o = prof::op(|| Op::new("embed"));
-            self.run(h, &self.k.embed, (1, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&b.tok).buf(&b.r))?;
+            self.run(h, &self.k.embed, (1, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&b.tok).buf(&b.r).i32(self.hp.n_vocab as i32).buf(&b.err))?;
             d("hc_init".into(), b.r.ptr, HD)?;
         } else { prof::seg(h, "decode step B"); }
         let _nt = crate::model::NtOn::new(&self.ks.nt);
@@ -735,6 +813,7 @@ impl<'g> Q4<'g> {
                    mut on_logits: Option<&mut dyn FnMut(usize, &[f32]) -> Result<()>>) -> Result<()> {
         let pb = self.pb.as_ref().context("model built without prefill buffers (ub = 0)")?;
         if toks.is_empty() { bail!("empty prompt"); }
+        if self.mtp.is_some() { bail!("--mtp needs the batched prefill (not XTX_Q4_PREFILL=layer)"); }
         let b = &self.b;
         let mut pos0 = self.pos(h)?;
         if pos0 + toks.len() > self.ctx { bail!("prompt of {} tokens at position {pos0} exceeds ctx {}", toks.len(), self.ctx); }
@@ -762,7 +841,7 @@ impl<'g> Q4<'g> {
                 let base = self.block(h, nl + 1)?;
                 let _o = prof::op(|| Op::new("embed").tok(u));
                 for i in 0..u {
-                    self.run(h, &self.k.embed, (1, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).ptr(p(pb.tok.ptr, i * 4)).ptr(rt(i)))?;
+                    self.run(h, &self.k.embed, (1, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).ptr(p(pb.tok.ptr, i * 4)).ptr(rt(i)).i32(self.hp.n_vocab as i32).buf(&b.err))?;
                 }
                 if let Some(f) = dump.as_mut() { for i in 0..u { f("hc_init", done + i, rt(i), HD)?; } }
             }
@@ -861,13 +940,14 @@ impl<'g> Q4<'g> {
                 pk.gemmf(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xin, ldx, y, ldy, u)
             };
             // combine of the pending block output (mode 0 none / 1 token mixer y / 9 MoE) + RMS -> scs (+ xn16 if nw given)
-            let hc_pre = |mode: i32, li_prev: *mut c_void, nw: *mut c_void, xn: bool| -> Result<()> {
+            let hc_pre_r = |r: *mut c_void, mode: i32, li_prev: *mut c_void, nw: *mut c_void, xn: bool| -> Result<()> {
                 let _o = prof::op(|| Op::new("hc_pre").lt("hc").tok(u));
-                self.run(h, &self.k.b_hc_pre, (u as u32, HC as u32, 1), 256, &mut Args::new().buf(&pb.r).i32(mode).ptr(x.y).ptr(x.yd)
+                self.run(h, &self.k.b_hc_pre, (u as u32, HC as u32, 1), 256, &mut Args::new().ptr(r).i32(mode).ptr(x.y).ptr(x.yd)
                     .ptr(x.pos_of).ptr(x.wts).ptr(x.ysh).ptr(li_prev).ptr(nw).ptr(x.scs).ptr(if xn { x.xn16 } else { null() }).i64(fb(self.eps)))
             };
-            let mixer = |base: *mut c_void, mx: &Mixer, li: *mut c_void, mode: i32, li_prev: *mut c_void| -> Result<()> {
-                hc_pre(mode, li_prev, p(base, mx.norm), true)?;
+            let hc_pre = |mode: i32, li_prev: *mut c_void, nw: *mut c_void, xn: bool| -> Result<()> { hc_pre_r(pb.r.ptr, mode, li_prev, nw, xn) };
+            let mixer_r = |r: *mut c_void, base: *mut c_void, mx: &Mixer, li: *mut c_void, mode: i32, li_prev: *mut c_void| -> Result<()> {
+                hc_pre_r(r, mode, li_prev, p(base, mx.norm), true)?;
                 let nr = mx.down.nrows.div_ceil(128) * 128;
                 if nr > 384 { bail!("mixer down rows {} > 384", mx.down.nrows); }
                 let _o = prof::op(|| wop("hc_down", &mx.down).lt("hc").tok(u));
@@ -877,13 +957,14 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(u));
                 gemm(base, &mx.up, HD, x.lo16, 256, x.gate, HD)?;
                 let _o = prof::op(|| Op::new("hc_mix").lt("hc").tok(u));
-                self.run(h, &self.k.b_mix, (u as u32, (D / 256) as u32, 1), 256, &mut Args::new().buf(&pb.r).ptr(x.scs).ptr(p(base, mx.norm))
+                self.run(h, &self.k.b_mix, (u as u32, (D / 256) as u32, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
                     .ptr(x.gate).ptr(x.mf).ptr(x.m16))
             };
+            let mixer = |base: *mut c_void, mx: &Mixer, li: *mut c_void, mode: i32, li_prev: *mut c_void| -> Result<()> { mixer_r(pb.r.ptr, base, mx, li, mode, li_prev) };
             {
                 let base = self.block(h, nl + 1)?;
                 let _o = prof::op(|| Op::new("embed").tok(u));
-                self.run(h, &self.k.b_embed, (u as u32, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&pb.tok).buf(&pb.r))?;
+                self.run(h, &self.k.b_embed, (u as u32, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&pb.tok).buf(&pb.r).i32(self.hp.n_vocab as i32).buf(&b.err))?;
                 d("hc_init", pb.r.ptr, HD)?;
             }
             for (ri, &il) in self.run_layers.iter().enumerate() {
@@ -981,7 +1062,7 @@ impl<'g> Q4<'g> {
                     self.run(h, &pk.ring, (32, 1, 1), 256, &mut Args::new().ptr(x.proj).i32(12288).ptr(ring).ptr(posp).i32(u as i32))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES).tok(u));
                     self.run(h, &pk.gscan, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v).ptr(x.eg)
-                        .ptr(x.beta).ptr(p(b.state.ptr, gi * sz(GSTATE))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
+                        .ptr(x.beta).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
                     let _o = prof::op(|| Op::new("gdn_norm").tok(u));
                     self.run(h, &self.k.b_gdn_out, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.o).ptr(x.proj).i32(12288)
                         .ptr(p(base, ly.ssm_norm)).ptr(x.o16).i64(fb(self.eps)).i32(u as i32))?;
@@ -1044,6 +1125,11 @@ impl<'g> Q4<'g> {
                     h.h2d(&b.pos, &((pos0 + i) as i32).to_le_bytes())?;
                     self.sample(h)?;
                 }
+            }
+            // MTP: the MTP block's K / V + indexer keys of the chunk (its h rows: pend, then the chunk's residual rows)
+            if self.mtp.is_some() {
+                let mx = |r: *mut c_void, base: *mut c_void, mxr: &Mixer| -> Result<()> { mixer_r(r, base, mxr, x.li_a, 0, null()) };
+                self.ingest_prefill(h, u, x.gu, x.yd, &mx, x.mf, x.m16, x.proj, x.q16, x.iproj, x.qidx)?;
             }
             pos0 += u;
             done += u;
