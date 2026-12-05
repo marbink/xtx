@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B (GGUF arch `qwen4exp`) in xtx: specification and plan
 
-Status (2026-12-05): phase 1. Q0 (quant types) done, Q1 started (split GGUF loading, hparams / tensor-map check, PLE
-hash + host gather, llama.cpp oracle). The forward pass is not implemented yet. Numbers are marked **measured** or
+Status (2026-12-05): phase 3a. Q0-Q3 done, Q4 QSA done (section 10), launch fusion done; prefill GEMM (Q5), MTP
+(Q6) and the server path (Q7) open. Numbers are marked **measured** or
 **estimated**; everything else is read from the reference implementation (llama.cpp with qwen4exp support,
 `src/models/qwen4exp.cpp`, `src/llama-memory-hybrid-idx.*`, commit 1579b02) and from the UD-IQ3_XXS GGUF.
 
@@ -249,7 +249,7 @@ indexer k_proj (128 rows) and the PLE conv need a padded or small-N path.
   within 1.2 GiB with streamed weights.
 - **Q3 PLE** - DONE (section 9; the decode stall is 1.8 % warm but 12 % with a cold page cache). Plan (1-2) - host gather + upload, PLE block kernels (grouped rms, gate, conv with dilation 3 + 9-token state),
   `--ple on|off|auto`, ple-bench numbers. Go: matches the PLE-on oracle; decode stall from PLE < 3% measured.
-- **Q4 QSA** (2-3) - indexer projections, pooled-key cache (pool completion in sequence order, rope at the first
+- **Q4 QSA** - DONE for decode and the layer-major prefill (section 10; f16 KV only). Plan (2-3) - indexer projections, pooled-key cache (pool completion in sequence order, rope at the first
   cell), top-k over pools (512 of n/4: radix/bitonic select on device), sparse gather flash attention (reuse the
   WMMA decode kernel with an index list), prefill path. Go: matches the oracle beyond 2k (e.g. 8k, 32k prompts on CPU).
 - **Q5 prefill + KV** (1-2) - GEMM paths incl. the 260-row hc down_inject (pad to 384 or a small-N kernel), q8_0 KV,
@@ -342,3 +342,95 @@ not optimised): 30 tokens in 0.22 s. llama.cpp upstream (`llama bench -ngl 99 -f
 MTP): NOT measured; with the weights resident (16.7 GB VRAM) neither a TG 128 x 3 run (~8 min) nor a TG 32 run (~4.5 min)
 reported a result, one CPU thread at 100 % and the GPU 15-40 % busy; cause not diagnosed.
 
+
+## 10. Measured results (phase 3a: launch fusion, QSA, upstream comparison)
+
+Code: `kernels/q4.hip` (q4_hc_pre / q4_hc_down / q4_up_mix, q4_router, gdn_bw_q4_ab, q4_idx_prep / q4_idx_score /
+q4_idx_select / q4_kv_gather), `src/q4model.rs` (`XTX_Q4_FUSE`, `XTX_Q4_QSA`, `Q4::fill_depth`), measurement window
+`tools/q4_window3a.sh`, upstream runs `tools/q4_llama_diag.sh`.
+
+**Launch fusion** (default on; `XTX_Q4_FUSE=0` = the phase-2 sequence). The hyper-connection mixer goes from 5 launches to
+3: `q4_hc_pre` (combine of the pending output + R.nw quantised per wave + per-stream sum-of-squares partials),
+`q4_hc_down` (the 260-row Q8_0 down/inject GEMV with the per-stream RMS scale folded into the dot products),
+`q4_up_mix` (up projection of silu(lo) + sigmoid gate mix + quantisation of the next GEMV input). The F32 router GEMV
+and the top-8 routing are one kernel (last-workgroup ticket; the rank loop is branch-free on unique 64-bit keys,
+which removed ~5 us of SGPR-mask code per call; same result as the shared `route_wave`). The GDN beta/alpha GEMV is
+folded into the GDN kernel. The fused mixer is not bit-identical to the old one (different summation order); the
+oracle match is unchanged: p1 11/12 top-1, KL 1.0e-2; p2 29/29, 3.3e-3; p3 28/30, 1.3e-2 (misses are near-ties).
+
+Full-GPU decode, 12-token prompt, 128 greedy tokens, median of 3, ctx 4096 (so QSA is active, 0.23 ms of the step):
+
+| config | launches / step | ms / token | tok/s |
+|---|---|---|---|
+| phase 2 sequence (`XTX_Q4_FUSE=0`), PLE off, graph back to back | 909 | 7.693 | 130.0 |
+| fused, PLE off, graph back to back | 677 | 6.144 | 162.8 |
+| phase 2 sequence, PLE on (warm page cache), readback per token | 913 | 7.807 | 128.1 |
+| fused, PLE on (warm), readback per token | 681 | 6.262 | 159.7 |
+
+Profiler (fused, PLE off): 6.19 ms measured vs a target of 5.18 ms (bandwidth bound 3.12 + 677 launch boundaries
+2.05), headroom 16 % (was 30 %). Largest items: LM head Q6_K 1.28 ms (808 GB/s), Q8_0 GEMVs 1.34 ms, q4_up_mix 0.58,
+q4_hc_down 0.48, q4_router 0.38, hc_pre 0.30, GDN 0.30. Eager and graph decode give identical tokens.
+
+**QSA** (lightning indexer + top-k pools, as llama.cpp qwen4exp; used when ctx > 2051, `XTX_Q4_QSA=0` = dense). Per
+attention layer and token: one BF16 GEMV [2048 -> 128 + 512] (indexer k | q), `q4_idx_prep` (raw f16 key per cell; at
+cell p % 4 == 3 the pooled key = rope(rms((k0 + k1 + k2 + k3) / 4) * k_norm, 4j); the roped indexer query),
+`q4_idx_score` (sum over 4 heads of relu(q.k) / sqrt(128) per complete pool), `q4_idx_select` (radix select of the
+512 best pools, ties to the lower index, plus the incomplete tail; one workgroup, scores in registers, ctx <= 262144),
+`q4_kv_gather` (the selected 4-cell groups into a compact 2304-cell K/V scratch in the tiled cache layout), then the
+shared decode attention over the scratch. f16 KV only. Validation against the CPU oracle (llama.cpp upstream,
+`tools/llama_q4_ref.sh evaltail`, logits of the last 8 positions of a prompt made of this repository's text):
+
+| prompt | attention | top-1 agree | KL mean / max | last-pos top-1 (p ref / xtx) |
+|---|---|---|---|---|
+| 4096 tokens | QSA | 8/8 | 1.9e-2 / 7.7e-2 | same (0.993 / 0.996) |
+| 4096 tokens | dense | 8/8 | 1.7e-2 / 7.5e-2 | same (0.993 / 0.995) |
+| 16384 tokens | QSA | 8/8 | 3.6e-4 / 1.9e-3 | same (0.836 / 0.843) |
+| 16384 tokens | dense | 8/8 | 1.7e-3 / 7.1e-3 | same (0.836 / 0.875) |
+
+At 16k the QSA run is 5x closer to the oracle than dense attention (dense attends to keys the reference model does
+not see), which is the evidence that the selection matches.
+
+Decode vs depth (full GPU, PLE on, readback per token, 2048-token real prompt; deeper contexts are SYNTHETIC: the
+prompt's K/V and indexer cells are replicated up to the depth, `decode-bench --fill-depth`, so only the amount of
+cache read is realistic; ctx 133120, VRAM 19.2 GB with QSA, 18.8 GB dense):
+
+| depth (cells) | QSA ms / token (tok/s) | dense ms / token (tok/s) | llama.cpp TG (tok/s) |
+|---|---|---|---|
+| 2048 (real prompt) | 6.763 (147.9) | - | 68.1 (tg64, depth 0) |
+| 32768 | 6.846 (146.1) | 7.123 (140.4) | 59.2 (tg32 @ d32768) |
+| 131072 | 7.122 (140.4) | 9.636 (103.8) | not measured |
+
+The QSA numbers use the register-resident `q4_idx_select`; with the first version (strided compaction, serial bin
+search) 128k took 7.672 ms: the select cost 103 us per attention layer, now 44 us (profile at 128k, PLE off: QSA
+total ~0.9 ms of the step, of which select 0.44 ms and gather 0.16 ms; still the largest QSA item). VRAM at ctx
+133120 (f16 KV 2.6 GB + indexer cache 0.41 GB): 19.2 GB of 24.5 GB, so ~4.8 GB are left; per cell 20 KB KV + 3.2 KB
+indexer: max context ~330k cells by VRAM (estimated), capped at 262144 by `q4_idx_select`. Measured up to 133120.
+
+**Prefill**: still the layer-major decode kernels (no GEMM yet): 2048 tokens in 10.9 s = 188 tok/s (measured,
+resident, PLE on). 32k prefill not measured (estimated ~3 min at that rate).
+
+**llama.cpp upstream** (image ghcr.io/ggml-org/llama.cpp:server-rocm, commit 1579b02, full GPU). The earlier "no
+result" runs were stuck in model loading, not in compute: with the default mmap load the 15.6 GB upload to the GPU
+is page-fault bound (~110 MB/s, ~2.1k reads/s from the SATA SSD, main thread in D state, GPU 5-25 % busy) and no run
+(bench defaults, `-lzm off`, llama-server) got past `load_tensors` within 4-8 minutes. With `-lm dio` (direct I/O)
+the load takes < 50 s:
+
+| run | PP (tok/s) | TG (tok/s) |
+|---|---|---|
+| `llama bench -ngl 99 -fa 1 -lm dio`, pp512 / tg64 x 2 | 1816 +- 406 | 68.1 +- 2.4 |
+| same, depth 32768: pp2048 / tg32 | 1941 | 59.2 |
+| llama-server, `--spec-type none`, 17-token prompt, 128 tokens (2 requests) | (11.6 / 71.8, prompt too short) | 62.6 / 69.6 |
+| llama-server, `--spec-type draft-mtp` (2 requests) | (9.8 / 50.6) | 74.9 / 66.5, accepted 76 / 150 drafts |
+
+xtx vs upstream (same machine, same GGUF): decode 162.8 vs 68.1 tok/s at short context (2.4x), 146.1 vs 59.2 at 32k
+(2.5x); prefill 188 vs ~1800-1900 tok/s (xtx ~10x slower: no GEMM path yet, Q5). Upstream MTP gives about +5 %
+(51 % draft acceptance) in this test.
+
+Not done in phase 3a: the prefill GEMM path (Q5: batched hc mixer with the 260-row projection padded to 384, grouped
+MoE GEMM, batched GDN scan, flash prefill attention + batched QSA), PP at 32k, q8_0 KV with QSA. Short-context
+overhead: with ctx > 2051 the QSA path also runs when every pool is selected (0.23 ms / token at a 12-token prompt);
+a dense fast path for n_vis <= 512 would remove it.
+
+Phase 3b plan: MTP with hyper-connections (Q6: the hc draft block, QSA in the draft, rollback of indexer / pooled-key
+cells and of the PLE conv history), PLE rows for draft tokens prefetched from the drafts, the server path (Qwen4
+template, compact-think tool-call parser, reasoning effort), then Q5 prefill.
