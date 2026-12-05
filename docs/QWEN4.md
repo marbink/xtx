@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B (GGUF arch `qwen4exp`) in xtx: specification and plan
 
 Status (2026-12-05): phase 3b. Q0-Q3 done, Q4 QSA done (section 10), launch fusion done, batched prefill (Q5) in the
-code; MTP (Q6) implemented and verified for exactness on partial / streamed models (section 11), its full-GPU speed and
-acceptance not yet measured (tools/q6_window.sh); the server path (Q7) open. Numbers are marked **measured** or
+code; MTP (Q6) implemented; a first full-GPU window found a Q4_K exactness bug in the verify path (fixed, verified on
+partial / streamed models; the full-model re-check is pending, section 11); the server path (Q7) open. Numbers are marked **measured** or
 **estimated**; everything else is read from the reference implementation (llama.cpp with qwen4exp support,
 `src/models/qwen4exp.cpp`, `src/llama-memory-hybrid-idx.*`, commit 1579b02) and from the UD-IQ3_XXS GGUF.
 
@@ -502,9 +502,49 @@ padding rows are now reserved in the weight plan so those reads stay inside the 
   draft-mtp accepted 76 / 150 (51 %) on a different prompt in section 10: comparable, not yet a same-prompt comparison.
 - Qwen3.6: shared kernels unchanged (gemv.hip only gains instantiations; model.hip / prefill.hip untouched); not re-run.
 
-**Not yet measured / open.** Acceptance and TG of the full model on the whole GPU, MTP1-3 vs plain, depth 2k / 32k /
-128k, VRAM peak, and llama.cpp draft-mtp in the same window: `tools/q6_window.sh` (not run). The draft path has no
+**Full-GPU window 1 (tools/q6_window.sh, PRE-FIX build 7dbc88d: verify NOT exact, see below; whole GPU, PLE on, 128
+greedy tokens).** No guard fired, no fault; VRAM peak (device) 17453 MiB in ident, 21099 MiB in tg at 32k / 128k (ctx
+133120; llama-server draft-mtp at the same ctx 21421 MiB).
+- Identity vs plain greedy (21 prompts): raw 5/6 (forced 5/6), no-think chat 5/10 (forced 4/10), chat 3/5 (forced
+  2/5); forced runs: verify rows vs decode steps 129 of 129 differing on every prompt. Acceptance MTP3: raw 64.4 %,
+  no-think 43.7 %, chat 53.1 %.
+- decode-bench (real corpus prompt, ms/token wall with readback):
+
+| depth | plain tok/s | MTP3 tok/s (accept., tokens/round) | llama.cpp none | llama.cpp draft-mtp (accept.) |
+|---|---|---|---|---|
+| 2048 | 147.6 | 199.9 (60.9 %, 2.80) | 68.6 | 100.9 (54 %) |
+| 32768 | 145.2 | 158.1 (42.9 %, 2.27) | 60.8 | 86.8 (50 %) |
+| 131072 | 133.4 | 135.8 (40.2 %, 2.19) | 50.5 | 55.3 (34 %) |
+
+  MTP1 / MTP2 at 2048: 178.9 tok/s (68.4 %, identical text) / 214.5 tok/s (76.5 %, different). llama.cpp upstream
+  (llama-upstream master-0a069810e, `-lm dio`, same token ids): 21 prompts TG median 66.8 (none) / 97.5 tok/s
+  (draft-mtp, 50.0 % accepted); prefill 2.7k / 2.5k / 1.5k tok/s vs xtx 2.9k / 3.7k / 2.9k tok/s at 2k / 32k / 128k.
+  These MTP speeds come from a build whose verify was not exact and must be re-measured.
+
+**Exactness bug found by the window and fixed (b1aa0c3).** The Q4_K dot product (`T_Q4_K::dotr`) was compiled with
+different FMA contractions in the batch-1 GEMV and in the multi-token kernels (dedup routed experts, batched dense
+GEMV): the routed down experts of layers 24-31 are Q4_K, and no Q4_K tensor was in the trunk layers of the partial
+models checked before. `gemvb-test` now also compares the dedup expert kernel with the batch-1 slot kernel: Q4_K
+experts 10756 of 32768 values differed (NB 2), Q4_K dense 1242 of 4096; with contraction disabled in `dotr`: 0 for
+every Qwen4 expert / dense type (IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q6_K, Q8_0) and NB 2-5. Forced drafts with bitwise
+verify rows: layer 27 (Q4_K experts) 24 of 24 rows differed before, 0 after (N = 1, 3); layers 24, 27, 35 N = 3, 4: 0
+differing. Full model after the fix: not yet re-run (re-check window below).
+
+**Cost of a round (why MTP3 is slower than plain on some prompts).** From the window (estimated by difference): plain
+step 6.78 ms at 2k; MTP1 round 9.3 ms (1.67 tokens), MTP2 11.7 ms (2.51), MTP3 14.0 ms (2.80): each extra draft plus
+verify row costs ~2.3 ms, so MTP3 needs > 2.07 tokens per round (acceptance > ~36 %) to beat plain; prompts with
+low acceptance (stories, some no-think chat) lose. Profile of the round (`decode-bench --mtp 3 --profile`, resident
+layer 3 + MTP block, `XTX_Q4_TEST_VOCAB=32768`, so the trunk part is 1/40 of the model and the LM head 1/7.6): draft
+step 361 us each (32 launches, lb 49 us: launch / latency bound; MTP Q4_K GEMVs at ~240 GB/s, unfused hc mixers),
+ingest 457 us (4 tokens through the per-token MTP mixers and Q4_K GEMVs), verify 680 us for one trunk layer. On the full
+model each draft also pays the 417 MB LM head (~1.3 ms in the plain profile, section 10), so ~3 x 1.7 ms of the MTP3
+round is drafting (estimated). Levers, not implemented: a compact draft LM head (Qwen3.6 `--draft-vocab`), fused /
+Q8 MTP mixers, batched ingest, fewer drafts when acceptance is low. Acceptance at depth: llama.cpp drops the same way
+on the same prompts (54 / 50 / 34 %), so it is mostly the text, not an xtx effect (to be confirmed after the fix).
+
+**Not yet measured / open.** Full-model identity and MTP speed after the fix (re-check: `XTX_CHECK=1 DEPTHS=2048
+tools/q6_window.sh "ident tg"`). The draft path has no
 llama.cpp oracle of its own (the probe has no MTP head dump); its correctness evidence is the acceptance rate. The hipGraph
-round path with the PLE layer and the full LM head runs first in the window.
+round path with the PLE layer and the full LM head ran in window 1 without faults.
 MTP with `XTX_Q4_PREFILL=layer` and with q8_0 KV is refused; the MTP mixers and the MTP ingest run unfused / per token
 (cost unmeasured).
