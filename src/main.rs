@@ -413,7 +413,8 @@ fn bench_read(a: &[String]) -> Result<()> {
 }
 
 pub(crate) fn model_opts(a: &[String]) -> (Option<Vec<usize>>, usize, usize) {
-    let layers = opt(a, "--layers").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
+    // --layers none: no trunk layer (Qwen4 MTP draft / head micro-benchmarks: embedding -> head, the MTP block)
+    let layers = opt(a, "--layers").map(|v| if v == "none" { vec![] } else { v.split(',').map(|x| x.parse().unwrap()).collect() });
     let ctx = opt(a, "--ctx").map(|v| v.parse().unwrap()).unwrap_or(4096);
     let budget = opt(a, "--budget-mb").map(|v| v.parse().unwrap()).unwrap_or(1400);
     (layers, ctx, budget)

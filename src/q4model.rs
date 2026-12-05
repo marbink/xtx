@@ -39,10 +39,67 @@ fn sz(n: usize) -> usize { n * 4 }
 #[derive(Clone, Copy, Default)]
 pub struct Mat { off: usize, q: Option<QType>, k: usize, nrows: usize, estride: usize }
 
-/// host -> device copies of one block: (dst offset, tensor index, byte offset in the tensor, length)
+/// host -> device copies of one block: (dst offset, tensor index, byte offset in the tensor, length); host: converted
+/// tensors (dst offset, bytes)
 #[derive(Default)]
-struct Plan { bytes: usize, copies: Vec<(usize, usize, usize, usize)> }
+struct Plan { bytes: usize, copies: Vec<(usize, usize, usize, usize)>, host: Vec<(usize, Vec<u8>)> }
+
+/// ggml dequantize_row_q4_K (blocks of 256: d, dmin f16, 12 bytes of 6-bit scales / mins, 128 bytes of nibbles)
+fn deq_q4k(src: &[u8]) -> Vec<f32> {
+    let f16 = |b: &[u8]| crate::qwen4::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+    let mut y = Vec::with_capacity(src.len() / 144 * 256);
+    for blk in src.chunks_exact(144) {
+        let (d, dmin, sc, qs) = (f16(&blk[0..2]), f16(&blk[2..4]), &blk[4..16], &blk[16..144]);
+        let sm = |j: usize| -> (f32, f32) {
+            if j < 4 { ((sc[j] & 63) as f32, (sc[j + 4] & 63) as f32) } else {
+                (((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)) as f32, ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)) as f32)
+            }
+        };
+        for g in 0..4 {
+            let ((s1, m1), (s2, m2)) = (sm(2 * g), sm(2 * g + 1));
+            let (d1, mm1, d2, mm2) = (d * s1, dmin * m1, d * s2, dmin * m2);
+            let q = &qs[32 * g..32 * g + 32];
+            for &b in q { y.push(d1 * (b & 0xF) as f32 - mm1); }
+            for &b in q { y.push(d2 * (b >> 4) as f32 - mm2); }
+        }
+    }
+    y
+}
+/// ggml quantize_row_q8_0_ref (blocks of 32: f16 d = amax / 127, int8 round(x / d))
+fn quant_q8_0(x: &[f32]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(x.len() / 32 * 34);
+    for b in x.chunks_exact(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        o.extend_from_slice(&crate::ktest::f32_to_f16(d).to_le_bytes());
+        for &v in b { o.push((v * id).round() as i8 as u8); }
+    }
+    o
+}
+
 impl Plan {
+    /// a Q4_K matrix requantised to Q8_0 on the host (dequantised exactly, then ggml's Q8_0 rounding), placed with room
+    /// for `room` rows; returns the matrix and the max |Q8_0 - Q4_K| over the tensor relative to its max |value|
+    fn rows_q8(&mut self, g: &Gguf, name: &str, room: usize) -> Result<(Mat, f32)> {
+        let t = g.tensor(name)?;
+        if t.qtype != QType::Q4K || t.dims.len() != 2 { bail!("{name}: 2-D Q4_K expected"); }
+        let (k, n) = (t.dims[0] as usize, t.dims[1] as usize);
+        let x = deq_q4k(g.bytes(t));
+        if x.len() != k * n { bail!("{name}: dequantised {} values, expected {}", x.len(), k * n); }
+        let q = quant_q8_0(&x);
+        let back: Vec<f32> = q.chunks_exact(34).flat_map(|b| {
+            let d = crate::qwen4::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            b[2..].iter().map(move |&v| d * (v as i8) as f32)
+        }).collect();
+        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = x.iter().zip(&back).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / amax.max(1e-30);
+        let rb = k / 32 * 34;
+        let off = self.place(rb * room.max(n));
+        self.host.push((off, q));
+        Ok((Mat { off, q: Some(QType::Q8_0), k, nrows: n, estride: 0 }, err))
+    }
+
     fn place(&mut self, len: usize) -> usize { let o = self.bytes.div_ceil(256) * 256; self.bytes = o + len; o }
     fn rows(&mut self, g: &Gguf, names: &[String]) -> Result<Mat> {
         let ts: Vec<_> = names.iter().map(|n| g.tensor(n)).collect::<Result<_>>()?;
@@ -311,6 +368,18 @@ impl<'g> Q4<'g> {
             pl.place((dm.nrows.div_ceil(128) * 128 - dm.nrows) * row_bytes);
             Ok(Mixer { norm, down: dm, up: pl.rows(g, &[up.to_string()])? })
         };
+        // Opt Q4-2: the MTP block's hc mixers (Q4_K) requantised to Q8_0 at load, so the draft step / ingest use the fused
+        // Q8_0 mixer kernels (3 launches instead of 5, token-batched). Changes only the drafts (the trunk is untouched);
+        // XTX_Q4_MTP_Q8=0: the original Q4_K mixers
+        let mtp_q8 = std::env::var("XTX_Q4_MTP_Q8").map(|v| v != "0").unwrap_or(true);
+        let mixer_q8 = |pl: &mut Plan, norm: &str, down: &str, up: &str| -> Result<Mixer> {
+            let norm = pl.raw(g, norm)?;
+            let nd = g.tensor(down)?.dims[1] as usize;
+            let (dm, e1) = pl.rows_q8(g, down, nd.div_ceil(128) * 128)?;
+            let (um, e2) = pl.rows_q8(g, up, 0)?;
+            if q4spec::xcheck() { println!("q4: MTP mixer {down} / {up} -> Q8_0, max |error| / max |w| = {e1:.2e} / {e2:.2e}"); }
+            Ok(Mixer { norm, down: dm, up: um })
+        };
         let (mut plans, mut layers) = (vec![], vec![]);
         let (mut nkv, mut ngdn) = (0, 0);
         let mut mtp_plan: Option<(Plan, MtpW)> = None;
@@ -319,8 +388,11 @@ impl<'g> Q4<'g> {
             let n = |s: &str| format!("blk.{il}.{s}");
             let mut pl = Plan::default();
             let attn = !hp.recurrent[il];
-            let mix_a = mixer(&mut pl, &n("hc_attn_norm.weight"), &[n("hc_attn_down_inject.weight")], &n("hc_attn_up.weight"))?;
-            let mix_f = mixer(&mut pl, &n("hc_ffn_norm.weight"), &[n("hc_ffn_down_inject.weight")], &n("hc_ffn_up.weight"))?;
+            let q8 = il == nl && mtp_q8;
+            let mix_a = if q8 { mixer_q8(&mut pl, &n("hc_attn_norm.weight"), &n("hc_attn_down_inject.weight"), &n("hc_attn_up.weight"))? }
+                        else { mixer(&mut pl, &n("hc_attn_norm.weight"), &[n("hc_attn_down_inject.weight")], &n("hc_attn_up.weight"))? };
+            let mix_f = if q8 { mixer_q8(&mut pl, &n("hc_ffn_norm.weight"), &n("hc_ffn_down_inject.weight"), &n("hc_ffn_up.weight"))? }
+                        else { mixer(&mut pl, &n("hc_ffn_norm.weight"), &[n("hc_ffn_down_inject.weight")], &n("hc_ffn_up.weight"))? };
             let mut ly = Layer { attn, mix_a, mix_f, qkvz: Mat::default(), ab: Mat::default(), ab_pf: Mat::default(), convw: 0, dt: 0, ssm_a: 0, ssm_norm: 0,
                 ssm_out: Mat::default(), qkv: Mat::default(), qn: 0, kn: 0, wo: Mat::default(), idx: Mat::default(), ikn: 0, iqn: 0,
                 router: Mat::default(), gu: Mat::default(),
@@ -362,7 +434,8 @@ impl<'g> Q4<'g> {
                 if !attn { bail!("MTP block: attention layer expected"); }
                 let w = MtpW { eh: pl.rows(g, &[n("nextn.eh_proj.weight")])?, enorm: pl.raw(g, &n("nextn.enorm.weight"))?,
                                hnorm: pl.raw(g, &n("nextn.hnorm.weight"))?,
-                               head_mix: mixer(&mut pl, &n("nextn.hc_head_norm.weight"), &[n("nextn.hc_head_down.weight")], &n("nextn.hc_head_up.weight"))? };
+                               head_mix: if q8 { mixer_q8(&mut pl, &n("nextn.hc_head_norm.weight"), &n("nextn.hc_head_down.weight"), &n("nextn.hc_head_up.weight"))? }
+                                         else { mixer(&mut pl, &n("nextn.hc_head_norm.weight"), &[n("nextn.hc_head_down.weight")], &n("nextn.hc_head_up.weight"))? } };
                 mtp_plan = Some((pl, w));
             } else { plans.push(pl); }
             layers.push(ly);
@@ -413,6 +486,7 @@ impl<'g> Q4<'g> {
         let mut staging = None;
         let upload = |pl: &Plan, base: *mut c_void| -> Result<()> {
             for &(dst, ti, so, len) in &pl.copies { h.h2d_ptr(p(base, dst), &g.bytes(&g.tensors[ti])[so..so + len])?; }
+            for (dst, v) in &pl.host { h.h2d_ptr(p(base, *dst), v)?; }
             Ok(())
         };
         if stream {
@@ -486,6 +560,7 @@ impl<'g> Q4<'g> {
         if self.staged.get() != i {
             h.sync()?;
             for &(dst, ti, so, len) in &self.plans[i].copies { h.h2d_ptr(p(st.ptr, dst), &self.g.bytes(&self.g.tensors[ti])[so..so + len])?; }
+            for (dst, v) in &self.plans[i].host { h.h2d_ptr(p(st.ptr, *dst), v)?; }
             self.staged.set(i);
         }
         Ok(st.ptr)
