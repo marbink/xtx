@@ -308,6 +308,10 @@ pub struct Q4<'g> {
 /// MTP-only weights: eh_proj Q4_K [4096 -> 2048], enorm [2048], hnorm [8192], the MTP head mixer
 struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
 
+/// XTX_Q4_IC=1: apply the XTX_IC cache policy (non-temporal weight GEMVs) to the Qwen4 decode / MTP paths (default off
+/// until a full-model window shows a gain: on partial models it measured within +-2 %)
+pub(crate) fn q4_ic() -> bool { std::env::var("XTX_Q4_IC").map(|v| v == "1").unwrap_or(false) }
+
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
 
 #[path = "q4spec.rs"]
@@ -831,6 +835,7 @@ impl<'g> Q4<'g> {
         if let Some(&last) = self.run_layers.last() { d(format!("l_last-{last}"), r, HD)?; }
         d("result_norm".into(), b.mf.ptr, D)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head"));
+        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
         self.gemv(h, base, &self.head, b.mq.ptr, b.md.ptr, b.logits.ptr)
     }
 
@@ -860,7 +865,10 @@ impl<'g> Q4<'g> {
             self.run(h, &self.k.embed, (1, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).buf(&b.tok).buf(&b.r).i32(self.hp.n_vocab as i32).buf(&b.err))?;
             d("hc_init".into(), b.r.ptr, HD)?;
         } else { prof::seg(h, "decode step B"); }
+        // Opt Q4-5 (opt-in, XTX_Q4_IC=1): the Qwen3.6 Infinity Cache policy (XTX_IC groups, default "w,..."): the layer
+        // weights stream non-temporally (no IC allocation), the LM head keeps the default policy; same values
         let _nt = crate::model::NtOn::new(&self.ks.nt);
+        let _nr = q4_ic().then(|| crate::model::NtRole::new(&self.ks.ntrole, "w"));
         let range = match part { 1 => 0..split, 2 => split..self.run_layers.len(), _ => 0..self.run_layers.len() };
         for ri in range.clone() {
             let il = self.run_layers[ri];

@@ -72,6 +72,9 @@ impl VBufs {
 /// full_steps: draft steps 0..full_steps keep the full head (hybrid).
 pub struct DHead { w: Option<DevBuf>, map: Option<DevBuf>, mat: Mat, pub n: usize, pub full_steps: usize, pub bytes: usize, pub label: String }
 
+/// XTX_Q4_MTP_NT=0: the MTP block's weights keep the default cache policy (else they follow XTX_IC like the trunk)
+fn mtp_nt() -> bool { std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true) }
+
 fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
 /// XTX_CHECK=1: debug guard mode for the MTP path (host validation of the device token / position lists after the
@@ -184,7 +187,9 @@ impl<'g> Q4<'g> {
         let pend = !self.run_layers.is_empty();
         self.mixer_v(h, hb, &self.head_mix, nb, vb.li_a.ptr, vb.r.ptr, if pend { 9 } else { 0 }, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false)?;
         let _o = prof::op(|| Op::new("lm_head").lt("head").tok(nb));
+        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, hb, &self.head, vb.mq.ptr, vb.md.ptr, vb.logits.ptr, nb, D)?;
+        drop(_nr);
         let _o = prof::op(|| Op::new("argmax").lt("head").tok(nb));
         self.run(h, &vb.k.argmax_rows, (u, 1, 1), 1024, &mut Args::new().buf(&vb.logits).i32(self.vocab() as i32).buf(&vb.st))
     }
@@ -261,6 +266,7 @@ impl<'g> Q4<'g> {
         let eb = self.block(h, nl + 1)?;
         let mb = self.block(h, nl + 2)?;
         let h0 = if i == 0 { vb.pend.ptr } else { vb.mr.ptr };
+        let _nm = (!mtp_nt()).then(|| crate::model::NtRole::new(&self.ks.ntrole, "head"));
         let _o = prof::op(|| Op::new("mtp_in"));
         self.run(h, &vb.k.mtp_in, (1, 2 * HC as u32, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).ptr(p(vb.vt.ptr, 4 * i)).ptr(h0).ptr(null())
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).buf(&vb.cq).buf(&vb.cd).i32(self.hp.n_vocab as i32).buf(&b.err))?;
@@ -278,7 +284,9 @@ impl<'g> Q4<'g> {
             None => (hb, &self.head, null()),
         };
         let _o = prof::op(|| wop("lm_head", head).lt("head"));
+        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
         self.gemv(h, base, head, b.mq.ptr, b.md.ptr, b.logits.ptr)?;
+        drop(_nr);
         let n = head.nrows;
         let g = n.div_ceil(1024).clamp(1, 256) as u32;
         self.run(h, &self.k.argmax_mb, (g, 1, 1), 256, &mut Args::new().buf(&b.logits).i32(n as i32).ptr(p(vb.vt.ptr, 4 * (i + 1))).buf(&vb.dpos)
@@ -291,6 +299,7 @@ impl<'g> Q4<'g> {
         let nl = self.hp.n_layer();
         let ly = &self.layers[nl];
         let _ph = prof::phase("ingest");
+        let _nm = (!mtp_nt()).then(|| crate::model::NtRole::new(&self.ks.ntrole, "head"));
         let eb = self.block(h, nl + 1)?;
         let mb = self.block(h, nl + 2)?;
         let _o = prof::op(|| Op::new("mtp_in").tok(nb));
@@ -484,6 +493,10 @@ impl Spec {
     fn part(m: &Q4, h: &Hip, nd: usize, part: u32, dh: Option<&DHead>) -> Result<()> {
         let nb = nd + 1;
         let vb = m.vb();
+        // IC policy as the decode step (XTX_Q4_IC=1 + XTX_IC): trunk and MTP weights non-temporal, the LM heads (full / compact draft
+        // head) default; XTX_Q4_MTP_NT=0 keeps the MTP block's weights temporal
+        let _nt = crate::model::NtOn::new(&m.ks.nt);
+        let _nr = q4_ic().then(|| crate::model::NtRole::new(&m.ks.ntrole, "w"));
         match part {
             // D: drafts (+ the vt copy for the host's PLE gather)
             0 => { for i in 0..nd { m.draft_step(h, i, dh)?; } m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.hvt).i32(nb as i32)) }
