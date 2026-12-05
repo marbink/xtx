@@ -478,16 +478,31 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const _Float16 * 
     }
     if (lane == 0) scores[j] = sc;
 }
+// block-wide exclusive prefix sum of v over the 1024 threads (thread order); wt = 32 ints of LDS; *total = the sum
+static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total) {
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up(x, o, 32); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) wt[wv] = x;
+    __syncthreads();
+    int base = 0, tot = 0;
+    for (int w = 0; w < 32; ++w) { const int c = wt[w]; base += w < wv ? c : 0; tot += c; }
+    *total = tot;
+    return base + x - v;
+}
 // top-k pool selection -> sel[0] = number of 4-cell groups, sel[1] = position of the last selected key in the compact
 // scratch (the attention "pos"), sel[2..] = group indices in increasing order (the tail group last). One workgroup.
 // n_vis <= topk: every pool (dense attention). Else radix select (4 x 8 bits, scores >= 0 so the float bits order as
-// unsigned) of the topk-th largest value T, then the pools > T and the lowest-index pools == T, compacted in index order.
+// unsigned) of the topk-th largest value T, then the pools > T and the lowest-index pools == T, in index order.
+// Thread t holds the scores of pools [t * per, (t + 1) * per) in registers (per <= Q4_SEL_R: n_vis <= 1024 * Q4_SEL_R).
+#define Q4_SEL_R 64
 extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * __restrict__ scores, const int * __restrict__ posp,
         int topk, int * __restrict__ sel) {
     __shared__ unsigned hist[256];
     __shared__ unsigned sh_prefix, sh_k;
-    __shared__ int wsum[2][32];
-    __shared__ int sh_base[2];
+    __shared__ int wt[32];
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int pos = posp[0], nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
     const int ntop = min(nvis, topk);
@@ -496,57 +511,52 @@ extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * _
         for (int g = t; g < nvis; g += 1024) sel[2 + g] = g;
         return;
     }
+    const int per = (nvis + 1023) >> 10, j0 = t * per, cnt = max(0, min(per, nvis - j0));
+    unsigned u[Q4_SEL_R];
+#pragma unroll
+    for (int i = 0; i < Q4_SEL_R; ++i) u[i] = i < cnt ? __float_as_uint(scores[j0 + i]) : 0u;
     unsigned prefix = 0, mask = 0, k = topk;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
         if (t < 256) hist[t] = 0;
         __syncthreads();
-        for (int j = t; j < nvis; j += 1024) {
-            const unsigned u = __float_as_uint(scores[j]);
-            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1u);
-        }
+#pragma unroll
+        for (int i = 0; i < Q4_SEL_R; ++i)
+            if (i < cnt && (u[i] & mask) == prefix) atomicAdd(&hist[(u[i] >> shift) & 255], 1u);
         __syncthreads();
-        if (t == 0) {
-            unsigned cum = 0;
-            int b = 255;
-            for (; b > 0; --b) { if (cum + hist[b] >= k) break; cum += hist[b]; }
-            sh_prefix = prefix | ((unsigned) b << shift);
-            sh_k = k - cum;
+        // bins from the top: thread t < 256 looks at bin 255 - t; above = count in the higher bins
+        const int v = t < 256 ? (int) hist[255 - t] : 0;
+        int tot;
+        const int above = blk_excl_scan(v, wt, &tot);
+        if (t < 256 && (unsigned) above < k && (unsigned) (above + v) >= k) {
+            sh_prefix = prefix | ((unsigned) (255 - t) << shift);
+            sh_k = k - above;
         }
         __syncthreads();
         prefix = sh_prefix; k = sh_k; mask |= 255u << shift;
-        __syncthreads();
     }
     // prefix = T (exact bits), k = how many pools equal to T to take (lowest indices first)
-    if (t == 0) { sh_base[0] = 0; sh_base[1] = 0; }
-    __syncthreads();
-    for (int j0 = 0; j0 < nvis; j0 += 1024) {
-        const int j = j0 + t;
-        const unsigned u = j < nvis ? __float_as_uint(scores[j]) : 0u;
-        const bool gt = j < nvis && u > prefix, eq = j < nvis && u == prefix;
-        // exclusive ranks of eq among eq (index order) and of the selected among the selected
-        const unsigned long long beq = __ballot(eq);
-        const unsigned lmask = (1u << lane) - 1u;
-        if (lane == 0) wsum[1][wv] = __popcll(beq);
-        __syncthreads();
-        int eqbase = sh_base[1];
-        for (int w = 0; w < wv; ++w) eqbase += wsum[1][w];
-        const int eqrank = eqbase + __popc((unsigned) beq & lmask);
-        const bool take = gt || (eq && eqrank < (int) k);
-        const unsigned long long bt = __ballot(take);
-        if (lane == 0) wsum[0][wv] = __popcll(bt);
-        __syncthreads();
-        int tb = sh_base[0];
-        for (int w = 0; w < wv; ++w) tb += wsum[0][w];
-        if (take) sel[2 + tb + __popc((unsigned) bt & lmask)] = j;
-        __syncthreads();
-        if (t == 0) {
-            int a = 0, e = 0;
-            for (int w = 0; w < 32; ++w) { a += wsum[0][w]; e += wsum[1][w]; }
-            sh_base[0] += a; sh_base[1] += e;
-        }
-        __syncthreads();
+    int neq = 0;
+#pragma unroll
+    for (int i = 0; i < Q4_SEL_R; ++i) neq += (i < cnt && u[i] == prefix);
+    int tot;
+    int eqr = blk_excl_scan(neq, wt, &tot);
+    int ntake = 0;
+#pragma unroll
+    for (int i = 0; i < Q4_SEL_R; ++i) {
+        const bool eq = i < cnt && u[i] == prefix;
+        ntake += (i < cnt && u[i] > prefix) || (eq && eqr < (int) k);
+        eqr += eq;
     }
+    int out = 2 + blk_excl_scan(ntake, wt, &tot);
+    eqr -= neq;
+#pragma unroll
+    for (int i = 0; i < Q4_SEL_R; ++i) {
+        const bool eq = i < cnt && u[i] == prefix;
+        if ((i < cnt && u[i] > prefix) || (eq && eqr < (int) k)) sel[out++] = j0 + i;
+        eqr += eq;
+    }
+    (void) lane; (void) wv;
 }
 // copy the selected 4-cell groups of both kv heads (f16 tiled layout, k_off / v_off of prefill.hip) to the compact
 // scratch caches: group i of the list -> scratch cells 4i..4i+3. grid (max groups, 2 kv heads) x 64

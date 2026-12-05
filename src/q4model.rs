@@ -180,6 +180,7 @@ impl<'g> Q4<'g> {
         let max_dense = hp.idx_top_k + hp.kpool.saturating_sub(1);
         let qsa = ctx > max_dense && std::env::var("XTX_Q4_QSA").map(|v| v != "0").unwrap_or(true);
         if ctx > max_dense && !qsa { println!("q4: WARNING ctx {ctx} > {max_dense} with XTX_Q4_QSA=0: dense attention, tokens beyond {max_dense} of context differ from the reference model"); }
+        if qsa && ctx / 4 > 65536 { bail!("QSA: ctx {ctx} > 262144 (q4_idx_select holds at most 64 pools per thread)"); }
         if qsa && (hp.kpool != 4 || hp.idx_dim != 128 || hp.idx_heads != 4 || hp.idx_top_k != 2048) { bail!("QSA kernels expect 4-cell pools, 4 x 128 indexer heads, top-k 2048"); }
         let nsplit = (ctx / 256).clamp(1, 256);
         let run_layers = run_layers.unwrap_or_else(|| (0..nl).collect());

@@ -15,7 +15,7 @@ NAME=xtx-q4diag-$$
 CARD=$(ls -d /sys/class/drm/card*/device 2>/dev/null | while read -r d; do [ -f "$d/gpu_busy_percent" ] && echo "$d" && break; done)
 BIN=/app/llama; [ -n "${LLAMA_SERVER:-}" ] && BIN=/app/llama-server
 NET=""; [ -n "${PORT:-}" ] && NET="-p 127.0.0.1:$PORT:$PORT"
-docker run -d --rm --name $NAME --entrypoint= $XTX_GPU ${DENV:-} $NET -v $XTX_MODELS:/models:ro -v $PWD/out:/w/out "$IMG" $BIN "$@" > /dev/null || exit 1
+docker run -d --name $NAME --entrypoint= $XTX_GPU ${DENV:-} $NET -v $XTX_MODELS:/models:ro -v $PWD/out:/w/out "$IMG" $BIN "$@" > /dev/null || exit 1
 echo "$NAME" > "$OUT.name"
 t0=$(date +%s)
 : > "$OUT.samples"
@@ -33,5 +33,5 @@ while docker inspect -f '{{.State.Running}}' $NAME 2>/dev/null | grep -q true; d
   sleep "${SAMPLE:-5}"
 done
 docker logs $NAME > "$OUT.log" 2>&1
-docker stop -t 2 $NAME > /dev/null 2>&1
+docker stop -t 2 $NAME > /dev/null 2>&1; docker rm $NAME > /dev/null 2>&1
 echo "done after $(( $(date +%s) - t0 )) s" >> "$OUT.samples"
