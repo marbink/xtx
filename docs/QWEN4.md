@@ -542,8 +542,8 @@ round is drafting (estimated). Levers, not implemented: a compact draft LM head 
 Q8 MTP mixers, batched ingest, fewer drafts when acceptance is low. Acceptance at depth: llama.cpp drops the same way
 on the same prompts (54 / 50 / 34 %), so it is mostly the text, not an xtx effect (to be confirmed after the fix).
 
-**Not yet measured / open.** Full-model identity and MTP speed after the fix (re-check: `XTX_CHECK=1 DEPTHS=2048
-tools/q6_window.sh "ident tg"`). The draft path has no
+**Not yet measured / open.** Full-model identity and MTP speed after the fix (re-check: `XTX_CHECK=1 tools/q6_window.sh ident;
+DEPTHS=2048 tools/q6_window.sh tg`; tg without XTX_CHECK, whose per-round sync would distort the timing). The draft path has no
 llama.cpp oracle of its own (the probe has no MTP head dump); its correctness evidence is the acceptance rate. The hipGraph
 round path with the PLE layer and the full LM head ran in window 1 without faults.
 MTP with `XTX_Q4_PREFILL=layer` and with q8_0 KV is refused; the MTP mixers and the MTP ingest run unfused / per token
