@@ -426,6 +426,15 @@ static __device__ __forceinline__ void q4k_scale_min(const uint8_t * q, int j, i
     if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
     else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
+// the same 6-bit scale / min from the 12 scale bytes held in three dwords, with shifts only: indexing the bytes of a
+// register array with a run-time j (the Wide<> unit) made the compiler spill it to scratch (136 bytes per lane in
+// every Q4_K GEMV kernel, ~2x slower); the integers, and so every result, are unchanged
+static __device__ __forceinline__ void q4k_sm_reg(const uint32_t sc[3], int j, int & s, int & m) {
+    const int sh = 8 * (j & 3);
+    const uint32_t a = sc[0] >> sh, b = sc[1] >> sh, c = sc[2] >> sh;   // bytes j & 3, (j & 3) + 4, (j & 3) + 8
+    if (j < 4) { s = a & 63; m = b & 63; }
+    else { s = (c & 0xF) | (((a >> 6) & 3) << 4); m = ((c >> 4) & 0xF) | (((b >> 6) & 3) << 4); }
+}
 struct T_Q4_K {
     static constexpr int QK = 256, BYTES = 144, UNITS = 8;
     static constexpr int TAB_BYTES = 0;
@@ -460,8 +469,8 @@ struct T_Q4_K {
             xsh = DOT4US(0x01010101u, uh[k], xsh);
         }
         int sc0, m0, sc1, m1;
-        q4k_scale_min((const uint8_t *) r.sc, 2*j, sc0, m0);
-        q4k_scale_min((const uint8_t *) r.sc, 2*j + 1, sc1, m1);
+        q4k_sm_reg(r.sc, 2*j, sc0, m0);
+        q4k_sm_reg(r.sc, 2*j + 1, sc1, m1);
         const float d0 = xd[2*j], d1 = xd[2*j + 1];
         return h2f(r.dm & 0xFFFF) * (d0 * (float) __mul24(sl, sc0) + d1 * (float) __mul24(sh, sc1))
              - h2f(r.dm >> 16) * (d0 * (float) __mul24(xsl, m0) + d1 * (float) __mul24(xsh, m1));
