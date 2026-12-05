@@ -754,3 +754,20 @@ before the prefill when the set changes; the captured round graphs stay valid). 
   `--draft-variants 32768,p32768` identical to plain.
 - If the window shows a residual loss at 128k, the alternative is the full head above a context threshold (decided by
   the tg rows full vs p32768 per depth).
+
+### 13.7 QSA at 128k: K / V gather and pool scoring (item 2; nothing kept)
+Partial model (layer 3, synthetic depth, profiler), per attention layer at 128k: gather 22.0 us + attention over the
+gathered scratch (fdx) 20.8 us; pool scoring 13.7 us.
+- Attention reading the selection in place (an `fdx` variant: key k = cache cell 4 sel[2 + k / 4] + k % 4, no gather,
+  no scratch): bit-identical (q4-forward decode logits and attn_output of the last 256 steps of a 12k prompt equal to
+  the gather path), but 55-57 us instead of 43 (22 + 21) at 32k and 128k, also with the split's group indices staged
+  in LDS: the attention runs 18 workgroups (9 splits x 2 kv heads) whose scattered 8-byte V loads cannot overlap as the
+  gather's 1026 blocks do. Dropped.
+- Gather with one block per 16-key scratch tile (32-byte V row writes instead of 8-byte pieces, 129 blocks x 256):
+  bit-identical, 22.0 -> 29.4 us (less parallelism). Dropped.
+- V layout: the decode and prefill attention read V as WMMA A fragments from dim-major 16 x 16 tiles (frag_v), so a
+  cell-major V (a 4-cell group = 16 x 128 contiguous bytes, as K) needs a transposing fragment load in every attention
+  kernel (prefill fattn / fattn_qsa, fdx, the verify) and every V writer: values would stay exact, but the gather can
+  save at most its ~3x line over-read (~10 us per layer at 128k, ~0.1 ms per token); not done in this pass.
+- Pool scoring reads the f16 pooled keys at ~760 GB/s (8.4 MB per layer at 128k); fewer bytes would need a lower key
+  precision (selection changes): not done.
