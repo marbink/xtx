@@ -464,11 +464,22 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = f32x8{};
     for (int jb = j0; jb < jh; jb += 64) {
+        // QM: kp bit pt = some token of the pair keeps a key of the 16-key tile pt (wave-uniform). A tile no token keeps
+        // contributes exp(-inf) = 0 to the online softmax: its Q.K and P.V products are skipped (a block with none is
+        // skipped whole). need = a superset of the kept tiles: causal and (the tail pool may be in the tile or one of its
+        // 4 pools is selected; the pools of a 64-key block are 16 bits of one mask word).
+        unsigned kp = 15u;
         if constexpr (QM) {
-            // a block where neither token of the pair keeps a key is an exact no-op of the online softmax: skip it
-            const int g0 = jb >> 2;
-            const bool need = pcol >= jb && (((jb + 63) >> 2) >= ((pcol + 1) >> 2) || ((qm[g0 >> 5] >> (g0 & 31)) & 0xffffu) != 0u);
-            if (!__any(need)) continue;
+            const int g0 = jb >> 2, tailp = (pcol + 1) >> 2;
+            const unsigned bits = (qm[g0 >> 5] >> (g0 & 31)) & 0xffffu;
+            kp = 0u;
+#pragma unroll
+            for (int pt = 0; pt < 4; ++pt) {
+                const int tb = jb + 16 * pt;
+                const bool need = pcol >= tb && (((tb + 15) >> 2) >= tailp || ((bits >> (4 * pt)) & 15u) != 0u);
+                if (__any(need)) kp |= 1u << pt;
+            }
+            if (kp == 0u) continue;
         }
         f32x8 s[4];
 #pragma unroll
@@ -478,6 +489,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
             const h16x16 b = frag_x16(qrow + c * 16, hi);
 #pragma unroll
             for (int pt = 0; pt < 4; ++pt) {
+                if (!((kp >> pt) & 1u)) continue;        // uniform
                 const h16x16 a = frag_k<KQ>(kc, ctx, (jb >> 4) + pt, c, col, hi);
                 s[pt] = wmma(a, b, s[pt]);
             }
@@ -511,6 +523,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
         for (int i = 0; i < 16; ++i) o[i] *= corr;
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
+            if (!((kp >> pt) & 1u)) continue;            // uniform: P = 0 in the whole tile
             h16x16 b;
 #pragma unroll
             for (int v = 0; v < 8; ++v) {

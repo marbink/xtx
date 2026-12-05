@@ -700,3 +700,17 @@ bitwise identical to c10108f.
   (estimate, NOT measured): 10 attention layers -> ~0.1 / 0.15 ms of the 7.0 / 7.5 ms plain step at 32k / 128k.
 - Tried and dropped: wave-aggregated atomics for the 3 most common bins (slower: the loops are issue-bound, not
   atomic-bound), 4 pools per wave in q4_idx_score (bitwise equal, but 13.7 -> 17.3 us at 128k in the model).
+
+### 13.3 QSA prefill attention: skip 16-key tiles no token of the pair keeps
+`fattn_qsa` (batched prefill, one wave = a pair of query tokens x the 8 heads of a kv head) walked every 64-key block up
+to the pair's position and skipped a block only if neither token kept any of its 16 pools, which at real selection
+densities (512 pools per token) almost never happens: QSA prefill cost grew like dense attention. Now the Q.K and P.V
+products of each 16-key WMMA tile (4 pools) that neither token keeps are skipped (wave-uniform; the skipped scores are
+masked to -inf anyway, so P = 0 there and the online softmax is unchanged). Exact: q4-forward logits (last 64
+positions of a 12k-token prompt, QSA active) bitwise identical to c10108f (with 13.2).
+- Partial model (layer 3 only, test head; the prompt is this repository's QWEN4.md repeated, whose repeated text makes
+  the selections denser than in real text), PP: 48k tokens ub 1024 46.9k -> 54.0k tok/s, 128k tokens ub 256 15.2k ->
+  21.3k tok/s (both with 13.2); fattn_qsa per 512-token ubatch at 8k / 16k depth 6.31 -> 5.34 / 10.22 -> 8.26 ms.
+  Full-model PP: not measured (window).
+- decode-bench `--profile` with `--pp-reps` now also profiles one prefill (segments `prefill ub U d<depth>`);
+  `q4-forward --decode --last N` keeps the last N logits rows (was: all, then an index panic).

@@ -75,7 +75,7 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
                 let mut d1 = |name: &str, ptr: *mut std::ffi::c_void, n: usize| dumpf(name, i, ptr, n);
                 m.step(&h, Some(&mut d1))?;
                 h.sync()?;
-                logits.push(m.logits(&h)?);
+                if i >= from { logits.push(m.logits(&h)?); }   // --last N: the last N positions only (as the prefill)
             }
         } else {
             let mut onl = |_i: usize, l: &[f32]| -> Result<()> { logits.push(l.to_vec()); Ok(()) };
@@ -167,6 +167,19 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         }
         ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
         println!("prefill reps: {} tokens, {reps} warm runs: median {:.1} tok/s (min {:.1}, max {:.1}){tag}", prompt.len(), ts[ts.len() / 2], ts[0], ts[ts.len() - 1]);
+        // --profile: one more prefill, profiled (segment "prefill <N>")
+        if profiling {
+            m.reset(&h)?;
+            h.sync()?;
+            prof::enable(true);
+            prof::gap_label("prefill");
+            prof::seg(&h, &format!("prefill {}", prompt.len()));
+            m.prefill(&h, &[], &prompt, None, None)?;
+            h.sync()?;
+            prof::harvest(&h)?;
+            prof::enable(false);
+            prof::seg_ref(&format!("prefill {}", prompt.len()), 1e3 * prompt.len() as f64 / ts[ts.len() / 2], "decode-bench --pp-reps median (unprofiled)");
+        }
         seq = feed(&m)?;
     }
     m.launches.set(0);

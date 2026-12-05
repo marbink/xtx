@@ -21,7 +21,7 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 STEPS=${1:-"build ident tg${LLAMA:+ llama}"}
 M=${XTX_Q4_MODEL:-/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf}
-BASE_REV=${BASE_REV:-0fd2a8d}
+BASE_REV=${BASE_REV:-c10108f}   # docs/QWEN4.md 13.1 (the 2026-12-05 window's defaults)
 BASE=out/opt/base
 O=${O:-out/q4optw/window-$(date +%Y%m%d-%H%M)}; mkdir -p $O
 B="--budget-mb 23500"
