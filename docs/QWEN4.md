@@ -782,3 +782,22 @@ gathered scratch (fdx) 20.8 us; pool scoring 13.7 us.
   IQ3_XXS gate 7.41 vs 6.88 us, IQ3_S down 8.45 vs 7.49, IQ4_XS gate 8.55 vs 8.40, Qwen3.6 IQ2_S gate 6.93 vs 6.40,
   Q4_K attn_q (8192 x 2048) 15.09 vs 14.01 us. The decode is within 7-13 % of the probe's load time for the access
   pattern itself; a load-time repack (item 4a) would have to beat the probe, not the decode: not done in this pass.
+
+### 13.9 Window 3 follow-up: the 32k "regression", fattn_qsa mask, items 4b / 4c
+- Window 3 at 32k (HEAD d96747b vs c10108f): plain 136.7 vs 141.1 tok/s, first-32k MTP2 192.1 vs 213.1. Partial-model
+  A/B of the two binaries (interleaved, 5 runs each): plain decode at a 32k fill 0.257 / 0.253 vs 0.257 / 0.262 ms; MTP
+  round (`--layers none`, 32k fill) 0.736-0.879 vs 0.757-0.903 ms over 6 + 6 runs; PP 2k 229.5-231.6k vs 230.1-231.6k
+  tok/s. No regression is visible; one profiled base run had every unchanged kernel ~30 % slower than the head run,
+  i.e. the spread is run-to-run (clocks / other GPU users). In window 3 itself head MTP2 first-32k (192.1) is below
+  head MTP3 first-32k (192.3), against every other depth, and head PP 32k ranged 3812-4132. Window: 3 runs (was 2) per
+  depth <= 40k.
+- fattn_qsa: the per-key pool test (a mask-word load per key) now uses the 16 pool bits of the 64-key block already
+  loaded for the tile skip; also in the tail pass. Bit-identical (q4-forward prefill logits and attn_output of a 12k
+  prompt equal). Partial model, 20.5k prompt, ub 512: PP 69.3k -> 73.7k tok/s. fattn_qsa scratch 388 -> 448 B,
+  fattn_qsa_t 300 -> 0 B: the spill count did not predict time (a readfirstlane of the tile bits: 472 B, not kept).
+- 4c (GDN state f16): decode `gdn_bw_q4_ab` 8.7 us per layer with a 5.0 us byte bound at f32 state; f16 halves the
+  state bytes, at most ~2.5 us x 30 GDN layers ~ 75 us per token (~1 % at 7 ms), and the state format is shared by the
+  prefill chunk kernels, the MTP verify and its snapshots: not done (inexact, opt-in, ~1 % bound).
+- 4b (int8 WMMA prefill): on gfx1100 the iu8 WMMA has the f16 rate (datasheet, not measured here), and the largest
+  prefill GEMM (Q8_0 attn_qkv) already runs near that rate by its operation count (estimate); the gain would be the
+  dequant only, with activation quantisation error: not done.

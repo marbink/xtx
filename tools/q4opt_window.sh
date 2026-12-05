@@ -148,7 +148,7 @@ if has tg; then
   for d in $DEPTHS; do
     case $d in
       $D0) R=${RUNS0:-3}; PR=${PPR:-3}; HM=${HM0:-1,2,3,a3}; BM=${BM0:-2,3,a3} ;;
-      *) R=${RUNSD:-2}; PR=${PPR:-3}; [ $d -gt 40000 ] && { R=1; PR=${PPR:-2}; }; HM=${HMD:-2,3,a3}; BM=${BMD:-2,a3} ;;
+      *) R=${RUNSD:-3}; PR=${PPR:-3}; [ $d -gt 40000 ] && { R=1; PR=${PPR:-2}; }; HM=${HMD:-2,3,a3}; BM=${BMD:-2,a3} ;;
     esac
     # draft heads: full + the default (first $DVN rows); base: the default head only; PP: median of $PR warm prefills
     dbench head head $d $R --pp-reps $PR --mtp $HM --draft-variants 0,$DVN,p$DVN

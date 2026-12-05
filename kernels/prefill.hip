@@ -339,7 +339,10 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
                     s[pt] = wmma(a, b, s[pt]);
                 }
             }
-            // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi)
+            // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi); QM: qsa_keep from the
+            // block's 16 pool bits (jb % 64 == 0: one mask word; pool of key j = jb / 4 + 4 pt + v / 2)
+            const int tailp = (pcol + 1) >> 2;
+            const unsigned bits = QM ? (qm[(jb >> 2) >> 5] >> ((jb >> 2) & 31)) & 0xffffu : 0u;
             float mx = -INFINITY;
 #pragma unroll
             for (int pt = 0; pt < 4; ++pt)
@@ -347,7 +350,7 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
                 for (int v = 0; v < 8; ++v) {
                     const int j = jb + pt * 16 + 2 * v + hi;
                     if (j > pcol || j >= j1) s[pt][v] = -INFINITY;
-                    if constexpr (QM) { if (j <= pcol && !qsa_keep(qm, pcol, j)) s[pt][v] = -INFINITY; }
+                    if constexpr (QM) { if (j <= pcol && !((j >> 2) >= tailp || ((bits >> (4 * pt + v / 2)) & 1u))) s[pt][v] = -INFINITY; }
                     mx = fmaxf(mx, s[pt][v]);
                 }
             mx = fmaxf(mx, xshf<16>(mx));
@@ -468,10 +471,10 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
         // contributes exp(-inf) = 0 to the online softmax: its Q.K and P.V products are skipped (a block with none is
         // skipped whole). need = a superset of the kept tiles: causal and (the tail pool may be in the tile or one of its
         // 4 pools is selected; the pools of a 64-key block are 16 bits of one mask word).
-        unsigned kp = 15u;
+        unsigned kp = 15u, bits = 0u;
+        const int g0 = jb >> 2, tailp = (pcol + 1) >> 2;
         if constexpr (QM) {
-            const int g0 = jb >> 2, tailp = (pcol + 1) >> 2;
-            const unsigned bits = (qm[g0 >> 5] >> (g0 & 31)) & 0xffffu;
+            bits = (qm[g0 >> 5] >> (g0 & 31)) & 0xffffu;
             kp = 0u;
 #pragma unroll
             for (int pt = 0; pt < 4; ++pt) {
@@ -502,7 +505,8 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
             for (int v = 0; v < 8; ++v) {
                 const int j = jb + pt * 16 + 2 * v + hi;
                 if (j > pcol || j >= j1) s[pt][v] = -INFINITY;
-                if constexpr (QM) { if (j <= pcol && !qsa_keep(qm, pcol, j)) s[pt][v] = -INFINITY; }
+                // qsa_keep from the block's 16 pool bits (g - g0 = 4 pt + v / 2 < 16: the same mask word, no load per key)
+                if constexpr (QM) { if (j <= pcol && !((j >> 2) >= tailp || ((bits >> (4 * pt + v / 2)) & 1u))) s[pt][v] = -INFINITY; }
                 mx = fmaxf(mx, s[pt][v]);
             }
         mx = fmaxf(mx, xshf<16>(mx));
