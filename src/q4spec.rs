@@ -442,7 +442,11 @@ impl<'g> Q4<'g> {
 
 /// round driver (graphs per (drafts, QSA short path, part) captured on first use; eager with --stream)
 pub struct Spec {
+    /// drafts per round (the maximum with an adaptive policy)
     pub nd: usize,
+    /// draft count per round (Qwen3.6 Opt 7 NdPolicy; fixed nd unless --mtp-adaptive): the verify is exact for every
+    /// draft count, so the policy changes only speed; deterministic (a function of this generation's acceptance)
+    pub pol: crate::ndpol::NdPolicy,
     /// compact draft head (None: the full head)
     pub dh: Option<DHead>,
     graphs: bool,
@@ -455,8 +459,22 @@ impl Spec {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()? })
+        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()? })
     }
+    /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
+    /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
+    /// head) / 1.6 (compact head); from the Q6 window (plain step 6.8 ms, +2.3 ms per draft before the MTP fusions)
+    pub fn with_policy(mut self, a: &[String], def: &str) -> Result<Self> {
+        let compact = self.dh.is_some();
+        let mut p = crate::ndpol::NdPolicy::from_args(a, self.nd, def, compact)?;
+        let given = |f: &str, e: &str| crate::opt(a, f).is_some() || std::env::var(e).is_ok();
+        let custom = if compact { given("--mtp-cost-compact", "XTX_MTP_COST_COMPACT") || given("--mtp-cost", "XTX_MTP_COST") } else { given("--mtp-cost", "XTX_MTP_COST") };
+        if !custom { (p.c0, p.c1, p.cpos) = (7.0, if compact { 1.6 } else { 2.0 }, 0.006); }
+        self.pol = p;
+        Ok(self)
+    }
+    /// start of a generation: the adaptive policy forgets its acceptance history
+    pub fn reset(&mut self) { self.pol.reset(); }
     /// compact draft head for the drafts of this Spec (set before the first round: graphs are captured with it)
     pub fn with_draft(mut self, dh: Option<DHead>) -> Result<Self> {
         if !self.g.is_empty() { bail!("with_draft after round graphs were captured"); }
@@ -491,9 +509,11 @@ impl Spec {
     /// forced: test mode, these draft tokens replace the MTP drafts (eager). Returns the emitted tokens (pending + the
     /// accepted drafts); the new pending token is the last target.
     pub fn round(&mut self, m: &Q4, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>) -> Result<(Vec<i32>, i32)> {
-        let (nd, nb) = (self.nd, self.nd + 1);
         let vb = m.vb();
         let pos = hist.len() + m.pos_shift.get();
+        // draft count of this round (forced drafts: always nd); never past the context end
+        let nd = if forced.is_some() { self.nd } else { self.pol.choose(pos).min(self.nd) }.min(m.ctx.saturating_sub(pos + 1));
+        let nb = nd + 1;
         let nv = m.vocab() as i32;
         // host guards (always): positions of the round inside the caches, token ids inside the vocabulary
         if pos + nb > m.ctx { bail!("MTP round at position {pos} with {nb} tokens exceeds ctx {}", m.ctx); }
@@ -554,6 +574,7 @@ impl Spec {
             if p2 != pos + res[0] as usize + 1 { bail!("XTX_CHECK: pos {p2} after the round, expected {}", pos + res[0] as usize + 1); }
         }
         let n = res[0] as usize;
+        self.pol.observe(nd, n);
         let mut out = vec![pending];
         out.extend_from_slice(&res[1..1 + n]);
         Ok((out, res[1 + n]))

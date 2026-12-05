@@ -237,7 +237,8 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     }
     // --mtp N: speculative decoding with the MTP block (N drafts per round), same prompt / depth, n tokens, median of 3;
     // the emitted tokens must equal the plain greedy ones above
-    let nd = mtp_n(a);
+    // --mtp L: comma list of draft counts N (fixed) or aN (adaptive, at most N drafts), each measured below
+    let mtps = mtp_list(a)?;
     // --draft-variants V1,V2,..: V = N[@K] (draft vocabulary N, 0 = full head; K full-head draft steps), each measured
     // with its own Spec (compact head + round graphs) on the same prompt; default: one variant from the DRAFT flags
     let dfile = opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
@@ -245,11 +246,14 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         Some(v) => v.split(',').map(|x| { let (n, k) = x.split_once('@').unwrap_or((x, "0")); Ok((n.parse()?, k.parse()?)) }).collect::<Result<_>>()?,
         None => vec![(opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(0), opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
     };
-    for &(dvn, dvk) in if nd > 0 { &variants[..] } else { &[] } {
+    let cfgs: Vec<((usize, bool), (usize, usize))> = mtps.iter().flat_map(|&x| variants.iter().map(move |&v| (x, v))).collect();
+    for &((nd, adaptive), (dvn, dvk)) in &cfgs {
         let plain: Vec<i32> = seq[prompt.len()..].to_vec();
         let dh = m.draft_head(&h, dvn, dfile.as_deref(), dvk)?;
-        let vtag = match &dh { Some(d) => format!(" [draft head {} @{}, {:.1} MB]", d.label, d.full_steps, d.bytes as f64 / 1e6), None => String::new() };
-        let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?;
+        let mut vtag = match &dh { Some(d) => format!(" [draft head {} @{}, {:.1} MB]", d.label, d.full_steps, d.bytes as f64 / 1e6), None => String::new() };
+        let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?.with_policy(a, if adaptive { "on" } else { "off" })?;
+        if sp.pol.on() { vtag += &format!(" [adaptive: {}]", sp.pol.describe()); }
+        let lab = if adaptive { format!("MTPa{nd}") } else { format!("MTP{nd}") };
         let mut runs = vec![];
         let mut last = (vec![], 0usize, 0u64, 0u64);
         for _ in 0..nruns {
@@ -259,6 +263,8 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
             let mut out = vec![];
             let mut rounds = 0;
             m.spec_start(&h)?;
+            sp.reset();
+            sp.pol.reset_stats();
             let t0 = Instant::now();
             while out.len() < n {
                 let (em, nx) = sp.round(&m, &h, &hist, pending, None)?;
@@ -279,9 +285,10 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         let (out, rounds, dr, ac) = last;
         let k = plain.len().min(out.len());
         let same = out[..k] == plain[..k];
-        println!("MTP{nd} tokens: {:?}", &out[..16.min(out.len())]);
-        println!("MTP{nd} identity vs plain greedy ({k} tokens): {}{vtag}", if same { "IDENTICAL" } else { "DIFFERENT" });
-        println!("MTP{nd} decode {n} tokens after a {}-token prompt{} (PLE {}, readback per round): median of {nruns} runs {:.3} ms/token wall -> {:.1} tok/s; \
+        if sp.pol.on() { vtag += &format!(" [rounds per nd {}]", sp.pol.hist_str()); }
+        println!("{lab} tokens: {:?}", &out[..16.min(out.len())]);
+        println!("{lab} identity vs plain greedy ({k} tokens): {}{vtag}", if same { "IDENTICAL" } else { "DIFFERENT" });
+        println!("{lab} decode {n} tokens after a {}-token prompt{} (PLE {}, readback per round): median of {nruns} runs {:.3} ms/token wall -> {:.1} tok/s; \
                   acceptance {ac}/{dr} = {:.1} %, {:.2} tokens per round ({rounds} rounds, last run){tag}{vtag}",
                  prompt.len(), if fill > 0 { format!(" + synthetic depth {fill}") } else { String::new() }, if m.ple_on() { "on" } else { "off" },
                  med, 1000.0 / med, 100.0 * ac as f64 / dr.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64);
@@ -310,7 +317,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         if !m.ple_on() { prof::seg_ref("decode step", wall / n as f64, "q4 decode-bench median wall per token (readback), no profiler"); }
         println!("decode (profiled): {pms:.3} ms/token GPU-event, {pwall:.3} ms/token wall (unprofiled wall {:.3})", wall / n as f64);
         dp.destroy(&h)?;
-        // --mtp N: the speculative rounds too (segment "q4 mtpN round": drafts, verify, ingest, replay / finish)
+        // --mtp N: the speculative rounds too (segment "q4 mtpN round": drafts, verify, ingest, replay / finish), with the
+        // largest fixed draft count of the list
+        let nd = mtps.iter().filter(|x| !x.1).map(|x| x.0).max().unwrap_or(0);
         if nd > 0 {
             let s = feed(&m)?;
             let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(m.draft_head_args(&h, a)?)?;
@@ -339,8 +348,18 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     Ok(())
 }
 
-/// --mtp N: N MTP drafts per round (0 = plain decode)
-fn mtp_n(a: &[String]) -> usize { opt(a, "--mtp").map(|v| v.parse().unwrap()).unwrap_or(0) }
+/// --mtp N: N MTP drafts per round (0 = plain decode); decode-bench: a list (see mtp_list), the largest count here
+fn mtp_n(a: &[String]) -> usize { mtp_list(a).map(|v| v.iter().map(|x| x.0).max().unwrap_or(0)).unwrap_or(0) }
+/// --mtp L: comma list of N (fixed N drafts) or aN (adaptive draft count, at most N), N in 1..=4
+fn mtp_list(a: &[String]) -> Result<Vec<(usize, bool)>> {
+    let Some(v) = opt(a, "--mtp") else { return Ok(vec![]) };
+    v.split(',').filter(|x| !x.is_empty() && *x != "0").map(|x| {
+        let (ad, n) = match x.strip_prefix('a') { Some(r) => (true, r), None => (false, x) };
+        let n: usize = n.parse().with_context(|| format!("--mtp {x}"))?;
+        if n == 0 || n > 4 { bail!("--mtp {x}: 1..4 drafts"); }
+        Ok((n, ad))
+    }).collect()
+}
 
 /// minimal Qwen4 chat rendering of one user message (docs/QWEN4.md 2.8; the full template is phase 3)
 fn chat_q4(text: &str, nothink: bool) -> String {
@@ -384,7 +403,9 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let mut spec = if nd > 0 {
         let dh = m.draft_head_args(&h, a)?;
         if let Some(d) = &dh { println!("draft head: {} ids, full head in draft steps < {}, {:.1} MB", d.label, d.full_steps, d.bytes as f64 / 1e6); }
-        Some(crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?)
+        let sp = crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?;
+        if sp.pol.on() { println!("mtp policy: {}", sp.pol.describe()); }
+        Some(sp)
     } else { None };
     let mut ident = (0, 0);
     for (f, toks) in &prompts {
@@ -430,6 +451,8 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
                 // MTP rounds (forced: --mtp-force = the drafts are the plain greedy continuation with every 3rd one
                 // replaced, a rollback test whose output must still be the plain greedy one)
                 m.spec_start(&h)?;
+                sp.reset();
+                sp.pol.reset_stats();
                 let mut rows_cmp = (0usize, 0usize);
                 let mut pending = first;
                 seq.pop();
@@ -471,7 +494,8 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
             let tg_s = t1.elapsed().as_secs_f64();
             if spec.is_some() {
                 let (dr, ac) = m.spec_stats(&h)?;
-                println!("MTP: {rounds} rounds, drafted {dr}, accepted {ac} ({:.1} %), {:.2} tokens per round",
+                let pol = spec.as_ref().filter(|s| s.pol.on()).map(|s| format!(", rounds per nd {}", s.pol.hist_str())).unwrap_or_default();
+                println!("MTP: {rounds} rounds, drafted {dr}, accepted {ac} ({:.1} %), {:.2} tokens per round{pol}",
                          100.0 * ac as f64 / dr.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64);
             }
             println!("generated ids: {}", out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
