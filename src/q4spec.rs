@@ -207,7 +207,7 @@ impl<'g> Q4<'g> {
         let u = nb as u32;
         if ly.router.q != Some(QType::F32) { bail!("MTP verify: F32 router expected"); }
         let _o = prof::op(|| Op::new("router").lt("moe").tok(nb));
-        self.run(h, &self.k.router, (257usize.div_ceil(8) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)
+        self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)
             .buf(&vb.router).buf(&vb.ids).buf(&vb.wts).buf(&vb.cnt))?;
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: vb.ids.ptr, nslots: 8 * nb, x_stride: xs };
         let ms = &ly.gu_sh;

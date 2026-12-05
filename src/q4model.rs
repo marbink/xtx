@@ -803,7 +803,7 @@ impl<'g> Q4<'g> {
         // MoE: router (+ shared gate) on the f32 mixed input, routing, gate/up (+ swiglu), down; combined later
         if self.fuse && ly.router.q == Some(QType::F32) {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
-            self.run(h, &self.k.router, (257usize.div_ceil(8) as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&b.mf)
+            self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&b.mf)
                 .buf(&b.router).buf(&b.ids).buf(&b.wts).buf(&b.cnt))?;
         } else {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe"));

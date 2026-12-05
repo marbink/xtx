@@ -771,3 +771,14 @@ gathered scratch (fdx) 20.8 us; pool scoring 13.7 us.
   save at most its ~3x line over-read (~10 us per layer at 128k, ~0.1 ms per token); not done in this pass.
 - Pool scoring reads the f16 pooled keys at ~760 GB/s (8.4 MB per layer at 128k); fewer bytes would need a lower key
   precision (selection changes): not done.
+
+### 13.8 Router F32 path (item 4d) and GEMV measurements (items 3 / 4a)
+- `q4_router` (F32 router + shared gate, 2048 -> 257, routing by the last workgroup): one row per wave (65 workgroups
+  instead of 33) and the lane's 4 groups loaded up front, same products in the same order: bit-identical (q4-forward
+  decode logits of the last 256 steps of a 12k prompt equal; the MTP verify-vs-decode check 24 / 24 equal), 8.9 ->
+  8.3 us per layer on the partial model (about 0.6 us x 40 layers per token). The routing itself (route_par128) is
+  unchanged. Qwen3.6 has no fused router kernel; not touched.
+- bench-gemv (cold, 8 experts, B = 1), current default vs the load-only probe of the same access pattern (gemvraw):
+  IQ3_XXS gate 7.41 vs 6.88 us, IQ3_S down 8.45 vs 7.49, IQ4_XS gate 8.55 vs 8.40, Qwen3.6 IQ2_S gate 6.93 vs 6.40,
+  Q4_K attn_q (8192 x 2048) 15.09 vs 14.01 us. The decode is within 7-13 % of the probe's load time for the access
+  pattern itself; a load-time repack (item 4a) would have to beat the probe, not the decode: not done in this pass.

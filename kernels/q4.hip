@@ -275,7 +275,7 @@ static __device__ __forceinline__ void route_par128(const float * lg, int * __re
 }
 
 // q4_router: F32 router + shared-expert gate GEMV [2048 -> 257] (gemv_f32_impl<T_F32, 16, 4> arithmetic) + the routing of
-//   moe_route (route_wave) by the last workgroup to finish (ticket counter, reset by it). grid ceil(257 / 8) x 128.
+//   moe_route (route_wave) by the last workgroup to finish (ticket counter, reset by it). grid ceil(257 / 4) x 128.
 extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __restrict__ W, const float * __restrict__ x,
         float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts, unsigned * cnt) {
     constexpr int NR = 257, TPR = 16, NW = 4;
@@ -284,18 +284,25 @@ extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __re
     const int tk = blockIdx.y;   // token (grid.y = B): x + 2048 tk, logits + 264 tk, ids + 8 tk, wts + 9 tk, own ticket
     x += tk * D_EMBD; logits += tk * 264; ids += tk * 8; wts += tk * 9; cnt += tk;
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
-    const int row = (blockIdx.x * NW + wave) * (32 / TPR) + lane / TPR, sub = lane % TPR;
+    // one row per wave (lanes 0..15; lanes 16..31 idle): twice the workgroups of 2 rows per wave for the same per-row
+    // arithmetic (16 lanes, the same butterfly), more loads in flight on the 2 MB matrix. grid ceil(257 / 4) x 128.
+    const int row = (lane < TPR) ? blockIdx.x * NW + wave : NR, sub = lane % TPR;
     float acc = 0.f;
     if (row < NR) {
+        // the lane's 4 groups (gg = sub + 16 g) loaded up front (4 x 128 bytes in flight per lane instead of 1), then the
+        // same products in the same order as the group loop
+        constexpr int G = D_EMBD / 32 / TPR;
         const uint8_t * w = W + (long long) row * (D_EMBD / 32) * T_F32::BYTES;
-        for (int gg = sub; gg < D_EMBD / 32; gg += TPR) {
-            float o[32];
-            T_F32::deq(w + gg * T_F32::BYTES, 0, o);
-            const float4 * x4 = (const float4 *)(x + 32 * gg);
+        float o[G][32];
+#pragma unroll
+        for (int g = 0; g < G; ++g) T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o[g]);
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float4 * x4 = (const float4 *)(x + 32 * (sub + TPR * g));
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float4 vv = x4[i];
-                acc += o[4*i] * vv.x + o[4*i + 1] * vv.y + o[4*i + 2] * vv.z + o[4*i + 3] * vv.w;
+                acc += o[g][4*i] * vv.x + o[g][4*i + 1] * vv.y + o[g][4*i + 2] * vv.z + o[g][4*i + 3] * vv.w;
             }
         }
     }
