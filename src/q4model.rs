@@ -160,7 +160,15 @@ pub struct Q4<'g> {
     pub qsa: bool,
     /// prefill: head + logits callback only for prompt tokens with index >= logits_from (long-prompt checks)
     pub logits_from: Cell<usize>,
+    /// QSA short-context fast path for the next launches (host-known position <= QSA_SHORT_MAX: every pool is selected,
+    /// so the indexer score / select / gather are skipped and the attention reads the cache directly; bit-identical)
+    pub qsa_short: Cell<bool>,
+    /// device position minus the host token index (non-zero only after fill_depth's synthetic context)
+    pub pos_shift: Cell<usize>,
 }
+
+/// last position at which every complete pool is selected (n_vis = (pos + 1) / 4 <= 512)
+pub const QSA_SHORT_MAX: usize = 2050;
 
 /// compact K / V scratch of the QSA attention: 512 pools x 4 + 3 tail cells, rounded up to the 256-cell split unit
 const QSA_SCR: usize = 2304;
@@ -307,7 +315,7 @@ impl<'g> Q4<'g> {
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
                       ple: gather, ple_layer, fuse: std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true), qsa,
-                      logits_from: Cell::new(0) };
+                      logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0) };
         md.reset(h)?;
         Ok(md)
     }
@@ -320,6 +328,7 @@ impl<'g> Q4<'g> {
         h.sync()?;
         let b = &self.b;
         for bf in [&b.conv, &b.state, &b.kc, &b.vc, &b.pos, &b.tok, &b.zero, &b.amx, &b.pring, &b.e, &b.cnt, &b.idxr, &b.idxp, &b.ks, &b.vs, &b.sel] { h.memset(bf, 0)?; }
+        self.pos_shift.set(0);
         h.sync()
     }
     pub fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
@@ -436,6 +445,8 @@ impl<'g> Q4<'g> {
         let _o = prof::op(|| Op::new("idx_prep").lt("qsa"));
         self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
             .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        // short context: the indexer caches are maintained, the selection (every pool + the tail) is the whole prefix
+        if self.qsa_short.get() { return Ok(()); }
         let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64));
         self.run(h, &self.k.idx_score, ((ctx / 4).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores))?;
         let _o = prof::op(|| Op::new("idx_select").lt("qsa"));
@@ -507,9 +518,11 @@ impl<'g> Q4<'g> {
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
             // QSA: indexer, top-k pools + tail -> compact K / V scratch; the decode attention runs over the scratch with the
             // selection's last cell as its position (dense attention: the cache itself, the token position)
+            // short-context fast path: the same keys in the same order (the scratch would be a prefix copy of the cache),
+            // the same split count as the scratch, the token position = the selection's last cell: bit-identical
             let (akc, avc, actx, apos, ansplit) = if self.qsa {
                 self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl)?;
-                (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256)
+                if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, QSA_SCR / 256) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256) }
             } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
             let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
             self.launches.set(self.launches.get() + 1);
@@ -674,6 +687,7 @@ impl<'g> Q4<'g> {
             let ysave = h.alloc(u * ysz)?;
             for (ri, &il) in self.run_layers.iter().enumerate() {
                 for i in 0..u {
+                    self.qsa_short.set(self.qsa && pos0 + i <= QSA_SHORT_MAX && !no_short());
                     if ri > 0 { self.restore_pending(h, p(ysave.ptr, i * ysz))?; }
                     let mut dd = |name: String, ptr: *mut c_void, n: usize| -> Result<()> { if let Some(f) = dump.as_mut() { f(&name, done + i, ptr, n) } else { Ok(()) } };
                     self.layer(h, il, rt(i), p(pb.pos.ptr, i * 4), if ri > 0 { Some(self.run_layers[ri - 1]) } else { None }, p(pb.rows.ptr, i * 16 * PLE_ROW), &mut dd)?;
@@ -753,16 +767,26 @@ impl<'g> Q4<'g> {
             }
         }
         h.sync()?;
+        self.pos_shift.set(d - p0);
         h.h2d(&b.pos, &(d as i32).to_le_bytes())
     }
 
     /// host side of a PLE decode step: rows of the token `seq.last()` (history = seq) into the host-mapped buffer
+    /// select the QSA fast path for a decode step of the token at host index `i` (device position i + pos_shift)
+    pub fn set_short_for(&self, i: usize) -> bool {
+        let v = self.qsa && i + self.pos_shift.get() <= QSA_SHORT_MAX && !no_short();
+        self.qsa_short.set(v);
+        v
+    }
     pub fn ple_rows(&self, seq: &[i32]) -> Result<()> {
         let Some(gt) = &self.ple else { return Ok(()) };
         let dst = unsafe { std::slice::from_raw_parts_mut(self.b.hrows.ptr as *mut u8, 16 * PLE_ROW) };
         gt.gather(&self.hp, seq, dst)
     }
 }
+
+/// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
+pub fn no_short() -> bool { std::env::var("XTX_Q4_SHORT").map(|v| v == "0").unwrap_or(false) }
 
 /// asynchronous device-to-device copy on the model stream (hipMemcpyAsync kind 3)
 pub fn d2d_async(h: &Hip, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> { h.d2d_async(dst, src, bytes) }
@@ -783,7 +807,8 @@ const GDN_STATE_BYTES: u64 = (8 * GSTATE + 4 * 8192 * 4) as u64;
 /// Decode driver for generate / decode-bench: one token per step, hipGraph replay (PLE off: one graph per step; PLE on:
 /// graph A = embedding + layer 0, host row gather overlapping it, graph B = the rest), greedy.
 pub struct Decoder {
-    ga: Option<Graph>, gb: Option<Graph>,
+    /// graphs per QSA mode (index 0 = full QSA, 1 = short-context fast path), captured on first use
+    ga: [Option<Graph>; 2], gb: [Option<Graph>; 2], graphs: bool,
     /// PLE on: host gather time per step (us); whether part A (embedding + layer 0) was still running on the GPU when the
     /// gather finished (= the gather was hidden behind it); part A GPU time per step (ms, events)
     pub gather_us: Vec<f64>, pub hidden: Vec<bool>, pub a_ms: Vec<f64>,
@@ -792,24 +817,29 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(m: &Q4, h: &Hip, graphs: bool) -> Result<Self> {
         let ev = if m.ple_on() { Some((h.event()?, h.event()?)) } else { None };
-        let mut d = Decoder { ga: None, gb: None, gather_us: vec![], hidden: vec![], a_ms: vec![], ev, pending_ev: false };
-        if !graphs || m.stream { return Ok(d); }
+        let _ = h;
+        Ok(Decoder { ga: [None, None], gb: [None, None], graphs: graphs && !m.stream, gather_us: vec![], hidden: vec![], a_ms: vec![], ev, pending_ev: false })
+    }
+    fn ensure(&mut self, m: &Q4, h: &Hip, mode: usize) -> Result<()> {
+        if !self.graphs || self.ga[mode].is_some() { return Ok(()); }
         let cap = |part: u32| -> Result<Graph> { h.begin_capture()?; m.step_part(h, part, None)?; h.end_capture() };
-        if m.ple_on() { d.ga = Some(cap(1)?); d.gb = Some(cap(2)?); } else { d.ga = Some(cap(0)?); }
-        Ok(d)
+        if m.ple_on() { self.ga[mode] = Some(cap(1)?); self.gb[mode] = Some(cap(2)?); } else { self.ga[mode] = Some(cap(0)?); }
+        Ok(())
     }
     pub fn clear(&mut self) { self.gather_us.clear(); self.hidden.clear(); self.a_ms.clear(); self.pending_ev = false; }
     /// one decode step for the token in b.tok (= seq.last(), seq = the whole history incl. it); returns after the
     /// step's work is enqueued (PLE off) or with the host gather done and part B enqueued (PLE on). PLE on: the caller
     /// synchronises before the next step (the next gather needs the sampled token).
     pub fn step(&mut self, m: &Q4, h: &Hip, seq: &[i32]) -> Result<()> {
+        let mode = m.set_short_for(seq.len().saturating_sub(1)) as usize;
+        self.ensure(m, h, mode)?;
         if !m.ple_on() {
-            return match &self.ga { Some(g) => h.graph_launch(g), None => m.step(h, None) };
+            return match &self.ga[mode] { Some(g) => h.graph_launch(g), None => m.step(h, None) };
         }
         let (e0, e1) = self.ev.as_ref().unwrap();
         if self.pending_ev { if let Ok(ms) = h.elapsed(e0, e1) { self.a_ms.push(ms as f64); } }
         h.record(e0)?;
-        match &self.ga { Some(g) => h.graph_launch(g)?, None => m.step_part(h, 1, None)? }
+        match &self.ga[mode] { Some(g) => h.graph_launch(g)?, None => m.step_part(h, 1, None)? }
         h.record(e1)?;
         let t0 = std::time::Instant::now();
         m.ple_rows(seq)?;
@@ -818,11 +848,10 @@ impl Decoder {
         self.pending_ev = true;
         self.gather_us.push(us);
         if prof::on() { prof::host_ms("ple_gather", us / 1e3); }
-        match &self.gb { Some(g) => h.graph_launch(g), None => m.step_part(h, 2, None) }
+        match &self.gb[mode] { Some(g) => h.graph_launch(g), None => m.step_part(h, 2, None) }
     }
     pub fn destroy(self, h: &Hip) -> Result<()> {
-        if let Some(g) = self.ga { h.graph_destroy(g)?; }
-        if let Some(g) = self.gb { h.graph_destroy(g)?; }
+        for g in self.ga.into_iter().chain(self.gb).flatten() { h.graph_destroy(g)?; }
         Ok(())
     }
 }

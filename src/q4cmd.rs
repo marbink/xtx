@@ -70,6 +70,7 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
             for (i, &t) in toks.iter().enumerate() {
                 seq.push(t);
                 m.set_token(&h, t)?;
+                m.set_short_for(i);
                 m.ple_rows(&seq)?;
                 let mut d1 = |name: &str, ptr: *mut std::ffi::c_void, n: usize| dumpf(name, i, ptr, n);
                 m.step(&h, Some(&mut d1))?;
@@ -154,6 +155,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let mut dec = Decoder::new(&m, &h, use_graph)?;
     m.launches.set(0);
     m.ple_rows(&seq)?;
+    m.set_short_for(seq.len() - 1);
     m.step(&h, None)?;
     h.sync()?;
     println!("launches per decode step: {}{tag}", m.launches.get());
