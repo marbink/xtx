@@ -36,7 +36,8 @@ const USAGE: &str = "usage:
   xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
                   (Qwen4: prefill / decode with the logits of every position and llama.cpp-named per-token dumps)
   Qwen4 (qwen4exp) models: decode-bench and generate take --ple on|off|auto (default auto = on if the PLE table split is
-  present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers); no MTP / chat server yet
+  present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers); --mtp N [DRAFT]
+  (decode-bench: --draft-variants N[@K],.. as depth-bench); no chat server yet
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]      (group = 32 elements)
   xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
   variant = base + 100*wide: base 1|2|4 direct kernel with that unroll, 11|13 LDS-staged pipelined (prefetch 1|3),

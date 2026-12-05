@@ -238,9 +238,18 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     // --mtp N: speculative decoding with the MTP block (N drafts per round), same prompt / depth, n tokens, median of 3;
     // the emitted tokens must equal the plain greedy ones above
     let nd = mtp_n(a);
-    if nd > 0 {
+    // --draft-variants V1,V2,..: V = N[@K] (draft vocabulary N, 0 = full head; K full-head draft steps), each measured
+    // with its own Spec (compact head + round graphs) on the same prompt; default: one variant from the DRAFT flags
+    let dfile = opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
+    let variants: Vec<(usize, usize)> = match opt(a, "--draft-variants") {
+        Some(v) => v.split(',').map(|x| { let (n, k) = x.split_once('@').unwrap_or((x, "0")); Ok((n.parse()?, k.parse()?)) }).collect::<Result<_>>()?,
+        None => vec![(opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(0), opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
+    };
+    for &(dvn, dvk) in if nd > 0 { &variants[..] } else { &[] } {
         let plain: Vec<i32> = seq[prompt.len()..].to_vec();
-        let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?;
+        let dh = m.draft_head(&h, dvn, dfile.as_deref(), dvk)?;
+        let vtag = match &dh { Some(d) => format!(" [draft head {} @{}, {:.1} MB]", d.label, d.full_steps, d.bytes as f64 / 1e6), None => String::new() };
+        let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?;
         let mut runs = vec![];
         let mut last = (vec![], 0usize, 0u64, 0u64);
         for _ in 0..nruns {
@@ -271,9 +280,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         let k = plain.len().min(out.len());
         let same = out[..k] == plain[..k];
         println!("MTP{nd} tokens: {:?}", &out[..16.min(out.len())]);
-        println!("MTP{nd} identity vs plain greedy ({k} tokens): {}", if same { "IDENTICAL" } else { "DIFFERENT" });
+        println!("MTP{nd} identity vs plain greedy ({k} tokens): {}{vtag}", if same { "IDENTICAL" } else { "DIFFERENT" });
         println!("MTP{nd} decode {n} tokens after a {}-token prompt{} (PLE {}, readback per round): median of {nruns} runs {:.3} ms/token wall -> {:.1} tok/s; \
-                  acceptance {ac}/{dr} = {:.1} %, {:.2} tokens per round ({rounds} rounds, last run){tag}",
+                  acceptance {ac}/{dr} = {:.1} %, {:.2} tokens per round ({rounds} rounds, last run){tag}{vtag}",
                  prompt.len(), if fill > 0 { format!(" + synthetic depth {fill}") } else { String::new() }, if m.ple_on() { "on" } else { "off" },
                  med, 1000.0 / med, 100.0 * ac as f64 / dr.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64);
         if !sp.gather_us.is_empty() {
@@ -304,7 +313,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         // --mtp N: the speculative rounds too (segment "q4 mtpN round": drafts, verify, ingest, replay / finish)
         if nd > 0 {
             let s = feed(&m)?;
-            let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?;
+            let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(m.draft_head_args(&h, a)?)?;
             let (mut hist, mut pending) = (s[..s.len() - 1].to_vec(), *s.last().unwrap());
             m.spec_start(&h)?;
             prof::enable(true);
@@ -372,7 +381,11 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let mut dec = Decoder::new(&m, &h, !m.stream)?;
     let nd = mtp_n(a);
-    let mut spec = if nd > 0 { Some(crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?) } else { None };
+    let mut spec = if nd > 0 {
+        let dh = m.draft_head_args(&h, a)?;
+        if let Some(d) = &dh { println!("draft head: {} ids, full head in draft steps < {}, {:.1} MB", d.label, d.full_steps, d.bytes as f64 / 1e6); }
+        Some(crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?)
+    } else { None };
     let mut ident = (0, 0);
     for (f, toks) in &prompts {
         // --mtp-force: the plain greedy output first (reference continuation for the forced drafts)

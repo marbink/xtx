@@ -62,6 +62,13 @@ impl VBufs {
     }
 }
 
+/// Opt Q4-1: compact draft LM head (Qwen3.6 Opt 5 `--draft-vocab`): the MTP draft steps run the LM-head GEMV over N rows
+/// only; verification always uses the full head, so the emitted tokens never change (only acceptance / speed).
+/// w = Some: the head rows of the first N distinct ids of a ranked list gathered into a compact matrix of the same
+/// quantisation, map = those ids on the device (argmax row -> token id); w = None: the first N rows of the head (no copy).
+/// full_steps: draft steps 0..full_steps keep the full head (hybrid).
+pub struct DHead { w: Option<DevBuf>, map: Option<DevBuf>, mat: Mat, pub n: usize, pub full_steps: usize, pub bytes: usize, pub label: String }
+
 fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
 /// XTX_CHECK=1: debug guard mode for the MTP path (host validation of the device token / position lists after the
@@ -206,8 +213,45 @@ impl<'g> Q4<'g> {
         Ok(())
     }
 
+    /// compact draft head (see DHead): n = 0 or >= the head rows: None (full head). ids: a ranked u32 id list (the first n
+    /// distinct ids < vocab, topped up with the lowest unused ids), None: the first n head rows.
+    pub fn draft_head(&self, h: &Hip, n: usize, ids: Option<&[u32]>, full_steps: usize) -> Result<Option<DHead>> {
+        let v = self.vocab();
+        if n == 0 || n >= v { return Ok(None); }
+        let mat0 = Mat { off: 0, q: self.head.q, k: self.head.k, nrows: n, estride: 0 };
+        let Some(ids) = ids else {
+            return Ok(Some(DHead { w: None, map: None, mat: Mat { off: self.head.off, ..mat0 }, n, full_steps, bytes: 0, label: format!("first {n}") }));
+        };
+        let mut seen = vec![false; v];
+        let mut sel: Vec<i32> = Vec::with_capacity(n);
+        for i in ids.iter().map(|&i| i as usize).chain(0..v) {
+            if i < v && !seen[i] { seen[i] = true; sel.push(i as i32); if sel.len() == n { break; } }
+        }
+        // bounds: every map entry is a row of the full head (< vocab), the compact matrix has exactly n rows
+        if sel.len() != n || sel.iter().any(|&i| i < 0 || i as usize >= v) { bail!("draft head: id selection invalid"); }
+        let t = self.g.tensor("output.weight")?;
+        let rb = t.n_bytes() as usize / t.dims[1] as usize;
+        let (be, bb) = self.head.q.context("head type")?.block();
+        if rb != self.head.k / be * bb { bail!("draft head: row size {rb} != {}", self.head.k / be * bb); }
+        let src = self.g.bytes(t);
+        let mut buf = Vec::with_capacity(n * rb);
+        for &i in &sel { let i = i as usize; buf.extend_from_slice(&src[i * rb..(i + 1) * rb]); }
+        let w = h.alloc(buf.len())?;
+        h.h2d(&w, &buf)?;
+        let map = h.alloc(n * 4)?;
+        h.h2d(&map, &i32s(&sel))?;
+        Ok(Some(DHead { w: Some(w), map: Some(map), mat: mat0, n, full_steps, bytes: buf.len() + 4 * n, label: format!("top {n} ranked") }))
+    }
+    /// --draft-vocab N [--draft-vocab-file F] [--draft-full-steps K]
+    pub fn draft_head_args(&self, h: &Hip, a: &[String]) -> Result<Option<DHead>> {
+        let n: usize = crate::opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(0);
+        let k: usize = crate::opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0);
+        let ids = crate::opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
+        self.draft_head(h, n, ids.as_deref(), k)
+    }
+
     /// MTP draft step i: token vt[i] at dpos, h = pend (i = 0) or the MTP residual -> greedy vt[i + 1], dpos += 1
-    fn draft_step(&self, h: &Hip, i: usize) -> Result<()> {
+    fn draft_step(&self, h: &Hip, i: usize, dh: Option<&DHead>) -> Result<()> {
         let (b, vb, mw) = (&self.b, self.vb(), self.mtp.as_ref().unwrap());
         let nl = self.hp.n_layer();
         let _ph = prof::phase(prof::DRAFT[i.min(5)]);
@@ -224,12 +268,18 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         self.mixer(h, mb, &mw.head_mix, &b.li_a, vb.mr.ptr, 9, b.wts.ptr, b.li_f.ptr)?;
         let hb = self.block(h, nl)?;
-        let _o = prof::op(|| Op::new("lm_head").lt("head"));
-        self.gemv(h, hb, &self.head, b.mq.ptr, b.md.ptr, b.logits.ptr)?;
-        let n = self.vocab();
+        // compact draft head (steps >= full_steps): N rows, argmax row -> token id through the map (argmax_mb only reads
+        // map[idx] for idx < n; its no-maximum sentinel passes through and is clamped + flagged by the q4_tok guard)
+        let (base, head, map) = match dh.filter(|d| i >= d.full_steps) {
+            Some(d) => (d.w.as_ref().map(|w| w.ptr).unwrap_or(hb), &d.mat, d.map.as_ref().map(|m| m.ptr).unwrap_or(null())),
+            None => (hb, &self.head, null()),
+        };
+        let _o = prof::op(|| wop("lm_head", head).lt("head"));
+        self.gemv(h, base, head, b.mq.ptr, b.md.ptr, b.logits.ptr)?;
+        let n = head.nrows;
         let g = n.div_ceil(1024).clamp(1, 256) as u32;
         self.run(h, &self.k.argmax_mb, (g, 1, 1), 256, &mut Args::new().buf(&b.logits).i32(n as i32).ptr(p(vb.vt.ptr, 4 * (i + 1))).buf(&vb.dpos)
-            .buf(&b.amx).ptr(p(b.amx.ptr, AMX_CNT_ARGMAX)).ptr(null()).ptr(null()))
+            .buf(&b.amx).ptr(p(b.amx.ptr, AMX_CNT_ARGMAX)).ptr(null()).ptr(map))
     }
 
     /// MTP K / V + indexer keys of vt[0..nb) at pos.. with h = pend (row 0) and the verify's trunk residual rows
@@ -367,6 +417,8 @@ impl<'g> Q4<'g> {
 /// round driver (graphs per (drafts, QSA short path, part) captured on first use; eager with --stream)
 pub struct Spec {
     pub nd: usize,
+    /// compact draft head (None: the full head)
+    pub dh: Option<DHead>,
     graphs: bool,
     g: HashMap<(usize, bool, u32), Graph>,
     pub gather_us: Vec<f64>,
@@ -377,14 +429,20 @@ impl Spec {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()? })
+        Ok(Spec { nd, dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()? })
     }
-    fn part(m: &Q4, h: &Hip, nd: usize, part: u32) -> Result<()> {
+    /// compact draft head for the drafts of this Spec (set before the first round: graphs are captured with it)
+    pub fn with_draft(mut self, dh: Option<DHead>) -> Result<Self> {
+        if !self.g.is_empty() { bail!("with_draft after round graphs were captured"); }
+        self.dh = dh;
+        Ok(self)
+    }
+    fn part(m: &Q4, h: &Hip, nd: usize, part: u32, dh: Option<&DHead>) -> Result<()> {
         let nb = nd + 1;
         let vb = m.vb();
         match part {
             // D: drafts (+ the vt copy for the host's PLE gather)
-            0 => { for i in 0..nd { m.draft_step(h, i)?; } m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.hvt).i32(nb as i32)) }
+            0 => { for i in 0..nd { m.draft_step(h, i, dh)?; } m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.hvt).i32(nb as i32)) }
             // A: verify embedding + layers before the PLE layer; B: the rest + the round tail; 3: all of the verify + tail
             1 => m.verify_part(h, nb, 1),
             2 => { m.verify_part(h, nb, 2)?; m.round_tail(h, nb, false) }
@@ -392,11 +450,11 @@ impl Spec {
         }
     }
     fn launch(&mut self, m: &Q4, h: &Hip, nd: usize, short: bool, part: u32) -> Result<()> {
-        if !self.graphs { return Self::part(m, h, nd, part); }
+        if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref()); }
         let key = (nd, short, part);
         if !self.g.contains_key(&key) {
             h.begin_capture()?;
-            let r = Self::part(m, h, nd, part);
+            let r = Self::part(m, h, nd, part, self.dh.as_ref());
             let g = h.end_capture()?;
             r?;
             self.g.insert(key, g);
@@ -435,6 +493,8 @@ impl Spec {
                 if vt[0] != pending || vt.iter().any(|t| !(0..nv).contains(t)) || dp as usize != pos + nd {
                     bail!("XTX_CHECK: after the drafts vt {vt:?} (pending {pending}), dpos {dp} (expected {})", pos + nd);
                 }
+                // test aid (draft-path comparisons): XTX_Q4_DRAFT_IDS=1 prints the draft ids of every round
+                if std::env::var("XTX_Q4_DRAFT_IDS").is_ok() { println!("draft ids: {:?}", &vt[1..]); }
             }
             vec![]
         };
@@ -474,6 +534,11 @@ impl Spec {
     }
     pub fn destroy(self, h: &Hip) -> Result<()> {
         for (_, g) in self.g { h.graph_destroy(g)?; }
+        if let Some(d) = self.dh {
+            h.sync()?;
+            if let Some(w) = d.w { h.free(w)?; }
+            if let Some(m) = d.map { h.free(m)?; }
+        }
         Ok(())
     }
 }

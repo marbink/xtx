@@ -413,8 +413,9 @@ extern "C" __global__ void __launch_bounds__(256) argmax_mb(const float * __rest
     idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
     __syncthreads();
     amax_block(v, idx, bv, bi);
-    // map: Opt 5 reduced draft vocabulary, row index of the compact LM head -> token id (null = identity)
-    if (t == 0) { tok[0] = map ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1; }
+    // map: Opt 5 reduced draft vocabulary, row index of the compact LM head -> token id (null = identity). Only rows
+    // < n are looked up: the no-maximum sentinel (NaN logits) passes through unmapped (token-id guards downstream)
+    if (t == 0) { tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1; }
 }
 
 // ================================================================ MTP: batched verify kernels (B <= 5 tokens)
