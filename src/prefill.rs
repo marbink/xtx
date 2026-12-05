@@ -17,6 +17,8 @@ pub struct PK {
     fdq: HashMap<(&'static str, usize), Kernel>,
     fdw: HashMap<&'static str, Kernel>,
     fdx: HashMap<&'static str, Kernel>,
+    /// Qwen4 QSA prefill attention (f16 caches, per-token pool bitmask): hot pass, masked tail pass
+    fattn_qsa: (Kernel, Kernel),
     /// decode / verify attention kernel: "fdx" WMMA, 4 waves per (token, split) (Opt 9, default), "fdw" WMMA one wave per
     /// split (Opt 8 and before; same results), "fdq" dot2 (the M3-M5 fdec arithmetic); env XTX_DEC_ATTN
     pub dec_attn: String,
@@ -114,6 +116,7 @@ impl PK {
             std::mem::forget(im);
         }
         Ok(Self {
+            fattn_qsa: (k("fattn_qsa")?, k("fattn_qsa_t")?),
             gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
@@ -163,6 +166,20 @@ impl PK {
             h.run(k, (gx as u32, 2, gz as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64)
                 .i64(hsv as i64).i32(ctx as i32).i32(t as i32).ptr(posp).i32(cw as i32).i32(nsplit as i32).ptr(po).ptr(pml)
                 .i32(jlo.min(i32::MAX as usize) as i32).i32(jhi.min(i32::MAX as usize) as i32).i32(cont as i32).ptr(plh))?;
+        }
+        Ok(())
+    }
+    /// Qwen4 QSA prefill attention (f16 caches, nsplit 1): as fattn, plus the exact per-token key mask of the selected
+    /// pools (qmask: [t][qnw] u32 bitmask rows over the pools; incomplete-pool tail keys always kept)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fattn_qsa(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, t: usize,
+                     posp: *mut c_void, po: *mut c_void, pml: *mut c_void, qmask: *mut c_void, qnw: usize) -> Result<()> {
+        let nct = t.div_ceil(2);
+        let plh = unsafe { (pml as *mut f32).add(t * 16 * 2) } as *mut c_void;
+        for k in [&self.fattn_qsa.0, &self.fattn_qsa.1] {
+            h.run(k, (nct.div_ceil(4) as u32, 2, 1), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64)
+                .i64(hsv as i64).i32(ctx as i32).i32(t as i32).ptr(posp).i32(4).i32(1).ptr(po).ptr(pml)
+                .i32(0).i32(i32::MAX).i32(0).ptr(plh).ptr(qmask).i32(qnw as i32))?;
         }
         Ok(())
     }

@@ -317,10 +317,16 @@ static __device__ __forceinline__ int fa_span(int total, int nsplit) {
 // Outputs per split: po[((sp*T + t)*16 + h)*256 + d] (unnormalised), pml[..*2] = (max, sum).
 // Keys are processed in blocks of 64; ctx must be a multiple of 64 (keys past the end are masked).
 // one 64-key block of fattn_impl (QK^T, mask, online softmax, PV); MASKED: the Opt 10 per-token V masking (see there)
-template <bool KQ, bool VQ, bool MASKED>
+// QSA (Qwen4 prefill): qm = per-token pool bitmask row of the lane's token (null: none); keys of unselected complete pools
+// (pool j / 4 < nvis = (pcol + 1) / 4 with its bit clear) are masked like keys past the position
+static __device__ __forceinline__ bool qsa_keep(const unsigned * __restrict__ qm, int pcol, int j) {
+    const int g = j >> 2;
+    return g >= ((pcol + 1) >> 2) || ((qm[g >> 5] >> (g & 31)) & 1u);
+}
+template <bool KQ, bool VQ, bool MASKED, bool QM = false>
 static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * __restrict__ qrow, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, const int ctx, const int col, const int hi, const int pcol, const int j1, const int lastA,
-        const int lastB, f32x8 (&o)[16], float & m, float & l) {
+        const int lastB, f32x8 (&o)[16], float & m, float & l, const unsigned * __restrict__ qm = nullptr) {
             f32x8 s[4];
 #pragma unroll
             for (int pt = 0; pt < 4; ++pt) s[pt] = f32x8{};
@@ -341,6 +347,7 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
                 for (int v = 0; v < 8; ++v) {
                     const int j = jb + pt * 16 + 2 * v + hi;
                     if (j > pcol || j >= j1) s[pt][v] = -INFINITY;
+                    if constexpr (QM) { if (j <= pcol && !qsa_keep(qm, pcol, j)) s[pt][v] = -INFINITY; }
                     mx = fmaxf(mx, s[pt][v]);
                 }
             mx = fmaxf(mx, xshf<16>(mx));
@@ -402,10 +409,11 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
             }
         }
     }
-template <bool KQ, bool VQ, bool CH, bool TAIL>
+template <bool KQ, bool VQ, bool CH, bool TAIL, bool QM = false>
 static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp, int cw,
-        int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh) {
+        int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh,
+        const unsigned * __restrict__ qmask = nullptr, int qnw = 0) {
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ct = blockIdx.x * cw + w % cw, sp = blockIdx.z * (4 / cw) + w / cw, kv = blockIdx.y;
     const int nct = (T + 1) / 2;
@@ -423,6 +431,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
     const int pcol = tcol < T ? pos0 + tcol : -1;
     // Q fragment rows straight from global memory (row = column of S^T): token tcol (clamped), head hcol
     const _Float16 * qrow = q + ((long long) min(tcol, T - 1) * 16 + hcol) * 256;
+    const unsigned * qm = QM ? qmask + (long long) min(tcol, T - 1) * qnw : nullptr;
     // Opt 10: exact per-token masking (see fa_block) in two passes. Hot pass (TAIL false): the unchanged code over the
     // key blocks entirely <= the pair's first token (lastA); it stores its exact running state (o, m and the per-lane-half
     // sums l: hi = 0 in pml, hi = 1 in plh). Tail pass: continues from that state over the 1-2 remaining blocks with the
@@ -442,7 +451,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
 #pragma unroll
             for (int v = 0; v < 8; ++v) o[dt][v] = tcol < T ? pob[dt * 16 + 2 * v + hi] : 0.f;
         if (tcol < T) { m = pm[0]; l = hi ? plp[0] : pm[1]; }
-        for (int jb = jh; jb < j1; jb += 64) fa_block<KQ, VQ, true>(jb, qrow, kc, vc, ctx, col, hi, pcol, j1, lastA, lastB, o, m, l);
+        for (int jb = jh; jb < j1; jb += 64) fa_block<KQ, VQ, true, QM>(jb, qrow, kc, vc, ctx, col, hi, pcol, j1, lastA, lastB, o, m, l, qm);
         l += xshf<16>(l);
         if (tcol >= T) return;
 #pragma unroll
@@ -455,6 +464,12 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = f32x8{};
     for (int jb = j0; jb < jh; jb += 64) {
+        if constexpr (QM) {
+            // a block where neither token of the pair keeps a key is an exact no-op of the online softmax: skip it
+            const int g0 = jb >> 2;
+            const bool need = pcol >= jb && (((jb + 63) >> 2) >= ((pcol + 1) >> 2) || ((qm[g0 >> 5] >> (g0 & 31)) & 0xffffu) != 0u);
+            if (!__any(need)) continue;
+        }
         f32x8 s[4];
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) s[pt] = f32x8{};
@@ -475,6 +490,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
             for (int v = 0; v < 8; ++v) {
                 const int j = jb + pt * 16 + 2 * v + hi;
                 if (j > pcol || j >= j1) s[pt][v] = -INFINITY;
+                if constexpr (QM) { if (j <= pcol && !qsa_keep(qm, pcol, j)) s[pt][v] = -INFINITY; }
                 mx = fmaxf(mx, s[pt][v]);
             }
         mx = fmaxf(mx, xshf<16>(mx));
@@ -531,6 +547,17 @@ FATTN_KERNEL(hh, false, false)
 FATTN_KERNEL(qh, true, false)
 FATTN_KERNEL(hq, false, true)
 FATTN_KERNEL(qq, true, true)
+// Qwen4 QSA prefill: f16 caches, the per-token pool bitmask (qmask rows of qnw words)
+extern "C" __global__ void __launch_bounds__(128) fattn_qsa(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml,
+        int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) {
+    fattn_impl<false, false, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw);
+}
+extern "C" __global__ void __launch_bounds__(128) fattn_qsa_t(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml,
+        int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) {
+    fattn_impl<false, false, false, true, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw);
+}
 // chunked pass over f16 tiles (q8_0 prefill through the f16 scratch): key range [jlo, jhi) only (cont unused); the
 // partial results of chunks > 0 are folded into the running ones by attn_acc
 extern "C" __global__ void __launch_bounds__(128) fattn_chunk(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,

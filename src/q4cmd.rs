@@ -27,7 +27,7 @@ pub fn ple_mode(a: &[String]) -> Result<Option<bool>> {
 /// `xtx q4-forward <gguf> --tokens ids | --tokens-file F [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream]
 /// [--ple on|off] [--ub N] [--last N]` (--tokens-file: whitespace-separated ids; --ub: prefill chunk; --last N: logits
 /// and dumps of the last N positions only, for long prompts):
-/// prefill (layer-major; --decode: token-by-token decode steps) with the logits of every position -> DIR/logits.f32
+/// prefill (batched; XTX_Q4_PREFILL=layer: layer-major decode kernels; --decode: token-by-token decode steps) with the logits of every position -> DIR/logits.f32
 /// [T, vocab] and per-token checkpoints -> DIR/<name>.f32 (token-major, llama.cpp names: l_last-<il>, hc_mixed-<il>,
 /// linear_attn_out-<il>, attn_output-<il>, ple_*, hc_init, result_norm; --names restricts them, prefixes without the
 /// layer suffix allowed). Prints the top-1 of every position.
@@ -84,7 +84,7 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
         }
     }
     h.sync()?;
-    println!("q4-forward: {} tokens in {:.2} s ({})", toks.len(), t0.elapsed().as_secs_f64(), if flag(a, "--decode") { "decode steps" } else { "layer-major prefill" });
+    println!("q4-forward: {} tokens in {:.2} s ({})", toks.len(), t0.elapsed().as_secs_f64(), if flag(a, "--decode") { "decode steps" } else if crate::q4model::layer_prefill() { "layer-major prefill" } else { "batched prefill" });
     for (i, l) in logits.iter().enumerate() {
         let (b1, v1) = l.iter().enumerate().fold((0, f32::NEG_INFINITY), |acc, (j, &v)| if v > acc.1 { (j, v) } else { acc });
         let mx = v1 as f64;
@@ -149,8 +149,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     };
     m.launches.set(0);
     let mut seq = feed(&m)?;
-    println!("prefill: {} tokens in {:.2} s ({:.1} tok/s, layer-major decode kernels, ub {ub}){}", prompt.len(), t_pf.elapsed().as_secs_f64(),
-             prompt.len() as f64 / t_pf.elapsed().as_secs_f64(), if fill > 0 { format!(", then a synthetic context of {fill} cells") } else { String::new() });
+    println!("prefill: {} tokens in {:.2} s ({:.1} tok/s, {}, ub {ub}){}", prompt.len(), t_pf.elapsed().as_secs_f64(),
+             prompt.len() as f64 / t_pf.elapsed().as_secs_f64(),
+             if crate::q4model::layer_prefill() { "layer-major decode kernels" } else { "batched GEMM prefill" }, if fill > 0 { format!(", then a synthetic context of {fill} cells") } else { String::new() });
     m.launches.set(0);
     let mut dec = Decoder::new(&m, &h, use_graph)?;
     m.launches.set(0);

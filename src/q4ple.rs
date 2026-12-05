@@ -98,6 +98,42 @@ impl Gather {
         Ok(())
     }
 
+    /// rows of the tokens seq[start..start + n] (each with its own history in seq) -> dst (n x heads x row_bytes); all
+    /// misses of the batch are read in parallel by the pool (queue depth up to 16 x n)
+    pub fn gather_many(&self, hp: &Hp, seq: &[i32], start: usize, n: usize, dst: &mut [u8]) -> Result<()> {
+        let rb = self.row_bytes;
+        let per = 16 * rb;
+        if dst.len() < n * per { bail!("PLE gather buffer too small"); }
+        let fd = self.file.as_raw_fd();
+        let np = hp.ple_ngram - 1;
+        let mut pending = 0usize;
+        for i in 0..n {
+            let e = start + i + 1;
+            let prev: Vec<i64> = (0..np).map(|k| { let j = e as i64 - 1 - np as i64 + k as i64; if j < 0 { -1 } else { seq[j as usize] as i64 } }).collect();
+            let rows = hp.ple_rows(&hp.ple_ctx(seq[e - 1] as i64, &prev));
+            for (hh, &r) in rows.iter().enumerate() {
+                if r as u64 >= self.nrows { bail!("PLE row {r} out of range"); }
+                let off = (self.base + r as u64 * rb as u64) as i64;
+                let d = &mut dst[i * per + hh * rb..i * per + (hh + 1) * rb];
+                if self.nowait.load(Ordering::Relaxed) {
+                    let iov = IoVec { base: d.as_mut_ptr(), len: rb };
+                    let got = unsafe { preadv2(fd, &iov, 1, off, RWF_NOWAIT) };
+                    if got == rb as isize { self.hits.fetch_add(1, Ordering::Relaxed); continue; }
+                    if got < 0 {
+                        let er = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if er != 11 { self.nowait.store(false, Ordering::Relaxed); }
+                    }
+                }
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.jobs[pending % self.jobs.len()].send(Job { off, dst: d.as_mut_ptr() as usize, len: rb }).map_err(|_| anyhow::anyhow!("PLE reader gone"))?;
+                pending += 1;
+            }
+        }
+        let done = self.done.lock().unwrap();
+        for _ in 0..pending { done.recv()?.map_err(anyhow::Error::msg)?; }
+        Ok(())
+    }
+
     /// drop the table's pages from the page cache (POSIX_FADV_DONTNEED; read-only file, no privileges needed) so the next
     /// gathers are cold
     pub fn evict(&self) -> Result<()> {
