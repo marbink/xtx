@@ -152,6 +152,23 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     println!("prefill: {} tokens in {:.2} s ({:.1} tok/s, {}, ub {ub}){}", prompt.len(), t_pf.elapsed().as_secs_f64(),
              prompt.len() as f64 / t_pf.elapsed().as_secs_f64(),
              if crate::q4model::layer_prefill() { "layer-major decode kernels" } else { "batched GEMM prefill" }, if fill > 0 { format!(", then a synthetic context of {fill} cells") } else { String::new() });
+    // --pp-reps R: R more prefills of the same prompt (warm: weights, PLE page cache, kernels), median / min / max
+    // (the first prefill above also pays the first-use costs and varies with the page cache)
+    let reps: usize = opt(a, "--pp-reps").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    if reps > 0 {
+        let mut ts = vec![];
+        for _ in 0..reps {
+            m.reset(&h)?;
+            h.sync()?;
+            let t0 = Instant::now();
+            m.prefill(&h, &[], &prompt, None, None)?;
+            h.sync()?;
+            ts.push(prompt.len() as f64 / t0.elapsed().as_secs_f64());
+        }
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        println!("prefill reps: {} tokens, {reps} warm runs: median {:.1} tok/s (min {:.1}, max {:.1}){tag}", prompt.len(), ts[ts.len() / 2], ts[0], ts[ts.len() - 1]);
+        seq = feed(&m)?;
+    }
     m.launches.set(0);
     let mut dec = Decoder::new(&m, &h, use_graph)?;
     m.launches.set(0);
@@ -244,7 +261,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let dfile = opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
     let variants: Vec<(usize, usize)> = match opt(a, "--draft-variants") {
         Some(v) => v.split(',').map(|x| { let (n, k) = x.split_once('@').unwrap_or((x, "0")); Ok((n.parse()?, k.parse()?)) }).collect::<Result<_>>()?,
-        None => vec![(opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(0), opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
+        None => vec![(opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(crate::q4model::DRAFT_VOCAB_DEF), opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
     };
     let cfgs: Vec<((usize, bool), (usize, usize))> = mtps.iter().flat_map(|&x| variants.iter().map(move |&v| (x, v))).collect();
     for &((nd, adaptive), (dvn, dvk)) in &cfgs {

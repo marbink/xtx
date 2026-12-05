@@ -641,3 +641,43 @@ compact head 32k, base plain), tg (2k / 32k / 128k: HEAD plain, MTP1/2/3, a3/a4 
 plain + MTP3 (+1/2 at 2k); PP from the prefill line), ic (XTX_Q4_IC=1 at 2k / 32k), llama (optional), VRAM peaks,
 `summary.txt`. `WINDOW_TEST=1` = plumbing test on the dev share (layer 3, streamed, 3 prompts; speeds meaningless).
 Command: `LLAMA=1 tools/q4opt_window.sh` (or `tools/q4opt_window.sh build` beforehand, then `tools/q4opt_window.sh "ident tg ic llama"`).
+
+### 12.8 Window result (2026-12-05, HEAD d92ae69 vs base 0fd2a8d, whole GPU)
+Exactness: 21 / 21 prompts identical to plain in every mode (forced drafts, MTP3, adaptive 4, compact 32k head, base
+plain); forced-draft verify rows 2709 compared, 0 differing; no guard fired, no fault; VRAM peak 21.1 GB (ctx 133120).
+decode-bench, real 2k / 32k / 128k-token prompt, PLE on, 128 tokens, tok/s wall (acceptance):
+
+| mode | 2048 | 32768 | 131072 |
+|---|---|---|---|
+| plain | 148.9 | 142.1 | 132.9 |
+| base MTP3 (full head, Q4_K mixers) | 198.3 (60.1 %) | 165.4 (49.4 %) | 129.4 (36.6 %) |
+| MTP3 full head | 207.0 (58.2 %) | 178.1 (49.4 %) | 137.4 (35.5 %) |
+| MTP1 / MTP2 / MTP3, 32k head | 229.1 / **246.5** / 229.9 | - / **229.2** / 201.1 | - / **174.6** / 148.1 |
+| adaptive a3, 32k head | 238.9 (nd 0/2/38/11) | 218.5 | 164.7 |
+| llama.cpp upstream draft-mtp | 95.6 | 86.4 | 55.4 |
+
+64k heads were slightly slower than 32k at every depth, 32k@1 slower than 32k@0. The Q8_0 MTP mixers cost ~1 point of
+acceptance (58.2 vs 60.1 % at 2k) and are faster net. `XTX_Q4_IC=1` ranged from +3 % to -10 % (MTP3 full at 32k 178.1
+-> 160.8): stays off. The ident prompts (median of 21): MTP3 32k head 216.8 tok/s (44.6 % accepted) vs full head 207.5
+(50.6 %), adaptive 4 222.4. PP from the first prefill of a process was noisy (base 2k 3008 vs 2271 in two processes).
+
+## 13. Optimisation pass 2 (defaults, decode at depth, prefill)
+
+Same rules as section 12: one commit per item, exactness first, partial-model numbers are not model tok/s; the full-GPU
+A/B is `tools/q4opt_window.sh` against the commit of 13.1 (BASE_REV).
+
+### 13.1 Defaults from the 12.8 window
+- **Draft head: first 32768 rows** (`--draft-vocab` default 32768 for Qwen4; `--draft-vocab 0` = full head). Fastest head
+  at every depth and draft count. The first N ids, not a ranked file: on Qwen4's own outputs of the 21 prompts the id
+  order covers 89.3 % of tokens vs 89.1 % for the Qwen3.6 corpus ranking (16k 83.7 vs 80.1 %), and it needs no file.
+- **Draft count: `--mtp 2`, fixed** (recommended in the usage). Round times from the window (32k head): plain 6.72 /
+  7.04 / 7.52 ms at 2k / 32k / 128k, +1.70-1.76 ms per draft at 2k / 32k, +1.9-2.1 ms at 128k. Mean acceptance at 2k:
+  P(draft 1) 0.97, P(drafts 1-2) 0.55, P(drafts 1-3) 0.21, so E(tokens) / T = 0.232 (nd 1), 0.247 (nd 2), 0.229 (nd 3):
+  the third draft pays 16-18 % more time for 8 % more tokens, and the EMA policy's exploration (rounds with nd 1 and 3)
+  costs 3-6 % vs fixed 2 at every depth. The adaptive policy stays opt-in, its Qwen4 cost model refitted to these round
+  times (T = 6.8 + c1 nd + 0.006 pos/1k ms, c1 1.7 with the 32k head, 2.15 full). The next window adds MTP2 / adaptive 3
+  / full-head MTP3 to the 21-prompt ident run (varied text, where acceptance differs from the code-like tg prompt).
+- **PP measurement**: `decode-bench --pp-reps R` = R more prefills of the same prompt after the first, median / min / max;
+  the window uses 3 (2 above 40k) for HEAD and base.
+- Window (12.7) updated: base = this commit, ident mtp2 / mtp3 / ada3 / full3, tg heads full / first 32768, no ic step
+  by default.

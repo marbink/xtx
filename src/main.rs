@@ -36,8 +36,9 @@ const USAGE: &str = "usage:
   xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
                   (Qwen4: prefill / decode with the logits of every position and llama.cpp-named per-token dumps)
   Qwen4 (qwen4exp) models: decode-bench and generate take --ple on|off|auto (default auto = on if the PLE table split is
-  present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers); --mtp N [DRAFT]
-  (decode-bench: --mtp list of N / aN = adaptive with at most N, x --draft-variants N[@K],..; --mtp-adaptive on|step);
+  present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers) --pp-reps R (warm prefill median); --mtp N [DRAFT]
+  (decode-bench: --mtp list of N / aN = adaptive with at most N, x --draft-variants N[@K],..; --mtp-adaptive on|step;
+  Qwen4: --mtp 2 is the measured best, the draft head defaults to 32768 rows, docs/QWEN4.md 13.1);
   generate --auto-chat (raw / *.chat.txt / *.nothink.txt per prompt file); no chat server yet
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]      (group = 32 elements)
   xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
@@ -56,7 +57,7 @@ const USAGE: &str = "usage:
                   [--mtp N] [DRAFT] [--filler-text F1,F2] [--dump-ids FILE] [--save-gen FILE] [--forced-gen FILE]
                   [--draft-variants V1,V2,..]   (V = N[@K]: draft vocab N (0 = full) with K full-head draft steps; per depth
                   and rep every variant runs on the same snapshot, generated text compared with the first variant's)
-  DRAFT = MTP draft vocabulary (Opt 5; outputs never change, only acceptance/speed): --draft-vocab N (0 = full, default)
+  DRAFT = MTP draft vocabulary (Opt 5; outputs never change, only acceptance/speed): --draft-vocab N (0 = full, default; Qwen4: 32768)
           [--draft-vocab-file IDS.bin: top N of a ranked u32 id list, else the first N ids] [--draft-full-steps K]
   xtx draft-vocab <gguf> --count F1,F2 [--prio-cases C.json] [--out IDS.bin] [--cover name=heldout|gen:F|json:F|cases:F,..] [--ns ..]
                   (frequency-ranked draft vocabulary + offline coverage; text files by path, aggregates only) [--out-heldout F]

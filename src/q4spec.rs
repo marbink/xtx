@@ -252,7 +252,7 @@ impl<'g> Q4<'g> {
     }
     /// --draft-vocab N [--draft-vocab-file F] [--draft-full-steps K]
     pub fn draft_head_args(&self, h: &Hip, a: &[String]) -> Result<Option<DHead>> {
-        let n: usize = crate::opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(0);
+        let n: usize = crate::opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(DRAFT_VOCAB_DEF);
         let k: usize = crate::opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0);
         let ids = crate::opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
         self.draft_head(h, n, ids.as_deref(), k)
@@ -478,7 +478,9 @@ impl Spec {
         let mut p = crate::ndpol::NdPolicy::from_args(a, self.nd, def, compact)?;
         let given = |f: &str, e: &str| crate::opt(a, f).is_some() || std::env::var(e).is_ok();
         let custom = if compact { given("--mtp-cost-compact", "XTX_MTP_COST_COMPACT") || given("--mtp-cost", "XTX_MTP_COST") } else { given("--mtp-cost", "XTX_MTP_COST") };
-        if !custom { (p.c0, p.c1, p.cpos) = (7.0, if compact { 1.6 } else { 2.0 }, 0.006); }
+        // fitted to the full-GPU window of 2026-12-05 (decode-bench, MTP1/2/3 round times at 2k / 32k / 128k): plain step
+        // 6.8 ms + 0.006 ms per 1k cells, per draft 1.7 ms (32k head) / 2.15 ms (full head)
+        if !custom { (p.c0, p.c1, p.cpos) = (6.8, if compact { 1.7 } else { 2.15 }, 0.006); }
         self.pol = p;
         Ok(self)
     }
