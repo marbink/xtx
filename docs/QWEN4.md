@@ -547,4 +547,97 @@ DEPTHS=2048 tools/q6_window.sh tg`; tg without XTX_CHECK, whose per-round sync w
 llama.cpp oracle of its own (the probe has no MTP head dump); its correctness evidence is the acceptance rate. The hipGraph
 round path with the PLE layer and the full LM head ran in window 1 without faults.
 MTP with `XTX_Q4_PREFILL=layer` and with q8_0 KV is refused; the MTP mixers and the MTP ingest run unfused / per token
-(cost unmeasured).
+(cost unmeasured; fused / batched since section 12).
+
+## 12. Optimisation pass after Q6 (MTP drafter, Q4_K GEMV, adaptive draft count, IC policy)
+
+Starting point (full GPU, commit 0fd2a8d + the Q4_K exactness fix b1aa0c3; window re-check): TG at 2k plain 147.2, MTP1
+208.7 (acceptance 96.9 %), MTP2 214.5 (76.5 %), MTP3 198.0 (60.1 %) tok/s; MTP round 9.3 / 11.7 / 14.0 ms with 1 / 2 / 3
+drafts (each draft + verify row ~2.3 ms); plain step 6.8 ms. One optimisation per commit; all of them change either only
+the drafter (the verify is untouched, so MTP output == plain greedy output by construction) or nothing numerically.
+**Everything below was measured on partial models on a shared dev GPU (<= 1.2 GiB): kernel / partial-model numbers, not
+model tok/s.** The full-model effect is what `tools/q4opt_window.sh` measures (12.7).
+
+Partial-model rig for the drafter: `--layers none` (new: no trunk layer; embedding -> head + the resident MTP block,
+`XTX_Q4_TEST_VOCAB=32768` test head, 856 MB), `decode-bench --mtp 3 --profile`, hipGraph rounds. With no trunk every
+draft is rejected, so the round = 3 draft steps + a head-only verify + the 4-token ingest; the draft step and the ingest
+are exactly the full model's (the MTP block and its K / V depth are the same).
+
+| state (commit) | draft step (us) | launches / draft | ingest (us) | round (us) | wall / round (ms) |
+|---|---|---|---|---|---|
+| start (bc27a72, Q4_K mixers) | 345-351 | 32 | 442 | 1617 | 1.643 |
+| Q4_K GEMV without scratch (24517dc) | 314-318 | 32 | 319 | 1410 | 1.414 |
+| + Q8_0 MTP mixers (1e7df26) | 227-234 | 26 | 218 | 1037 | 1.058 |
+| + q4_mtp_in 8 workgroups (e5dd6fb) | 203-216 | 26 | 201 | 960 | 0.980 |
+| + batched ingest (10c25fe) | 209-220 | 26 | 127 | 902 | 0.912 |
+
+### 12.1 Compact draft LM head (bc27a72)
+Port of Qwen3.6 Opt 5: `--draft-vocab N [--draft-vocab-file IDS.bin] [--draft-full-steps K]` on generate / decode-bench
+(decode-bench `--draft-variants N[@K],..`: one Spec + graphs per head, same prompt). The draft steps run the LM-head GEMV
+over the rows of the top N ids of a ranked list (gathered into a compact Q6_K matrix, argmax row -> id through a device
+map) or over the first N rows; verification always uses the full head. `argmax_mb` now reads `map[idx]` only for
+`idx < n` (its NaN sentinel is passed through to the token-id guards instead of indexing the map out of bounds). The
+Qwen3.6 rankings apply: the two GGUFs have identical tokenizer tokens and merges (only token types differ).
+- Kernel (bench-gemv `output.weight` Q6_K, cold DRAM / hot IC): full 248320 rows 467 us; 98304 188; 65536 126 / 109;
+  49152 96 / 51; 32768 65 / 35; 16384 34 / 19 us. A 32k head saves ~0.40 ms per draft (~1.2 ms of an MTP3 round).
+- Coverage (offline, the ranking `out/opt5/draft_vocab.bin` = Qwen3.6 corpus counts; Qwen4's own greedy outputs of the 21
+  ident prompts, 2688 tokens): 32k 89.1 % of tokens / 75.2 % of 3-token windows, 64k 94.0 / 87.8 %; code prompts 93-100 %,
+  translation and haiku 55-64 %. The id order (first N) gives 89.3 / 93.1 %. A draft can only be accepted if the target
+  is inside the set, so on chat / multilingual text the head loses acceptance; on the code-like window prompt it does not.
+  Break-even (estimate, round 14.0 ms / 2.80 tokens): a 32k head must keep >= 2.56 tokens per round.
+- Correctness: a compact head of 16383 rows in reversed id order reproduces the full head's 48 draft ids exactly
+  (gather + map); plain == MTP3 for full / 4096 / 4096@1 heads. N is picked by the window (variants full / 32k / 64k /
+  32k@1 at 2k, full / 32k at depth); the default stays the full head.
+
+### 12.2 MTP draft step: Q4_K GEMV, Q8_0 mixers, q4_mtp_in (24517dc, 1e7df26, e5dd6fb)
+- **Q4_K GEMV scratch** (24517dc): `T_Q4_K::dotr` indexed the 12 scale bytes of a register array with a run-time unit
+  index, which the compiler spilled to scratch (136 bytes per lane in all 52 Q4_K GEMV kernels). Shift-based extraction
+  of the same integers: bit-identical outputs (gemv before / after byte-equal on 6 tensors, gemvb-test 0 differing),
+  no scratch. bench-gemv cold: attn_q [2048 -> 8192] 25.7 -> 15.0 us (628 GB/s), attn_output [4096 -> 2048] 14.1 ->
+  9.1 us. Users: the whole MTP block and the routed down experts of trunk layers 24-31 (so plain decode gains a little).
+- **MTP mixers Q4_K -> Q8_0** (1e7df26): the three MTP hc mixers are dequantised on the host (verified equal to the GPU
+  dequant) and requantised to Q8_0 at load (max |error| / max |w| <= 3.9e-3), so they take the fused 3-launch kernels.
+  Drafter-only change (`XTX_Q4_MTP_Q8=0` = Q4_K). On the 1-layer test model 112 / 144 draft ids equal the Q4_K mixers'
+  (first drafts 44 / 48; the logits of a 1-layer trunk are near-flat, so this is a lower bound); the full model's
+  acceptance is measured by the window.
+- **q4_mtp_in** (e5dd6fb): one workgroup per token did the embedding RMS, the 8192-wide RMS and 16384 quantisations
+  (~29 us per draft); now 8 workgroups per token, bit-identical (draft ids equal on 144 drafts).
+- Remaining per draft step (profile, 26 launches): Q4_K GEMVs 17 x ~9.7 us at ~470 GB/s (qkv 10.6 MB, wo / shared
+  expert / eh_proj), the LM head, 3 mixers x (hc_pre 3.3 + hc_down 5 + up_mix 6.2 us), fdx_hh 12 us (3.5x its latency
+  floor at short depth), indexer projection 5 us. lb 117 us + 65 us of launch boundaries vs ~210 us measured.
+
+### 12.3 Batched MTP ingest (10c25fe)
+The MTP K / V and indexer keys of the B verify tokens were written token by token (~7 launches per token). Now: fused
+mixer over B tokens (the verify kernels), one batched qkv GEMV, one K / V store, the indexer projections per token, and
+the raw keys + completed pools with the batched-prefill kernels (`q4b_idx_raw` / `q4b_idx_pool`). `XTX_Q4_INGEST=token` =
+the old path. Draft ids identical to the per-token ingest on 48 rounds including a 4027-token prompt at ctx 8192 (QSA
+selection active). Ingest 33 -> 16 launches, 202 -> 127 us per MTP3 round.
+
+### 12.4 Adaptive draft count (c20c6f1)
+Qwen3.6 Opt 7's NdPolicy in the Qwen4 Spec: `--mtp-adaptive on|step [--mtp-min N] [--mtp-cost c0,c1,cpos]`, generate and
+decode-bench (`--mtp a3` / `a4` in decode-bench lists). Draft count per round = argmax E(nd) / T(nd) from an EMA of the
+conditional acceptance per draft depth; Qwen4 defaults T(nd) = 7.0 + c1 nd + 0.006 pos/1k ms, c1 2.0 (full head) / 1.6
+(compact). Exact for every draft count (verify unchanged), deterministic per generation. Identity checked (plain ==
+adaptive, eager and graphs); speed NOT measured (partial models accept no drafts). Default off until the window. The
+cost model's c1 predates 12.2 / 12.3 (the per-draft cost is now lower); the window's MTP1/2/3 rows give the new T(nd).
+
+### 12.5 Infinity Cache policy (f6f0348, opt-in)
+Qwen3.6's XTX_IC policy was never effective in Qwen4 (NtOn without a GEMV role). `XTX_Q4_IC=1`: the trunk / MTP GEMVs of
+decode, verify and drafts stream non-temporally, LM heads default (`XTX_Q4_MTP_NT=0`: MTP block temporal). Same values.
+Partial models: within +-2 % (plain 1-layer 0.318 -> 0.312 ms; MTP rounds -2 % / +2 % depending on the head), not
+representative of the full model's IC pressure -> opt-in, A/B in the window (step `ic`). The Qwen4-only q4.hip kernels
+(hc mixers, router, GDN) have no IC variants.
+
+### 12.6 Not done in this pass
+- Decode at depth (plain 147 -> 133 tok/s from 2k to 128k): not started; the profile at 128k (section 10: QSA ~0.9 ms per
+  step, select 0.44, gather 0.16 ms) is the starting point.
+- Prefill at 32k / 128k vs llama.cpp: not started.
+- Further draft-step fusion (mixer launches, attention at short depth, Q4_K GEMV at ~470 GB/s vs ~850 for Q6_K / Q8_0).
+
+### 12.7 Window (tools/q4opt_window.sh)
+A/B of the working tree against `BASE_REV` (default 0fd2a8d) built into out/opt/base (`tools/build_rev.sh`), whole GPU,
+~45 min (+7 with `LLAMA=1`): ident (XTX_CHECK=1, 21 prompts x 128: forced drafts + verify rows bitwise, MTP3, adaptive 4,
+compact head 32k, base plain), tg (2k / 32k / 128k: HEAD plain, MTP1/2/3, a3/a4 x heads full / 32k / 64k / 32k@1; base
+plain + MTP3 (+1/2 at 2k); PP from the prefill line), ic (XTX_Q4_IC=1 at 2k / 32k), llama (optional), VRAM peaks,
+`summary.txt`. `WINDOW_TEST=1` = plumbing test on the dev share (layer 3, streamed, 3 prompts; speeds meaningless).
+Command: `LLAMA=1 tools/q4opt_window.sh` (or `tools/q4opt_window.sh build` beforehand, then `tools/q4opt_window.sh "ident tg ic llama"`).

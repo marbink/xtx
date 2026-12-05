@@ -377,8 +377,9 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     if let Some(fs) = opt(a, "--prompt-file") {
         for f in fs.split(',') {
             let text = std::fs::read_to_string(f).with_context(|| format!("read {f}"))?;
-            let nothink = flag(a, "--no-think");
-            let t = if flag(a, "--chat") || nothink { chat_q4(&text, nothink) } else { text };
+            // --auto-chat: per file by name (*.chat.txt: one chat turn, *.nothink.txt: chat with reasoning off, else raw text)
+            let (chat, nothink) = if flag(a, "--auto-chat") { (f.ends_with(".chat.txt"), f.ends_with(".nothink.txt")) } else { (flag(a, "--chat"), flag(a, "--no-think")) };
+            let t = if chat || nothink { chat_q4(&text, nothink) } else { text };
             prompts.push((f.to_string(), tk.encode(&t, true)));
         }
     }
