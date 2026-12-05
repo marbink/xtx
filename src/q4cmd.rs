@@ -24,18 +24,27 @@ pub fn ple_mode(a: &[String]) -> Result<Option<bool>> {
     match opt(a, "--ple").unwrap_or("auto") { "on" => Ok(Some(true)), "off" => Ok(Some(false)), "auto" => Ok(None), v => bail!("--ple {v}: on|off|auto") }
 }
 
-/// `xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off]`:
+/// `xtx q4-forward <gguf> --tokens ids | --tokens-file F [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream]
+/// [--ple on|off] [--ub N] [--last N]` (--tokens-file: whitespace-separated ids; --ub: prefill chunk; --last N: logits
+/// and dumps of the last N positions only, for long prompts):
 /// prefill (layer-major; --decode: token-by-token decode steps) with the logits of every position -> DIR/logits.f32
 /// [T, vocab] and per-token checkpoints -> DIR/<name>.f32 (token-major, llama.cpp names: l_last-<il>, hc_mixed-<il>,
 /// linear_attn_out-<il>, attn_output-<il>, ple_*, hc_init, result_norm; --names restricts them, prefixes without the
 /// layer suffix allowed). Prints the top-1 of every position.
 pub fn forward(a: &[String], path: &str) -> Result<()> {
     let g = open(a, path)?;
-    let toks = crate::tokens_arg(a, "--tokens");
-    if toks.is_empty() { bail!("--tokens required"); }
+    let mut toks = crate::tokens_arg(a, "--tokens");
+    if let Some(f) = opt(a, "--tokens-file") {
+        toks = std::fs::read_to_string(f).with_context(|| format!("read {f}"))?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?;
+    }
+    if toks.is_empty() { bail!("--tokens or --tokens-file required"); }
     let (layers, ctx, budget) = crate::model_opts(a);
     let h = Hip::new()?;
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, toks.len(), ple_mode(a)?)?;
+    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(toks.len()).min(toks.len());
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?)?;
+    let last: usize = opt(a, "--last").map(|v| v.parse().unwrap()).unwrap_or(toks.len()).min(toks.len());
+    let from = toks.len() - last;
+    m.logits_from.set(from);
     let dir = opt(a, "--dump").map(String::from);
     let names: Option<Vec<String>> = opt(a, "--names").map(|v| v.split(',').map(String::from).collect());
     let want = |n: &str| -> bool {
@@ -46,7 +55,8 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     let t0 = Instant::now();
     {
         let mut dumpf = |name: &str, i: usize, ptr: *mut std::ffi::c_void, n: usize| -> Result<()> {
-            if !want(name) { return Ok(()); }
+            if !want(name) || i < from { return Ok(()); }
+            let i = i - from;
             h.sync()?;
             let mut v = vec![0u8; n * 4];
             h.d2h_ptr(&mut v, ptr)?;
@@ -68,7 +78,8 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
             }
         } else {
             let mut onl = |_i: usize, l: &[f32]| -> Result<()> { logits.push(l.to_vec()); Ok(()) };
-            m.prefill(&h, &[], &toks, Some(&mut dumpf), Some(&mut onl))?;
+            let dumping = dir.is_some();
+            m.prefill(&h, &[], &toks, if dumping { Some(&mut dumpf) } else { None }, Some(&mut onl))?;
         }
     }
     h.sync()?;
@@ -77,7 +88,7 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
         let (b1, v1) = l.iter().enumerate().fold((0, f32::NEG_INFINITY), |acc, (j, &v)| if v > acc.1 { (j, v) } else { acc });
         let mx = v1 as f64;
         let z: f64 = l.iter().map(|&v| (v as f64 - mx).exp()).sum();
-        println!("pos {i} id {} -> top1 {b1} (p {:.3})", toks[i], 1.0 / z);
+        println!("pos {} id {} -> top1 {b1} (p {:.3})", from + i, toks[from + i], 1.0 / z);
     }
     if let Some(d) = &dir {
         std::fs::create_dir_all(d)?;
@@ -108,26 +119,37 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let g = open(a, path)?;
     let (layers, ctx, budget) = crate::model_opts(a);
     let partial = layers.is_some();
-    let prompt = { let p = crate::tokens_arg(a, "--prompt"); if p.is_empty() { vec![760] } else { p } };
+    let mut prompt = { let p = crate::tokens_arg(a, "--prompt"); if p.is_empty() { vec![760] } else { p } };
+    if let Some(f) = opt(a, "--tokens-file") {
+        prompt = std::fs::read_to_string(f).with_context(|| format!("read {f}"))?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?;
+        if let Some(np) = opt(a, "--prompt-len") { prompt.truncate(np.parse()?); }
+    }
     let n: usize = opt(a, "--n").map(|v| v.parse().unwrap()).unwrap_or(64);
-    if prompt.len() + n + 8 > ctx { bail!("ctx too small"); }
+    // --fill-depth D: after the prompt, a synthetic context of D cells (Q4::fill_depth) for depth timing
+    let fill: usize = opt(a, "--fill-depth").map(|v| v.parse().unwrap()).unwrap_or(0);
+    if prompt.len().max(fill) + n + 8 > ctx { bail!("ctx too small"); }
+    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(prompt.len()).min(prompt.len());
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, prompt.len(), ple_mode(a)?)?;
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?)?;
     let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let evict = flag(a, "--ple-evict");
+    let t_pf = Instant::now();
     let use_graph = !flag(a, "--no-graph") && !flag(a, "--stream");
     let tag = if partial { "  [PARTIAL MODEL: --layers subset, timings are not model tok/s]" } else { "" };
     let feed = |m: &Q4| -> Result<Vec<i32>> {
         m.reset(&h)?;
         m.prefill(&h, &[], &prompt, None, None)?;
         h.sync()?;
+        if fill > 0 { m.fill_depth(&h, fill)?; }
         let mut seq = prompt.clone();
         seq.push(m.read_i32(&h, "tok")?);
         Ok(seq)
     };
     m.launches.set(0);
     let mut seq = feed(&m)?;
+    println!("prefill: {} tokens in {:.2} s ({:.1} tok/s, layer-major decode kernels, ub {ub}){}", prompt.len(), t_pf.elapsed().as_secs_f64(),
+             prompt.len() as f64 / t_pf.elapsed().as_secs_f64(), if fill > 0 { format!(", then a synthetic context of {fill} cells") } else { String::new() });
     m.launches.set(0);
     let mut dec = Decoder::new(&m, &h, use_graph)?;
     m.launches.set(0);

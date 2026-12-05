@@ -100,6 +100,196 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_mix(const float * __rest
     }
 }
 
+// ---------------------------------------------------------------- mixer kernels, phase 3a (5 launches -> 3)
+// The norm is folded into the down GEMV: xn_s = R_s * nw_s * sc_s with sc_s = 1 / sqrt(mean(R_s^2) + eps), so
+// down . xn = sum_s sc_s * (down_s . (R_s * nw_s)); the q8 activations are z = R * nw (unnormalised: the per-32 scale
+// absorbs sc_s), the GEMV multiplies each 32-block's dot by sc of its stream. The per-stream sums of squares come as
+// 64 partials per stream (one per wave of q4_hc_pre), reduced in a fixed order by every consumer workgroup.
+//
+// q4_hc_pre: hc_combine (na > 0: R_s += 2 sigmoid(li[256 + s] / 4) * sum_k wts[k] ya_k, as q4_hc_norm) of one element
+//   per thread, z = R * nw -> zq / zd (q8 per 32), part[i / 32] = sum of the 32 squares. grid 8192 / 256 x 256.
+template <int NA>
+static __device__ __forceinline__ void hc_pre_impl(float * __restrict__ R, const float * __restrict__ ya, const float * __restrict__ wts,
+        const float * __restrict__ li, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part) {
+    const int i = blockIdx.x * 256 + threadIdx.x, s = i / D_EMBD, d = i % D_EMBD;
+    float a = R[i];
+    if (NA > 0) {
+        float o = 0.f;
+#pragma unroll
+        for (int k = 0; k < NA; ++k) o += (wts ? wts[k] : 1.f) * ya[k * D_EMBD + d];
+        a += o * (li ? 2.f * sigm(li[256 + s] * (1.f / HC)) : 1.f);
+        R[i] = a;
+    }
+    wave_quant(a * nw[i], zq, zd, i);
+    const float ss = warp_sum(a * a);
+    if ((threadIdx.x & 31) == 0) part[i / 32] = ss;
+}
+extern "C" __global__ void __launch_bounds__(256) q4_hc_pre(float * __restrict__ R, const float * __restrict__ ya,
+        const float * __restrict__ wts, int na, const float * __restrict__ li, const float * __restrict__ nw,
+        int8_t * __restrict__ zq, float * __restrict__ zd, float * __restrict__ part) {
+    if (na == 9) hc_pre_impl<9>(R, ya, wts, li, nw, zq, zd, part);
+    else if (na == 1) hc_pre_impl<1>(R, ya, wts, li, nw, zq, zd, part);
+    else hc_pre_impl<0>(R, ya, wts, li, nw, zq, zd, part);
+}
+// per-stream scales from the 256 partials (64 per stream), same order in every workgroup: 128 threads, wave w sums
+// partials 32w.. (stream w / 2) and 128 + 32w.. (stream 2 + w / 2); returns sc[4] in LDS
+static __device__ __forceinline__ void hc_scales(const float * __restrict__ part, float eps, float * sc) {
+    __shared__ float r8[8];
+    const int t = threadIdx.x;
+    if (t < 128) {
+        const float a = warp_sum(part[t]), b = warp_sum(part[128 + t]);
+        if ((t & 31) == 0) { r8[t >> 5] = a; r8[4 + (t >> 5)] = b; }
+    }
+    __syncthreads();
+    if (t < HC) sc[t] = 1.f / sqrtf((r8[2 * t] + r8[2 * t + 1]) / D_EMBD + eps);
+    __syncthreads();
+}
+// q4_hc_down: li = down . xn, Q8_0 [8192 -> nrows], one wave per row (32 lanes, units lane + 32 j), each unit's dot
+//   scaled by sc of its stream. grid ceil(nrows / 4) x 128.
+extern "C" __global__ void __launch_bounds__(128) q4_hc_down(const uint8_t * __restrict__ W, int nrows, const int8_t * __restrict__ zq,
+        const float * __restrict__ zd, const float * __restrict__ part, float eps, float * __restrict__ out) {
+    __shared__ float sc[HC];
+    hc_scales(part, eps, sc);
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= nrows) return;
+    constexpr int NBLK = HC_D / 32;
+    const uint8_t * wr = W + (long long) row * NBLK * T_Q8_0::BYTES;
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < NBLK / 32; ++j) {
+        const int u = lane + 32 * j;
+        acc += dot<T_Q8_0>(wr + u * T_Q8_0::BYTES, 0, zq + u * 32, zd + u, nullptr) * sc[u / (D_EMBD / 32)];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) out[row] = acc;
+}
+
+// q4_up_mix: lo = silu(li / 4) -> q8 (as q4_hc_lo, recomputed per workgroup in LDS), the up GEMV rows s * 2048 + d of
+//   the workgroup's 32 positions d (all 4 streams: 128 rows, 16 lanes per row as gemv_q8_0_t16_w2_u1 with K = 256), then
+//   mixed[d] = (1/4) sum_s xn_s[d] * sigmoid(gate_s[d]) -> mf / mq / md (as q4_hc_mix), xn_s = R_s * sc_s * nw_s with the
+//   scales from the q4_hc_pre partials. grid 2048 / 32 x 256.
+extern "C" __global__ void __launch_bounds__(256) q4_up_mix(const float * __restrict__ li, const uint8_t * __restrict__ W,
+        const float * __restrict__ R, const float * __restrict__ nw, const float * __restrict__ part, float eps,
+        float * __restrict__ mf, int8_t * __restrict__ mq, float * __restrict__ md) {
+    __shared__ __attribute__((aligned(16))) int8_t lq[256];
+    __shared__ float ld[8];
+    __shared__ float g[HC][32];
+    __shared__ float sc[HC];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    wave_quant(silu(li[t] * (1.f / HC)), lq, ld, t);
+    hc_scales(part, eps, sc);
+    const int sub = lane % 16;
+#pragma unroll 1
+    for (int pp = 0; pp < 8; ++pp) {
+        const int lr = wave * 16 + pp * 2 + lane / 16;           // local row 0..127 = s * 32 + dl
+        const int s = lr >> 5, dl = lr & 31;
+        const long long row = (long long) s * D_EMBD + blockIdx.x * 32 + dl;
+        float acc = 0.f;
+        if (sub < 256 / 32) acc += dot<T_Q8_0>(W + (row * (256 / 32) + sub) * T_Q8_0::BYTES, 0, lq + sub * 32, ld + sub, nullptr);
+        acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        if (sub == 0) g[s][dl] = acc;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const int i = blockIdx.x * 32 + lane;
+        float m = R[i] * sc[0] * nw[i] * sigm(g[0][lane]);
+#pragma unroll
+        for (int s = 1; s < HC; ++s) m += R[s * D_EMBD + i] * sc[s] * nw[s * D_EMBD + i] * sigm(g[s][lane]);
+        m *= 1.f / HC;
+        mf[i] = m;
+        wave_quant(m, mq, md, i);
+    }
+}
+
+// MoE routing by 128 threads, bit-identical to route_wave (model.hip): thread (wave v, lane l) holds the logits of the
+// former threads 32v + l and 32(v + 4) + l; the softmax sum adds the 8 former waves' butterfly sums in wave order, as
+// route_wave; the top-8 pick k of route_wave (largest p, ties to the lower index) is the expert of rank k, where rank =
+// #{j : p_j > p_e or (p_j == p_e and j < e)}; the weight sum adds the picks in rank order, clamped as llama.cpp.
+static __device__ __forceinline__ void route_par128(const float * lg, int * __restrict__ ids, float * __restrict__ wts) {
+    // the rank test (p_j > p_e or (p_j == p_e and j < e)) as one 64-bit integer comparison of unique keys
+    // (bits(p) << 8 | 255 - index; p >= 0 so its float bits order as unsigned), counted branch-free from the sign of
+    // the difference (a compare per element made the compiler build SGPR masks and spill them: ~10 us)
+    __shared__ unsigned long long kl[256];
+    __shared__ float red[8], svk[8];
+    __shared__ int sik[8];
+    const int t = threadIdx.x, lane = t & 31, v = t >> 5;
+    const float xa = lg[32 * v + lane], xb = lg[32 * (v + 4) + lane];
+    float mx = fmaxf(warp_max(xa), warp_max(xb));
+    if (lane == 0) { red[v] = mx; }
+    __syncthreads();
+    mx = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    __syncthreads();
+    const float ea = expf(xa - mx), eb = expf(xb - mx);
+    const float sa = warp_sum(ea), sb = warp_sum(eb);
+    if (lane == 0) { red[v] = sa; red[v + 4] = sb; }
+    __syncthreads();
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += red[w];
+    const float pa = ea / s, pb = eb / s;
+    const int ia = 32 * v + lane, ib = 32 * (v + 4) + lane;
+    const unsigned long long ka = ((unsigned long long) __float_as_uint(pa) << 8) | (unsigned) (255 - ia);
+    const unsigned long long kb = ((unsigned long long) __float_as_uint(pb) << 8) | (unsigned) (255 - ib);
+    kl[ia] = ka; kl[ib] = kb;
+    __syncthreads();
+    unsigned ra = 0, rb = 0;
+#pragma unroll 16
+    for (int j = 0; j < 256; ++j) {
+        const unsigned long long kj = kl[j];
+        ra += (unsigned)((ka - kj) >> 63);
+        rb += (unsigned)((kb - kj) >> 63);
+    }
+    if (ra < 8) { svk[ra] = pa; sik[ra] = ia; }
+    if (rb < 8) { svk[rb] = pb; sik[rb] = ib; }
+    __syncthreads();
+    if (t == 0) {
+        float ssum = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ssum += svk[k];
+        ssum = fmaxf(ssum, 6.103515625e-5f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { ids[k] = sik[k]; wts[k] = svk[k] / ssum; }
+        wts[8] = sigm(lg[256]);
+    }
+}
+
+// q4_router: F32 router + shared-expert gate GEMV [2048 -> 257] (gemv_f32_impl<T_F32, 16, 4> arithmetic) + the routing of
+//   moe_route (route_wave) by the last workgroup to finish (ticket counter, reset by it). grid ceil(257 / 8) x 128.
+extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __restrict__ W, const float * __restrict__ x,
+        float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts, unsigned * cnt) {
+    constexpr int NR = 257, TPR = 16, NW = 4;
+    __shared__ float lg[NR];
+    __shared__ bool last;
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    const int row = (blockIdx.x * NW + wave) * (32 / TPR) + lane / TPR, sub = lane % TPR;
+    float acc = 0.f;
+    if (row < NR) {
+        const uint8_t * w = W + (long long) row * (D_EMBD / 32) * T_F32::BYTES;
+        for (int gg = sub; gg < D_EMBD / 32; gg += TPR) {
+            float o[32];
+            T_F32::deq(w + gg * T_F32::BYTES, 0, o);
+            const float4 * x4 = (const float4 *)(x + 32 * gg);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 vv = x4[i];
+                acc += o[4*i] * vv.x + o[4*i + 1] * vv.y + o[4*i + 2] * vv.z + o[4*i + 3] * vv.w;
+            }
+        }
+    }
+    acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+    if (sub == 0 && row < NR) logits[row] = acc;
+    __syncthreads();
+    if (t == 0) { __threadfence(); last = atomicAdd(cnt, 1u) == gridDim.x - 1; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = t; i < NR; i += NW * 32) lg[i] = ld_dev(logits + i);
+    __syncthreads();
+    route_par128(lg, ids, wts);
+    if (t == 0) cnt[0] = 0;
+}
+
 // ---------------------------------------------------------------- PLE (per-layer n-gram embedding), layer 1
 // rows: 16 gathered IQ4_NL rows of 128 (72 bytes each, head-major) -> e[2048] f32 (host-mapped or device memory).
 // 64 threads, one 32-element block each.
@@ -178,6 +368,209 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4(const float * __res
         long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
         float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace) {
     gdn_bw_impl<true>(qkvz, ab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, B, outf, outq, outd, sav, eps, inplace);
+}
+// the same with the ssm_beta_alpha GEMV folded in (B = 1): waves 0 / 1 of head h compute rows h (beta) and 32 + h (alpha)
+// of the Q8_0 [2048 -> 64] GEMV from the q8 mixed input (lane mapping / order of gemv_q8_0_t32_w4_u2: 32 lanes per row,
+// units sub and sub + 32) into LDS, which gdn_bw_impl reads as its ab vector (only entries h and 32 + h are used).
+extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_ab(const float * __restrict__ qkvz, const uint8_t * __restrict__ Wab,
+        const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+        const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
+        long long slot_stride, const int * __restrict__ posp, float * __restrict__ outf, int8_t * __restrict__ outq,
+        float * __restrict__ outd, float eps) {
+    __shared__ float sab[64];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
+    if (wave < 2) {
+        const int row = wave * 32 + h;
+        const uint8_t * wr = Wab + (long long) row * (D_EMBD / 32) * T_Q8_0::BYTES;
+        float acc = 0.f;
+        acc += dot<T_Q8_0>(wr + lane * T_Q8_0::BYTES, 0, xq + lane * 32, xd + lane, nullptr);
+        acc += dot<T_Q8_0>(wr + (lane + 32) * T_Q8_0::BYTES, 0, xq + (lane + 32) * 32, xd + lane + 32, nullptr);
+        acc += xshf<16>(acc); acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        if (lane == 0) sab[row] = acc;
+    }
+    __syncthreads();
+    gdn_bw_impl<true>(qkvz, sab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, 1, outf, outq, outd, nullptr, eps, 1);
+}
+
+// ---------------------------------------------------------------- QSA (Qwen sparse attention): lightning indexer + top-k
+// docs/QWEN4.md 2.3. Per attention layer: raw indexer key k = k_proj . x (128, f16 cache row per cell); when cell p with
+// p % 4 == 3 is written, pool p / 4 = rope(rms(mean of the 4 raw keys) * k_norm, position p - 3) -> f16 pool cache;
+// indexer query q_h = rope(rms(q_proj . x)_h * q_norm, p) (4 heads x 128); score(pool) = sum_h relu(q_h . k_pool) /
+// sqrt(128) over the complete pools (end <= p); the top min(n, 512) pools (radix select, ties to the lower index) plus the
+// incomplete tail ((p + 1) % 4 cells) are gathered into a compact K/V scratch in the cache's tiled layout, and the shared
+// decode attention runs over it. Pools are 4 aligned cells, the tail starts at a multiple of 4: the selection is a list
+// of 4-cell groups. RoPE: NEOX pairs on the first n_rot dims (IMRoPE with equal text positions), as attn_prep_b.
+#define IDX_D 128
+// tiled f16 K / V cache offsets (elements), as k_off / v_off in prefill.hip
+static __device__ __forceinline__ long long q4_k_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 8) + (j & 15) * 16 + (d & 15); }
+static __device__ __forceinline__ long long q4_v_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 8) + (d & 15) * 16 + (j & 15); }
+#define IDX_H 4
+// group of 128 threads (wave w of the group = threadIdx.x / 32 % 4): sum over the group, red = 4 floats of the group
+static __device__ __forceinline__ float group128_sum(float v, float * red) {
+    v = warp_sum(v);
+    const int w = (threadIdx.x >> 5) & 3, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) red[w] = v;
+    __syncthreads();
+    return red[0] + red[1] + red[2] + red[3];
+}
+static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int pos, float theta_scale, int n_rot) {
+    sx[d] = y;
+    __syncthreads();
+    float r = y;
+    const int half = n_rot / 2;
+    if (d < n_rot) {
+        const int i = d % half;
+        float theta = (float) pos;
+        for (int j = 0; j < i; ++j) theta *= theta_scale;
+        const float c = cosf(theta), s = sinf(theta);
+        r = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
+    }
+    return r;
+}
+// proj = [k_raw 128 | q 4 x 128] (f32), grid 1 x 512: group h of 128 threads = query head h; group 0 also stores the raw
+// key (f16) and, at pool completion, the pooled key
+extern "C" __global__ void __launch_bounds__(512) q4_idx_prep(const float * __restrict__ proj, const float * __restrict__ kn,
+        const float * __restrict__ qn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ posp,
+        float * __restrict__ qout, float eps, float theta_scale, int n_rot) {
+    __shared__ float red[IDX_H][4];
+    __shared__ float sx[IDX_H][IDX_D];
+    const int t = threadIdx.x, h = t >> 7, d = t & 127;
+    const int pos = posp[0];
+    const _Float16 kr = (_Float16) proj[d];
+    if (h == 0) raw[(long long) pos * IDX_D + d] = kr;
+    const float x = proj[IDX_D + t];
+    const float ss = group128_sum(x * x, red[h]);
+    const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
+    qout[t] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot);
+    if ((pos & 3) != 3) return;                          // block-uniform
+    __syncthreads();
+    // pooled key (computed by every group, stored by group 0): ((k0 + k1) + k2) + k3, / 4, as llama.cpp's slice sum
+    const _Float16 * r0 = raw + (long long)(pos - 3) * IDX_D;
+    float m = (float) r0[d];
+    m += (float) r0[IDX_D + d];
+    m += (float) r0[2 * IDX_D + d];
+    m += (float) kr;
+    m *= 0.25f;
+    const float ps = group128_sum(m * m, red[h]);
+    const float py = m / sqrtf(ps / IDX_D + eps) * kn[d];
+    __syncthreads();
+    const float pr = idx_rope(py, sx[h], d, pos - 3, theta_scale, n_rot);
+    if (h == 0) pool[(long long)(pos >> 2) * IDX_D + d] = (_Float16) pr;
+}
+// score of every complete pool (one wave per pool, lane = 4 dims): grid ceil(ctx / 4 / 8) x 256
+extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores) {
+    const int nvis = (posp[0] + 1) >> 2;
+    const int j = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (j >= nvis) return;                               // wave-uniform
+    const uint2 kw = *(const uint2 *)(pool + (long long) j * IDX_D + lane * 4);
+    const _Float16 * kh = (const _Float16 *) &kw;
+    const float k0 = (float) kh[0], k1 = (float) kh[1], k2 = (float) kh[2], k3 = (float) kh[3];
+    const float w = 1.f / sqrtf((float) IDX_D);
+    float sc = 0.f;
+#pragma unroll
+    for (int hh = 0; hh < IDX_H; ++hh) {
+        const float4 qv = *(const float4 *)(q + hh * IDX_D + lane * 4);
+        const float qk = warp_sum(qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3);
+        sc += fmaxf(qk, 0.f) * w;
+    }
+    if (lane == 0) scores[j] = sc;
+}
+// top-k pool selection -> sel[0] = number of 4-cell groups, sel[1] = position of the last selected key in the compact
+// scratch (the attention "pos"), sel[2..] = group indices in increasing order (the tail group last). One workgroup.
+// n_vis <= topk: every pool (dense attention). Else radix select (4 x 8 bits, scores >= 0 so the float bits order as
+// unsigned) of the topk-th largest value T, then the pools > T and the lowest-index pools == T, compacted in index order.
+extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * __restrict__ scores, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sh_prefix, sh_k;
+    __shared__ int wsum[2][32];
+    __shared__ int sh_base[2];
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    const int pos = posp[0], nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
+    const int ntop = min(nvis, topk);
+    if (t == 0) { sel[0] = ntop + (ntail > 0); sel[1] = 4 * ntop + ntail - 1; if (ntail) sel[2 + ntop] = nvis; }
+    if (nvis <= topk) {
+        for (int g = t; g < nvis; g += 1024) sel[2 + g] = g;
+        return;
+    }
+    unsigned prefix = 0, mask = 0, k = topk;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (t < 256) hist[t] = 0;
+        __syncthreads();
+        for (int j = t; j < nvis; j += 1024) {
+            const unsigned u = __float_as_uint(scores[j]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned cum = 0;
+            int b = 255;
+            for (; b > 0; --b) { if (cum + hist[b] >= k) break; cum += hist[b]; }
+            sh_prefix = prefix | ((unsigned) b << shift);
+            sh_k = k - cum;
+        }
+        __syncthreads();
+        prefix = sh_prefix; k = sh_k; mask |= 255u << shift;
+        __syncthreads();
+    }
+    // prefix = T (exact bits), k = how many pools equal to T to take (lowest indices first)
+    if (t == 0) { sh_base[0] = 0; sh_base[1] = 0; }
+    __syncthreads();
+    for (int j0 = 0; j0 < nvis; j0 += 1024) {
+        const int j = j0 + t;
+        const unsigned u = j < nvis ? __float_as_uint(scores[j]) : 0u;
+        const bool gt = j < nvis && u > prefix, eq = j < nvis && u == prefix;
+        // exclusive ranks of eq among eq (index order) and of the selected among the selected
+        const unsigned long long beq = __ballot(eq);
+        const unsigned lmask = (1u << lane) - 1u;
+        if (lane == 0) wsum[1][wv] = __popcll(beq);
+        __syncthreads();
+        int eqbase = sh_base[1];
+        for (int w = 0; w < wv; ++w) eqbase += wsum[1][w];
+        const int eqrank = eqbase + __popc((unsigned) beq & lmask);
+        const bool take = gt || (eq && eqrank < (int) k);
+        const unsigned long long bt = __ballot(take);
+        if (lane == 0) wsum[0][wv] = __popcll(bt);
+        __syncthreads();
+        int tb = sh_base[0];
+        for (int w = 0; w < wv; ++w) tb += wsum[0][w];
+        if (take) sel[2 + tb + __popc((unsigned) bt & lmask)] = j;
+        __syncthreads();
+        if (t == 0) {
+            int a = 0, e = 0;
+            for (int w = 0; w < 32; ++w) { a += wsum[0][w]; e += wsum[1][w]; }
+            sh_base[0] += a; sh_base[1] += e;
+        }
+        __syncthreads();
+    }
+}
+// copy the selected 4-cell groups of both kv heads (f16 tiled layout, k_off / v_off of prefill.hip) to the compact
+// scratch caches: group i of the list -> scratch cells 4i..4i+3. grid (max groups, 2 kv heads) x 64
+extern "C" __global__ void __launch_bounds__(64) q4_kv_gather(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+        long long hsk, long long hsv, const int * __restrict__ sel, _Float16 * __restrict__ ks, _Float16 * __restrict__ vs,
+        long long hsks, long long hsvs) {
+    const int gi = blockIdx.x, kv = blockIdx.y, t = threadIdx.x;
+    if (gi >= sel[0]) return;
+    const int g = sel[2 + gi];
+    const _Float16 * kh = (const _Float16 *)((const uint8_t *) kc + kv * hsk);
+    const _Float16 * vh = (const _Float16 *)((const uint8_t *) vc + kv * hsv);
+    _Float16 * ksh = (_Float16 *)((uint8_t *) ks + kv * hsks);
+    _Float16 * vsh = (_Float16 *)((uint8_t *) vs + kv * hsvs);
+    {
+        const int kk = t >> 4, c = t & 15;
+        const uint4 * src = (const uint4 *)(kh + q4_k_off(4 * g + kk, 16 * c));
+        uint4 * dst = (uint4 *)(ksh + q4_k_off(4 * gi + kk, 16 * c));
+        dst[0] = src[0]; dst[1] = src[1];
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int d = t + 64 * e;
+        *(uint2 *)(vsh + q4_v_off(4 * gi, d)) = *(const uint2 *)(vh + q4_v_off(4 * g, d));
+    }
 }
 
 // ---------------------------------------------------------------- small helpers

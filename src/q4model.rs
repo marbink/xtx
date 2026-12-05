@@ -84,8 +84,8 @@ struct Layer {
     mix_a: Mixer, mix_f: Mixer,
     // GDN
     qkvz: Mat, ab: Mat, convw: usize, dt: usize, ssm_a: usize, ssm_norm: usize, ssm_out: Mat,
-    // attention
-    qkv: Mat, qn: usize, kn: usize, wo: Mat,
+    // attention (+ QSA lightning indexer: k_proj | q_proj BF16 [2048 -> 128 + 512], k_norm, q_norm)
+    qkv: Mat, qn: usize, kn: usize, wo: Mat, idx: Mat, ikn: usize, iqn: usize,
     // MoE
     router: Mat, gu: Mat, down: Mat, gu_sh: Mat, down_sh: Mat,
     ple: Option<Ple>,
@@ -95,6 +95,10 @@ struct Layer {
 struct K {
     embed: Kernel, hc_norm: Kernel, hc_lo: Kernel, hc_mix: Kernel, ple_deq: Kernel, ple_block: Kernel, gdn: Kernel,
     copy_i32: Kernel, route: Kernel, act: Kernel, argmax_mb: Kernel,
+    // phase 3a fused kernels (bit-identical to the unfused sequence; XTX_Q4_FUSE=0 selects the old launches)
+    hc_pre: Kernel, hc_down: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
+    // QSA
+    idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
 }
 
 struct Bufs {
@@ -107,6 +111,14 @@ struct Bufs {
     e: DevBuf, pkv: DevBuf, pring: DevBuf, pdbg: DevBuf,
     /// host-mapped (pinned, coherent): the 16 gathered PLE rows of the current token (1152 bytes) and the sampled token
     hrows: DevBuf, htok: DevBuf,
+    /// ticket counters of the fused multi-workgroup kernels (reset to 0 by their last workgroup)
+    cnt: DevBuf,
+    /// per-wave sums of squares of the residual streams (q4_hc_pre -> q4_hc_down / q4_up_mix), 256 floats
+    part: DevBuf,
+    /// QSA: indexer raw key cache f16 [attn layer][ctx][128], pooled key cache f16 [attn layer][ctx / 4][128], indexer
+    /// projection [k 128 | q 512] f32, roped indexer query f32 [512], pool scores [ctx / 4], selection [n, pos, groups..],
+    /// compact K / V scratch (QSA_SCR cells, 2 kv heads, tiled f16)
+    idxr: DevBuf, idxp: DevBuf, iproj: DevBuf, qidx: DevBuf, scores: DevBuf, sel: DevBuf, ks: DevBuf, vs: DevBuf,
 }
 
 /// prefill buffers (layer-major): per token residual streams, token ids and positions
@@ -142,7 +154,16 @@ pub struct Q4<'g> {
     pub ple: Option<crate::q4ple::Gather>,
     ple_layer: usize,
     eps: f32,
+    /// phase 3a launch fusion (default on; XTX_Q4_FUSE=0: the phase-2 launch sequence)
+    pub fuse: bool,
+    /// QSA sparse attention (on when ctx > top-k cells + tail; XTX_Q4_QSA=0 forces dense attention)
+    pub qsa: bool,
+    /// prefill: head + logits callback only for prompt tokens with index >= logits_from (long-prompt checks)
+    pub logits_from: Cell<usize>,
 }
+
+/// compact K / V scratch of the QSA attention: 512 pools x 4 + 3 tail cells, rounded up to the 256-cell split unit
+const QSA_SCR: usize = 2304;
 
 impl<'g> Q4<'g> {
     /// `ple`: Some(true) = require the table, Some(false) = off, None = auto (on if the table is present)
@@ -157,7 +178,9 @@ impl<'g> Q4<'g> {
         if !ok { bail!("unexpected qwen4exp shape (kernels are specialised for Qwen4-35B-A3B)"); }
         if ctx % 256 != 0 || ctx == 0 { bail!("--ctx must be a positive multiple of 256"); }
         let max_dense = hp.idx_top_k + hp.kpool.saturating_sub(1);
-        if ctx > max_dense { println!("q4: WARNING ctx {ctx} > {max_dense}: attention is dense (QSA selection not implemented yet), so tokens beyond {max_dense} of context differ from the reference model"); }
+        let qsa = ctx > max_dense && std::env::var("XTX_Q4_QSA").map(|v| v != "0").unwrap_or(true);
+        if ctx > max_dense && !qsa { println!("q4: WARNING ctx {ctx} > {max_dense} with XTX_Q4_QSA=0: dense attention, tokens beyond {max_dense} of context differ from the reference model"); }
+        if qsa && (hp.kpool != 4 || hp.idx_dim != 128 || hp.idx_heads != 4 || hp.idx_top_k != 2048) { bail!("QSA kernels expect 4-cell pools, 4 x 128 indexer heads, top-k 2048"); }
         let nsplit = (ctx / 256).clamp(1, 256);
         let run_layers = run_layers.unwrap_or_else(|| (0..nl).collect());
         if run_layers.iter().any(|&l| l >= nl) { bail!("layer index out of range"); }
@@ -173,6 +196,8 @@ impl<'g> Q4<'g> {
             embed: kk("q4_embed")?, hc_norm: kk("q4_hc_norm")?, hc_lo: kk("q4_hc_lo")?, hc_mix: kk("q4_hc_mix")?, ple_deq: kk("q4_ple_deq")?,
             ple_block: kk("q4_ple_block")?, gdn: kk("gdn_bw_q4")?, copy_i32: kk("q4_copy_i32")?, route: kk("moe_route")?, act: kk("moe_act")?,
             argmax_mb: kk("argmax_mb")?,
+            idx_prep: kk("q4_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk("q4_idx_select")?, kv_gather: kk("q4_kv_gather")?,
+            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, up_mix: kk("q4_up_mix")?, router: kk("q4_router")?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };
         if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
         let mixer = |pl: &mut Plan, norm: &str, down: &[String], up: &str| -> Result<Mixer> {
@@ -187,13 +212,19 @@ impl<'g> Q4<'g> {
             let mix_a = mixer(&mut pl, &n("hc_attn_norm.weight"), &[n("hc_attn_down_inject.weight")], &n("hc_attn_up.weight"))?;
             let mix_f = mixer(&mut pl, &n("hc_ffn_norm.weight"), &[n("hc_ffn_down_inject.weight")], &n("hc_ffn_up.weight"))?;
             let mut ly = Layer { attn, mix_a, mix_f, qkvz: Mat::default(), ab: Mat::default(), convw: 0, dt: 0, ssm_a: 0, ssm_norm: 0,
-                ssm_out: Mat::default(), qkv: Mat::default(), qn: 0, kn: 0, wo: Mat::default(), router: Mat::default(), gu: Mat::default(),
+                ssm_out: Mat::default(), qkv: Mat::default(), qn: 0, kn: 0, wo: Mat::default(), idx: Mat::default(), ikn: 0, iqn: 0,
+                router: Mat::default(), gu: Mat::default(),
                 down: Mat::default(), gu_sh: Mat::default(), down_sh: Mat::default(), ple: None, kv_idx: nkv, gdn_idx: ngdn };
             if attn {
                 ly.qkv = pl.rows(g, &[n("attn_q.weight"), n("attn_k.weight"), n("attn_v.weight")])?;
                 ly.qn = pl.raw(g, &n("attn_q_norm.weight"))?;
                 ly.kn = pl.raw(g, &n("attn_k_norm.weight"))?;
                 ly.wo = pl.rows(g, &[n("attn_output.weight")])?;
+                if qsa {
+                    ly.idx = pl.rows(g, &[n("indexer.k_proj.weight"), n("indexer.q_proj.weight")])?;
+                    ly.ikn = pl.raw(g, &n("indexer.k_norm.weight"))?;
+                    ly.iqn = pl.raw(g, &n("indexer.q_norm.weight"))?;
+                }
                 nkv += run_layers.contains(&il) as usize;
             } else {
                 ly.qkvz = pl.rows(g, &[n("attn_qkv_gate.weight")])?;
@@ -232,11 +263,14 @@ impl<'g> Q4<'g> {
         let weights = if stream { used.iter().map(|&i| plans[i].bytes).max().unwrap() } else { used.iter().map(|&i| plans[i].bytes).sum() };
         let kv = crate::prefill::kv_fmt();
         let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(ctx) + kv.hsv(ctx));
-        let state_b = n_gdn * (RING * 8192 * 4 + GSTATE * 4) + kv_bytes + PRING * HD * 4;
+        if qsa && (kv.kq8 || kv.vq8) { bail!("QSA sparse attention: f16 KV cache only (q8_0 KV is not supported with QSA yet)"); }
+        let idx_bytes = if qsa { n_attn * (ctx * 256 + ctx / 4 * 256) + ctx + 2 * 2 * kv.hsk(QSA_SCR) } else { 0 };
+        let state_b = n_gdn * (RING * 8192 * 4 + GSTATE * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
         let pbytes = if ub > 0 { ub * (HD * 4 + 8 + 16 * PLE_ROW) } else { 0 };
         let total_mb = (weights + state_b + pbytes + (12 << 20) + nsplit * 16 * 258 * 4 + hp.n_vocab * 4) >> 20;
         let (free, _) = h.mem_info()?;
-        println!("q4: KV cache {}, {} MB ({} attention layers, ctx {ctx}, dense attention)", kv.describe(), kv_bytes >> 20, n_attn);
+        println!("q4: KV cache {}, {} MB ({} attention layers, ctx {ctx}, {})", kv.describe(), kv_bytes >> 20, n_attn,
+                 if qsa { format!("QSA sparse attention, indexer cache {} MB", idx_bytes >> 20) } else { "dense attention".into() });
         println!("q4: {} layers run ({}), weights {} MB, state+KV {} MB, prefill buffers {} MB (ub {ub}), total ~{total_mb} MB; VRAM free {} MB, budget {budget_mb} MB; PLE {}",
                  run_layers.len(), if stream { "streamed" } else { "resident" }, weights >> 20, state_b >> 20, pbytes >> 20, free >> 20,
                  if ple_on { "on" } else if has_table { "off (--ple off)" } else { "off (no table)" });
@@ -256,18 +290,23 @@ impl<'g> Q4<'g> {
             lf: a(sz(256))?, gate: a(sz(HD))?, mf: a(sz(D))?, mq: a(D)?, md: a(sz(D / 32))?, proj: a(sz(12288))?, ab: a(sz(64))?,
             of: a(sz(4096))?, oq: a(4096)?, od: a(sz(128))?, y: a(sz(9 * D))?, router: a(sz(257))?, ids: a(4 * 8)?, wts: a(sz(9))?,
             gu: a(sz(8 * 1024))?, gus: a(sz(1024))?, aq: a(9 * 512)?, ad: a(sz(9 * 16))?, af: a(sz(9 * 512))?,
-            q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit * 256))?, pml: a(sz(16 * nsplit * 2))?, logits: a(sz(hp.n_vocab))?,
+            q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit.max(QSA_SCR / 256) * 256))?, pml: a(sz(16 * nsplit.max(QSA_SCR / 256) * 2))?,
+            logits: a(sz(hp.n_vocab))?,
             tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?,
             conv: a(n_gdn.max(1) * sz(RING * 8192))?, state: a(n_gdn.max(1) * sz(GSTATE))?,
             kc: a(n_attn.max(1) * hp.n_head_kv * kv.hsk(ctx))?, vc: a(n_attn.max(1) * hp.n_head_kv * kv.hsv(ctx))?,
             e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
-            hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?,
+            hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, part: a(sz(256))?,
+            idxr: a(if qsa { n_attn * ctx * 256 } else { 4 })?, idxp: a(if qsa { n_attn * ctx / 4 * 256 } else { 4 })?, iproj: a(sz(640))?,
+            qidx: a(sz(512))?, scores: a(sz(ctx / 4))?, sel: a(4 * 520)?,
+            ks: a(if qsa { 2 * kv.hsk(QSA_SCR) } else { 4 })?, vs: a(if qsa { 2 * kv.hsv(QSA_SCR) } else { 4 })?,
         };
         let pb = if ub > 0 { Some(PBufs { r: a(ub * sz(HD))?, tok: a(ub * 4)?, pos: a(ub * 4)?, rows: a(ub * 16 * PLE_ROW)?, n: ub }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
-                      ple: gather, ple_layer };
+                      ple: gather, ple_layer, fuse: std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true), qsa,
+                      logits_from: Cell::new(0) };
         md.reset(h)?;
         Ok(md)
     }
@@ -279,7 +318,7 @@ impl<'g> Q4<'g> {
     pub fn reset(&self, h: &Hip) -> Result<()> {
         h.sync()?;
         let b = &self.b;
-        for bf in [&b.conv, &b.state, &b.kc, &b.vc, &b.pos, &b.tok, &b.zero, &b.amx, &b.pring, &b.e] { h.memset(bf, 0)?; }
+        for bf in [&b.conv, &b.state, &b.kc, &b.vc, &b.pos, &b.tok, &b.zero, &b.amx, &b.pring, &b.e, &b.cnt, &b.idxr, &b.idxp, &b.ks, &b.vs, &b.sel] { h.memset(bf, 0)?; }
         h.sync()
     }
     pub fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
@@ -355,6 +394,65 @@ impl<'g> Q4<'g> {
         self.run(h, &self.k.hc_mix, (1, 1, 1), 256, &mut Args::new().buf(&b.xnf).buf(&b.gate).buf(&b.mf).buf(&b.mq).buf(&b.md))
     }
 
+    /// a whole mixer: hc_combine of the pending output (na rows of b.y, weights wts, scatter weights from li_prev) + grouped
+    /// norm + down(+inject) -> li, then lo / up / sigmoid-gated mean -> b.mf / mq / md. Fused: 2 launches, else 5.
+    #[allow(clippy::too_many_arguments)]
+    fn mixer(&self, h: &Hip, base: *mut c_void, mx: &Mixer, li: &DevBuf, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void) -> Result<()> {
+        if !self.fuse {
+            {
+                let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
+                self.hc_norm(h, r, na, wts, li_prev, p(base, mx.norm))?;
+            }
+            return self.mix_rest(h, base, mx, li);
+        }
+        let b = &self.b;
+        if mx.down.q != Some(QType::Q8_0) || mx.up.q != Some(QType::Q8_0) || mx.down.k != HD || mx.up.k != 256 || mx.up.nrows != HD {
+            bail!("fused mixer expects Q8_0 down [8192 -> n] / up [256 -> 8192]");
+        }
+        self.hc_pre(h, r, na, wts, li_prev, p(base, mx.norm))?;
+        {
+            let _o = prof::op(|| wop("hc_down", &mx.down).lt("hc"));
+            let g = mx.down.nrows.div_ceil(4) as u32;
+            self.run(h, &self.k.hc_down, (g, 1, 1), 128, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32).buf(&b.xnq)
+                .buf(&b.xnd).buf(&b.part).i64(fb(self.eps)).buf(li))?;
+        }
+        let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc"));
+        self.run(h, &self.k.up_mix, ((D / 32) as u32, 1, 1), 256, &mut Args::new().buf(li).ptr(p(base, mx.up.off)).ptr(r).ptr(p(base, mx.norm))
+            .buf(&b.part).i64(fb(self.eps)).buf(&b.mf).buf(&b.mq).buf(&b.md))
+    }
+
+    /// QSA for the token at `pos` of attention layer ly (K / V of the token already stored): indexer projections, raw /
+    /// pooled indexer keys + roped query, pool scores, top-k selection -> b.sel, gather of the selected groups -> b.ks / b.vs
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_select(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void) -> Result<()> {
+        let b = &self.b;
+        let (ctx, kvl) = (self.ctx, ly.kv_idx);
+        {
+            let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa"));
+            self.gemv_f32(h, base, &ly.idx, b.mf.ptr, b.iproj.ptr)?;
+        }
+        let (raw, pool) = (p(b.idxr.ptr, kvl * ctx * 256), p(b.idxp.ptr, kvl * ctx / 4 * 256));
+        let _o = prof::op(|| Op::new("idx_prep").lt("qsa"));
+        self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+            .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64));
+        self.run(h, &self.k.idx_score, ((ctx / 4).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores))?;
+        let _o = prof::op(|| Op::new("idx_select").lt("qsa"));
+        let topk = self.hp.idx_top_k / self.hp.kpool;
+        self.run(h, &self.k.idx_select, (1, 1, 1), 1024, &mut Args::new().buf(&b.scores).ptr(pos).i32(topk as i32).buf(&b.sel))?;
+        let _o = prof::op(|| Op::new("kv_gather").lt("qsa"));
+        self.run(h, &self.k.kv_gather, ((topk + 1) as u32, 2, 1), 64, &mut Args::new().ptr(kcl).ptr(vcl).i64(self.kv.hsk(ctx) as i64)
+            .i64(self.kv.hsv(ctx) as i64).buf(&b.sel).buf(&b.ks).buf(&b.vs).i64(self.kv.hsk(QSA_SCR) as i64).i64(self.kv.hsv(QSA_SCR) as i64))
+    }
+
+    /// combine of the pending output into R (na rows of b.y; na = 0: none) + q8 of R * norm + per-wave sums of squares
+    fn hc_pre(&self, h: &Hip, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void, nw: *mut c_void) -> Result<()> {
+        let b = &self.b;
+        let _o = prof::op(|| Op::new("hc_pre").lt("hc"));
+        self.run(h, &self.k.hc_pre, ((HD / 256) as u32, 1, 1), 256, &mut Args::new().ptr(r).buf(&b.y).ptr(wts).i32(na).ptr(li_prev).ptr(nw)
+            .buf(&b.xnq).buf(&b.xnd).buf(&b.part))
+    }
+
     /// PLE rows (16 x 72 bytes at `rows`: host-mapped or device) -> e, [key | value] projection, the PLE block on R
     fn ple_block(&self, h: &Hip, base: *mut c_void, pl: &Ple, r: *mut c_void, pos: *mut c_void, rows: *mut c_void, dbg: bool) -> Result<()> {
         let b = &self.b;
@@ -378,8 +476,10 @@ impl<'g> Q4<'g> {
         let na = if prev.is_some() { 9 } else { 0 };
         // PLE (before the attention mixer): complete R first, then the PLE block, then the mixer norm alone
         if let Some(pl) = &ly.ple {
-            let _o = prof::op(|| Op::new("hc_combine").lt("hc"));
-            self.hc_norm(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?;
+            if self.fuse { self.hc_pre(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?; } else {
+                let _o = prof::op(|| Op::new("hc_combine").lt("hc"));
+                self.hc_norm(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?;
+            }
             if let Some(pl) = prev { d(format!("l_last-{pl}"), r, HD)?; }
             self.ple_block(h, base, pl, r, pos, rows, true)?;
             d("ple_embd".into(), b.e.ptr, D)?;
@@ -387,14 +487,11 @@ impl<'g> Q4<'g> {
             d(format!("ple_gated_value-{il}"), p(b.pdbg.ptr, 16), HD)?;
             d(format!("ple_conv_out-{il}"), p(b.pdbg.ptr, 16 + HD * 4), HD)?;
             d(format!("ple_out-{il}"), r, HD)?;
-            let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
-            self.hc_norm(h, r, 0, null(), null(), p(base, ly.mix_a.norm))?;
+            self.mixer(h, base, &ly.mix_a, &b.li_a, r, 0, null(), null())?;
         } else {
-            let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
-            self.hc_norm(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?;
+            self.mixer(h, base, &ly.mix_a, &b.li_a, r, na, b.wts.ptr, b.li_f.ptr)?;
             if let Some(pl) = prev { d(format!("l_last-{pl}"), r, HD)?; }
         }
-        self.mix_rest(h, base, &ly.mix_a, &b.li_a)?;
         d(format!("hc_mixed_attn-{il}"), b.mf.ptr, D)?;
         if ly.attn {
             let _o = prof::op(|| wop("attn_qkv", &ly.qkv));
@@ -407,11 +504,17 @@ impl<'g> Q4<'g> {
             self.pk.prep(h, self.kv, b.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, pos, self.ctx, 1, b.q16.ptr,
                          1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
-            let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, pos));
+            // QSA: indexer, top-k pools + tail -> compact K / V scratch; the decode attention runs over the scratch with the
+            // selection's last cell as its position (dense attention: the cache itself, the token position)
+            let (akc, avc, actx, apos, ansplit) = if self.qsa {
+                self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl)?;
+                (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256)
+            } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
+            let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
             self.launches.set(self.launches.get() + 1);
-            self.pk.fdq(h, self.kv, b.q16.ptr, kcl, vcl, self.ctx, 1, pos, self.nsplit, b.po.ptr, b.pml.ptr)?;
+            self.pk.fdq(h, self.kv, b.q16.ptr, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr)?;
             let _o = prof::op(|| Op::new("attn_merge"));
-            self.run(h, &self.pk.merge, (16, 1, 1), 256, &mut Args::new().buf(&b.po).buf(&b.pml).i32(self.nsplit as i32).i32(1).ptr(pos)
+            self.run(h, &self.pk.merge, (16, 1, 1), 256, &mut Args::new().buf(&b.po).buf(&b.pml).i32(ansplit as i32).i32(1).ptr(apos)
                 .buf(&b.proj).i32(0).buf(&b.of).ptr(null()).buf(&b.oq).buf(&b.od).i32(self.kv.vrot as i32))?;
             let _o = prof::op(|| wop("attn_out", &ly.wo));
             self.gemv(h, base, &ly.wo, b.oq.ptr, b.od.ptr, b.y.ptr)?;
@@ -419,28 +522,40 @@ impl<'g> Q4<'g> {
         } else {
             let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz));
             self.gemv(h, base, &ly.qkvz, b.mq.ptr, b.md.ptr, b.proj.ptr)?;
-            let _o = prof::op(|| wop("gdn_ab", &ly.ab));
-            self.gemv(h, base, &ly.ab, b.mq.ptr, b.md.ptr, b.ab.ptr)?;
             let gi = ly.gdn_idx;
-            let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES));
-            self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).buf(&b.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
-                .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(GSTATE)))
-                .buf(&b.zero).i64(GSTATE as i64).ptr(pos).i32(1).buf(&b.of).buf(&b.oq).buf(&b.od).ptr(null()).i64(fb(self.eps)).i32(1))?;
+            if self.fuse && ly.ab.q == Some(QType::Q8_0) && ly.ab.k == D && ly.ab.nrows == 64 {
+                let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + wbytes(&ly.ab)));
+                self.run(h, &self.k.gdn_ab, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).ptr(p(base, ly.ab.off)).buf(&b.mq).buf(&b.md)
+                    .ptr(p(base, ly.convw)).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
+                    .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(GSTATE))).buf(&b.zero).i64(GSTATE as i64).ptr(pos)
+                    .buf(&b.of).buf(&b.oq).buf(&b.od).i64(fb(self.eps)))?;
+            } else {
+                let _o = prof::op(|| wop("gdn_ab", &ly.ab));
+                self.gemv(h, base, &ly.ab, b.mq.ptr, b.md.ptr, b.ab.ptr)?;
+                let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES));
+                self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).buf(&b.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
+                    .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(GSTATE)))
+                    .buf(&b.zero).i64(GSTATE as i64).ptr(pos).i32(1).buf(&b.of).buf(&b.oq).buf(&b.od).ptr(null()).i64(fb(self.eps)).i32(1))?;
+            }
             let _o = prof::op(|| wop("gdn_out", &ly.ssm_out));
             self.gemv(h, base, &ly.ssm_out, b.oq.ptr, b.od.ptr, b.y.ptr)?;
             d(format!("linear_attn_out-{il}"), b.y.ptr, D)?;
         }
         // FFN mixer: combine the token-mixer output (scatter weights of the attention mixer), norm, mix
-        let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
-        self.hc_norm(h, r, 1, null(), b.li_a.ptr, p(base, ly.mix_f.norm))?;
+        self.mixer(h, base, &ly.mix_f, &b.li_f, r, 1, null(), b.li_a.ptr)?;
         d(format!("hc_attn_res-{il}"), r, HD)?;
-        self.mix_rest(h, base, &ly.mix_f, &b.li_f)?;
         d(format!("hc_mixed-{il}"), b.mf.ptr, D)?;
         // MoE: router (+ shared gate) on the f32 mixed input, routing, gate/up (+ swiglu), down; combined later
-        let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
-        self.gemv_f32(h, base, &ly.router, b.mf.ptr, b.router.ptr)?;
-        let _o = prof::op(|| Op::new("moe_route").lt("moe"));
-        self.run(h, &self.k.route, (1, 1, 1), 32, &mut Args::new().buf(&b.router).buf(&b.ids).buf(&b.wts))?;
+        if self.fuse && ly.router.q == Some(QType::F32) {
+            let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
+            self.run(h, &self.k.router, (257usize.div_ceil(8) as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&b.mf)
+                .buf(&b.router).buf(&b.ids).buf(&b.wts).buf(&b.cnt))?;
+        } else {
+            let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
+            self.gemv_f32(h, base, &ly.router, b.mf.ptr, b.router.ptr)?;
+            let _o = prof::op(|| Op::new("moe_route").lt("moe"));
+            self.run(h, &self.k.route, (1, 1, 1), 32, &mut Args::new().buf(&b.router).buf(&b.ids).buf(&b.wts))?;
+        }
         let _o = prof::op(|| eop("moe_gate_up", &ly.gu, b.ids.ptr, &ly.gu_sh));
         let ga = GemvArgs { w: p(base, ly.gu.off), k: ly.gu.k, nrows: ly.gu.nrows, expert_stride: ly.gu.estride, ids: b.ids.ptr, nslots: 8, x_stride: 0 };
         let ms = &ly.gu_sh;
@@ -466,10 +581,8 @@ impl<'g> Q4<'g> {
         let nl = self.hp.n_layer();
         let base = self.block(h, nl)?;
         let _ph = prof::phase("lm-head");
-        let _o = prof::op(|| Op::new("hc_norm").lt("head"));
-        self.hc_norm(h, r, if pend { 9 } else { 0 }, b.wts.ptr, b.li_f.ptr, p(base, self.head_mix.norm))?;
+        self.mixer(h, base, &self.head_mix, &b.li_a, r, if pend { 9 } else { 0 }, b.wts.ptr, b.li_f.ptr)?;
         if let Some(&last) = self.run_layers.last() { d(format!("l_last-{last}"), r, HD)?; }
-        self.mix_rest(h, base, &self.head_mix, &b.li_a)?;
         d("result_norm".into(), b.mf.ptr, D)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head"));
         self.gemv(h, base, &self.head, b.mq.ptr, b.md.ptr, b.logits.ptr)
@@ -570,7 +683,7 @@ impl<'g> Q4<'g> {
             let pend = !self.run_layers.is_empty();
             for i in 0..u {
                 let last = done + i + 1 == toks.len();
-                if !last && on_logits.is_none() && dump.is_none() { continue; }
+                if !last && ((on_logits.is_none() && dump.is_none()) || done + i < self.logits_from.get()) { continue; }
                 if pend { self.restore_pending(h, p(ysave.ptr, i * ysz))?; }
                 let mut dd = |name: String, ptr: *mut c_void, n: usize| -> Result<()> { if let Some(f) = dump.as_mut() { f(&name, done + i, ptr, n) } else { Ok(()) } };
                 self.head(h, rt(i), pend, &mut dd)?;
@@ -605,6 +718,42 @@ impl<'g> Q4<'g> {
         crate::q4model::d2d_async(h, b.li_f.ptr, p(src, 9 * D * 4 + 36), 264 * 4)
     }
     pub fn pos(&self, h: &Hip) -> Result<usize> { h.sync()?; Ok(self.read_i32(h, "pos")? as usize) }
+
+    /// Benchmark helper (decode-bench --fill-depth): SYNTHETIC context of d cells for depth timing: the attention K / V
+    /// and QSA indexer cache cells [0, p0) of a real prefill (p0 = current position, a multiple of 16) are replicated over
+    /// [p0, d) and the position set to d. The GDN states and the PLE history stay those of the prompt. Not a model of any
+    /// real text: only the amount of cache the decode reads is right.
+    pub fn fill_depth(&self, h: &Hip, d: usize) -> Result<()> {
+        let p0 = self.pos(h)?;
+        if p0 == 0 || p0 % 16 != 0 { bail!("--fill-depth: prompt length must be a positive multiple of 16 (is {p0})"); }
+        if d > self.ctx || d < p0 { bail!("--fill-depth {d}: must be within [prompt, ctx]"); }
+        if self.kv.kq8 || self.kv.vq8 { bail!("--fill-depth: f16 KV only"); }
+        let b = &self.b;
+        let (hk, hv) = (self.kv.hsk(self.ctx), self.kv.hsv(self.ctx));
+        for l in 0..self.n_attn {
+            let mut c = p0;
+            while c < d {
+                let n = p0.min(d - c) / 16 * 16;
+                if n == 0 { break; }
+                for kv in 0..self.hp.n_head_kv {
+                    let kb = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                    let vb = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                    // 16-cell tiles are contiguous 8 KB blocks (16 dim chunks x 16 cells x f16) in both layouts
+                    h.d2d_raw(p(kb, c / 16 * 8192), kb, n / 16 * 8192)?;
+                    h.d2d_raw(p(vb, c / 16 * 8192), vb, n / 16 * 8192)?;
+                }
+                if self.qsa {
+                    let raw = p(b.idxr.ptr, l * self.ctx * 256);
+                    let pool = p(b.idxp.ptr, l * self.ctx / 4 * 256);
+                    h.d2d_raw(p(raw, c * 256), raw, n * 256)?;
+                    h.d2d_raw(p(pool, c / 4 * 256), pool, n / 4 * 256)?;
+                }
+                c += n;
+            }
+        }
+        h.sync()?;
+        h.h2d(&b.pos, &(d as i32).to_le_bytes())
+    }
 
     /// host side of a PLE decode step: rows of the token `seq.last()` (history = seq) into the host-mapped buffer
     pub fn ple_rows(&self, seq: &[i32]) -> Result<()> {
