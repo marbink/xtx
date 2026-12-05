@@ -6,6 +6,7 @@
 #   tools/llama_q4_ref.sh tok "text"
 #   tools/llama_q4_ref.sh run OUTDIR names id0 id1 ...     (OUTDIR relative to the repository root, e.g. out/q4ref/x)
 #   tools/llama_q4_ref.sh eval OUTDIR id0 id1 ...          (one ubatch, logits of every position)
+#   tools/llama_q4_ref.sh evald OUTDIR names id0 id1 ...   (same + named graph tensors of every position, e.g. l_last)
 #   tools/llama_q4_ref.sh gen N id0 id1 ...
 #   tools/llama_q4_ref.sh ple-zero                         (out/q4/ple_zero.gguf: sparse all-zero PLE-only shard; with
 #                                                           SHARDS=/w/out/q4/ple_zero.gguf the PLE contribution is 0)
@@ -24,7 +25,7 @@ cmd=${1:-}; shift || true
 mkdir -p out/q4
 case "$cmd" in
   build) $D g++ -O2 -std=c++17 -I/lli -I/li tools/llama_q4_probe.cpp -o out/llama_q4_probe -L/app -l:libllama.so.1 -l:libggml.so.1 -l:libggml-base.so.1 ;;
-  tok|run|eval|gen) $D out/llama_q4_probe "$XTX_Q4_MODEL" "$cmd" "$@" ;;
+  tok|run|eval|evald|gen) $D out/llama_q4_probe "$XTX_Q4_MODEL" "$cmd" "$@" ;;
   ple-zero)
     # header of a GGUF v3 holding one tensor per_layer_token_embd.weight IQ4_NL [128, ROWS] at offset 0, then a sparse
     # all-zero data section (an IQ4_NL block with d = 0 dequantises to 0); ROWS = the table rows of the model
@@ -39,5 +40,5 @@ with open('out/q4/ple_zero.gguf', 'wb') as f:
 print('out/q4/ple_zero.gguf', len(h) + rows * 72, 'bytes (sparse)')
 PY
     ;;
-  *) echo "usage: $0 build | tok TEXT | run OUTDIR names ids... | eval OUTDIR ids... | gen N ids... | ple-zero"; exit 1 ;;
+  *) echo "usage: $0 build | tok TEXT | run OUTDIR names ids... | eval OUTDIR ids... | evald OUTDIR names ids... | gen N ids... | ple-zero"; exit 1 ;;
 esac

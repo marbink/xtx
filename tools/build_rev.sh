@@ -15,7 +15,10 @@ git archive "$SHA" | tar -x -C "$DIR/src"
 IMG=$XTX_IMAGE
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup \
   -e PATH=/rh/cargo/bin:/usr/bin:/bin:/opt/rocm/bin -v "$PWD/rust-home:/rh" -v "$PWD/$DIR/src:/w" -w /w $IMG \
-  sh -lc 'for k in kernels/*.hip; do hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -o ${k%.hip}.hsaco $k || exit 1; done; cargo build --release -q'
+  sh -lc 'for k in kernels/*.hip; do hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -o ${k%.hip}.hsaco $k || exit 1; done; \
+    if grep -q gemv_nt build.sh; then hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip || exit 1; fi; \
+    if grep -q model_ic build.sh; then for k in model prefill; do hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_IC_NT -o kernels/${k}_ic.hsaco kernels/$k.hip || exit 1; done; fi; \
+    cargo build --release -q'
 mkdir -p "$DIR/kernels"
 cp "$DIR/src/target/release/xtx" "$DIR/xtx"
 cp "$DIR"/src/kernels/*.hsaco "$DIR/kernels/"

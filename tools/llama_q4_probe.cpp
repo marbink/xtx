@@ -13,6 +13,9 @@
 //                                                                  (names: comma list, "all", "list" = print node names, "-")
 //        llama_q4_probe MODEL.gguf eval OUTDIR id0 id1 ...         whole prompt in one ubatch, logits of every position
 //                                                                  -> OUTDIR/logits.f32 [n_tokens, n_vocab]
+//        llama_q4_probe MODEL.gguf evald OUTDIR names id0 id1 ...  as eval, plus the named f32 graph tensors of the ubatch
+//                                                                  (all positions) -> OUTDIR/<name>.f32; a name without the
+//                                                                  "-<layer>" suffix selects every layer (e.g. l_last)
 //        llama_q4_probe MODEL.gguf gen N id0 id1 ...               greedy: prompt, then N tokens; top-1/top-2 per step
 #include "llama.h"
 #include "ggml.h"
@@ -32,7 +35,10 @@ struct Dump { std::string dir; std::set<std::string> names; bool all = false; bo
 static bool cb(ggml_tensor * t, bool ask, void * ud) {
     Dump * d = (Dump *) ud;
     const std::string n = t->name;
-    const bool want = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32) && (d->all || d->names.count(n)) && ggml_is_contiguous(t);
+    // a name without a layer suffix selects every layer: "l_last" matches "l_last-0" .. "l_last-39"
+    const size_t dash = n.rfind('-');
+    const bool named = d->names.count(n) || (dash != std::string::npos && d->names.count(n.substr(0, dash)));
+    const bool want = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32) && (d->all || named) && ggml_is_contiguous(t);
     if (ask) return want || d->list;
     if (d->list && !d->seen.count(n)) {
         d->seen.insert(n);
@@ -72,6 +78,13 @@ int main(int argc, char ** argv) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = std::getenv("NGL") ? std::atoi(std::getenv("NGL")) : 0;
     mp.use_extra_bufts = false;   // no CPU weight repacking: it would copy the weights into the 15 GB of host RAM
+    // the 10.7 GiB PLE table stays in (mmapped) host memory with NGL > 0, as llama.cpp -ot per_layer_token_embd=CPU
+    static llama_model_tensor_buft_override ot[2] = {{"per_layer_token_embd", nullptr}, {nullptr, nullptr}};
+    if (mp.n_gpu_layers > 0) {
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ot[0].buft = ggml_backend_dev_buffer_type(cpu);
+        mp.tensor_buft_overrides = ot;
+    }
     const int nthr = std::getenv("THREADS") ? std::atoi(std::getenv("THREADS")) : 8;
     std::vector<std::string> paths = {argv[1]};
     for (auto & s : split_csv(std::getenv("SHARDS"))) paths.push_back(s);
@@ -129,12 +142,20 @@ int main(int argc, char ** argv) {
         std::printf("\n");
         return 0;
     }
-    if (mode == "eval") {
+    if (mode == "eval" || mode == "evald") {
         const std::string outdir = argv[3];
+        const bool dumps = mode == "evald";
+        Dump dd;
+        if (dumps) {
+            const std::string names = argv[4];
+            if (names == "all") dd.all = true; else for (auto & s : split_csv(names.c_str())) dd.names.insert(s);
+            dd.dir = outdir;
+        }
         std::vector<llama_token> toks;
-        for (int i = 4; i < argc; ++i) toks.push_back(std::atoi(argv[i]));
+        for (int i = dumps ? 5 : 4; i < argc; ++i) toks.push_back(std::atoi(argv[i]));
         const int n = (int) toks.size();
-        llama_context * ctx = make_ctx(((n + 255) / 256 + 1) * 256, n, nullptr);
+        mkdir(outdir.c_str(), 0755);
+        llama_context * ctx = make_ctx(((n + 255) / 256 + 1) * 256, n, dumps ? &dd : nullptr);
         if (!ctx) return 4;
         llama_batch b = llama_batch_init(n, 0, 1);
         for (int i = 0; i < n; ++i) { b.token[i] = toks[i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
