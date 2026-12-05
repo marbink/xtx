@@ -259,7 +259,7 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         let h0 = if i == 0 { vb.pend.ptr } else { vb.mr.ptr };
         let _o = prof::op(|| Op::new("mtp_in"));
-        self.run(h, &vb.k.mtp_in, (1, 1, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).ptr(p(vb.vt.ptr, 4 * i)).ptr(h0).ptr(null())
+        self.run(h, &vb.k.mtp_in, (1, 2 * HC as u32, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).ptr(p(vb.vt.ptr, 4 * i)).ptr(h0).ptr(null())
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).buf(&vb.cq).buf(&vb.cd).i32(self.hp.n_vocab as i32).buf(&b.err))?;
         let _o = prof::op(|| Op::new("mtp_eh"));
         self.gemvb(h, mb, &mw.eh, vb.cq.ptr, vb.cd.ptr, vb.mr.ptr, HC, 2 * D)?;
@@ -291,7 +291,7 @@ impl<'g> Q4<'g> {
         let eb = self.block(h, nl + 1)?;
         let mb = self.block(h, nl + 2)?;
         let _o = prof::op(|| Op::new("mtp_in").tok(nb));
-        self.run(h, &vb.k.mtp_in, (nb as u32, 1, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).buf(&vb.vt).buf(&vb.pend).buf(&vb.r)
+        self.run(h, &vb.k.mtp_in, (nb as u32, 2 * HC as u32, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).buf(&vb.vt).buf(&vb.pend).buf(&vb.r)
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).buf(&vb.cq).buf(&vb.cd).i32(self.hp.n_vocab as i32).buf(&b.err))?;
         self.gemvb(h, mb, &mw.eh, vb.cq.ptr, vb.cd.ptr, vb.mrv.ptr, HC * nb, 2 * D)?;
         let kvl = ly.kv_idx;

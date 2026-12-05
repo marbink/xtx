@@ -964,34 +964,37 @@ extern "C" __global__ void __launch_bounds__(256) q4_spec_finish(const float * _
 // MTP input of nt tokens (draft: nt = 1; ingest: nt = B): token tok[t], hidden h_t = hrow(t) (8192: t = 0 -> h0, else
 // hrows + (t - 1) * 8192). e = rms(embd(tok)) * enorm (2048), hn = rms(h) * hnorm over the whole 8192 (llama.cpp #33778:
 // one RMS over hc * n_embd), per stream s the eh_proj input row [e | hn_s] (4096) -> q8 (xq / xd, row 4t + s).
-// grid nt x 256
+// grid (nt, 2 * HC) x 256: workgroup (t, 2s + half) writes half 0 (e) or 1 (hn_s) of row 4t + s. Every workgroup
+// computes its sum of squares with the same per-thread partials and reduction as the former one-workgroup-per-token
+// kernel, so the values are bit-identical; 8 workgroups per token instead of one (~29 -> a few us per draft step)
 extern "C" __global__ void __launch_bounds__(256) q4_mtp_in(const uint8_t * __restrict__ W, const int * __restrict__ tok,
         const float * __restrict__ h0, const float * __restrict__ hrows, const float * __restrict__ enorm, const float * __restrict__ hnorm,
         float eps, int8_t * __restrict__ xq, float * __restrict__ xd, int nv, unsigned * err) {
     __shared__ float red[32];
     __shared__ float e[D_EMBD];
-    const int t = blockIdx.x, tid = threadIdx.x;
-    const float * hr = t == 0 ? h0 : hrows + (long long)(t - 1) * HC_D;
-    const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
-    if (tid < 64) {
-        float o[32];
-        T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+    const int t = blockIdx.x, tid = threadIdx.x, s = blockIdx.y >> 1, half = blockIdx.y & 1;
+    const long long base = ((long long) t * HC + s) * 2 * D_EMBD + half * D_EMBD;
+    if (half == 0) {
+        const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+        if (tid < 64) {
+            float o[32];
+            T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
 #pragma unroll
-        for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
-    }
-    __syncthreads();
-    float ess = 0.f, hss = 0.f;
-    for (int i = tid; i < D_EMBD; i += 256) ess += e[i] * e[i];
-    for (int i = tid; i < HC_D; i += 256) hss += hr[i] * hr[i];
-    ess = block_sum<256>(ess, red);
-    hss = block_sum<256>(hss, red);
-    const float es = 1.f / sqrtf(ess / D_EMBD + eps), hs = 1.f / sqrtf(hss / HC_D + eps);
-    for (int s = 0; s < HC; ++s) {
-        const long long base = ((long long) t * HC + s) * 2 * D_EMBD;
-        for (int i = tid; i < 2 * D_EMBD; i += 256) {
-            const float v = i < D_EMBD ? e[i] * es * enorm[i] : hr[s * D_EMBD + i - D_EMBD] * hs * hnorm[s * D_EMBD + i - D_EMBD];
-            wave_quant(v, xq, xd, (int)(base + i));
+            for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
         }
+        __syncthreads();
+        float ess = 0.f;
+        for (int i = tid; i < D_EMBD; i += 256) ess += e[i] * e[i];
+        ess = block_sum<256>(ess, red);
+        const float es = 1.f / sqrtf(ess / D_EMBD + eps);
+        for (int i = tid; i < D_EMBD; i += 256) wave_quant(e[i] * es * enorm[i], xq, xd, (int)(base + i));
+    } else {
+        const float * hr = t == 0 ? h0 : hrows + (long long)(t - 1) * HC_D;
+        float hss = 0.f;
+        for (int i = tid; i < HC_D; i += 256) hss += hr[i] * hr[i];
+        hss = block_sum<256>(hss, red);
+        const float hs = 1.f / sqrtf(hss / HC_D + eps);
+        for (int i = tid; i < D_EMBD; i += 256) wave_quant(hr[s * D_EMBD + i] * hs * hnorm[s * D_EMBD + i], xq, xd, (int)(base + i));
     }
 }
 // batched prefill form: f16 rows [T][4][4096] for the eh_proj GEMM; h of token t = R row t - 1 of the batch (t = 0: h0)
