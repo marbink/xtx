@@ -514,18 +514,109 @@ static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total
     *total = tot;
     return base + x - v;
 }
-// top-k pool selection -> sel[0] = number of 4-cell groups, sel[1] = position of the last selected key in the compact
-// scratch (the attention "pos"), sel[2..] = group indices in increasing order (the tail group last). One workgroup.
-// n_vis <= topk: every pool (dense attention). Else radix select (4 x 8 bits, scores >= 0 so the float bits order as
-// unsigned) of the topk-th largest value T, then the pools > T and the lowest-index pools == T, in index order.
-// Thread t holds the scores of pools [t * per, (t + 1) * per) in registers (per <= Q4_SEL_R: n_vis <= 1024 * Q4_SEL_R).
+// top-k pool selection (QSA): the topk largest of the nvis pool scores, ties to the lower index. Scores are >= 0 (relu
+// sums), so their float bits order as unsigned. One workgroup of 1024 threads per row:
+//  - thread t holds the scores of pools t + 1024 i, i < R = ceil(nvis / 1024) (coalesced loads; R <= Q4_SEL_R, so
+//    nvis <= 65536), in registers; the loops run to RB = R rounded up to a power of two (template), not to 64;
+//  - radix select (4 x 8 bits, LDS histograms) of the topk-th largest bits T and of k = how many pools equal to T to
+//    take; the histogram adds of a thread are merged per run of equal bins (one atomic per run) and per wave when the
+//    whole wave's run ends in the same bin;
+//  - bitmaps (one 32-bit word per wave and i: pools of a word are 32 consecutive indices) of the pools > T and == T, the
+//    first k set bits of the == T map in index order (block scan over the words), sel bitmap = gt | eq taken.
+// Same selection as the earlier per-thread-range version (qsa-select-test compares both with a CPU reference).
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
+#error "q4_idx_select: the bitmap words are one wave32 ballot"
+#endif
 #define Q4_SEL_R 64
+#define Q4_SEL_W (Q4_SEL_R * 1024 / 32)
+template <int RB>
+static __device__ __forceinline__ void sel_bits(const float * __restrict__ src, int nvis, int topk, unsigned * hist,
+        unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    const int t = threadIdx.x, lane = t & 31;
+    const int R = (nvis + 1023) >> 10;
+    unsigned u[RB];
+#pragma unroll
+    for (int i = 0; i < RB; ++i) { const int j = t + 1024 * i; u[i] = (i < R && j < nvis) ? __float_as_uint(src[j]) : 0u; }
+    unsigned prefix = 0, mask = 0, k = topk;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (t < 256) hist[t] = 0;
+        __syncthreads();
+        unsigned cb = 0, cc = 0;
+#pragma unroll
+        for (int i = 0; i < RB; ++i) {
+            const int j = t + 1024 * i;
+            if (i < R && j < nvis && (u[i] & mask) == prefix) {
+                const unsigned b = (u[i] >> shift) & 255;
+                if (b != cb) { if (cc) atomicAdd(&hist[cb], cc); cb = b; cc = 0; }
+                ++cc;
+            }
+        }
+        // last run: one add per wave if every lane with a run ends in the same bin
+        const unsigned cb0 = __builtin_amdgcn_readfirstlane(cc ? cb : 0xffffffffu);
+        const bool same = (unsigned) __ballot(cc != 0 && cb != cb0) == 0u && cb0 != 0xffffffffu;
+        if (same) {
+            unsigned s = cc;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+            if (lane == 0 && s) atomicAdd(&hist[cb0], s);
+        } else if (cc) atomicAdd(&hist[cb], cc);
+        __syncthreads();
+        // bins from the top: thread t < 256 looks at bin 255 - t; above = count in the higher bins
+        const int v = t < 256 ? (int) hist[255 - t] : 0;
+        int tot;
+        const int above = blk_excl_scan(v, wt, &tot);
+        if (t < 256 && (unsigned) above < k && (unsigned) (above + v) >= k) {
+            sh[0] = prefix | ((unsigned) (255 - t) << shift);
+            sh[1] = k - above;
+        }
+        __syncthreads();
+        prefix = sh[0]; k = sh[1]; mask |= 255u << shift;
+    }
+    // bitmaps: word (t >> 5) + 32 i of a wave = pools 1024 i + 32 (t >> 5) .. + 31 = the wave's 32 lanes
+#pragma unroll
+    for (int i = 0; i < RB; ++i) {
+        if (i >= R) continue;                            // uniform
+        const int j = t + 1024 * i;
+        const unsigned g = (unsigned) __ballot(j < nvis && u[i] > prefix);
+        const unsigned e = (unsigned) __ballot(j < nvis && u[i] == prefix);
+        if (lane == 0) { gtb[j >> 5] = g; eqb[j >> 5] = e; }
+    }
+    __syncthreads();
+    // the first k pools == T: thread t owns words 2t, 2t + 1 (index order), rank = equal pools in lower words
+    const int nw = (nvis + 31) >> 5;
+    const unsigned e0 = 2 * t < nw ? eqb[2 * t] : 0u, e1 = 2 * t + 1 < nw ? eqb[2 * t + 1] : 0u;
+    int tot;
+    const int r0 = blk_excl_scan(__popc(e0) + __popc(e1), wt, &tot);
+    auto take = [&](unsigned e, int r) -> unsigned {     // the lowest max(0, k - r) set bits of e
+        unsigned o = 0;
+        for (int m = (int) k - r; m > 0 && e; --m) { const unsigned b = e & (0u - e); o |= b; e ^= b; }
+        return o;
+    };
+    if (2 * t < nw) gtb[2 * t] |= take(e0, r0);
+    if (2 * t + 1 < nw) gtb[2 * t + 1] |= take(e1, r0 + __popc(e0));
+    __syncthreads();
+}
+template <int RB>
+static __device__ __forceinline__ void sel_list(const float * __restrict__ scores, int nvis, int topk, int * __restrict__ sel,
+        unsigned * hist, unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    sel_bits<RB>(scores, nvis, topk, hist, sh, wt, gtb, eqb);
+    const int t = threadIdx.x, nw = (nvis + 31) >> 5;
+    const unsigned w0 = 2 * t < nw ? gtb[2 * t] : 0u, w1 = 2 * t + 1 < nw ? gtb[2 * t + 1] : 0u;
+    int tot;
+    int out = 2 + blk_excl_scan(__popc(w0) + __popc(w1), wt, &tot);
+    for (unsigned w = w0; w; w &= w - 1) sel[out++] = 64 * t + __ffs(w) - 1;
+    for (unsigned w = w1; w; w &= w - 1) sel[out++] = 64 * t + 32 + __ffs(w) - 1;
+}
+// sel[0] = number of 4-cell groups, sel[1] = position of the last selected key in the compact scratch (the attention
+// "pos"), sel[2..] = group indices in increasing order (the tail group last). One workgroup; n_vis <= topk: every pool.
 extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * __restrict__ scores, const int * __restrict__ posp,
         int topk, int * __restrict__ sel) {
     __shared__ unsigned hist[256];
-    __shared__ unsigned sh_prefix, sh_k;
+    __shared__ unsigned sh[2];
     __shared__ int wt[32];
-    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    __shared__ unsigned gtb[Q4_SEL_W], eqb[Q4_SEL_W];
+    const int t = threadIdx.x;
     const int pos = posp[0], nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
     const int ntop = min(nvis, topk);
     if (t == 0) { sel[0] = ntop + (ntail > 0); sel[1] = 4 * ntop + ntail - 1; if (ntail) sel[2 + ntop] = nvis; }
@@ -533,52 +624,13 @@ extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * _
         for (int g = t; g < nvis; g += 1024) sel[2 + g] = g;
         return;
     }
-    const int per = (nvis + 1023) >> 10, j0 = t * per, cnt = max(0, min(per, nvis - j0));
-    unsigned u[Q4_SEL_R];
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) u[i] = i < cnt ? __float_as_uint(scores[j0 + i]) : 0u;
-    unsigned prefix = 0, mask = 0, k = topk;
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        if (t < 256) hist[t] = 0;
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < Q4_SEL_R; ++i)
-            if (i < cnt && (u[i] & mask) == prefix) atomicAdd(&hist[(u[i] >> shift) & 255], 1u);
-        __syncthreads();
-        // bins from the top: thread t < 256 looks at bin 255 - t; above = count in the higher bins
-        const int v = t < 256 ? (int) hist[255 - t] : 0;
-        int tot;
-        const int above = blk_excl_scan(v, wt, &tot);
-        if (t < 256 && (unsigned) above < k && (unsigned) (above + v) >= k) {
-            sh_prefix = prefix | ((unsigned) (255 - t) << shift);
-            sh_k = k - above;
-        }
-        __syncthreads();
-        prefix = sh_prefix; k = sh_k; mask |= 255u << shift;
-    }
-    // prefix = T (exact bits), k = how many pools equal to T to take (lowest indices first)
-    int neq = 0;
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) neq += (i < cnt && u[i] == prefix);
-    int tot;
-    int eqr = blk_excl_scan(neq, wt, &tot);
-    int ntake = 0;
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) {
-        const bool eq = i < cnt && u[i] == prefix;
-        ntake += (i < cnt && u[i] > prefix) || (eq && eqr < (int) k);
-        eqr += eq;
-    }
-    int out = 2 + blk_excl_scan(ntake, wt, &tot);
-    eqr -= neq;
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) {
-        const bool eq = i < cnt && u[i] == prefix;
-        if ((i < cnt && u[i] > prefix) || (eq && eqr < (int) k)) sel[out++] = j0 + i;
-        eqr += eq;
-    }
-    (void) lane; (void) wv;
+    const int R = (nvis + 1023) >> 10;                   // uniform; nvis <= 65536 (host check: ctx <= 262144)
+    if (R <= 2) sel_list<2>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 4) sel_list<4>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 8) sel_list<8>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 16) sel_list<16>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 32) sel_list<32>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else sel_list<64>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
 }
 // copy the selected 4-cell groups of both kv heads (f16 tiled layout, k_off / v_off of prefill.hip) to the compact
 // scratch caches: group i of the list -> scratch cells 4i..4i+3. grid (max groups, 2 kv heads) x 64
@@ -863,9 +915,9 @@ extern "C" __global__ void __launch_bounds__(256) q4b_idx_score(const _Float16 *
 extern "C" __global__ void __launch_bounds__(1024) q4b_idx_select(const float * __restrict__ scores, int lds,
         const int * __restrict__ posp, int t0, int topk, unsigned * __restrict__ mask, int nw) {
     __shared__ unsigned hist[256];
-    __shared__ unsigned sh_prefix, sh_k;
+    __shared__ unsigned sh[2];
     __shared__ int wt[32];
-    __shared__ unsigned bits[Q4_SEL_R * 1024 / 32];
+    __shared__ unsigned gtb[Q4_SEL_W], eqb[Q4_SEL_W];
     const int t = threadIdx.x, tk = blockIdx.x;
     const int pos = posp[0] + t0 + tk, nvis = (pos + 1) >> 2;
     unsigned * mrow = mask + (long long)(t0 + tk) * nw;
@@ -874,43 +926,16 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_idx_select(const float * 
         return;
     }
     const float * srow = scores + (long long) tk * lds;
-    for (int w = t; w < nw; w += 1024) bits[w] = 0u;
-    const int per = (nvis + 1023) >> 10, j0 = t * per, cnt = max(0, min(per, nvis - j0));
-    unsigned u[Q4_SEL_R];
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) u[i] = i < cnt ? __float_as_uint(srow[j0 + i]) : 0u;
-    unsigned prefix = 0, msk = 0, k = topk;
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        if (t < 256) hist[t] = 0;
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < Q4_SEL_R; ++i)
-            if (i < cnt && (u[i] & msk) == prefix) atomicAdd(&hist[(u[i] >> shift) & 255], 1u);
-        __syncthreads();
-        const int v = t < 256 ? (int) hist[255 - t] : 0;
-        int tot;
-        const int above = blk_excl_scan(v, wt, &tot);
-        if (t < 256 && (unsigned) above < k && (unsigned) (above + v) >= k) {
-            sh_prefix = prefix | ((unsigned) (255 - t) << shift);
-            sh_k = k - above;
-        }
-        __syncthreads();
-        prefix = sh_prefix; k = sh_k; msk |= 255u << shift;
-    }
-    int neq = 0;
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) neq += (i < cnt && u[i] == prefix);
-    int tot;
-    int eqr = blk_excl_scan(neq, wt, &tot);
-#pragma unroll
-    for (int i = 0; i < Q4_SEL_R; ++i) {
-        const bool eq = i < cnt && u[i] == prefix;
-        if ((i < cnt && u[i] > prefix) || (eq && eqr < (int) k)) atomicOr(&bits[(j0 + i) >> 5], 1u << ((j0 + i) & 31));
-        eqr += eq;
-    }
-    __syncthreads();
-    for (int w = t; w < nw; w += 1024) mrow[w] = bits[w];
+    const int R = (nvis + 1023) >> 10;
+    if (R <= 2) sel_bits<2>(srow, nvis, topk, hist, sh, wt, gtb, eqb);
+    else if (R <= 4) sel_bits<4>(srow, nvis, topk, hist, sh, wt, gtb, eqb);
+    else if (R <= 8) sel_bits<8>(srow, nvis, topk, hist, sh, wt, gtb, eqb);
+    else if (R <= 16) sel_bits<16>(srow, nvis, topk, hist, sh, wt, gtb, eqb);
+    else if (R <= 32) sel_bits<32>(srow, nvis, topk, hist, sh, wt, gtb, eqb);
+    else sel_bits<64>(srow, nvis, topk, hist, sh, wt, gtb, eqb);
+    // words past the visible pools: 0 (the earlier version zeroed its LDS bitmap over all nw words)
+    const int nwv = (nvis + 31) >> 5;
+    for (int w = t; w < nw; w += 1024) mrow[w] = w < nwv ? gtb[w] : 0u;
 }
 
 // ================================================================ MTP verify / draft kernels (phase 3b, Q6)

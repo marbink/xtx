@@ -913,3 +913,105 @@ pub fn pf_bench(a: &[String]) -> Result<()> {
     println!("{line} us per step");
     Ok(())
 }
+
+/// `xtx qsa-select-test [--reps R] [--hsaco kernels/q4.hsaco] [--verbose]`: q4_idx_select (decode) and q4b_idx_select (batched, bitmask) on synthetic score rows
+/// (uniform, heavy ties, half zeros, all equal, wide exponents) for pool counts up to 65536, against a CPU reference of
+/// the selection rule (the topk largest scores, ties to the lower index, in index order, plus the incomplete tail).
+/// Prints mismatches and the median kernel time (events, R reps) per pool count. Buffers sized as the model's.
+pub fn qsa_select_test(a: &[String]) -> Result<()> {
+    let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(20);
+    let verbose = flag(a, "--verbose");
+    let topk = 512usize;
+    let h = Hip::new()?;
+    let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
+    let ks = h.kernel(&m, "q4_idx_select")?;
+    let kb = h.kernel(&m, "q4b_idx_select")?;
+    let ctx = 262144usize;
+    let (lds, nw) = (ctx / 4, ctx / 128);
+    let nt = 4usize;
+    let scores = h.alloc(nt * lds * 4)?;
+    let sel = h.alloc(4 * 520)?;
+    let mask = h.alloc(nt * nw * 4)?;
+    let posb = h.alloc(4)?;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let mut seed = 7u64;
+    let mut bad = 0usize;
+    for &nvis in &[300usize, 512, 513, 4097, 32768, 40000, 65535] {
+        let mut ts = (vec![], vec![]);
+        for dist in 0..5 {
+            // nt rows: row r has nvis - nt + 1 + r complete pools (positions pos0 + r), pos0 % 4 == 3 - so the last row has nvis
+            let rows: Vec<Vec<f32>> = (0..nt).map(|_| (0..lds).map(|_| {
+                let x = (lcg(&mut seed) + 1.0) * 0.5;   // [0, 1)
+                match dist {
+                    0 => x * 2.0,
+                    1 => (x * 8.0).floor() * 0.25,
+                    2 => if x < 0.5 { 0.0 } else { x },
+                    3 => 0.75,
+                    _ => (x * 40.0 - 20.0).exp2(),
+                }
+            }).collect()).collect();
+            let flat: Vec<u8> = rows.iter().flat_map(|r| r.iter().flat_map(|v| v.to_le_bytes())).collect();
+            h.h2d(&scores, &flat)?;
+            let pos0 = 4 * (nvis - nt + 1) - 1 + 2;   // + 2: an incomplete tail of 3 cells in row 0
+            // reference: row r at position pos0 + r
+            let refsel = |r: usize| -> (Vec<usize>, usize) {
+                let pos = pos0 + r;
+                let nv = (pos + 1) >> 2;
+                let u: Vec<u32> = rows[r][..nv].iter().map(|v| v.to_bits()).collect();
+                let mut idx: Vec<usize> = (0..nv).collect();
+                if nv > topk {
+                    let mut s = u.clone(); s.sort_unstable_by(|x, y| y.cmp(x));
+                    let t = s[topk - 1];
+                    let gt = u.iter().filter(|&&x| x > t).count();
+                    let mut take_eq = topk - gt;
+                    idx = (0..nv).filter(|&i| u[i] > t || (u[i] == t && { let ok = take_eq > 0; if ok { take_eq -= 1; } ok })).collect();
+                }
+                (idx, (pos + 1) & 3)
+            };
+            // decode kernel, row 0 (scores of row 0 at offset 0)
+            h.h2d(&posb, &(pos0 as i32).to_le_bytes())?;
+            let n0 = ts.0.len();
+            for rep in 0..reps.max(1) {
+                h.record(&e0)?;
+                h.run(&ks, (1, 1, 1), 1024, &mut Args::new().buf(&scores).buf(&posb).i32(topk as i32).buf(&sel))?;
+                h.record(&e1)?;
+                h.sync()?;
+                if rep > 0 { ts.0.push(h.elapsed(&e0, &e1)? as f64 * 1e3); }
+            }
+            if verbose { let mut v = ts.0[n0..].to_vec(); v.sort_by(|x, y| x.partial_cmp(y).unwrap()); println!("  pools {nvis} dist {dist}: q4_idx_select {:.2} us", v[v.len() / 2]); }
+            let mut sb = vec![0u8; 4 * 520];
+            h.d2h(&mut sb, &sel)?;
+            let sv: Vec<i32> = sb.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+            let (ri, tail) = refsel(0);
+            let mut want: Vec<i32> = ri.iter().map(|&i| i as i32).collect();
+            if tail > 0 { want.push(((pos0 + 1) >> 2) as i32); }
+            let n = sv[0] as usize;
+            let ok = n == want.len() && sv[1] as usize == 4 * ri.len() + tail - 1 && sv[2..2 + n.min(518)] == want[..];
+            if !ok { bad += 1; println!("MISMATCH q4_idx_select nvis {nvis} dist {dist}: n {n} vs {}", want.len()); }
+            // batched kernel, nt rows
+            for rep in 0..reps.max(1) {
+                h.record(&e0)?;
+                h.run(&kb, (nt as u32, 1, 1), 1024, &mut Args::new().buf(&scores).i32(lds as i32).buf(&posb).i32(0).i32(topk as i32).buf(&mask).i32(nw as i32))?;
+                h.record(&e1)?;
+                h.sync()?;
+                if rep > 0 { ts.1.push(h.elapsed(&e0, &e1)? as f64 * 1e3); }
+            }
+            let mut mb = vec![0u8; nt * nw * 4];
+            h.d2h(&mut mb, &mask)?;
+            let mv: Vec<u32> = mb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            for r in 0..nt {
+                let (ri, _) = refsel(r);
+                let nv = (pos0 + r + 1) >> 2;
+                let mut want = vec![0u32; nw];
+                if nv <= topk { want.iter_mut().for_each(|w| *w = 0xffffffff); } else { for &i in &ri { want[i >> 5] |= 1 << (i & 31); } }
+                if mv[r * nw..(r + 1) * nw] != want[..] { bad += 1; println!("MISMATCH q4b_idx_select nvis {nv} dist {dist} row {r}"); }
+            }
+        }
+        let med = |v: &mut Vec<f64>| -> f64 { if v.is_empty() { return 0.0; } v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v[v.len() / 2] };
+        println!("pools {nvis:>6}: q4_idx_select {:7.2} us, q4b_idx_select ({nt} rows) {:7.2} us (median over 5 distributions x {} reps)",
+                 med(&mut ts.0), med(&mut ts.1), reps.max(2) - 1);
+    }
+    println!("qsa-select-test: {}", if bad == 0 { "ALL MATCH".to_string() } else { format!("{bad} MISMATCHES") });
+    if bad > 0 { bail!("qsa-select-test failed"); }
+    Ok(())
+}

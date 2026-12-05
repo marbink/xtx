@@ -681,3 +681,22 @@ A/B is `tools/q4opt_window.sh` against the commit of 13.1 (BASE_REV).
   the window uses 3 (2 above 40k) for HEAD and base.
 - Window (12.7) updated: base = this commit, ident mtp2 / mtp3 / ada3 / full3, tg heads full / first 32768, no ic step
   by default.
+
+### 13.2 QSA top-k selection (decode q4_idx_select, batched q4b_idx_select)
+The selection ran one 1024-thread workgroup per token whose threads each held a contiguous range of up to 64 pool scores
+and executed every loop over all 64 register slots (predicated), with one LDS atomic per score and pass; scores mostly
+share their high byte, so pass 1 serialised ~32k same-address atomics (an all-equal row took 113 us at 32k pools).
+Now: thread t holds pools t + 1024 i (coalesced loads), the loops run to R = ceil(n / 1024) rounded up to a power of two
+(template), histogram adds are merged per run of equal bins and per wave, and the result is built from wave-ballot
+bitmaps (> T, == T; the first k pools == T by a block scan over the words), then listed in index order. Same rule and
+same output (exact): `xtx qsa-select-test` compares both kernels with a CPU reference on 7 pool counts (300 .. 65535)
+x 5 score distributions (uniform, heavy ties, half zeros, all equal, 40 octaves): ALL MATCH (old and new kernels);
+q4-forward logits of the last 64 positions of a 12k-token prompt (1 attention layer, QSA active, batched prefill)
+bitwise identical to c10108f.
+- Kernel (qsa-select-test, event timing incl. ~8.7 us launch + event overhead, median over the 5 distributions): 4097
+  pools 29.2 -> 15.5 us, 32768 47.3 -> 25.7 us, 65535 69.0 -> 38.2 us; batched (4 rows) 40.0 -> 22.1 us at 32768.
+- In the decode step (1 attention layer resident, synthetic depth, profiler): 32k cells 26.9 -> 17.5 us, 128k 43.3 ->
+  28.8 us per attention layer; partial-model step 0.262 -> 0.250 ms (32k), 0.305 -> 0.292 ms (128k). Full model
+  (estimate, NOT measured): 10 attention layers -> ~0.1 / 0.15 ms of the 7.0 / 7.5 ms plain step at 32k / 128k.
+- Tried and dropped: wave-aggregated atomics for the 3 most common bins (slower: the loops are issue-bound, not
+  atomic-bound), 4 pools per wave in q4_idx_score (bitwise equal, but 13.7 -> 17.3 us at 128k in the model).
