@@ -301,6 +301,29 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         if !m.ple_on() { prof::seg_ref("decode step", wall / n as f64, "q4 decode-bench median wall per token (readback), no profiler"); }
         println!("decode (profiled): {pms:.3} ms/token GPU-event, {pwall:.3} ms/token wall (unprofiled wall {:.3})", wall / n as f64);
         dp.destroy(&h)?;
+        // --mtp N: the speculative rounds too (segment "q4 mtpN round": drafts, verify, ingest, replay / finish)
+        if nd > 0 {
+            let s = feed(&m)?;
+            let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?;
+            let (mut hist, mut pending) = (s[..s.len() - 1].to_vec(), *s.last().unwrap());
+            m.spec_start(&h)?;
+            prof::enable(true);
+            let (mut out, mut rounds) = (0usize, 0usize);
+            while out < n + 16 {
+                if rounds == 4 { prof::discard(&h)?; }
+                let (em, nx) = sp.round(&m, &h, &hist, pending, None)?;
+                rounds += 1;
+                out += em.len();
+                hist.extend_from_slice(&em);
+                pending = nx;
+            }
+            prof::harvest(&h)?;
+            prof::enable(false);
+            let (dr, ac) = m.spec_stats(&h)?;
+            m.spec_end(&h)?;
+            println!("MTP{nd} (profiled): {rounds} rounds, {out} tokens, accepted {ac}/{dr}");
+            sp.destroy(&h)?;
+        }
         prof::finish(&h)?;
     }
     dec.destroy(&h)?;
