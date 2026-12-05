@@ -6,6 +6,7 @@
 # llama: llama.cpp upstream decode / prefill (tools/q4_llama_diag.sh, sampled), llama-server timings, draft-mtp.
 # Usage: tools/q4_window3a.sh [steps] (default "llama dec depth pp"; qsaval: resident rerun of the 4k / 16k checks); needs out/q4long/ids16k.txt (token ids of a long
 # text, e.g. tools/llama_q4_ref.sh tokf) and, for qsaval, the oracle logits in out/q4long/ref4k, ref16k.
+# env: LLAMA_LM (default dio), LLAMA_SPEC (server spec types; set to "-" to skip), NO_DENSE=1 (skip the dense depth runs)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
@@ -28,7 +29,8 @@ if has llama; then
   log "llama bench -lm $LMODE: tg32 at depth 32768 (-d 32768)"
   tools/q4_llama_diag.sh $O/lb_${LMODE}_d32k 600 bench -m $M -ngl 99 -fa 1 -p 2048 -n 32 -d 32768 -r 1 -t 4 -lm $LMODE
   grep -E "\| *(pp|tg)" $O/lb_${LMODE}_d32k.log | tee -a $O/steps.log
-  for st in none draft-mtp; do
+  for st in ${LLAMA_SPEC:-none draft-mtp}; do
+    [ "$st" = "-" ] && continue
     log "llama-server -lm $LMODE spec-type $st: /completion 128 tokens"
     PORT=18089 LLAMA_SERVER=1 tools/q4_llama_diag.sh $O/ls_$st 600 -m $M -ngl 99 -fa on -c 8192 --host 0.0.0.0 --port 18089 --spec-type $st -t 4 -lm $LMODE &
     dp=$!
@@ -75,7 +77,7 @@ if has depth; then
     log "depth $d: decode-bench QSA, PLE on, 2048-token prompt, ctx $CTX"
     $X decode-bench $M --ctx $CTX $B --ple on --n 64 --tokens-file $IDS --prompt-len 2048 --ub 2048 $fl > $O/depth_qsa_$d.txt 2>&1
     grep -hE "VRAM|readback|KV cache" $O/depth_qsa_$d.txt | tee -a $O/steps.log
-    if [ $d -gt 0 ]; then
+    if [ $d -gt 0 ] && [ -z "${NO_DENSE:-}" ]; then
       log "depth $d: decode-bench dense attention (XTX_Q4_QSA=0), PLE on"
       ./run.sh env XTX_Q4_QSA=0 ./target/release/xtx decode-bench $M --ctx $CTX $B --ple on --n 64 --tokens-file $IDS --prompt-len 2048 --ub 2048 $fl > $O/depth_dense_$d.txt 2>&1
       grep -hE "readback" $O/depth_dense_$d.txt | tee -a $O/steps.log
