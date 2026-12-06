@@ -646,6 +646,31 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
         }
         set("XTX_OPT9_OFF", "none");
     }
+    // F1 --act --moefuse: identity of the Qwen4 fused routed + shared (Q8_0) gate/up + swiglu and down launches
+    // (XTX_Q4_MOEFUSE=1) vs the separate launches (=0): every output word, B = 1..5, real expert ids / random ids
+    let moefuse = flag(a, "--moefuse");
+    if moefuse && with_act {
+        let dids = h.alloc(5 * 32)?;
+        for l in &ls {
+            for nb in 1..=5 {
+                let rounds = ids_of(l.il, nb);
+                let mut nbad = 0usize;
+                for r in rounds.iter().take(16) {
+                    h.h2d(&dids, &r.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                    let mut v = vec![];
+                    for mf in ["0", "1"] {
+                        set("XTX_Q4_MOEFUSE", mf);
+                        for o in outs.iter().chain([&aq, &ad, &aqs, &ads]) { h.memset(o, 0xA5)?; }
+                        pair(l, dids.ptr, nb)?; h.sync()?;
+                        v.push(outs.iter().chain([&aq, &ad, &aqs, &ads]).map(|b| { let mut x = vec![0u8; b.bytes]; h.d2h(&mut x, b).unwrap(); x }).collect::<Vec<_>>());
+                    }
+                    for (x, y) in v[0].iter().zip(&v[1]) { nbad += x.chunks(4).zip(y.chunks(4)).filter(|(p, q)| p != q).count(); }
+                }
+                println!("ident moefuse layer {} ({:?} gu, {:?} down) B={nb}: fused vs separate, differing words {nbad} (16 rounds)", l.il, l.qgu, l.qdn);
+            }
+        }
+        set("XTX_Q4_MOEFUSE", "0");
+    }
     // identity
     if !flag(a, "--no-ident") {
         for l in &ls {
@@ -702,7 +727,9 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
     } else { 0.0 };
     let alt = if flag(a, "--same") { "every token = token 0's experts" } else { "duplicates -> distinct" };
     // graphs captured once per mode, then timed in 3 interleaved passes (the GPU may be shared): best per mode
-    let modes: Vec<(&str, &str, &str, bool)> = if with_act {
+    let modes: Vec<(&str, &str, &str, bool)> = if moefuse && with_act {
+        vec![("separate launches", "0", "none", false), ("moefuse (XTX_Q4_MOEFUSE=1)", "0", "none", false), ("separate launches (2)", "0", "none", false), ("moefuse (2)", "0", "none", false)]
+    } else if with_act {
         vec![("moe_act_b launch", "0", "act", false), ("swiglu in gate/up (Opt 9)", "0", "none", false), ("moe_act_b launch (2)", "0", "act", false), ("swiglu in gate/up (2)", "0", "none", false)]
     } else {
         vec![("8B slots (old)", "1", "none", false), ("dedup", "0", "none", false), ("old, alt ids", "1", "none", true), ("dedup, alt ids", "0", "none", true)]
@@ -710,6 +737,7 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
     let mut graphs = vec![];
     for &(_, off, o9, dist) in &modes {
         set("XTX_OPT4_OFF", off); set("XTX_OPT9_OFF", o9);
+        if moefuse { set("XTX_Q4_MOEFUSE", if modes[graphs.len()].0.starts_with("moefuse") { "1" } else { "0" }); }
         h.sync()?; h.begin_capture()?;
         for i in 0..64 {
             let li = i % ls.len(); let ri = (i / ls.len()) % nrounds;
@@ -724,7 +752,7 @@ pub fn moe_bench(a: &[String], path: &str) -> Result<()> {
     for (i, (name, _, _, dist)) in modes.iter().enumerate() {
         println!("  {name:30} {:.2} us per layer (gate/up + down launches){}", (best[i] - fl_us) * 1e3, if *dist { format!(" [alt ids: {alt}]") } else { String::new() });
     }
-    set("XTX_OPT4_OFF", "0");
+    set("XTX_OPT4_OFF", "0"); set("XTX_Q4_MOEFUSE", "0");
     Ok(())
 }
 

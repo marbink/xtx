@@ -16,7 +16,7 @@ def w(s=''): md.append(s)
 def rd(p): return open(p, errors='replace').read() if os.path.exists(p) else ''
 calib = rl.load(f'{O}/calib.json') or {}
 
-w(f'# B1 window summary ({os.path.basename(O)}){" - TEST (partial model, numbers meaningless)" if TEST else ""}')
+w(f'# {os.environ.get("SUMMARY_TITLE", "B1 window summary")} ({os.path.basename(O)}){" - TEST (partial model, numbers meaningless)" if TEST else ""}')
 w()
 if calib:
     w(f'Calibration (xtx prof-calib): DRAM read {calib.get("read_gbs")} GB/s, WMMA f16 {calib.get("wmma_tflops")} TFLOP/s, no-op launch in a '
@@ -70,6 +70,11 @@ for p in sorted(glob.glob(f'{O}/ident_qsa_*.txt')):
     ok &= bool(eq) and r['rows'][1] == 0
     w(f'- QSA boundary run {name} (prompt tokens _ forced draft count): output {"== plain" if eq else "DIFFERENT"}, verify rows {r["rows"][0]} compared, '
       f'{r["rows"][1]} differing')
+# F1: fused vs separate MoE launches, every output word (tools/f1_window.sh step kident)
+for p in sorted(glob.glob(f'{O}/kident_*.txt')):
+    for l in rd(p).splitlines():
+        m = re.match(r'ident moefuse layer (\d+) \((.*)\) B=(\d): fused vs separate, differing words (\d+)', l)
+        if m: w(f'- moe-bench layer {m.group(1)} ({m.group(2)}) B={m.group(3)}: differing words {m.group(4)}'); ok &= m.group(4) == '0'
 guards = [l for l in rd(f'{O}/steps.log').splitlines() if re.search(r'Error|panicked|guard|fault', l) and 'guard mode' not in l]
 w(f'- guards / errors in steps.log: {len(guards)}' + ('' if not guards else ': ' + ' | '.join(guards[:3])))
 w(f'- **identity: {"PASS" if ok and not guards else "FAIL"}**')
