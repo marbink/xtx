@@ -816,7 +816,7 @@ Everything here is checked against that oracle by `tools/check_q4_chat.py` (appl
   ("none" / "off" -> thinking off; "minimal" / "medium" / "max" -> 400; low / high / xhigh passed to the template),
   conflicting settings -> 400, `preserve_reasoning` / `preserve_thinking`, string tool-call arguments parsed into
   objects, a trailing assistant message continued. Upstream has no tool-text protection (it tokenizes the whole prompt
-  with parse_special); xtx adds one that changes only content holding special-token strings (section 22).
+  with parse_special); xtx adds one that changes only content holding special-token strings (section 23).
 - Check: 46 template cases (thinking on / off, every effort level, continuation, tool reordering, error messages):
   prompt text identical to the oracle.
 
