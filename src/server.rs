@@ -140,7 +140,8 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
         ("GET", "/props") => {
             let d = &sh.defaults;
             respond(&mut st, 200, &json!({"default_generation_settings": {"n_ctx": sh.ctx, "params": {"temperature": d.temp, "top_k": d.top_k, "top_p": d.top_p,
-                "min_p": d.min_p, "repeat_penalty": d.rep, "repeat_last_n": d.last_n}}, "total_slots": 1, "model_alias": sh.model_name,
+                "min_p": d.min_p, "repeat_penalty": d.rep, "repeat_last_n": d.last_n,
+                "presence_penalty": d.pres, "frequency_penalty": d.freq}}, "total_slots": 1, "model_alias": sh.model_name,
                 "chat_template_caps": {"supports_parallel_tool_calls": true, "supports_tool_calls": true, "supports_tools": true, "supports_preserve_reasoning": true},
                 "is_sleeping": false, "build_info": "xtx"}).to_string())
         }
@@ -1144,7 +1145,8 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               end the session and write F.json (+ .txt), else POST /profile {\"action\": \"stop\"} or SIGTERM.
                               POST /profile {\"action\": \"start\", \"file\": NAME.json, \"requests\": N, \"seconds\": S} starts one at
                               runtime (file under --profile-dir, default the directory of --profile or .); GET /profile = status
-  --temp, --top-k, --top-p, --min-p, --repeat-penalty, --repeat-last-n   sampling defaults (else GGUF general.sampling.*, else llama.cpp defaults)
+  --temp, --top-k, --top-p, --min-p, --repeat-penalty, --repeat-last-n, --presence-penalty, --frequency-penalty
+                              sampling defaults (else GGUF general.sampling.*, else llama.cpp defaults; Qwen3.6 and Qwen4)
 Endpoints: /v1/chat/completions, /completion, /v1/completions, /tokenize, /detokenize, /apply-template, /health, /v1/models, /props, /slots,
   GET /draft-vocab (adaptive draft vocabulary aggregates: n, coverage of the last 4096 generated tokens, rebuilds, last/max
   rebuild ms, half-life, counts), POST /draft-vocab/reload {\"file\": PATH} (ranked u32 id list as the new seed, re-rank now),
@@ -1158,6 +1160,16 @@ fn argv(a: &[String], names: &[&str]) -> Option<String> {
     None
 }
 fn gguf_f(g: &Gguf, k: &str) -> Option<f32> { match g.kv.get(k) { Some(Val::F(x)) => Some(*x as f32), Some(Val::U(x)) => Some(*x as f32), Some(Val::I(x)) => Some(*x as f32), _ => None } }
+
+/// sampling defaults of requests that do not set a field (llama-server): flags > GGUF general.sampling.* > llama.cpp defaults
+fn sampling_defaults(a: &[String], g: &Gguf) -> Sampling {
+    let fs = |names: &[&str], key: &str, d: f32| -> f32 { argv(a, names).and_then(|v| v.parse().ok()).or_else(|| gguf_f(g, key)).unwrap_or(d) };
+    Sampling { temp: fs(&["--temp"], "general.sampling.temp", 0.8), top_k: fs(&["--top-k"], "general.sampling.top_k", 40.0) as i32,
+        top_p: fs(&["--top-p"], "general.sampling.top_p", 0.95), min_p: fs(&["--min-p"], "general.sampling.min_p", 0.05),
+        rep: fs(&["--repeat-penalty"], "general.sampling.penalty_repeat", 1.0),
+        freq: fs(&["--frequency-penalty"], "general.sampling.penalty_freq", 0.0), pres: fs(&["--presence-penalty"], "general.sampling.penalty_present", 0.0),
+        last_n: fs(&["--repeat-last-n"], "general.sampling.penalty_last_n", 64.0) as i32, seed: 0 }
+}
 
 /// xtx serve [-m] <gguf> [flags]   (see SERVE_HELP)
 pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
@@ -1186,12 +1198,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     if g.get_s("general.architecture") == Some("qwen4exp") { drop(g); return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log); }
     let tk = Tokenizer::from_gguf(&g)?;
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned());
-    // sampling defaults: flags > GGUF general.sampling.* > llama.cpp defaults
-    let fs = |names: &[&str], key: &str, d: f32| -> f32 { argv(a, names).and_then(|v| v.parse().ok()).or_else(|| gguf_f(&g, key)).unwrap_or(d) };
-    let defaults = Sampling { temp: fs(&["--temp"], "general.sampling.temp", 0.8), top_k: fs(&["--top-k"], "general.sampling.top_k", 40.0) as i32,
-        top_p: fs(&["--top-p"], "general.sampling.top_p", 0.95), min_p: fs(&["--min-p"], "general.sampling.min_p", 0.05),
-        rep: fs(&["--repeat-penalty"], "general.sampling.penalty_repeat", 1.0), freq: 0.0, pres: 0.0,
-        last_n: fs(&["--repeat-last-n"], "general.sampling.penalty_last_n", 64.0) as i32, seed: 0 };
+    let defaults = sampling_defaults(a, &g);
     let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})) });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);

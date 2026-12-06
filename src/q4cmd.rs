@@ -559,3 +559,244 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     if let Some(sp) = spec { sp.destroy(&h)?; }
     dec.destroy(&h)
 }
+
+/// host model of the device sampler chain (kernels/model.hip sample_b): the probability of every candidate token for a
+/// logits row with the penalty window `win` (llama.cpp order: penalties -> top_k (<= 1024) -> top_p -> min_p ->
+/// temperature -> dist). f64 arithmetic: only boundary cases can differ from the device's f32 (statistically invisible)
+pub fn chain_probs(row: &[f32], s: &crate::model::spec::Sampling, win: &[i32]) -> Vec<(i32, f64)> {
+    let mut x = row.to_vec();
+    let n = x.len();
+    if (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0 {
+        let mut cnt: BTreeMap<i32, u32> = BTreeMap::new();
+        for &t in win { if t >= 0 && (t as usize) < n { *cnt.entry(t).or_insert(0) += 1; } }
+        for (&t, &c) in &cnt {
+            let mut l = x[t as usize];
+            if s.rep != 1.0 { l = if l <= 0.0 { l * s.rep } else { l / s.rep }; }
+            l -= c as f32 * s.freq + s.pres;
+            x[t as usize] = l;
+        }
+    }
+    let k = if s.top_k > 0 { (s.top_k as usize).min(1024) } else { 1024 }.min(n);
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&a, &b| x[b].partial_cmp(&x[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    idx.truncate(k);
+    if s.greedy() { return vec![(idx[0] as i32, 1.0)]; }
+    let cv: Vec<f64> = idx.iter().map(|&i| x[i] as f64).collect();
+    let mut m = cv.len();
+    if s.top_p < 1.0 {
+        let z: f64 = cv.iter().map(|v| (v - cv[0]).exp()).sum();
+        let mut c = 0.0;
+        let mut keep = m;
+        for (i, v) in cv.iter().enumerate() { c += (v - cv[0]).exp() / z; if c >= s.top_p as f64 { keep = i + 1; break; } }
+        m = keep.max(1);
+    }
+    if s.min_p > 0.0 {
+        let thr = cv[0] + (s.min_p as f64).ln();
+        let keep = cv[..m].iter().take_while(|&&v| v >= thr).count();
+        m = keep.max(1);
+    }
+    let it = if s.temp > 0.0 { 1.0 / s.temp as f64 } else { 1.0 };
+    let w: Vec<f64> = cv[..m].iter().map(|v| ((v - cv[0]) * it).exp()).collect();
+    let z: f64 = w.iter().sum();
+    idx[..m].iter().zip(w).map(|(&i, wi)| (i as i32, wi / z)).collect()
+}
+
+/// chi-square goodness of fit of observed counts against probabilities (bins with expected >= 5, the rest pooled):
+/// (chi2, df, z of the Wilson-Hilferty approximation (> 3.7 ~ p < 1e-4), total variation distance, samples on
+/// tokens of probability 0)
+pub fn gof(obs: &BTreeMap<i32, usize>, exp: &[(i32, f64)]) -> (f64, usize, f64, f64, usize) {
+    let n: usize = obs.values().sum();
+    let nf = n as f64;
+    let pm: BTreeMap<i32, f64> = exp.iter().cloned().collect();
+    let impossible: usize = obs.iter().filter(|(t, _)| !pm.contains_key(t)).map(|(_, &c)| c).sum();
+    let (mut chi, mut bins, mut po, mut pe) = (0.0, 0usize, 0.0, 0.0);
+    let mut tvd = 0.0;
+    for (&t, &p) in &pm {
+        let o = *obs.get(&t).unwrap_or(&0) as f64;
+        tvd += (o / nf - p).abs();
+        let e = p * nf;
+        if e >= 5.0 { chi += (o - e) * (o - e) / e; bins += 1; } else { po += o; pe += e; }
+    }
+    tvd += impossible as f64 / nf;
+    if pe >= 5.0 { chi += (po - pe) * (po - pe) / pe; bins += 1; }
+    let df = bins.saturating_sub(1).max(1);
+    let d = df as f64;
+    let z = ((chi / d).powf(1.0 / 3.0) - (1.0 - 2.0 / (9.0 * d))) / (2.0 / (9.0 * d)).sqrt();
+    (chi, df, z, tvd / 2.0, impossible)
+}
+
+/// `xtx q4-sample-test <gguf> [--tokens ids | --prompt-file F] [--samples N] [--mtp N] [--temp T --top-k K --top-p P
+/// --min-p M --repeat-penalty R --presence-penalty X --frequency-penalty Y --repeat-last-n L] [model opts]`
+/// Sampled-serving check (docs/QWEN4.md section 16) on one prompt state: N seeded generations of --len tokens (default
+/// 8; t1 from the
+/// prefill logits, t2, t3), each in two modes, plain decode steps and MTP rounds with real drafts. Checks: (1) per seed
+/// the plain and MTP triples are identical (RNG = f(seed, position)) and a repeated seed gives the same triple; (2) the
+/// frequencies of t1 against the host chain distribution of the prefill logits; (3) the frequencies of t2 after each
+/// of the most frequent t1 values, plain and MTP separately, against the chain distribution of the verify row that
+/// follows t1 (a forced round from the same state); different seeds differ (t1 is not constant).
+pub fn sample_test(a: &[String], path: &str) -> Result<()> {
+    let g = open(a, path)?;
+    let tk = Tokenizer::from_gguf(&g)?;
+    let toks: Vec<i32> = match opt(a, "--prompt-file") {
+        Some(f) => tk.encode(&std::fs::read_to_string(f)?, true),
+        None => { let t = crate::tokens_arg(a, "--tokens"); if t.is_empty() { tk.encode("The old lighthouse keeper looked at the sea and said", true) } else { t } }
+    };
+    let p = toks.len();
+    if p < 2 { bail!("prompt of at least 2 tokens"); }
+    let ns: usize = opt(a, "--samples").map(|v| v.parse()).transpose()?.unwrap_or(2000);
+    let nd: usize = opt(a, "--mtp").map(|v| v.parse()).transpose()?.unwrap_or(2);
+    let len: usize = opt(a, "--len").map(|v| v.parse()).transpose()?.unwrap_or(8).max(2);
+    let acc = std::cell::Cell::new((0u64, 0u64));
+    if nd == 0 { bail!("--mtp N >= 1 (the test compares plain decode with MTP rounds)"); }
+    let fl = |k: &str, d: f32| -> Result<f32> { Ok(opt(a, k).map(|v| v.parse()).transpose()?.unwrap_or(d)) };
+    let s = crate::model::spec::Sampling { temp: fl("--temp", 1.0)?, top_k: fl("--top-k", 40.0)? as i32, top_p: fl("--top-p", 0.95)?, min_p: fl("--min-p", 0.05)?,
+        rep: fl("--repeat-penalty", 1.0)?, freq: fl("--frequency-penalty", 0.0)?, pres: fl("--presence-penalty", 0.0)?, last_n: fl("--repeat-last-n", 64.0)? as i32, seed: 0 };
+    let (layers, ctx, budget) = crate::model_opts(a);
+    if p + 8 > ctx { bail!("prompt {p} too long for ctx {ctx}"); }
+    let h = Hip::new()?;
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, p.min(512), ple_mode(a)?, true)?;
+    let mut dec = Decoder::new(&m, &h, !m.stream)?;
+    let dh = m.draft_head_args(&h, a)?;
+    let mut sp = crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?;
+    m.draft_head_prompt(&h, sp.dh.as_mut(), &toks)?;
+    println!("q4-sample-test: prompt {p} tokens, {ns} samples per mode, MTP {nd}; temperature {} top_k {} top_p {} min_p {} repeat {} presence {} frequency {} last_n {}",
+             s.temp, s.top_k, s.top_p, s.min_p, s.rep, s.pres, s.freq, s.last_n);
+    // the state after the prompt minus its last token (as a prompt-cache snapshot), restored before every sample
+    m.reset(&h)?;
+    m.prefill(&h, &[], &toks[..p - 1], None, None)?;
+    h.sync()?;
+    let regions = m.state_regions();
+    let snap = h.alloc(regions.iter().map(|r| r.1).sum())?;
+    let copy = |save: bool| -> Result<()> {
+        let mut off = 0;
+        for &(ptr, len) in &regions {
+            let sp_ = unsafe { (snap.ptr as *mut u8).add(off) } as *mut std::ffi::c_void;
+            if save { h.d2d_raw(sp_, ptr, len)?; } else { h.d2d_raw(ptr, sp_, len)?; }
+            off += len;
+        }
+        h.sync()
+    };
+    copy(true)?;
+    let win_of = |seq: &[i32]| -> Vec<i32> {
+        let w = if s.last_n < 0 { seq.len() } else { (s.last_n as usize).min(seq.len()) };
+        seq[seq.len() - w..].to_vec()
+    };
+    // one seeded generation of 3 tokens from the snapshot (mtp: MTP rounds, else plain decode steps)
+    // force: Some(reference continuation) = MTP rounds whose drafts are that continuation with every 3rd draft replaced
+    // (accepted and rejected drafts under sampling, as --mtp-force of generate); the output must equal the reference
+    let gen = |seed: u64, mtp: bool, sp: &mut crate::q4model::Spec, dec: &mut Decoder, rows: Option<&mut Vec<f32>>, force: Option<&[i32]>| -> Result<Vec<i32>> {
+        copy(false)?;
+        m.set_pos(&h, p - 1)?;
+        let mut ss = s; ss.seed = seed;
+        let on = m.set_sampling(&h, &ss)?;
+        m.prefill(&h, &toks[..p - 1], &toks[p - 1..], None, None)?;
+        if let Some(r) = rows { *r = m.logits(&h)?; }
+        let t1 = if on { m.sample_first(&h, &toks)? } else { m.read_i32(&h, "tok")? };
+        let mut seq = toks.clone();
+        let mut out = vec![t1];
+        if mtp {
+            m.spec_start(&h)?;
+            sp.reset();
+            let mut pending = t1;
+            out.clear();
+            while out.len() < len {
+                let fd: Option<Vec<i32>> = force.map(|r| (0..nd).map(|i| {
+                    let j = out.len() + 1 + i;
+                    let t = *r.get(j).unwrap_or(&0);
+                    if (seq.len() + i) % 3 == 2 { (t + 1) % 1000 } else { t }
+                }).collect());
+                let (em, nx) = sp.round(&m, &h, &seq, pending, fd.as_deref())?;
+                seq.extend_from_slice(&em);
+                out.extend_from_slice(&em);
+                pending = nx;
+            }
+            let (d, c) = m.spec_stats(&h)?;
+            let x = acc.get(); acc.set((x.0 + d, x.1 + c));
+            m.spec_end(&h)?;
+        } else {
+            seq.push(t1);
+            while out.len() < len {
+                if on { m.sample_pre(&h)?; }
+                dec.step(&m, &h, &seq)?;
+                if on { m.sample_tok(&h)?; }
+                h.stream_sync()?;
+                let t = m.host_tok();
+                seq.push(t);
+                out.push(t);
+            }
+        }
+        out.truncate(len);
+        Ok(out)
+    };
+    let mut row1: Vec<f32> = vec![];
+    let t0 = Instant::now();
+    let mut plain = vec![];
+    for i in 0..ns { plain.push(gen(1000 + i as u64, false, &mut sp, &mut dec, if i == 0 { Some(&mut row1) } else { None }, None)?); }
+    let tp = t0.elapsed().as_secs_f64();
+    let mut mt = vec![];
+    for i in 0..ns { mt.push(gen(1000 + i as u64, true, &mut sp, &mut dec, None, None)?); }
+    let tm = t0.elapsed().as_secs_f64() - tp;
+    let (dr, ac) = acc.get();
+    acc.set((0, 0));
+    let nf = ns.min(500);
+    let mut fsame = 0;
+    for i in 0..nf { if gen(1000 + i as u64, true, &mut sp, &mut dec, None, Some(&plain[i]))? == plain[i] { fsame += 1; } }
+    let (fdr, fac) = acc.get();
+    let same = plain.iter().zip(&mt).filter(|(x, y)| x == y).count();
+    let rep: Vec<Vec<i32>> = (0..20.min(ns)).map(|i| gen(1000 + i as u64, i % 2 == 1, &mut sp, &mut dec, None, None)).collect::<Result<_>>()?;
+    let rep_ok = rep.iter().enumerate().filter(|(i, r)| **r == plain[*i]).count();
+    let mut fails = 0;
+    println!("(1) seeded identity: plain vs MTP {same}/{ns} sequences of {len} tokens identical; repeated seeds {rep_ok}/{} identical; {:.1} s plain, {:.1} s MTP (MTP drafted {dr}, accepted {ac})",
+             rep.len(), tp, tm);
+    println!("(1b) forced drafts (the plain continuation, every 3rd replaced): {fsame}/{nf} sequences identical to plain (drafted {fdr}, accepted {fac})");
+    if same != ns || rep_ok != rep.len() || fsame != nf { fails += 1; }
+    // (2) t1 against the chain distribution of the prefill logits (window = the prompt)
+    let e1 = chain_probs(&row1, &s, &win_of(&toks));
+    for (name, set) in [("plain", &plain), ("MTP", &mt)] {
+        let mut o: BTreeMap<i32, usize> = BTreeMap::new();
+        for x in set.iter() { *o.entry(x[0]).or_insert(0) += 1; }
+        let (chi, df, z, tvd, imp) = gof(&o, &e1);
+        let ok = z < 3.7 && imp == 0;
+        if !ok { fails += 1; }
+        println!("(2) t1 {name}: {} distinct of {} candidates, chi2 {chi:.1} df {df} z {z:.2}, TVD {tvd:.4}, impossible {imp}: {}", o.len(), e1.len(), if ok { "PASS" } else { "FAIL" });
+    }
+    if e1.len() < 2 { println!("WARNING: the chain keeps one candidate (raise --temp / --top-k): the distribution checks are trivial"); }
+    let distinct = plain.iter().map(|x| x[0]).collect::<std::collections::BTreeSet<_>>().len();
+    println!("different seeds differ: {distinct} distinct first tokens over {ns} seeds: {}", if distinct > 1 { "PASS" } else { "FAIL" });
+    if distinct < 2 { fails += 1; }
+    // (3) t2 after the most frequent t1 values: expected = chain of the verify row 0 of a forced round with pending t1
+    let mut c1: BTreeMap<i32, usize> = BTreeMap::new();
+    for x in &plain { *c1.entry(x[0]).or_insert(0) += 1; }
+    let mut top: Vec<(i32, usize)> = c1.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut greedy = s; greedy.temp = 0.0; greedy.top_k = 1; greedy.rep = 1.0; greedy.freq = 0.0; greedy.pres = 0.0;
+    for &(t1, c) in top.iter().take(4).filter(|x| x.1 >= 200) {
+        copy(false)?;
+        m.set_pos(&h, p - 1)?;
+        m.set_sampling(&h, &greedy)?;
+        m.prefill(&h, &toks[..p - 1], &toks[p - 1..], None, None)?;
+        m.spec_start(&h)?;
+        m.set_pending(&h, t1)?;
+        let forced = vec![0i32; nd];
+        sp.round(&m, &h, &toks, t1, Some(&forced))?;
+        let vrow = m.verify_logits(&h, 0)?;
+        m.spec_end(&h)?;
+        let mut seq = toks.clone(); seq.push(t1);
+        let e2 = chain_probs(&vrow, &s, &win_of(&seq));
+        for (name, set) in [("plain", &plain), ("MTP", &mt)] {
+            let mut o: BTreeMap<i32, usize> = BTreeMap::new();
+            for x in set.iter().filter(|x| x[0] == t1) { *o.entry(x[1]).or_insert(0) += 1; }
+            let (chi, df, z, tvd, imp) = gof(&o, &e2);
+            let ok = z < 3.7 && imp == 0;
+            if !ok { fails += 1; }
+            println!("(3) t2 | t1={t1} ({c} samples) {name}: {} distinct of {} candidates, chi2 {chi:.1} df {df} z {z:.2}, TVD {tvd:.4}, impossible {imp}: {}",
+                     o.len(), e2.len(), if ok { "PASS" } else { "FAIL" });
+        }
+    }
+    m.check_err(&h, "q4-sample-test")?;
+    println!("q4-sample-test: {}", if fails == 0 { "PASS" } else { "FAIL" });
+    sp.destroy(&h)?;
+    dec.destroy(&h)?;
+    if fails > 0 { bail!("q4-sample-test: {fails} checks failed"); }
+    Ok(())
+}

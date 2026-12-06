@@ -122,7 +122,7 @@ impl SBufs {
 }
 
 /// sampling parameters (OpenAI / llama-server semantics); temperature <= 0 = greedy
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Sampling { pub temp: f32, pub top_k: i32, pub top_p: f32, pub min_p: f32, pub rep: f32, pub freq: f32, pub pres: f32, pub last_n: i32, pub seed: u64 }
 impl Default for Sampling {
     fn default() -> Self { Sampling { temp: 0.0, top_k: 40, top_p: 0.95, min_p: 0.05, rep: 1.0, freq: 0.0, pres: 0.0, last_n: 64, seed: 0 } }

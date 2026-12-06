@@ -303,6 +303,23 @@ pub struct Q4<'g> {
     /// MTP block (blk.n_layer: layers[n_layer], weights in plans[n_layer + 2]) and the speculative buffers
     mtp: Option<MtpW>,
     vb: Option<q4spec::VBufs>,
+    /// sampled serving: the sampler buffers and whether the current request samples (a captured round graph is keyed by it)
+    pub smp: Smp,
+    pub smp_on: Cell<bool>,
+}
+
+/// Sampled serving (docs/QWEN4.md section 16): the Qwen3.6 device sampler chain (kernels/model.hip sample_b: penalties ->
+/// top_k -> top_p -> min_p -> temperature -> dist, RNG = f(seed, position of the sampled token)) on the decode / prefill
+/// logits and on the verify rows of an MTP round. Greedy requests without penalties never touch it (the argmax kernels
+/// run as before, bit-identical). Buffers: sp / spfix (16 floats: the parameters; spfix = no penalties, RNG stream 1,
+/// for the grammar resample of a row whose penalties sample_b already applied in place), the penalty-history ring hist
+/// (ring = ctx rounded up to a power of two, + the count), per-row occurrence counters pcnt (zero between calls),
+/// multi-workgroup partials gpart / gcnt, grammar mask bits, fix-up position / result, vt1 (the input token of a
+/// decode step / the last prompt token).
+pub struct Smp {
+    sample_b: Kernel, mask: Kernel, push: Kernel,
+    sp: DevBuf, spfix: DevBuf, hist: DevBuf, pub hmask: usize, pcnt: DevBuf, gpart: DevBuf, gcnt: DevBuf,
+    mbits: DevBuf, fpos: DevBuf, fout: DevBuf, vt1: DevBuf, g: u32,
 }
 
 /// MTP-only weights: eh_proj Q4_K [4096 -> 2048], enorm [2048], hnorm [8192], the MTP head mixer
@@ -526,10 +543,24 @@ impl<'g> Q4<'g> {
                                          x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx)?) } }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp { if !fuse_on() { bail!("--mtp needs the fused kernels (XTX_Q4_FUSE=1)"); } Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx)?) } else { None };
+        let smp = {
+            // bounds: sample_b reads / writes rows r < rows of `vocab` floats (logits: vb.logits holds BMAX x n_vocab, b.logits
+            // n_vocab; vocab = head.nrows <= n_vocab), pcnt r * vocab + tok (tok < vocab checked in the kernel), gpart
+            // r * G * (2 * 1024 + 1) floats, gcnt[r]; hist entries & hmask, count at hmask + 1
+            let rows = q4spec::BMAX;
+            let g = crate::model::spec::sample_wgs(head.nrows);
+            let ring = ctx.next_power_of_two();
+            let z = |n: usize| -> Result<DevBuf> { let x = h.alloc(n)?; h.memset(&x, 0)?; Ok(x) };
+            Smp { sample_b: kk("sample_b")?, mask: kk("mask_logits")?, push: kk("q4_hist_push")?,
+                  sp: z(64)?, spfix: z(64)?, hist: z((ring + 1) * 4)?, hmask: ring - 1, pcnt: z(rows * hp.n_vocab * 4)?,
+                  gpart: z(rows * g as usize * (2 * 1024 + 1) * 4)?, gcnt: z(rows * 4)?, mbits: z(hp.n_vocab.div_ceil(32) * 4)?,
+                  fpos: z(16)?, fout: z(16)?, vt1: z(64)?, g }
+        };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
                       ple: gather, ple_layer, fuse: fuse_on(), qsa,
-                      logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb };
+                      logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
+                      smp, smp_on: Cell::new(false) };
         h.memset(&md.b.err, 0)?;
         md.reset(h)?;
         Ok(md)

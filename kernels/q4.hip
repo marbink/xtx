@@ -950,9 +950,21 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_idx_select(const float * 
 // kernels above (same impl functions / same operation order), so every verify row is bit-identical to a decode step.
 // Token t of a launch: blockIdx.y (grid.y = B); per-token operands at fixed strides.
 //
-// posv[t] = pos[0] + t (per-token positions of a verify batch / of an ingest)
+// posv[t] = pos[0] + t for t <= B (per-token positions of a verify batch / of an ingest; posv[1..=B] = the positions of
+// the tokens sampled from verify rows 0..B-1, the RNG positions of the sampled serving path). B <= 15 (posv: 16 ints)
 extern "C" __global__ void q4_posv(const int * __restrict__ pos, int * __restrict__ posv, int B) {
-    if (threadIdx.x < B) posv[threadIdx.x] = pos[0] + threadIdx.x;
+    if (threadIdx.x <= B && threadIdx.x < 16) posv[threadIdx.x] = pos[0] + threadIdx.x;
+}
+// sampled serving: append toks[0..=n] to the penalty-history ring (hist[0..hmask] + count hist[hmask + 1], as sample_b
+// reads it); n = nacc[0] (a round: the pending token + the accepted drafts) or nfix - 1 (nacc null). n clamped to [0, 15]
+// (toks buffers hold 16 ints). 1 thread.
+extern "C" __global__ void q4_hist_push(const int * __restrict__ toks, const int * __restrict__ nacc, int nfix, int * __restrict__ hist, int hmask) {
+    if (threadIdx.x != 0) return;
+    int n = nacc ? nacc[0] : nfix - 1;
+    n = n < 0 ? 0 : (n > 15 ? 15 : n);
+    int hc = hist[hmask + 1];
+    for (int i = 0; i <= n; ++i) { hist[hc & hmask] = toks[i]; ++hc; }
+    hist[hmask + 1] = hc;
 }
 // per-row argmax of B rows (greedy verify sampling): one workgroup per row, ties to the lower index (as argmax_mb).
 // grid B x 1024

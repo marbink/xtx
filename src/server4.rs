@@ -1,13 +1,19 @@
 //! Qwen4 (qwen4exp) behind `xtx serve`: the HTTP layer, request handlers, SSE and cancellation of server.rs, with the
 //! Qwen4 engine: chat4.rs (template + upstream request handling), grammar4.rs (non-lazy upstream grammar, prefilled with
 //! the generation-prompt tokens), toolparse.rs Qwen4 mode, batched prefill, MTP rounds (q4spec.rs, default 2 drafts)
-//! or plain decode steps. Greedy only (temperature and the other sampling fields are accepted and ignored; the replay
-//! and identity tests use temperature 0). The grammar is checked on every emitted token: a rejected draft is replaced
-//! by the masked argmax of its verify row and the round rolled back to it (Q4::spec_fixup), a rejected next token by
-//! the masked argmax of its row. Prompt cache: a device pool of recurrent-state snapshots (GDN conv + state, PLE ring,
-//! MTP pending row; Q4::state_regions) taken where the prompt prefill ends; a request whose prompt extends a live
-//! snapshot's prefix resumes there (KV, MTP KV, indexer and pooled-key caches are position-indexed). No host-RAM
-//! cache and no anchors yet for Qwen4 (--cache-ram is accepted and ignored).
+//! or plain decode steps. Sampling as llama-server (section 16 of docs/QWEN4.md): temperature 0 without penalties = the
+//! greedy argmax path (unchanged); otherwise the Qwen3.6 device sampler chain on the prefill / decode logits and on every
+//! verify row of an MTP round (RNG = f(seed, position): a seeded request emits the same tokens with or without MTP; a
+//! draft is accepted iff it equals the target's sample, so the emitted tokens follow the target distribution exactly).
+//! The grammar is checked on every emitted token: a rejected draft is replaced by the masked choice (greedy: masked
+//! argmax; sampled: the chain again on the masked row, independent RNG stream) of its verify row and the round rolled
+//! back to it (Q4::spec_fixup), a rejected next token by the masked choice of its row.
+//! Prompt cache (section 17): a device pool of recurrent-state snapshots (GDN conv + state, PLE ring, MTP pending row;
+//! Q4::state_regions) taken where the prompt prefill ends and at the Opt 10 anchors (end of the first message, the
+//! divergence point, every --anchor-interval tokens); a request whose prompt extends a live snapshot's prefix resumes
+//! there (KV, MTP KV, indexer and pooled-key caches are position-indexed). A sequence the device leaves is kept in host
+//! RAM (KV + indexer caches of its prefix + the snapshot; Q4::kv_regions) within --cache-ram MB (hard cap, LRU), and a
+//! later request that extends it is restored from there instead of prefilled again.
 use super::*;
 use crate::grammar4::Toks4;
 use crate::q4model::{Decoder, Spec as Spec4, Q4};
@@ -77,11 +83,17 @@ impl<'a, 'g> Engine4<'a, 'g> {
         Ok(0)
     }
     fn reset_all(&mut self) -> Result<()> { for s in self.snaps.iter_mut() { s.valid = false; } self.cur.clear(); self.m.reset(self.h) }
-    /// the grammar's choice for a row whose own argmax it rejects
-    fn fix(&mut self, g: &ToolGrammar, row: &[f32]) -> Result<i32> {
+    /// the grammar's choice for a row whose own choice it rejects: greedy = masked argmax of the host row; sampled = the
+    /// device chain on the masked row (dev: None = decode / prefill logits, Some(r) = verify row r; pos = the token's
+    /// position, its RNG position)
+    fn fix(&mut self, g: &ToolGrammar, samp: bool, row: &dyn Fn() -> Result<Vec<f32>>, dev: Option<usize>, pos: usize) -> Result<i32> {
         let bits = g.mask(&self.gv);
         self.n_fixups += 1;
-        masked_argmax(row, &bits).context("tool-call grammar allows no token")
+        if samp {
+            if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+            return self.m.masked_sample(self.h, dev, &bits, pos);
+        }
+        masked_argmax(&row()?, &bits).context("tool-call grammar allows no token")
     }
 
     fn generate(&mut self, r: &GenReq, mut grammar: Option<ToolGrammar>, cancel: &AtomicBool, on_step: &mut dyn FnMut(Step) -> bool) -> Result<GenOut> {
@@ -111,9 +123,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
             }
             self.take_snapshot(p - 1)?;
         }
+        let samp = m.set_sampling(h, &r.samp)?;
         m.prefill(h, &r.prompt[..p - 1], &r.prompt[p - 1..], None, None)?;
         self.cur.push(r.prompt[p - 1]);
-        let mut first = m.read_i32(h, "tok")?;
+        let mut first = if samp { m.sample_first(h, &r.prompt)? } else { m.read_i32(h, "tok")? };
         let mut probs: Vec<TokProb> = vec![];
         let mut row0: Option<Vec<f32>> = if r.n_probs > 0 { Some(m.logits(h)?) } else { None };
         if let Some(g) = grammar.as_mut() {
@@ -125,8 +138,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 self.n_fixups += 1;
             }
             if !g.allows(&self.gv, first) {
-                if row0.is_none() { row0 = Some(m.logits(h)?); }
-                first = self.fix(g, row0.as_ref().unwrap())?;
+                if row0.is_none() && !samp { row0 = Some(m.logits(h)?); }
+                let r0 = row0.clone();
+                first = self.fix(g, samp, &|| Ok(r0.clone().unwrap()), None, p)?;
                 m.set_token(h, first)?;
             }
             g.accept(&self.gv, first)?;
@@ -184,10 +198,17 @@ impl<'a, 'g> Engine4<'a, 'g> {
                         }
                         // draft k rejected by the grammar: commit em[..k] (pending + k - 1 drafts), the masked choice
                         // of verify row k - 1 becomes the pending token
-                        let rk = row(k - 1, &rows)?;
-                        let bits = g.mask(&self.gv);
-                        self.n_fixups += 1;
-                        let t = masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?;
+                        let t = if samp {
+                            let bits = g.mask(&self.gv);
+                            self.n_fixups += 1;
+                            if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                            m.masked_sample(h, Some(k - 1), &bits, seq.len() + k)?
+                        } else {
+                            let rk = row(k - 1, &rows)?;
+                            let bits = g.mask(&self.gv);
+                            self.n_fixups += 1;
+                            masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?
+                        };
                         m.spec_fixup(h, nd, n, k - 1, t)?;
                         self.n_rollbacks += 1;
                         g.accept(&self.gv, t)?;
@@ -197,10 +218,15 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     }
                     if !done {
                         if !g.allows(&self.gv, nx) {
-                            let rn = row(n, &rows)?;
                             let bits = g.mask(&self.gv);
                             self.n_fixups += 1;
-                            nx = masked_argmax(&rn, &bits).context("tool-call grammar allows no token")?;
+                            nx = if samp {
+                                if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                m.masked_sample(h, Some(n), &bits, seq.len() + n + 1)?
+                            } else {
+                                let rn = row(n, &rows)?;
+                                masked_argmax(&rn, &bits).context("tool-call grammar allows no token")?
+                            };
                             m.spec_fixup(h, nd, n, n, nx)?;
                         }
                         g.accept(&self.gv, nx)?;
@@ -218,14 +244,17 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 emit = new_emit;
             } else {
                 seq.push(pending);
+                if samp { m.sample_pre(h)?; }
                 self.dec.step(m, h, &seq)?;
+                if samp { m.sample_tok(h)?; }
                 h.stream_sync()?;
                 let mut t = m.host_tok();
                 let mut row: Option<Vec<f32>> = if r.n_probs > 0 { Some(m.logits(h)?) } else { None };
                 if let Some(g) = grammar.as_mut() {
                     if !g.allows(&self.gv, t) {
-                        if row.is_none() { row = Some(m.logits(h)?); }
-                        t = self.fix(g, row.as_ref().unwrap())?;
+                        if row.is_none() && !samp { row = Some(m.logits(h)?); }
+                        let r1 = row.clone();
+                        t = self.fix(g, samp, &|| Ok(r1.clone().unwrap()), None, seq.len())?;
                         m.set_token(h, t)?;
                     }
                     g.accept(&self.gv, t)?;
@@ -244,8 +273,8 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(c) = stop_cut { text.truncate(c); }
         probs.truncate(out.len());
-        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}, grammar {}",
-                               out.len(), if grammar.is_some() { "on" } else { "off" }); }
+        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}, grammar {}, {}",
+                               out.len(), if grammar.is_some() { "on" } else { "off" }, if samp { "sampled" } else { "greedy" }); }
         Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs,
             t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac } })
     }
@@ -290,8 +319,10 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let tk = Tokenizer::from_gguf(&g)?;
     let k = Toks4::from_tokenizer(&tk)?;
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned());
-    // sampling fields are parsed (validation) and ignored: Qwen4 serving is greedy
-    let defaults = Sampling { temp: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, rep: 1.0, freq: 0.0, pres: 0.0, last_n: 64, seed: 0 };
+    // sampling defaults of requests that leave a field out (llama-server): flags > GGUF general.sampling.* > llama.cpp
+    let defaults = sampling_defaults(a, &g);
+    println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
+             defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
     let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})) });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
@@ -334,12 +365,12 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let gv = GVocab::new(tk.pieces(), &eog);
     *sh.info.lock().unwrap() = json!({"model": "qwen4", "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap,
-        "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": 0, "sampling": "greedy"});
+        "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": 0, "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0, hits: 0, misses: 0, reused_tokens: 0 };
     unsafe { signal(15, on_signal); signal(2, on_signal); }
     sh.state.store(READY, Ordering::SeqCst);
-    println!("xtx serve (Qwen4): ready (ctx {ctx}, ub {ub}, mtp {nd}, greedy, prompt cache: {nsnap} device snapshots)");
+    println!("xtx serve (Qwen4): ready (ctx {ctx}, ub {ub}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
     loop {
         if STOP.load(Ordering::SeqCst) { println!("xtx serve: stopping (signal)"); std::process::exit(0); }
         let job = match jrx.recv_timeout(Duration::from_millis(250)) { Ok(j) => j, Err(RecvTimeoutError::Timeout) => continue, Err(RecvTimeoutError::Disconnected) => break };

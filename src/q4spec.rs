@@ -197,6 +197,14 @@ impl<'g> Q4<'g> {
         let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, hb, &self.head, vb.mq.ptr, vb.md.ptr, vb.logits.ptr, nb, D)?;
         drop(_nr);
+        if self.smp_on.get() {
+            // sampled serving: the sampler chain on every verify row (row r: penalty window = history + vt[0..=r], RNG
+            // position posv[1] + r = the position of the token it samples)
+            let sm = &self.smp;
+            let _o = prof::op(|| Op::new("sample").lt("head").tok(nb));
+            return self.run(h, &sm.sample_b, (sm.g, u, 1), 1024, &mut Args::new().buf(&vb.logits).i32(self.vocab() as i32).buf(&sm.sp)
+                .buf(&sm.hist).i32(sm.hmask as i32).buf(&vb.vt).ptr(p(vb.posv.ptr, 4)).buf(&vb.st).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt));
+        }
         let _o = prof::op(|| Op::new("argmax").lt("head").tok(nb));
         self.run(h, &vb.k.argmax_rows, (u, 1, 1), 1024, &mut Args::new().buf(&vb.logits).i32(self.vocab() as i32).buf(&vb.st))
     }
@@ -407,6 +415,11 @@ impl<'g> Q4<'g> {
         let (b, vb) = (&self.b, self.vb());
         let _ = forced;
         self.run(h, &vb.k.accept, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.st).i32(nb as i32).buf(&vb.nacc).buf(&vb.res).buf(&vb.stats))?;
+        // sampled serving: the committed tokens vt[0..=n] join the penalty history
+        if self.smp_on.get() {
+            let sm = &self.smp;
+            self.run(h, &sm.push, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.nacc).i32(0).buf(&sm.hist).i32(sm.hmask as i32))?;
+        }
         if self.mtp.is_some() { self.ingest(h, nb)?; }
         if nb > 1 && self.n_gdn > 0 {
             let _ph = prof::phase("gdn replay");
@@ -513,6 +526,12 @@ impl<'g> Q4<'g> {
             .buf(&b.pos).buf(&vb.dpos).buf(&vb.par))?;
         h.sync()?;
         wr(&vb.stats, 1, rd(&vb.stats, 1)? - (n - k) as i32)?;
+        if self.smp_on.get() {
+            // the round pushed vt[0..=n] to the penalty history; only vt[0..=k] stay committed
+            let sm = &self.smp;
+            let cnt = rd(&sm.hist, sm.hmask + 1)?;
+            wr(&sm.hist, sm.hmask + 1, cnt - (n - k) as i32)?;
+        }
         if xcheck() {
             let (p2, par2) = (rd(&b.pos, 0)?, rd(&vb.par, 0)?);
             if p2 != pos - (n - k) as i32 || par2 != par { bail!("XTX_CHECK: spec_fixup pos {p2} (expected {}), parity {par2} (expected {par})", pos - (n - k) as i32); }
@@ -536,6 +555,88 @@ impl<'g> Q4<'g> {
     }
 }
 
+impl<'g> Q4<'g> {
+    /// sampling parameters of the next generation (llama-server semantics, crate::model::spec::Sampling); sampled mode = not
+    /// greedy, or greedy with penalties (sample_b applies them before its argmax). Pure greedy keeps the argmax kernels.
+    pub fn set_sampling(&self, h: &Hip, s: &crate::model::spec::Sampling) -> Result<bool> {
+        let sm = &self.smp;
+        let pen = (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0;
+        let on = !s.greedy() || pen;
+        let ring = sm.hmask as i32 + 1;
+        let win = if s.last_n < 0 { ring } else { s.last_n.min(ring) };
+        let mut v = [0f32; 16];
+        v[..12].copy_from_slice(&[if s.greedy() { 1.0 } else { 0.0 }, s.temp, s.top_k as f32, s.top_p, s.min_p, s.rep, s.freq, s.pres,
+                                  win as f32, f32::from_bits(s.seed as u32), f32::from_bits((s.seed >> 32) as u32), 0.0]);
+        let b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        h.sync()?;
+        h.h2d(&sm.sp, &b(&v))?;
+        // grammar resample: penalties already applied to the row in place by sample_b; RNG stream 1 (sp[11]), so the
+        // resample draws independently of the rejected sample (llama.cpp: a fresh draw after the grammar is applied)
+        let mut vf = v; vf[5] = 1.0; vf[6] = 0.0; vf[7] = 0.0; vf[8] = 0.0; vf[11] = f32::from_bits(1);
+        h.h2d(&sm.spfix, &b(&vf))?;
+        self.smp_on.set(on);
+        Ok(on)
+    }
+    /// penalty history = the last ring-size tokens of toks
+    pub fn set_hist(&self, h: &Hip, toks: &[i32]) -> Result<()> {
+        let sm = &self.smp;
+        let tail = &toks[toks.len().saturating_sub(sm.hmask + 1)..];
+        h.sync()?;
+        if !tail.is_empty() { h.h2d(&sm.hist, &i32s(tail))?; }
+        h.h2d_at(&sm.hist, (sm.hmask + 1) * 4, &(tail.len() as i32).to_le_bytes())
+    }
+    /// sampled mode, after the prefill of the whole prompt: the first token from the prefill logits (penalty window =
+    /// prompt, RNG position = b.pos = the prompt length) -> b.tok (+ host copy); history = prompt. Returns the token.
+    pub fn sample_first(&self, h: &Hip, prompt: &[i32]) -> Result<i32> {
+        let sm = &self.smp;
+        let last = *prompt.last().context("empty prompt")?;
+        self.set_hist(h, &prompt[..prompt.len() - 1])?;
+        h.h2d(&sm.vt1, &last.to_le_bytes())?;
+        self.sample_tok(h)?;
+        h.sync()?;
+        Ok(self.read_i32(h, "tok")?)
+    }
+    /// sampled mode, plain decode: before the step (b.tok = its input token) keep that token for the penalty window
+    pub fn sample_pre(&self, h: &Hip) -> Result<()> {
+        let (b, sm) = (&self.b, &self.smp);
+        self.run(h, &self.k.copy_i32, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&sm.vt1))
+    }
+    /// sampled mode: sample b.logits (window = history + vt1, RNG position b.pos) -> b.tok, history += vt1, host copy
+    /// of the token (decode: after the step, which already advanced b.pos to the sampled token's position)
+    pub fn sample_tok(&self, h: &Hip) -> Result<()> {
+        let (b, sm) = (&self.b, &self.smp);
+        let _o = prof::op(|| Op::new("sample").lt("head"));
+        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().buf(&b.logits).i32(self.vocab() as i32).buf(&sm.sp)
+            .buf(&sm.hist).i32(sm.hmask as i32).buf(&sm.vt1).buf(&b.pos).buf(&b.tok).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt))?;
+        self.run(h, &sm.push, (1, 1, 1), 32, &mut Args::new().buf(&sm.vt1).ptr(null()).i32(1).buf(&sm.hist).i32(sm.hmask as i32))?;
+        self.run(h, &self.k.copy_i32, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.htok))
+    }
+    /// grammar resample in sampled mode (llama.cpp: grammar applied to the logits, then the chain again): tokens whose
+    /// bit is clear get -inf in the row (in place), then the chain without penalties (already applied) with RNG stream
+    /// 1 at position `pos` (the position of the token). row: None = the decode / prefill logits, Some(r) = verify row r.
+    pub fn masked_sample(&self, h: &Hip, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
+        let sm = &self.smp;
+        let n = self.vocab();
+        if bits.len() < n.div_ceil(32) { bail!("grammar mask: {} words < {}", bits.len(), n.div_ceil(32)); }
+        let rp = match row {
+            None => self.b.logits.ptr,
+            Some(r) => { if r >= BMAX { bail!("verify row {r} >= {BMAX}"); } p(self.vb().logits.ptr, r * n * 4) }
+        };
+        h.sync()?;
+        h.h2d(&sm.mbits, &bits[..n.div_ceil(32)].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        h.h2d(&sm.fpos, &(pos as i32).to_le_bytes())?;
+        self.run(h, &sm.mask, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(rp).buf(&sm.mbits).i32(n as i32))?;
+        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().ptr(rp).i32(n as i32).buf(&sm.spfix).buf(&sm.hist).i32(sm.hmask as i32)
+            .buf(&sm.vt1).buf(&sm.fpos).buf(&sm.fout).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt))?;
+        h.sync()?;
+        let mut v = [0u8; 4];
+        h.d2h(&mut v, &sm.fout)?;
+        let t = i32::from_le_bytes(v);
+        if !(0..n as i32).contains(&t) { bail!("masked sample: token {t} outside the vocabulary"); }
+        Ok(t)
+    }
+}
+
 /// round driver (graphs per (drafts, QSA short path, part) captured on first use; eager with --stream)
 pub struct Spec {
     /// drafts per round (the maximum with an adaptive policy)
@@ -546,7 +647,7 @@ pub struct Spec {
     /// compact draft head (None: the full head)
     pub dh: Option<DHead>,
     graphs: bool,
-    g: HashMap<(usize, bool, u32), Graph>,
+    g: HashMap<(usize, bool, u32, bool), Graph>,
     pub gather_us: Vec<f64>,
     ev: crate::hip::Event,
     /// draft count of the last round (spec_fixup needs it)
@@ -599,7 +700,7 @@ impl Spec {
     }
     fn launch(&mut self, m: &Q4, h: &Hip, nd: usize, short: bool, part: u32) -> Result<()> {
         if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref()); }
-        let key = (nd, short, part);
+        let key = (nd, short, part, m.smp_on.get());
         if !self.g.contains_key(&key) {
             h.begin_capture()?;
             let r = Self::part(m, h, nd, part, self.dh.as_ref());
