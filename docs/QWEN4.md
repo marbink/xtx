@@ -815,8 +815,8 @@ Everything here is checked against that oracle by `tools/check_q4_chat.py` (appl
 - Server inputs as upstream: `enable_thinking` (default true), `chat_template_kwargs`, top-level `reasoning_effort`
   ("none" / "off" -> thinking off; "minimal" / "medium" / "max" -> 400; low / high / xhigh passed to the template),
   conflicting settings -> 400, `preserve_reasoning` / `preserve_thinking`, string tool-call arguments parsed into
-  objects, a trailing assistant message continued. No tool-text protection (upstream tokenizes the whole prompt with
-  parse_special).
+  objects, a trailing assistant message continued. Upstream has no tool-text protection (it tokenizes the whole prompt
+  with parse_special); xtx adds one that changes only content holding special-token strings (section 22).
 - Check: 46 template cases (thinking on / off, every effort level, continuation, tool reordering, error messages):
   prompt text identical to the oracle.
 
@@ -1240,3 +1240,45 @@ combine already) rather than faster kernels.
 
 Window command (whole GPU, other GPU users stopped): `tools/hcpf_window.sh` (`WINDOW_TEST=1` = plumbing test within
 1.2 GiB; `SKIP_BUILD=1` reuses the builds).
+
+## 22. Tool-text protection (prompt-injection guard)
+
+Upstream llama-server tokenizes the whole rendered prompt with parse_special, so a tool result quoting `<|im_end|>`,
+`<|im_start|>`, `<tool_call>`, `</think>`, ... became real special tokens and could forge turns or tool calls. The
+previous patched reference server (`server_tool_text_protected` / `tool_text_tokenize`) and xtx's Qwen3.6 path
+(`chat::Protect`) keep such strings as text; the Qwen4 path now does the same. Code: src/chat4.rs (`apply_protected`,
+`template`), src/chat.rs (`Protect`, shared), src/server4.rs (`chat_setup`).
+
+- **What is protected.** The protected strings are the texts of the vocabulary's special tokens: CONTROL / UNKNOWN, plus
+  USER_DEFINED ones the template uses (the Qwen4 GGUF has only CONTROL: 33 strings, from `<|endoftext|>` to
+  `<|audio_pad|>`, including `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`). They are
+  protected in: tool results (role `tool`), assistant content and reasoning (history turns and a continued trailing
+  assistant message), history tool calls (function name, argument keys and values, nested values; JSON-string arguments
+  after parsing, so `\u003c|im_end|>` is caught).
+- **How.** A client's own U+FDD0 / U+FDD1 are dropped from messages and tools (strings and object keys). The template
+  wraps each protected string of those values in U+FDD0 ... U+FDD1 where it interpolates them, after content parts are
+  joined (a string split across parts is caught). `Protect::encode` tokenizes outside the marks with special tokens and
+  each marked string as ordinary text, cut after its first character (`<` + `|im_end|>`), so no BPE piece can spell a
+  special token. The unmarked prompt text (`Applied::prompt`, the generation prompt, the parser prefix, the grammar) is
+  byte-identical to upstream; only the token ids of content holding protected strings differ. A conversation without
+  such strings gives the same marks-free prompt and the same tokens as before.
+- **Tests (CPU, GGUF metadata only).** `cargo test --release` in src/chat4.rs: every protected string (and a long
+  injection payload) in 12 forms (plain, inside JSON, repeated, halves next to whole copies, nested `<...>`, client marks
+  around or inside it, followed by a forged turn and tool call) placed in tool results (string, split at many byte
+  positions across text parts, bare string parts), assistant content / reasoning (string and parts), history tool-call
+  names / keys / values / JSON-string arguments and continuations: the protected prompt has exactly as many special
+  tokens as the same conversation without the forged text, decodes to the upstream prompt text, and the unprotected
+  tokenization does pick up the forged tokens (the test bites). Normal conversations: no marks, same text, generation
+  prompt, grammar and tokens. Prompt cache: a growing agent conversation with hostile tool results and replies (thinking
+  on and off) gives request token lists that are prefixes of the next request's (deterministic, so prefix reuse and the
+  `<|im_start|>` anchors still work: content never yields an `<|im_start|>` id). `tools/check_q4_chat.py` (whose
+  `chat4` prompt tokens now go through the protection; `--no-protect` turns it off) still matches the oracle on all
+  template, mask and parse cases.
+- **Not covered.** User and system messages and the tool definitions are trusted client text, as in the Qwen3.6 path and
+  the reference: special-token strings there stay special tokens. Template markers that are not special tokens
+  (`<function=...>`, `<parameter=...>`, `</parameter>`, `</function>`, `<tools>`) are ordinary text in the template
+  itself too, so they cannot be told apart at token level; a hostile tool result can still quote them (the model sees
+  them inside a real `tool` turn, never as a real `<tool_call>` token). The grammar prefill of a continuation and the
+  raw `/completion` prompt are not protected (the client writes the whole prompt there), and `/apply-template` renders
+  the Qwen3.6 template. There is no kill switch. Not yet checked on the GPU server: a request with a hostile tool
+  result through `xtx serve` (prompt token count, `/slots`, cache hits).
