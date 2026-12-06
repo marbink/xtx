@@ -45,7 +45,8 @@ pub enum Dyn {
     Experts { ex: u64 },
     /// attention: payload = position of the first query token; keys = pos + nt; bytes += keys * per_key,
     /// flops = fpk * nt * (pos + (nt + 1) / 2) (causal), depth bucket = pos
-    Kv { per_key: u64, nt: u32, fpk: f64 },
+    /// sep: the nt tokens read separate key sets of pos + 1 keys each (QSA scratch per token in the MTP verify)
+    Kv { per_key: u64, nt: u32, fpk: f64, sep: bool },
     /// prefill grouped GEMM: payload = moe cursor[256] (end row per expert after the scatter); bytes += experts with rows * ex
     Cursor { ex: u64 },
 }
@@ -68,7 +69,11 @@ impl Op {
     /// routed experts: `ids` (device int[n]) read after the launch
     pub fn experts(mut self, ex: u64, ids: *mut c_void, n: usize) -> Self { self.dynk = Dyn::Experts { ex }; self.src = ids; self.n = n as u32; self }
     pub fn kv(mut self, per_key: u64, nt: usize, fpk: f64, posp: *mut c_void) -> Self {
-        self.dynk = Dyn::Kv { per_key, nt: nt as u32, fpk }; self.src = posp; self.n = 1; self.ntok = nt as u32; self
+        self.dynk = Dyn::Kv { per_key, nt: nt as u32, fpk, sep: false }; self.src = posp; self.n = 1; self.ntok = nt as u32; self
+    }
+    /// nt tokens, each over its own pos + 1 keys (pos = *posp, the first token's; the MTP verify's per-token QSA scratch)
+    pub fn kv_sep(mut self, per_key: u64, nt: usize, fpk: f64, posp: *mut c_void) -> Self {
+        self.dynk = Dyn::Kv { per_key, nt: nt as u32, fpk, sep: true }; self.src = posp; self.n = 1; self.ntok = nt as u32; self
     }
     pub fn cursor(mut self, ex: u64, cur: *mut c_void) -> Self { self.dynk = Dyn::Cursor { ex }; self.src = cur; self.n = 256; self }
 }
@@ -469,7 +474,12 @@ pub fn harvest(h: &Hip) -> Result<()> {
                 site.nexp += ids.len() as f64;
                 (site.bytes as f64 + ids.len() as f64 * ex as f64, site.flops)
             }
-            Dyn::Kv { per_key, nt, fpk } => {
+            Dyn::Kv { per_key, nt, fpk, sep: true } => {
+                let pos = pl.first().copied().unwrap_or(0) as f64;
+                if site.depth.len() < MAX_SAMPLES { site.depth.push((pos as u32, us as f32)); }
+                (site.bytes as f64 + nt as f64 * (pos + 1.0) * per_key as f64, site.flops + fpk * nt as f64 * (pos + 1.0))
+            }
+            Dyn::Kv { per_key, nt, fpk, sep: false } => {
                 let pos = pl.first().copied().unwrap_or(0) as f64;
                 if site.depth.len() < MAX_SAMPLES { site.depth.push((pos as u32, us as f32)); }
                 (site.bytes as f64 + (pos + nt as f64) * per_key as f64, site.flops + fpk * nt as f64 * (pos + (nt as f64 + 1.0) / 2.0))

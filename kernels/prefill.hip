@@ -843,15 +843,19 @@ FDW_KERNEL(qq, true, true)
 // w accumulates O for the dim tiles 4w..4w+3 over pt = 0..3 in order (its V fragments loaded at block start). Tiles past
 // the token's position are skipped (their scores are -inf in fdw_impl, their V operand all zero: o + 0 = o, and the merge
 // cannot see a sign-of-zero difference since it sums onto +0). Same outputs (po, pml) bit for bit; grid (T, 2, nsplit).
-template <bool KQ, bool VQ>
+// TS (MTP verify over per-token QSA scratch caches, docs/QWEN4.md 22): token tok reads the caches kc + tok kts / vc + tok vts
+// (bytes) at position posp[tok * pst]; everything else as TS = false.
+template <bool KQ, bool VQ, bool TS = false>
 static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp,
-        int nsplit, float * __restrict__ po, float * __restrict__ pml) {
+        int nsplit, float * __restrict__ po, float * __restrict__ pml, int pst = 0, long long kts = 0, long long vts = 0) {
     __shared__ float ssh[4][8][32];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int tok = blockIdx.x, sp = blockIdx.z, kv = blockIdx.y;
     if (tok >= T || sp >= nsplit) return;                 // workgroup-uniform
-    const int pos = posp[0] + tok;
+    int pos;
+    if constexpr (TS) { pos = posp[(long long) tok * pst]; kc += tok * kts; vc += tok * vts; }
+    else pos = posp[0] + tok;
     const int span = fa_span(pos + 1, nsplit);
     const int j0 = sp * span, jend = min(pos + 1, j0 + span);
     if (j0 >= jend) return;                                // workgroup-uniform
@@ -986,6 +990,11 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
         long long hsk, long long hsv, int ctx, int T, const int * posp, int nsplit, float * po, float * pml) { \
         fdx_impl<KQ, VQ>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml); }
 FDX_KERNEL(hh, false, false)
+// MTP verify, f16 caches: token t over its own scratch (kc + t kts, vc + t vts bytes) at position posp[t pst]. grid (T, 2, nsplit)
+extern "C" __global__ void __launch_bounds__(128) fdxs_hh(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, long long kts, long long vts, int nsplit, float * po,
+        float * pml) {
+    fdx_impl<false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, kts, vts); }
 FDX_KERNEL(qh, true, false)
 FDX_KERNEL(hq, false, true)
 FDX_KERNEL(qq, true, true)
@@ -1250,6 +1259,16 @@ extern "C" __global__ void __launch_bounds__(256) attn_merge2(const float * __re
         _Float16 * __restrict__ out16, int8_t * __restrict__ outq, float * __restrict__ outd, int vrot) {
     const int t = blockIdx.y;
     merge_impl(po, pml, nsplit, T, t, posp[0] + T, gate, ldg, vrot, outf, out16, outq, outd, (long long) t * 4096 + blockIdx.x * 256 + threadIdx.x);
+}
+// verify batch over per-token QSA scratch (fdxs layout = fdq layout): token t = blockIdx.y, key count posp[t pst] + 1
+// (pst = 0: posp[0] + t + 1, as attn_merge_b), gate row t (stride ldg), output row t
+extern "C" __global__ void __launch_bounds__(256) attn_merge_bs(const float * __restrict__ po, const float * __restrict__ pml,
+        int nsplit, const int * __restrict__ posp, int pst, const float * __restrict__ gate, int ldg, float * __restrict__ outf,
+        _Float16 * __restrict__ out16, int8_t * __restrict__ outq, float * __restrict__ outd, int vrot) {
+    const int t = blockIdx.y;
+    const int total = pst ? posp[(long long) t * pst] + 1 : posp[0] + t + 1;
+    merge_impl(po + (long long) t * nsplit * 16 * 256, pml + (long long) t * nsplit * 16 * 2, nsplit, 1, 0, total,
+               gate + (long long) t * ldg, ldg, vrot, outf, out16, outq, outd, (long long) t * 4096 + blockIdx.x * 256 + threadIdx.x);
 }
 // verify batch (fdq layout): token t = blockIdx.y at position posp[0] + t, gate row t (stride ldg), output row t
 extern "C" __global__ void __launch_bounds__(256) attn_merge_b(const float * __restrict__ po, const float * __restrict__ pml,

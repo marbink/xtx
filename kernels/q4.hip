@@ -459,14 +459,16 @@ static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int
     return r;
 }
 // proj = [k_raw 128 | q 4 x 128] (f32), grid 1 x 512: group h of 128 threads = query head h; group 0 also stores the raw
-// key (f16) and, at pool completion, the pooled key
-extern "C" __global__ void __launch_bounds__(512) q4_idx_prep(const float * __restrict__ proj, const float * __restrict__ kn,
-        const float * __restrict__ qn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ posp,
-        float * __restrict__ qout, float eps, float theta_scale, int n_rot) {
+// key (f16) and, at pool completion, the pooled key. V (MTP verify, q4v_idx_prep): the batch's tokens run in parallel;
+// cells c >= pos0 of the pool come from the batch's projection rows (c - pos0) as (_Float16) proj, the value the raw
+// cache holds for them (written by this launch, so not read back); cells < pos0 from the raw cache (earlier rounds).
+template <bool V>
+static __device__ __forceinline__ void idx_prep_impl(const float * __restrict__ proj, const float * __restrict__ kn,
+        const float * __restrict__ qn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int pos,
+        float * __restrict__ qout, float eps, float theta_scale, int n_rot, const float * __restrict__ proj0, int pos0) {
     __shared__ float red[IDX_H][4];
     __shared__ float sx[IDX_H][IDX_D];
     const int t = threadIdx.x, h = t >> 7, d = t & 127;
-    const int pos = posp[0];
     const _Float16 kr = (_Float16) proj[d];
     if (h == 0) raw[(long long) pos * IDX_D + d] = kr;
     const float x = proj[IDX_D + t];
@@ -477,9 +479,13 @@ extern "C" __global__ void __launch_bounds__(512) q4_idx_prep(const float * __re
     __syncthreads();
     // pooled key (computed by every group, stored by group 0): ((k0 + k1) + k2) + k3, / 4, as llama.cpp's slice sum
     const _Float16 * r0 = raw + (long long)(pos - 3) * IDX_D;
-    float m = (float) r0[d];
-    m += (float) r0[IDX_D + d];
-    m += (float) r0[2 * IDX_D + d];
+    auto cell = [&](int i) -> float {                    // raw key of cell pos - 3 + i (i < 3)
+        if constexpr (V) { const int c = pos - 3 + i; if (c >= pos0) return (float)(_Float16) proj0[(long long)(c - pos0) * 640 + d]; }
+        return (float) r0[i * IDX_D + d];
+    };
+    float m = cell(0);
+    m += cell(1);
+    m += cell(2);
     m += (float) kr;
     m *= 0.25f;
     const float ps = group128_sum(m * m, red[h]);
@@ -488,10 +494,24 @@ extern "C" __global__ void __launch_bounds__(512) q4_idx_prep(const float * __re
     const float pr = idx_rope(py, sx[h], d, pos - 3, theta_scale, n_rot);
     if (h == 0) pool[(long long)(pos >> 2) * IDX_D + d] = (_Float16) pr;
 }
+extern "C" __global__ void __launch_bounds__(512) q4_idx_prep(const float * __restrict__ proj, const float * __restrict__ kn,
+        const float * __restrict__ qn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ posp,
+        float * __restrict__ qout, float eps, float theta_scale, int n_rot) {
+    idx_prep_impl<false>(proj, kn, qn, raw, pool, posp[0], qout, eps, theta_scale, n_rot, nullptr, 0);
+}
+// MTP verify (docs/QWEN4.md 22): the B tokens of the batch at once, token t = blockIdx.x at posp[0] + t; projection rows
+// proj + 640 t (layout of the batched indexer GEMV), roped queries qout + 512 t. grid B x 512
+extern "C" __global__ void __launch_bounds__(512) q4v_idx_prep(const float * __restrict__ proj, const float * __restrict__ kn,
+        const float * __restrict__ qn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ posp,
+        float * __restrict__ qout, float eps, float theta_scale, int n_rot) {
+    const int tk = blockIdx.x, pos0 = posp[0];
+    idx_prep_impl<true>(proj + (long long) tk * 640, kn, qn, raw, pool, pos0 + tk, qout + (long long) tk * 512, eps, theta_scale, n_rot,
+                        proj, pos0);
+}
 // score of every complete pool (one wave per pool, lane = 4 dims): grid ceil(ctx / 4 / 8) x 256
-extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const _Float16 * __restrict__ pool, const float * __restrict__ q,
-        const int * __restrict__ posp, float * __restrict__ scores) {
-    const int nvis = (posp[0] + 1) >> 2;
+static __device__ __forceinline__ void idx_score_impl(const _Float16 * __restrict__ pool, const float * __restrict__ q, const int pos,
+        float * __restrict__ scores) {
+    const int nvis = (pos + 1) >> 2;
     const int j = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (j >= nvis) return;                               // wave-uniform
     const uint2 kw = *(const uint2 *)(pool + (long long) j * IDX_D + lane * 4);
@@ -506,6 +526,16 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const _Float16 * 
         sc += fmaxf(qk, 0.f) * w;
     }
     if (lane == 0) scores[j] = sc;
+}
+extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores) {
+    idx_score_impl(pool, q, posp[0], scores);
+}
+// MTP verify: token t = blockIdx.y at posp[0] + t, query q + 512 t, scores + lds t. grid (ceil(ctx / 4 / 8), B) x 256
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds) {
+    const int tk = blockIdx.y;
+    idx_score_impl(pool, q + (long long) tk * 512, posp[0] + tk, scores + (long long) tk * lds);
 }
 // block-wide exclusive prefix sum of v over the 1024 threads (thread order); wt = 32 ints of LDS; *total = the sum
 static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total) {
@@ -617,14 +647,13 @@ static __device__ __forceinline__ void sel_list(const float * __restrict__ score
 }
 // sel[0] = number of 4-cell groups, sel[1] = position of the last selected key in the compact scratch (the attention
 // "pos"), sel[2..] = group indices in increasing order (the tail group last). One workgroup; n_vis <= topk: every pool.
-extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * __restrict__ scores, const int * __restrict__ posp,
-        int topk, int * __restrict__ sel) {
+static __device__ __forceinline__ void idx_select_impl(const float * __restrict__ scores, const int pos, int topk, int * __restrict__ sel) {
     __shared__ unsigned hist[256];
     __shared__ unsigned sh[2];
     __shared__ int wt[32];
     __shared__ unsigned gtb[Q4_SEL_W], eqb[Q4_SEL_W];
     const int t = threadIdx.x;
-    const int pos = posp[0], nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
+    const int nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
     const int ntop = min(nvis, topk);
     if (t == 0) { sel[0] = ntop + (ntail > 0); sel[1] = 4 * ntop + ntail - 1; if (ntail) sel[2 + ntop] = nvis; }
     if (nvis <= topk) {
@@ -639,9 +668,19 @@ extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * _
     else if (R <= 32) sel_list<32>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
     else sel_list<64>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
 }
+extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * __restrict__ scores, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel) {
+    idx_select_impl(scores, posp[0], topk, sel);
+}
+// MTP verify: token t = blockIdx.x at posp[0] + t, scores + lds t, selection sel + sels t (sels >= topk + 3). grid B x 1024
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_select(const float * __restrict__ scores, int lds, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel, int sels) {
+    const int tk = blockIdx.x;
+    idx_select_impl(scores + (long long) tk * lds, posp[0] + tk, topk, sel + (long long) tk * sels);
+}
 // copy the selected 4-cell groups of both kv heads (f16 tiled layout, k_off / v_off of prefill.hip) to the compact
 // scratch caches: group i of the list -> scratch cells 4i..4i+3. grid (max groups, 2 kv heads) x 64
-extern "C" __global__ void __launch_bounds__(64) q4_kv_gather(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+static __device__ __forceinline__ void kv_gather_impl(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
         long long hsk, long long hsv, const int * __restrict__ sel, _Float16 * __restrict__ ks, _Float16 * __restrict__ vs,
         long long hsks, long long hsvs) {
     const int gi = blockIdx.x, kv = blockIdx.y, t = threadIdx.x;
@@ -661,6 +700,59 @@ extern "C" __global__ void __launch_bounds__(64) q4_kv_gather(const _Float16 * _
     for (int e = 0; e < 4; ++e) {
         const int d = t + 64 * e;
         *(uint2 *)(vsh + q4_v_off(4 * gi, d)) = *(const uint2 *)(vh + q4_v_off(4 * g, d));
+    }
+}
+extern "C" __global__ void __launch_bounds__(64) q4_kv_gather(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+        long long hsk, long long hsv, const int * __restrict__ sel, _Float16 * __restrict__ ks, _Float16 * __restrict__ vs,
+        long long hsks, long long hsvs) {
+    kv_gather_impl(kc, vc, hsk, hsv, sel, ks, vs, hsks, hsvs);
+}
+// MTP verify: token t = blockIdx.z: selection sel + sels t, scratch ks + kts t / vs + vts t (bytes). grid (max groups, 2, B) x 64
+extern "C" __global__ void __launch_bounds__(64) q4v_kv_gather(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+        long long hsk, long long hsv, const int * __restrict__ sel, int sels, _Float16 * __restrict__ ks, _Float16 * __restrict__ vs,
+        long long hsks, long long hsvs, long long kts, long long vts) {
+    const int tk = blockIdx.z;
+    kv_gather_impl(kc, vc, hsk, hsv, sel + (long long) tk * sels, (_Float16 *)((uint8_t *) ks + tk * kts),
+                   (_Float16 *)((uint8_t *) vs + tk * vts), hsks, hsvs);
+}
+// MTP verify, one block per 16-cell scratch tile (4 groups of the list): the V rows of a tile are written as whole
+// 32-byte pieces (16 cells x f16 of one dim) instead of four 8-byte pieces from four blocks, which with B per-token
+// scratch caches (> L2) turned into partial-sector write traffic. Same bytes in every selected cell as q4_kv_gather;
+// cells of groups >= sel[0] in the last tile get zeros (past the selection's last key: the attention masks them, as it
+// masks the stale cells q4_kv_gather leaves there). grid (ceil((topk + 1) / 4), 2, B) x 256
+extern "C" __global__ void __launch_bounds__(256) q4v_kv_gather16(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+        long long hsk, long long hsv, const int * __restrict__ sel, int sels, _Float16 * __restrict__ ks, _Float16 * __restrict__ vs,
+        long long hsks, long long hsvs, long long kts, long long vts) {
+    const int bi = blockIdx.x, kv = blockIdx.y, tk = blockIdx.z, t = threadIdx.x;
+    sel += (long long) tk * sels;
+    const int ng = sel[0];
+    if (4 * bi >= ng) return;                            // block-uniform
+    const _Float16 * kh = (const _Float16 *)((const uint8_t *) kc + kv * hsk);
+    const _Float16 * vh = (const _Float16 *)((const uint8_t *) vc + kv * hsv);
+    _Float16 * ksh = (_Float16 *)((uint8_t *) ks + tk * kts + kv * hsks);
+    _Float16 * vsh = (_Float16 *)((uint8_t *) vs + tk * vts + kv * hsvs);
+    // K: 16 cells x 256 dims; thread t: cell 4 q + kk of group q = t >> 6, dims 16 c .. 16 c + 15 (as q4_kv_gather's lane t & 63)
+    {
+        const int q = t >> 6, kk = (t >> 4) & 3, c = t & 15, gi = 4 * bi + q;
+        if (gi < ng) {
+            const int g = sel[2 + gi];
+            const uint4 * src = (const uint4 *)(kh + q4_k_off(4 * g + kk, 16 * c));
+            uint4 * dst = (uint4 *)(ksh + q4_k_off(4 * gi + kk, 16 * c));
+            dst[0] = src[0]; dst[1] = src[1];
+        }
+    }
+    // V: thread t = dim d: the 4 groups' 8-byte pieces -> one 32-byte row of the tile
+    {
+        const int d = t;
+        uint2 pc[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int gi = 4 * bi + q;
+            pc[q] = gi < ng ? *(const uint2 *)(vh + q4_v_off(4 * sel[2 + gi], d)) : make_uint2(0u, 0u);
+        }
+        uint4 * dst = (uint4 *)(vsh + q4_v_off(16 * bi, d));
+        dst[0] = make_uint4(pc[0].x, pc[0].y, pc[1].x, pc[1].y);
+        dst[1] = make_uint4(pc[2].x, pc[2].y, pc[3].x, pc[3].y);
     }
 }
 
