@@ -218,7 +218,7 @@ impl Protect {
         Protect { all, ctrl }
     }
     fn at(list: &[String], s: &str, i: usize) -> usize { list.iter().find(|p| s[i..].starts_with(p.as_str())).map(|p| p.len()).unwrap_or(0) }
-    fn mark(list: &[String], s: &str) -> String {
+    pub(crate) fn mark(list: &[String], s: &str) -> String {
         let mut o = String::with_capacity(s.len());
         let mut i = 0;
         while i < s.len() {
@@ -228,11 +228,17 @@ impl Protect {
         }
         o
     }
-    fn strip(v: &mut Value) {
+    pub(crate) fn strip(v: &mut Value) {
         match v {
             Value::String(s) => if s.contains([MARK_OPEN, MARK_CLOSE]) { *s = s.replace([MARK_OPEN, MARK_CLOSE], ""); },
             Value::Array(a) => a.iter_mut().for_each(Self::strip),
-            Value::Object(o) => o.values_mut().for_each(Self::strip),
+            Value::Object(o) => {
+                // keys too (Qwen4 renders tool-call argument keys): rebuilt in order only when one holds a mark
+                if o.keys().any(|k| k.contains([MARK_OPEN, MARK_CLOSE])) {
+                    *o = std::mem::take(o).into_iter().map(|(k, v)| (k.replace([MARK_OPEN, MARK_CLOSE], ""), v)).collect();
+                }
+                o.values_mut().for_each(Self::strip)
+            }
             _ => {}
         }
     }
