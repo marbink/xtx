@@ -6,8 +6,9 @@
 #   ident   XTX_CHECK=1 generate on the 21 prompts, 128 greedy tokens, --mtp 2 --mtp-force and --mtp 2: ids vs plain greedy
 #   sample  xtx q4-sample-test (full model, resident, MTP 2): seeded plain vs MTP identity, forced drafts under sampling,
 #           token frequencies vs the chain distribution of the prefill / verify logits; 2 settings
-#   serve   tools/q8b_serve_check.py against: the previous build (PREV, default 3fb3419 = the Q8 window; built by
-#           tools/build_rev.sh into out/q8b/old: greedy reference), this build MTP2 (greedy identical to the previous build; sampled seeded determinism,
+#   serve   tools/q8b_serve_check.py against: the previous build (PREV, default 61964c6 = the Q8b window build, which
+#           samples; built by tools/build_rev.sh into out/q8b/old-PREV: greedy + seeded reference; PREV=3fb3419 = the Q8 build,
+#           greedy-only, its sampled checks fail by design), this build MTP2 (greedy (+ seeded) identical to the previous build; sampled seeded determinism,
 #           different seeds differ, sampled tool calls valid), this build MTP0 cold (no prompt cache: greedy AND seeded
 #           sampled outputs identical to MTP2)
 #   cache   tools/q8b_cache_check.py (interleaved multi-turn agent conversations sharing a long head): on the MTP2 server
@@ -16,7 +17,10 @@
 #   soak    tools/q7_serve_test.sh $SOAK full: protocol tests + 300-request soak (VRAM flat, RssAnon growth <= --cache-ram
 #           + 76 MB, host cache <= budget) + forced-grammar MTP2 vs MTP0; forced-grammar outputs vs the Q8 window's reference
 #   replay  xtx serve with the Q8 flags (now with the host cache: --cache-ram 1024), REPS x (replay_speed + replay_eval),
-#           default (greedy) settings: speed and quality vs the Q8 window (BASE); /health prompt-cache counters
+#           default (greedy) settings: speed and quality vs the Q8 window (BASE) and the previous q8b window (BASE_B);
+#           equal-work lines (prefilled tokens and prompt time per request: replay PP alone is not comparable when the
+#           cache prefills fewer tokens, docs/QWEN4.md section 19); /health prompt-cache counters, per-save times
+# Short confirmation of the Q8c host-save fix (~30 min): tools/q8b_window.sh "serve cache soak replay"
 # Server flags as Q8: -ngl 99 -fa on -c 131072 -t 4 -lm dio -np 1 -ub 2048 -b 2048 -ctk f16 -ctv f16 --cache-ram 1024
 #   --jinja --spec-type draft-mtp --spec-draft-n-max 2.
 # A sampler records the device VRAM every 2 s (peak per step in steps.log / summary.md).
@@ -34,6 +38,7 @@ O=out/q8b/window-$(date +%Y%m%d-%H%M); [ $TEST = 1 ] && O=$O-test
 mkdir -p $O/replay; chmod 700 $O $O/replay
 REPS=${REPS:-2}; SOAK=${SOAK:-300}; CAP_MIN=${CAP_MIN:-80}; N=128; NS=${NS:-1000}
 BASE=${BASE:-$(ls -d out/q8w/window-2026* 2>/dev/null | grep -v test | tail -1)}
+BASE_B=${BASE_B:-$(ls -d out/q8b/window-2026* 2>/dev/null | grep -v test | tail -1)}
 T0=$(date +%s); DEADLINE=$((T0 + CAP_MIN * 60))
 PX=18093; NX=xtx-q8b-serve; LIMIT=""
 FLAGS="-ngl 99 -fa on -c 131072 -t 4 -lm dio -np 1 -ub 2048 -b 2048 -ctk f16 -ctv f16 --cache-ram 1024 --jinja"
@@ -66,13 +71,15 @@ run() {
   return $rc
 }
 wait_health() { for i in $(seq 1 $2); do curl -fsS $1/health > /dev/null 2>&1 && return 0; sleep 3; done; return 1; }
-log "q8b window $O: HEAD $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- src kernels || echo '+dirty'); VRAM used at start $used MiB; steps: $STEPS; REPS $REPS SOAK $SOAK cap $CAP_MIN min; baseline $BASE"
+log "q8b window $O: BASE_B $BASE_B; HEAD $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- src kernels || echo '+dirty'); VRAM used at start $used MiB; steps: $STEPS; REPS $REPS SOAK $SOAK cap $CAP_MIN min; baseline $BASE"
 ./build.sh > $O/build.txt 2>&1 || { log "build FAILED (see $O/build.txt)"; exit 1; }
-# the previous build (greedy reference of the serve step): binary + kernels of PREV (default 3fb3419 = the Q8 window)
-PREV=${PREV:-3fb3419}
-has serve && { tools/build_rev.sh $PREV out/q8b/old > $O/build_prev.txt 2>&1 || log "build of $PREV FAILED (serve step without the previous-build reference)"; }
+# the previous build (reference of the serve step): binary + kernels of PREV (default 61964c6 = the Q8b window build)
+PREV=${PREV:-61964c6}; OLD=out/q8b/old-$PREV
+# PREV without sampling (the Q8 build 3fb3419): compare greedy outputs only
+CMPMODE="--greedy-only-compare"; git merge-base --is-ancestor f564900 $PREV 2>/dev/null && CMPMODE=""
+has serve && { tools/build_rev.sh $PREV $OLD > $O/build_prev.txt 2>&1 || log "build of $PREV FAILED (serve step without the previous-build reference)"; }
 
-# xtx serve in a container on :$PX. upx TAG BIN_DIR extra-flags... (BIN_DIR: . = this build, out/q8b/old = the previous one)
+# xtx serve in a container on :$PX. upx TAG BIN_DIR extra-flags... (BIN_DIR: . = this build, $OLD = the previous one)
 upx() {
   local tag=$1 dir=$2; shift 2
   docker rm -f $NX > /dev/null 2>&1
@@ -109,12 +116,12 @@ fi
 SC="python3 tools/q8b_serve_check.py $URL $CHK"
 CC="python3 tools/q8b_cache_check.py $URL $CACHE_ARGS"
 if has serve || has cache; then
-  if has serve && [ -x out/q8b/old/xtx ]; then
-    if upx old out/q8b/old --spec-type draft-mtp --spec-draft-n-max 2; then run serve_old 900 $SC --save $O/ref_old.json; fi; downx old
+  if has serve && [ -x $OLD/xtx ]; then
+    if upx old $OLD --spec-type draft-mtp --spec-draft-n-max 2; then run serve_old 900 $SC --save $O/ref_old.json; fi; downx old
   fi
   if upx mtp2 . --spec-type draft-mtp --spec-draft-n-max 2 --anchor-save-min 512; then
     if has serve; then
-      if [ -s $O/ref_old.json ]; then run serve_mtp2 900 $SC --save $O/ref_mtp2.json --compare $O/ref_old.json --greedy-only-compare
+      if [ -s $O/ref_old.json ]; then run serve_mtp2 900 $SC --save $O/ref_mtp2.json --compare $O/ref_old.json $CMPMODE
       else run serve_mtp2 900 $SC --save $O/ref_mtp2.json; fi
     fi
     has cache && run cache_mtp2 1200 $CC --save $O/cache_mtp2.json --json $O/cache_mtp2_stats.json --expect-host-hits
@@ -153,5 +160,5 @@ if has replay; then
 fi
 
 python3 tools/q8_summary.py $O $([ $TEST = 1 ] && echo --test) > $O/summary_stdout.txt 2>&1 || log "replay summary failed (see $O/summary_stdout.txt)"
-python3 tools/q8b_summary.py $O "$BASE" > $O/summary_q8b_stdout.txt 2>&1 || log "q8b summary failed (see $O/summary_q8b_stdout.txt)"
+python3 tools/q8b_summary.py $O "$BASE" "$BASE_B" > $O/summary_q8b_stdout.txt 2>&1 || log "q8b summary failed (see $O/summary_q8b_stdout.txt)"
 log "done in $(( ($(date +%s) - T0) / 60 )) min; summary $O/summary.md"

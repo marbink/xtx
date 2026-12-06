@@ -856,7 +856,8 @@ Everything here is checked against that oracle by `tools/check_q4_chat.py` (appl
   accepted count, `set_pending`); a rejected next token by the masked argmax of its row. Greedy identity with the
   grammar: the MTP2 and MTP0 forced-grammar outputs must be equal (tools/q7_serve_test.sh full).
 - Prompt cache: device snapshots of the recurrent state (GDN conv + state, PLE ring, MTP pending row:
-  `Q4::state_regions`, 4.8 MB each) taken where the prompt prefill ends; a prompt that extends a live snapshot's prefix
+  `Q4::state_regions`; 4.8 MB on the dev partial model, 128 MB on the whole model with MTP until Q8c, 68 MB since
+  section 19) taken where the prompt prefill ends; a prompt that extends a live snapshot's prefix
   resumes there (KV, MTP KV, indexer and pooled-key caches are position-indexed). No host-RAM cache, no anchors yet.
 - /health `xtx` fields: VRAM now / peak, prompt cache hits / reuse, grammar fix-ups / roll-backs, cancelled, errors.
 - Tests: `tools/q7_serve_test.sh` (port of m5_serve_test: protocol, SSE, stops, logprobs, errors, cancellation,
@@ -948,7 +949,9 @@ Q7 served Qwen4 greedy only. `xtx serve` now samples as llama-server, with the Q
 Q7 had only device snapshots of the recurrent state, and `--cache-ram` was ignored. Now the Qwen3.6 prompt cache runs
 on the Qwen4 state (src/server4.rs; policy code as server.rs Engine).
 - A prefix's whole state = `Q4::state_regions` (GDN conv rings and delta-rule states, both MTP slots; PLE conv
-  history ring; MTP pending row: 4.8 MB, the device snapshot) + `Q4::kv_regions(pos)`. kv_regions covers, per KV
+  history ring; MTP pending row: the device snapshot; 4.8 MB on the dev partial model (1 GDN layer), **128 MB on the
+  whole model with MTP** (30 GDN layers x 2 MB x 2 slots + conv rings; the 4.8 MB written here before was the partial
+  model's); since Q8c only GDN slot 0 is kept: 68 MB, section 19) + `Q4::kv_regions(pos)`. kv_regions covers, per KV
   layer (10 trunk attention layers + the MTP layer) and kv head, the K and V prefixes of [0, pos) (16-key tiles, 512
   B per key), the QSA indexer raw keys of [0, pos) (256 B each) and the first ceil(pos / 4) pooled keys. That is
   ~25.9 KB per token, so a 10k-token prefix is ~260 MB.
@@ -959,14 +962,15 @@ on the Qwen4 state (src/server4.rs; policy code as server.rs Engine).
   restored-vs-cold identity).
 - Host RAM: when the device is about to leave its sequence >= --anchor-save-min tokens before the sequence's end (or
   with < 512 tokens in common), the longest live snapshot (>= 512 tokens) is kept in host RAM: its state + the caches of
-  its prefix, copied through a 32 MB pinned staging buffer (double-buffered). A later request that extends a host
+  its prefix (Q8b: copied through a 32 MB pinned staging buffer into fresh Vecs; since Q8c: DMA straight into pinned
+  pages reserved at load, section 19). A later request that extends a host
   entry by more than the best device snapshot + 256 tokens is restored from it: reset, state into a pool slot (which
   becomes a live snapshot), caches h2d, position. Hard cap: the sum of the entries' allocated bytes (KV + state +
   tokens + bookkeeping) <= --cache-ram MB, LRU eviction before every save; an entry larger than the budget is not
-  saved. glibc M_MMAP_THRESHOLD is fixed at 1 MB in `xtx serve` (Qwen4), so every entry is its own mapping and goes
-  back to the OS when evicted.
-- VRAM: no new device memory beyond the fixed snapshot pool (--snapshots, default 4 x 4.8 MB = 19 MB) and the sampler
-  buffers; host restores reuse a pool slot.
+  saved. (Q8b: glibc M_MMAP_THRESHOLD 1 MB, every entry its own mapping. Q8c: the reserved pinned pages + the token
+  lists <= --cache-ram MB, section 19.)
+- VRAM: no new device memory beyond the fixed snapshot pool (--snapshots, default 4; whole model with MTP 4 x 128 MB =
+  512 MB in Q8b, 4 x 68 MB = 272 MB since Q8c) and the sampler buffers; host restores reuse a pool slot.
 - /health `xtx`: `prompt_cache` (Qwen3.6 format: hits end / anchor / host / miss, anchors taken, host saves / restores
   with total ms, host entries and MB, reuse rate, the pool), `host_cache_mb`, `rss_anon_mb` and `rss_anon_growth_mb`
   (RssAnon of /proc/self/status, since the end of the load).
@@ -990,7 +994,7 @@ steps ident, sample, serve, cache, soak and replay (see the script header). Resu
 (tools/q8_summary.py replay tables + tools/q8b_summary.py sections; the replay outputs stay in the window directory).
 - ident: XTX_CHECK=1 generate, 128 greedy tokens, `--mtp 2 --mtp-force` and `--mtp 2`, ids vs plain greedy.
 - sample: `xtx q4-sample-test` on the whole model, 2 sampler settings, NS (default 1000) seeds each.
-- serve: tools/q8b_serve_check.py on the previous build (3fb3419, greedy reference), this build MTP2 (greedy outputs
+- serve: tools/q8b_serve_check.py on the previous build (PREV: 3fb3419 in the Q8b window, greedy reference; 61964c6 since Q8c, greedy + seeded), this build MTP2 (greedy outputs
   identical to it; seeded determinism; seeds differ; sampled tool calls well-formed) and this build MTP0 without any
   prompt cache (greedy AND seeded sampled outputs identical to MTP2).
 - cache: tools/q8b_cache_check.py on the MTP2 server with `--cache-ram 1024 --anchor-save-min 512` (host hits, TTFT, restore cost) and on the
@@ -1001,7 +1005,78 @@ steps ident, sample, serve, cache, soak and replay (see the script header). Resu
 - A sampler records the device VRAM every 2 s; peaks per step in steps.log.
 
 VRAM options (the 21.6 GiB peak of Q8 at ctx 131072, ub 2048): weights ~16.5 GB, KV + indexer caches ~26 KB per token
-(~3.4 GB at 131072), prefill buffers ~663 MB at ub 2048, snapshot pool 4 x 4.8 MB = 19 MB, sampler ~6 MB. The pool is
-not the lever: `--snapshots 2` saves 10 MB. `-c 65536` saves ~1.7 GB, `-c 32768` ~2.5 GB; `-ub 1024` halves the
-prefill buffers (~330 MB) at some prefill speed. The host cache uses no VRAM (host restores reuse a pool slot; the 32
-MB staging buffer is pinned host memory).
+(~3.4 GB at 131072), prefill buffers ~663 MB at ub 2048, snapshot pool 4 x 128 MB = 512 MB (Q8b; the "4 x 4.8 MB"
+written here before was the partial model's; 4 x 68 MB = 272 MB since Q8c, section 19), sampler ~6 MB. `-c 65536` saves ~1.7 GB, `-c 32768` ~2.5 GB; `-ub 1024` halves the
+prefill buffers (~330 MB) at some prefill speed. The host cache uses no VRAM (host restores reuse a pool slot; its
+pages are pinned host memory).
+
+## 19. Q8c: the replay "PP regression" of Q8b and the host-save cost
+
+The Q8b window (HEAD 61964c6) measured replay PP 2990 tok/s vs 3391 in Q8 (-12 %), TG
+-1.2 %, quality identical, and 15 host saves (5044 ms in all, ~336 ms each) with 0 host restores.
+
+**Cause (measured).** Replay PP is `sum prompt_n / sum prompt_ms` over the requests, so it depends on which tokens are
+prefilled. The same 98 requests per pass (server logs of both windows):
+- Q8 prefilled 232473 tokens per pass, Q8b 170950-179739. The Opt 10 head anchor (new in Q8b) resumes the 6
+  conversation starts per pass at 8789 tokens instead of prefilling them from 0. Those skipped tokens are shallow, and
+  shallow tokens are the fast ones, so the average rate of what is left drops.
+- Per request: 2372 -> 1767 prefilled tokens; prompt time 700 -> 591 ms (= prefilled / PP, **-16 %**); replay_speed
+  wall per run 145-150 -> 134-140 s (**-7 %**). The Q8b replay was faster. PP fell because of the denominator.
+- The real cost inside it: the host saves ran synchronously in `prepare` (on the request path), 4 per pass, ~0.34 s
+  each: ~1.3 s of the ~57 s prompt time per pass (~2 %), and none was restored.
+- `xtx hostcache-bench` (650 MB in 66 regions, the full-model entry shape, gfx1100):
+  Q8b path (32 MB pinned staging -> fresh Vec, mmap per entry): **321 ms, 2.1 GB/s** (the window's 336 ms);
+  hipMemcpy(Async) straight into pinned pages: **70 ms, 9.8 GB/s** (the PCIe DMA rate here); restore Vec -> staging ->
+  device 135 ms, pinned pages -> device 67 ms. Pinning memory (hipHostMalloc) runs at only ~0.6-1.8 GB/s, so pages must
+  not be allocated on the request path.
+- Snapshot copies (d2d, ~0.4 ms each) and the anchor cuts of the prefill (1 extra piece per anchor) are not
+  measurable: snapshot_ms 140 ms over 392 requests.
+
+**Fix.**
+- The host cache is a set of pinned 16 MB pages reserved at load: `--cache-ram` minus 1/64 for the token lists (4 B
+  per token, < 1/64 of the >= 256 B per token of an entry). With the reserved pages + the token lists <= --cache-ram MB,
+  the hard cap holds by construction. An entry is a list of pages (no fragmentation), LRU eviction returns pages to the
+  free list, nothing is freed (hipHostFree would synchronise the device). A save is a DMA from the device regions straight into
+  the pages (hipMemcpyAsync + one stream sync); a restore is the reverse. Load: 1008 MB pinned in ~0.6-1.7 s.
+- Snapshots keep GDN state slot 0 only. Outside speculative decoding the live state is in slot 0: prefill and decode
+  use it, and spec_end moves it back. MTP's slot 1 is written by a verify before it is read (spec_start sets
+  par = 0). Whole model with MTP: 68 MB per snapshot instead of 128 MB. The 4-slot pool drops from 512 to 272 MB of
+  VRAM, and every host entry is 60 MB smaller (dev partial model: 4.8 -> 2.8 MB).
+- `/health` prompt_cache gains `host_pinned_mb`. The request log line now has the prompt time and its parts
+  (prepare, host save, host restore, snapshots).
+- Not done: an asynchronous save on a second stream. The engine syncs with hipDeviceSynchronize (`Hip::sync`, ~40
+  call sites), which would also wait for a copy stream. The next request's `prepare` syncs within microseconds of the
+  save, so overlap would need a stream-scoped sync across the engine. That buys back at most the remaining ~70 ms per
+  save (4 per replay pass, ~0.2 % of the wall time). The KV write-after-read ordering (event waits before each prefill
+  piece, reset, slot reuse) is also not worth the risk for that gain.
+- Expected on the whole model (not yet measured there): ~60-80 ms per save of a 600-790 MB entry instead of ~336 ms.
+  That is ~0.3 s per replay pass instead of ~1.3 s.
+
+**Snapshot count (replay, partial model).** The pool policy depends only on the prompts, so the replay was run on
+layers 0 + 3 (no MTP, ctx 69632, `XTX_TEST_MAX_NEW=1` = 1 generated token per request, `--cache-ram 92` = the
+whole model's 1024 MB scaled by KB per token), one pass per --snapshots value. The N = 4 run reproduces the whole-model
+window's first pass exactly (end 91, anchor 6, miss 1, 179739 prefilled tokens), and N = 1 reproduces Q8 (232473):
+
+| --snapshots | end hits | anchor hits | misses | prefilled tokens | reuse |
+|---|---|---|---|---|---|
+| 1 | 91 | 0 | 7 | 232473 | 0.888 |
+| 2 | 91 | 6 | 1 | 179739 | 0.913 |
+| 3 | 91 | 6 | 1 | 179739 | 0.913 |
+| 4 (default) | 91 | 6 | 1 | 179739 | 0.913 |
+| 6 | 91 | 6 | 1 | 179739 | 0.913 |
+
+End hits do not depend on the pool size (the replay always extends the current sequence). The head anchors need a
+second slot, and 2 slots already give all of them on this replay. Host saves: 3 per pass, 0 restores, for every N. The
+saves of the partial model took 4.8-6.7 ms for 48-64 MB entries. Decision: the default stays 4 (the interleaved
+synthetic conversations of tools/q8b_cache_check.py use more live anchors; 4 x 68 MB = 272 MB is now less than the
+2 x 128 MB of Q8b). `--snapshots 2` is a measured-safe VRAM option for agent replays: it saves another 136 MB.
+
+Dev verification (partial model layers 0 + 3, XTX_CHECK=1, <= 1.2 GiB, out/q8c): q8b serve checks MTP2 (greedy and
+seeded sampled outputs identical to the Q8b build's dev reference) and MTP0 cold (identical to MTP2); q8b cache check
+(1 miss, 5 anchor, 3 host hits; saves 1.5 ms instead of ~7.6 ms, restores 1.6 ms instead of 3.6-4.0 ms; greedy outputs
+identical to the cold server and to the Q8b build's hot run); the replay pool study above; tools/q7_serve_test.sh 300
+dev ALL PASS (VRAM flat at 19598 MB over the soak, 3 host saves / 83 restores, 0 server errors, greedy unchanged).
+The pinned pages do not show in RssAnon (soak growth 22-38 MB with 240 MB reserved), so the soak's RssAnon budget
+no longer sees the host cache. The cap is structural now (reserved at load, `host_pinned_mb` in /health).
+Full-GPU confirmation (~30 min): `tools/q8b_window.sh "serve cache soak replay"` (PREV now 61964c6, the Q8b build:
+greedy + seeded reference; the summary adds the equal-work lines vs Q8 and the previous q8b window).
