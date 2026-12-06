@@ -18,15 +18,31 @@ use super::*;
 use crate::grammar4::Toks4;
 use crate::q4model::{Decoder, Spec as Spec4, Q4};
 
-struct Snap4 { pos: usize, valid: bool, buf: DevBuf, toks: Vec<i32>, used: u64 }
+/// a device snapshot slot (allocated once at load): the recurrent state (Q4::state_regions) after the prefix `toks`
+/// (pos tokens), usable while the device caches hold that prefix (toks a prefix of `cur`: live). kind: Opt 10 reason
+struct Snap4 { pos: usize, valid: bool, buf: DevBuf, toks: Vec<i32>, used: u64, kind: SnapKind }
+/// a host-RAM prompt-cache entry (section 17): the prefix, its recurrent state (state_regions bytes) and the
+/// position-indexed caches of [0, pos) (Q4::kv_regions bytes)
+struct HostE4 { toks: Vec<i32>, state: Vec<u8>, kv: Vec<u8>, used: u64 }
+impl HostE4 { fn bytes(&self) -> usize { self.state.capacity() + self.kv.capacity() + 4 * self.toks.capacity() + std::mem::size_of::<Self>() } }
 
 fn pa(ptr: *mut c_void, off: usize) -> *mut c_void { unsafe { (ptr as *mut u8).add(off) as *mut c_void } }
+
+/// anonymous resident memory of this process (RssAnon of /proc/self/status, kB -> MB): the host prompt cache lives there
+pub(super) fn rss_anon_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("RssAnon:"))
+        .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())).unwrap_or(0) >> 10
+}
 
 pub(super) struct Engine4<'a, 'g> {
     m: &'a Q4<'g>, h: &'a Hip, tk: &'a Tokenizer, k: Toks4, gv: GVocab, spec: Option<Spec4>, dec: Decoder, ub: usize,
     cur: Vec<i32>, snaps: Vec<Snap4>, clock: u64, eog: Vec<i32>, sh: Arc<Shared>, log: bool,
     vram_base: usize, vram_peak: usize, total: usize,
-    force_tc: bool, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64, hits: u64, misses: u64, reused_tokens: u64,
+    force_tc: bool, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
+    /// host-RAM prompt cache (hard cap host_budget bytes, counted as allocated capacity) + pinned staging buffer
+    host: Vec<HostE4>, host_budget: usize, stage: Option<(DevBuf, [crate::hip::Event; 2])>,
+    /// Opt 10 anchors (as Qwen3.6): policy, <|im_start|> id, counters, device MB per snapshot
+    ac: AnchorCfg, im_start: Option<i32>, cs: CacheStats, snap_mb: f64, rss_base: u64,
 }
 
 /// argmax over the tokens whose bit is set (lowest id on ties, as the device argmax)
@@ -41,6 +57,7 @@ fn masked_argmax(row: &[f32], bits: &[u32]) -> Option<i32> {
 
 impl<'a, 'g> Engine4<'a, 'g> {
     fn live(&self, i: usize) -> bool { let s = &self.snaps[i]; s.valid && s.pos <= self.cur.len() && s.toks[..] == self.cur[..s.pos] }
+    /// device state regions <-> snapshot slot i
     fn snap_copy(&self, i: usize, save: bool) -> Result<()> {
         let mut off = 0;
         let b = &self.snaps[i].buf;
@@ -51,36 +68,179 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         self.h.sync()
     }
-    fn take_snapshot(&mut self, pos: usize) -> Result<()> {
+    /// the pool slot to overwrite: Qwen3.6 Opt 10 eviction order (server.rs Engine::snap_slot)
+    fn snap_slot(&self) -> usize {
+        let n = self.snaps.len();
+        let live: Vec<bool> = (0..n).map(|i| self.live(i)).collect();
+        let n_anchor = (0..n).filter(|&i| live[i] && self.snaps[i].kind.anchor()).count();
+        let top = (0..n).filter(|&i| live[i]).map(|i| self.snaps[i].pos).max().unwrap_or(0);
+        let tier = |i: usize| -> u8 {
+            let s = &self.snaps[i];
+            if !s.valid { return 0; }
+            if !live[i] { return if s.kind.anchor() { 2 } else { 1 }; }
+            let dom = s.pos < top;
+            match s.kind {
+                SnapKind::Interval => if dom { 3 } else { 6 },
+                SnapKind::End => if dom { 4 } else { 6 },
+                _ => if n_anchor > (n / 2).max(1) { 5 } else { 7 },
+            }
+        };
+        (0..n).min_by_key(|&i| (tier(i), self.snaps[i].used, self.snaps[i].pos)).unwrap()
+    }
+    /// snapshot the recurrent state after `cur` (= the first pos prompt tokens, all prefilled)
+    fn take_snapshot(&mut self, pos: usize, kind: SnapKind) -> Result<()> {
         if self.snaps.is_empty() { return Ok(()); }
         self.clock += 1;
-        if let Some(i) = (0..self.snaps.len()).find(|&i| self.snaps[i].pos == pos && self.live(i)) { self.snaps[i].used = self.clock; return Ok(()); }
-        let i = (0..self.snaps.len()).min_by_key(|&i| (self.live(i), self.snaps[i].used)).unwrap();
+        if let Some(i) = (0..self.snaps.len()).find(|&i| self.snaps[i].pos == pos && self.live(i)) {
+            if kind.rank() > self.snaps[i].kind.rank() { self.snaps[i].kind = kind; }
+            self.snaps[i].used = self.clock;
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let i = self.snap_slot();
+        if self.live(i) { self.cs.evicted_live += 1; }
         self.snap_copy(i, true)?;
         let toks = self.cur[..pos].to_vec();
         let s = &mut self.snaps[i];
-        s.pos = pos; s.valid = true; s.toks = toks; s.used = self.clock;
+        s.pos = pos; s.valid = true; s.toks = toks; s.used = self.clock; s.kind = kind;
+        if kind != SnapKind::End { self.cs.taken[kind.rank() as usize] += 1; }
+        self.cs.snap_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
-    /// resume at the longest live snapshot inside the prompt's common prefix with the device sequence (< prompt.len()),
-    /// else start from an empty sequence; returns the reused length
-    fn prepare(&mut self, prompt: &[i32]) -> Result<usize> {
-        let l = lcp(prompt, &self.cur).min(prompt.len() - 1);
-        let best = (0..self.snaps.len()).filter(|&i| self.snaps[i].pos > 0 && self.snaps[i].pos <= l && self.live(i)).max_by_key(|&i| self.snaps[i].pos);
+    /// Opt 10 anchor positions inside the prefill of prompt[reused..p-1] (as Qwen3.6 Engine::anchor_cuts)
+    fn anchor_cuts(&self, prompt: &[i32], reused: usize, l0: usize) -> Vec<(usize, SnapKind)> {
+        let end = prompt.len() - 1;
+        let mut v: Vec<(usize, SnapKind)> = vec![];
+        if !self.ac.on || self.snaps.len() < 2 { return v; }
+        if let Some(im) = self.im_start {
+            if let Some(hp) = prompt.iter().enumerate().filter(|(_, &t)| t == im).map(|(i, _)| i).nth(1) {
+                if hp >= self.ac.head_min && hp > reused && hp < end { v.push((hp, SnapKind::Head)); }
+            }
+        }
+        if l0 >= reused + self.ac.branch_min.max(1) && l0 < end { v.push((l0, SnapKind::Branch)); }
+        if self.ac.interval > 0 {
+            let mut k = (reused / self.ac.interval + 1) * self.ac.interval;
+            while k < end { v.push((k, SnapKind::Interval)); k += self.ac.interval; }
+        }
+        v.sort_by_key(|&(pos, k)| (pos, std::cmp::Reverse(k.rank())));
+        v.dedup_by_key(|x| x.0);
+        v
+    }
+    fn host_bytes(&self) -> usize { self.host.iter().map(|e| e.bytes()).sum() }
+    /// bytes of a host entry at pos (kv + state + tokens + bookkeeping), the hard-cap unit
+    fn entry_need(&self, pos: usize) -> usize {
+        self.m.kv_regions(pos).iter().map(|r| r.1).sum::<usize>() + self.snaps.first().map(|s| s.buf.bytes).unwrap_or(0) + 4 * pos + std::mem::size_of::<HostE4>()
+    }
+    /// keep the device sequence in host RAM: the longest live snapshot (>= 512 tokens) with the caches of its prefix.
+    /// LRU eviction keeps the total <= --cache-ram (allocated bytes; entries are allocated with exact capacity)
+    fn save_to_host(&mut self) -> Result<()> {
+        if self.host_budget == 0 { return Ok(()); }
+        let Some(si) = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
+        let pos = self.snaps[si].pos;
+        if pos < 512 || pos > self.cur.len() || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.cur[..pos]) { return Ok(()); }
+        let need = self.entry_need(pos);
+        if need > self.host_budget { if self.log { println!("prompt cache: {pos} tokens need {} MB > --cache-ram", need >> 20); } return Ok(()); }
+        while self.host_bytes() + need > self.host_budget {
+            let i = (0..self.host.len()).min_by_key(|&i| self.host[i].used).unwrap();
+            self.host.remove(i);
+        }
+        let t0 = Instant::now();
+        self.h.sync()?;
+        let regions = self.m.kv_regions(pos);
+        let kvb: usize = regions.iter().map(|r| r.1).sum();
+        let mut segs: Vec<(*mut c_void, usize, usize)> = regions.into_iter().map(|(dp, len)| (dp, len, 0)).collect();
+        let sb = &self.snaps[si].buf;
+        segs.push((sb.ptr, sb.bytes, 1));
+        let (mut kv, mut state) = (Vec::with_capacity(kvb), Vec::with_capacity(sb.bytes));
+        crate::server::d2h_segs(self.h, self.stage.as_ref(), &segs, &mut [&mut kv, &mut state])?;
+        if kv.len() != kvb || state.len() != sb.bytes { bail!("host prompt cache: copied {} + {} bytes, expected {kvb} + {}", kv.len(), state.len(), sb.bytes); }
         self.clock += 1;
-        if let Some(i) = best {
-            let pos = self.snaps[i].pos;
+        self.host.push(HostE4 { toks: self.cur[..pos].to_vec(), state, kv, used: self.clock });
+        self.cs.host_saves += 1; self.cs.save_ms += t0.elapsed().as_secs_f64() * 1e3;
+        if self.log { println!("prompt cache: saved {pos} tokens to host RAM ({} MB; {} entries, {} MB of {} MB)", need >> 20, self.host.len(), self.host_bytes() >> 20, self.host_budget >> 20); }
+        Ok(())
+    }
+    fn cache_info(&self) -> Value {
+        let c = &self.cs;
+        let pool: Vec<Value> = (0..self.snaps.len()).filter(|&i| self.snaps[i].valid)
+            .map(|i| json!({"pos": self.snaps[i].pos, "kind": self.snaps[i].kind.name(), "live": self.live(i)})).collect();
+        json!({"anchors": self.ac.on, "anchor_head_min": self.ac.head_min, "anchor_branch_min": self.ac.branch_min, "anchor_interval": self.ac.interval,
+            "anchor_save_min": self.ac.save_min, "snapshots": self.snaps.len(), "snapshot_mb": (self.snap_mb * 10.0).round() / 10.0,
+            "requests": c.requests, "prompt_tokens": c.prompt_tokens, "cache_tokens": c.cache_tokens, "prefill_tokens": c.prefill_tokens,
+            "reuse_rate": if c.prompt_tokens > 0 { c.cache_tokens as f64 / c.prompt_tokens as f64 } else { 0.0 },
+            "hits": {"end": c.hit_end, "anchor": c.hit_anchor, "host": c.hit_host, "miss": c.miss}, "anchor_hit_tokens": c.anchor_tokens,
+            "anchors_taken": {"head": c.taken[3], "branch": c.taken[2], "interval": c.taken[1]},
+            "host_saves": c.host_saves, "host_restores": c.host_restores, "host_entries": self.host.len(), "host_mb": self.host_bytes() >> 20,
+            "host_budget_mb": self.host_budget >> 20, "evicted_live": c.evicted_live, "snapshot_ms": (c.snap_ms * 10.0).round() / 10.0,
+            "host_save_ms": c.save_ms.round(), "host_restore_ms": c.restore_ms.round(), "pool": pool})
+    }
+    /// bring the device to a state that holds a prefix of `prompt` (< prompt.len()): a host-RAM entry, a live device
+    /// snapshot, or an empty sequence (Qwen3.6 Engine::prepare, Opt 10). Returns (the reused length, the common prefix
+    /// with the previous device sequence)
+    fn prepare(&mut self, prompt: &[i32]) -> Result<(usize, usize)> {
+        let p = prompt.len();
+        let l = lcp(prompt, &self.cur).min(p - 1);
+        self.clock += 1;
+        for i in 0..self.snaps.len() { if self.snaps[i].pos <= l && self.live(i) { self.snaps[i].used = self.clock; } }
+        let dev = (0..self.snaps.len()).filter(|&i| self.snaps[i].pos > 0 && self.snaps[i].pos <= l && self.live(i)).max_by_key(|&i| self.snaps[i].pos)
+            .map(|i| (i, self.snaps[i].pos));
+        let dpos = dev.map(|d| d.1).unwrap_or(0);
+        if self.ac.on {
+            let tip = (0..self.snaps.len()).filter(|&i| self.live(i)).map(|i| self.snaps[i].pos).max().unwrap_or(0);
+            if tip > l && tip - l >= self.ac.save_min { self.save_to_host()?; }
+        }
+        let hostc = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max();
+        if let Some(hpos) = hostc.filter(|&hp| hp > dpos + 256) {
+            if !self.snaps.is_empty() {
+                self.save_to_host()?;
+                let t0 = Instant::now();
+                if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
+                    self.m.reset(self.h)?;
+                    self.cur = prompt[..hpos].to_vec();
+                    // the recurrent state through a pool slot (no allocation), which then is a valid snapshot at hpos
+                    let si = self.snap_slot();
+                    let (state, kv) = (std::mem::take(&mut self.host[hi].state), std::mem::take(&mut self.host[hi].kv));
+                    let r = (|| -> Result<()> {
+                        if state.len() != self.snaps[si].buf.bytes { bail!("host entry state {} bytes != snapshot {}", state.len(), self.snaps[si].buf.bytes); }
+                        crate::server::h2d_staged(self.h, self.stage.as_ref(), self.snaps[si].buf.ptr, &state)?;
+                        self.snap_copy(si, false)?;
+                        let mut off = 0;
+                        for (dp, len) in self.m.kv_regions(hpos) {
+                            if off + len > kv.len() { bail!("host entry KV too small"); }
+                            crate::server::h2d_staged(self.h, self.stage.as_ref(), dp, &kv[off..off + len])?;
+                            off += len;
+                        }
+                        self.m.set_pos(self.h, hpos)
+                    })();
+                    self.host[hi].state = state; self.host[hi].kv = kv;
+                    r?;
+                    self.clock += 1;
+                    self.host[hi].used = self.clock;
+                    let toks = self.cur.clone();
+                    let s = &mut self.snaps[si];
+                    s.pos = hpos; s.used = self.clock; s.valid = true; s.toks = toks; s.kind = SnapKind::End;
+                    self.cs.hit_host += 1; self.cs.host_restores += 1; self.cs.restore_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    if self.log { println!("prompt cache: restored {hpos} tokens from host RAM in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3); }
+                    return Ok((hpos, l));
+                }
+            }
+        }
+        if let Some((i, pos)) = dev {
             self.snap_copy(i, false)?;
             self.m.set_pos(self.h, pos)?;
+            self.clock += 1;
             self.snaps[i].used = self.clock;
+            if self.snaps[i].kind == SnapKind::End { self.cs.hit_end += 1; } else { self.cs.hit_anchor += 1; self.cs.anchor_tokens += pos as u64; }
+            if self.log && self.snaps[i].kind != SnapKind::End { println!("prompt cache: resumed at a {} anchor, {pos} tokens (common prefix {l})", self.snaps[i].kind.name()); }
             self.cur.truncate(pos);
-            self.hits += 1; self.reused_tokens += pos as u64;
-            return Ok(pos);
+            return Ok((pos, l));
         }
+        if l < 512 { self.save_to_host()?; }
         self.m.reset(self.h)?;
+        if !self.ac.on { for s in self.snaps.iter_mut() { s.valid = false; } }
         self.cur.clear();
-        self.misses += 1;
-        Ok(0)
+        self.cs.miss += 1;
+        Ok((0, l))
     }
     fn reset_all(&mut self) -> Result<()> { for s in self.snaps.iter_mut() { s.valid = false; } self.cur.clear(); self.m.reset(self.h) }
     /// the grammar's choice for a row whose own choice it rejects: greedy = masked argmax of the host row; sampled = the
@@ -107,21 +267,27 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
         let t0 = Instant::now();
-        let reused = self.prepare(&r.prompt)?;
+        let (reused, l0) = self.prepare(&r.prompt)?;
+        self.cs.requests += 1; self.cs.prompt_tokens += p as u64; self.cs.cache_tokens += reused as u64; self.cs.prefill_tokens += (p - reused) as u64;
+        // prefill up to the last prompt token in pieces (cancellable), stopping at the Opt 10 anchor positions and at the
+        // end for a snapshot, then the last token
         if reused < p - 1 {
+            let cuts = self.anchor_cuts(&r.prompt, reused, l0);
             let mut at = reused;
-            while at < p - 1 {
-                if cancel.load(Ordering::SeqCst) {
-                    self.cur.truncate(at.min(self.cur.len()));
-                    return Ok(GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![],
-                        t: Timing { prompt_n: 0, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 } });
+            for (c, kind) in cuts.into_iter().chain([(p - 1, SnapKind::End)]) {
+                while at < c {
+                    if cancel.load(Ordering::SeqCst) {
+                        self.cur.truncate(at.min(self.cur.len()));
+                        return Ok(GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![],
+                            t: Timing { prompt_n: 0, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 } });
+                    }
+                    let end = (at + 4 * self.ub.max(1)).min(c);
+                    m.prefill(h, &r.prompt[..at], &r.prompt[at..end], None, None)?;
+                    self.cur.extend_from_slice(&r.prompt[at..end]);
+                    at = end;
                 }
-                let end = (at + 4 * self.ub.max(1)).min(p - 1);
-                m.prefill(h, &r.prompt[..at], &r.prompt[at..end], None, None)?;
-                self.cur.extend_from_slice(&r.prompt[at..end]);
-                at = end;
+                self.take_snapshot(c, kind)?;
             }
-            self.take_snapshot(p - 1)?;
         }
         let samp = m.set_sampling(h, &r.samp)?;
         m.prefill(h, &r.prompt[..p - 1], &r.prompt[p - 1..], None, None)?;
@@ -314,7 +480,11 @@ impl<'a, 'g> Eng<'a> for Engine4<'a, 'g> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usize, ub: usize, cache_ram: usize, nsnap: usize, budget: usize,
-                    vram_limit: usize, nd: usize, log: bool) -> Result<()> {
+                    vram_limit: usize, nd: usize, log: bool, ac: AnchorCfg) -> Result<()> {
+    // host prompt cache: large blocks always mmapped (no dynamic threshold), so a freed entry goes back to the OS and the
+    // resident host memory follows the cache's own accounting (glibc M_MMAP_THRESHOLD = -3)
+    extern "C" { fn mallopt(param: i32, value: i32) -> i32; }
+    unsafe { mallopt(-3, 1 << 20); }
     let g = crate::q4cmd::open(a, path)?;
     let tk = Tokenizer::from_gguf(&g)?;
     let k = Toks4::from_tokenizer(&tk)?;
@@ -355,9 +525,13 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let room = budget.saturating_sub(m.plan_mb) << 20;
     let nsnap = if nsnap * snap_bytes > room { let k = room / snap_bytes.max(1); println!("prompt cache: --snapshots {nsnap} does not fit --budget-mb {budget}: {k}"); k } else { nsnap };
     let mut snaps = vec![];
-    for _ in 0..nsnap { snaps.push(Snap4 { pos: 0, valid: false, buf: h.alloc(snap_bytes)?, toks: vec![], used: 0 }); }
+    for _ in 0..nsnap { snaps.push(Snap4 { pos: 0, valid: false, buf: h.alloc(snap_bytes)?, toks: vec![], used: 0, kind: SnapKind::End }); }
     let snap_mb = snap_bytes as f64 / 1048576.0;
-    println!("prompt cache: {nsnap} device snapshots x {snap_mb:.1} MB (GDN conv + state, PLE ring, MTP row); host RAM cache: not implemented for Qwen4 (--cache-ram {cache_ram} ignored)");
+    let kv_tok = m.kv_regions(1024).iter().map(|r| r.1).sum::<usize>() as f64 / 1024.0;
+    println!("prompt cache: {nsnap} device snapshots x {snap_mb:.1} MB = {:.1} MB VRAM (GDN conv + state, PLE ring, MTP row); host RAM cache {cache_ram} MB \
+              (KV + indexer caches {:.1} KB per token + {snap_mb:.1} MB state per entry); anchors {}", nsnap as f64 * snap_mb, kv_tok / 1024.0,
+             if ac.on { "on" } else { "off" });
+    let stage = if cache_ram > 0 { Some((h.host_pinned(32 << 20)?, [h.event()?, h.event()?])) } else { None };
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB", used_load >> 20, (used_load - (total - free0)) >> 20);
     if vram_limit > 0 && (used_load >> 20) > vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {vram_limit}", used_load >> 20); }
@@ -365,9 +539,12 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let gv = GVocab::new(tk.pieces(), &eog);
     *sh.info.lock().unwrap() = json!({"model": "qwen4", "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap,
-        "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": 0, "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
+        "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0, "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
-        vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0, hits: 0, misses: 0, reused_tokens: 0 };
+        vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
+        host: vec![], host_budget: cache_ram << 20, stage, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0 };
+    e.rss_base = rss_anon_mb();
+    sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
     sh.state.store(READY, Ordering::SeqCst);
     println!("xtx serve (Qwen4): ready (ctx {ctx}, ub {ub}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
@@ -416,9 +593,11 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         info["vram_peak_mb"] = json!(e.vram_peak >> 20);
         info["xtx_vram_now_mb"] = json!(now.saturating_sub(e.vram_base) >> 20);
         info["xtx_vram_peak_mb"] = json!(e.vram_peak.saturating_sub(e.vram_base) >> 20);
-        info["host_cache_mb"] = json!(0);
-        info["prompt_cache"] = json!({"hits": e.hits, "miss": e.misses, "reused_tokens": e.reused_tokens,
-            "pool": e.snaps.iter().filter(|s| s.valid).map(|s| s.pos).collect::<Vec<_>>()});
+        info["host_cache_mb"] = json!(e.host_bytes() >> 20);
+        let rss = rss_anon_mb();
+        info["rss_anon_mb"] = json!(rss);
+        info["rss_anon_growth_mb"] = json!(rss as i64 - e.rss_base as i64);
+        info["prompt_cache"] = e.cache_info();
         info["requests"] = json!(e.n_req); info["cancelled"] = json!(e.n_cancel); info["errors"] = json!(e.n_err);
         info["grammar_fixups"] = json!(e.n_fixups); info["grammar_rollbacks"] = json!(e.n_rollbacks);
     }

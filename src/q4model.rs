@@ -588,6 +588,35 @@ impl<'g> Q4<'g> {
         if let Some(vb) = &self.vb { v.push((vb.pend.ptr, vb.pend.bytes)); }
         v
     }
+    /// host prompt cache (docs/QWEN4.md section 17): the position-indexed caches of positions [0, pos) as device regions
+    /// (address, bytes): per KV layer (trunk attention layers + the MTP layer) and kv head the K and V prefixes (16-key
+    /// tiles, contiguous per head; f16: 512 bytes per key, q8_0 (dense attention only): values + scales as Qwen3.6
+    /// Model::kv_regions), with QSA the indexer raw keys [0, pos) (256 bytes each) and the pooled keys of the first
+    /// ceil(pos / 4) pools. Together with state_regions they are the whole per-sequence state of a prefix.
+    /// Bounds: tiles <= ctx (pos <= ctx, ctx a multiple of 256), pools <= ctx / 4.
+    pub fn kv_regions(&self, pos: usize) -> Vec<(*mut c_void, usize)> {
+        let b = &self.b;
+        let pos = pos.min(self.ctx);
+        let tiles = (pos.div_ceil(16) * 16).min(self.ctx);
+        let (hk, hv) = (self.kv.hsk(self.ctx), self.kv.hsv(self.ctx));
+        let mut v = vec![];
+        for l in 0..self.n_attn {
+            for kv in 0..self.hp.n_head_kv {
+                let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                if self.kv.kq8 { v.push((kh, tiles * 256)); v.push((p(kh, self.ctx * 256), tiles * 16)); } else { v.push((kh, tiles * 512)); }
+                if self.kv.vq8 {
+                    v.push((vh, tiles * 256));
+                    for blk in 0..8 { v.push((p(vh, self.ctx * 256 + blk * self.ctx * 2), tiles * 2)); }
+                } else { v.push((vh, tiles * 512)); }
+            }
+            if self.qsa {
+                v.push((p(b.idxr.ptr, l * self.ctx * 256), pos * 256));
+                v.push((p(b.idxp.ptr, l * self.ctx / 4 * 256), pos.div_ceil(4).min(self.ctx / 4) * 256));
+            }
+        }
+        v
+    }
     pub fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
     pub fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> { h.sync()?; h.h2d(&self.b.pos, &(pos as i32).to_le_bytes()) }
     pub fn read_i32(&self, h: &Hip, which: &str) -> Result<i32> {

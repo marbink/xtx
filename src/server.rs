@@ -354,38 +354,41 @@ fn row_probs(row: &[f32], tok: i32, n: usize) -> TokProb {
     TokProb { id: tok, lp: row[tok as usize] - lz, top }
 }
 
+/// device segments (ptr, bytes, output index) -> host vectors, through the pinned staging buffer when there is one
+/// (pageable hipMemcpy d2h ran at ~1 GB/s): pieces of up to half the buffer, double-buffered (the DMA of piece i
+/// overlaps the host copy-out of piece i-1)
+pub(crate) fn d2h_segs(h: &Hip, stage: Option<&(DevBuf, [crate::hip::Event; 2])>, segs: &[(*mut c_void, usize, usize)], outs: &mut [&mut Vec<u8>]) -> Result<()> {
+    let Some((st, ev)) = stage else {
+        for &(dp, len, k) in segs { let v = &mut *outs[k]; let o = v.len(); v.resize(o + len, 0); h.d2h_ptr(&mut v[o..], dp)?; }
+        return Ok(());
+    };
+    let half = st.bytes / 2;
+    let pieces: Vec<(*mut c_void, usize, usize)> = segs.iter().flat_map(|&(dp, len, k)| (0..len).step_by(half)
+        .map(move |o| (unsafe { (dp as *mut u8).add(o) } as *mut c_void, (len - o).min(half), k))).collect();
+    let hb = |i: usize| unsafe { (st.ptr as *mut u8).add((i % 2) * half) };
+    for i in 0..=pieces.len() {
+        if i < pieces.len() { h.d2h_async(hb(i) as *mut c_void, pieces[i].0, pieces[i].1)?; h.record(&ev[i % 2])?; }
+        if i > 0 {
+            let (_, n, k) = pieces[i - 1];
+            h.event_sync(&ev[(i - 1) % 2])?;
+            outs[k].extend_from_slice(unsafe { std::slice::from_raw_parts(hb(i - 1), n) });
+        }
+    }
+    Ok(())
+}
+pub(crate) fn h2d_staged(h: &Hip, stage: Option<&(DevBuf, [crate::hip::Event; 2])>, dp: *mut c_void, src: &[u8]) -> Result<()> {
+    let Some((st, _)) = stage else { return h.h2d_ptr(dp, src); };
+    for (k, c) in src.chunks(st.bytes).enumerate() {
+        let buf = unsafe { std::slice::from_raw_parts_mut(st.ptr as *mut u8, c.len()) };
+        buf.copy_from_slice(c);
+        h.h2d_ptr(unsafe { (dp as *mut u8).add(k * st.bytes) } as *mut c_void, buf)?;
+    }
+    Ok(())
+}
+
 impl<'a, 'g> Engine<'a, 'g> {
-    /// device segments (ptr, bytes, output index) -> host vectors, through the pinned staging buffer when there is one
-    /// (pageable hipMemcpy d2h ran at ~1 GB/s): pieces of up to half the buffer, double-buffered (the DMA of piece i
-    /// overlaps the host copy-out of piece i-1)
-    fn d2h_segments(&self, segs: &[(*mut c_void, usize, usize)], outs: &mut [&mut Vec<u8>]) -> Result<()> {
-        let Some((st, ev)) = self.stage.as_ref() else {
-            for &(dp, len, k) in segs { let v = &mut *outs[k]; let o = v.len(); v.resize(o + len, 0); self.h.d2h_ptr(&mut v[o..], dp)?; }
-            return Ok(());
-        };
-        let half = st.bytes / 2;
-        let pieces: Vec<(*mut c_void, usize, usize)> = segs.iter().flat_map(|&(dp, len, k)| (0..len).step_by(half)
-            .map(move |o| (unsafe { (dp as *mut u8).add(o) } as *mut c_void, (len - o).min(half), k))).collect();
-        let hb = |i: usize| unsafe { (st.ptr as *mut u8).add((i % 2) * half) };
-        for i in 0..=pieces.len() {
-            if i < pieces.len() { self.h.d2h_async(hb(i) as *mut c_void, pieces[i].0, pieces[i].1)?; self.h.record(&ev[i % 2])?; }
-            if i > 0 {
-                let (_, n, k) = pieces[i - 1];
-                self.h.event_sync(&ev[(i - 1) % 2])?;
-                outs[k].extend_from_slice(unsafe { std::slice::from_raw_parts(hb(i - 1), n) });
-            }
-        }
-        Ok(())
-    }
-    fn h2d_staged(&self, dp: *mut c_void, src: &[u8]) -> Result<()> {
-        let Some((st, _)) = self.stage.as_ref() else { return self.h.h2d_ptr(dp, src); };
-        for (k, c) in src.chunks(st.bytes).enumerate() {
-            let buf = unsafe { std::slice::from_raw_parts_mut(st.ptr as *mut u8, c.len()) };
-            buf.copy_from_slice(c);
-            self.h.h2d_ptr(unsafe { (dp as *mut u8).add(k * st.bytes) } as *mut c_void, buf)?;
-        }
-        Ok(())
-    }
+    fn d2h_segments(&self, segs: &[(*mut c_void, usize, usize)], outs: &mut [&mut Vec<u8>]) -> Result<()> { d2h_segs(self.h, self.stage.as_ref(), segs, outs) }
+    fn h2d_staged(&self, dp: *mut c_void, src: &[u8]) -> Result<()> { h2d_staged(self.h, self.stage.as_ref(), dp, src) }
     fn kv_copy(&self, pos: usize, host: Option<&mut Vec<u8>>, src: Option<&[u8]>) -> Result<()> {
         // KV of positions [0, pos) of every KV layer and kv head (format-dependent regions, Model::kv_regions)
         let mut off = 0;
@@ -1195,7 +1198,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let log = flag(a, "--log-requests") || flag(a, "--log-prompts");
     let g = Gguf::open(&path)?;
     // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/server4.rs)
-    if g.get_s("general.architecture") == Some("qwen4exp") { drop(g); return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log); }
+    if g.get_s("general.architecture") == Some("qwen4exp") { drop(g); return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac); }
     let tk = Tokenizer::from_gguf(&g)?;
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned());
     let defaults = sampling_defaults(a, &g);
