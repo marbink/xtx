@@ -222,6 +222,13 @@ fn template(msgs: &[Value], tools: &[Value], effort: &str, preserve: bool, add_g
     Ok(o)
 }
 
+/// the whole conversation of a request body rendered with thinking off and no generation prompt (every assistant turn
+/// as "<|im_start|>assistant\n<think></think>{content}{tool calls}<|im_end|>"); the n-gram probe (src/ngram.rs) appends
+/// the recorded reply as the last message
+pub fn render_conversation(msgs: &[Value], tools: &[Value]) -> Result<String> {
+    template(&norm_msgs(msgs)?, &norm_tools(tools)?, "off", true, false)
+}
+
 /// the server's request handling up to the prompt, the generation prompt and the grammar
 pub fn apply(body: &Value, k: &Toks4) -> Result<Applied> {
     let msgs = body.get("messages").and_then(|m| m.as_array()).context("'messages' is required")?;

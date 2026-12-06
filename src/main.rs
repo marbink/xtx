@@ -12,6 +12,7 @@ mod server;
 mod grammar;
 mod grammar4;
 mod chat4;
+mod ngram;
 mod toolparse;
 mod dvocab;
 mod adapt;
@@ -50,6 +51,8 @@ const USAGE: &str = "usage:
             99 load-only probe; wide 0|1|2 = 32|128|64-weight units per lane step (see src/qk.rs)
   xtx bench-read [--mb-per-call MB] [--set-mb MB] [--blocks N]     (streaming-read ceiling, same rotation protocol)
   xtx prof-calib [--out F.json] [--read-mb 256] [--set-mb 768]      (profiler ceilings: read GB/s, WMMA peak, boundary / stamp / event costs)
+  xtx ngram-probe --model GGUF --set REPLAY.json [--k 2,3,4] [--d 4,8] [--no-history] [--json OUT] [--t-plain MS --t-mtp2 MS
+                  --mtp-tpr T --row MS]   (CPU: prompt-lookup drafting potential on a replay set; aggregates only)
   xtx prof-summary F.json                                           (human summary of a --profile JSON)
   PROFILE (decode-bench, depth-bench, spec-check --bench, generate, serve): --profile F.json or env XTX_PROFILE=F.json
   xtx forward <gguf> --tokens id0 id1 .. [--stream] [--layers 0,3,..] [--ctx N] [--dump DIR] [--top N] [--budget-mb MB]
@@ -139,6 +142,7 @@ fn main() -> Result<()> {
         Some("grammar-dump") | Some("grammar-test") => grammar::cmd(&a),
         Some("parse-stream") => toolparse::stream_cmd(&a),
         Some("chat4") => chat4::cmd(&a),
+        Some("ngram-probe") => ngram::cmd(&a),
         Some("spec-check") => model::spec::spec_check(&a, &a[2]),
         Some("sample-test") => model::spec::sample_test(&a),
         Some("gemvb-test") => model::spec::gemvb_test(&a, &a[2]),
