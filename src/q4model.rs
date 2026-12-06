@@ -579,12 +579,18 @@ impl<'g> Q4<'g> {
         self.pos_shift.set(0);
         h.sync()
     }
-    /// device regions of the per-sequence state that is not position-indexed: GDN conv rings and delta-rule states (both
-    /// slots), the PLE conv history ring and, with MTP, the pending hidden row. Saved after a prefill and restored with
-    /// the position, they resume the sequence exactly (KV, MTP KV, indexer and pooled-key caches are position-indexed)
+    /// device regions of the per-sequence state that is not position-indexed: GDN conv rings, the delta-rule states (slot
+    /// 0 only), the PLE conv history ring and, with MTP, the pending hidden row. Saved after a prefill and restored with
+    /// the position, they resume the sequence exactly (KV, MTP KV, indexer and pooled-key caches are position-indexed).
+    /// Slot 0 only: outside speculative decoding the live state is in slot 0 (prefill and decode use it, spec_end moves
+    /// it back); slot 1 (MTP) is written by a verify before it is read (spec_start sets par = 0), so it is not state.
+    /// Full model with MTP: 68 MB instead of 128 MB per snapshot.
     pub fn state_regions(&self) -> Vec<(*mut c_void, usize)> {
         let b = &self.b;
-        let mut v = vec![(b.conv.ptr, b.conv.bytes), (b.state.ptr, b.state.bytes), (b.pring.ptr, b.pring.bytes)];
+        let mut v = vec![(b.conv.ptr, b.conv.bytes)];
+        if self.gstride == GSTATE { v.push((b.state.ptr, b.state.bytes)); }
+        else { for gi in 0..self.n_gdn.max(1) { v.push((p(b.state.ptr, gi * sz(self.gstride)), sz(GSTATE))); } }
+        v.push((b.pring.ptr, b.pring.bytes));
         if let Some(vb) = &self.vb { v.push((vb.pend.ptr, vb.pend.bytes)); }
         v
     }
