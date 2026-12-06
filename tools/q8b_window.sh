@@ -38,7 +38,7 @@ O=out/q8b/window-$(date +%Y%m%d-%H%M); [ $TEST = 1 ] && O=$O-test
 mkdir -p $O/replay; chmod 700 $O $O/replay
 REPS=${REPS:-2}; SOAK=${SOAK:-300}; CAP_MIN=${CAP_MIN:-80}; N=128; NS=${NS:-1000}
 BASE=${BASE:-$(ls -d out/q8w/window-2026* 2>/dev/null | grep -v test | tail -1)}
-BASE_B=${BASE_B:-$(ls -d out/q8b/window-2026* 2>/dev/null | grep -v test | tail -1)}
+BASE_B=${BASE_B:-$(ls -d out/q8b/window-2026* 2>/dev/null | grep -v test | grep -vx "$O" | tail -1)}
 T0=$(date +%s); DEADLINE=$((T0 + CAP_MIN * 60))
 PX=18093; NX=xtx-q8b-serve; LIMIT=""
 FLAGS="-ngl 99 -fa on -c 131072 -t 4 -lm dio -np 1 -ub 2048 -b 2048 -ctk f16 -ctv f16 --cache-ram 1024 --jinja"
