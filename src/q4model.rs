@@ -173,7 +173,7 @@ struct K {
     b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_mix: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
     b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_select: Kernel,
     // prefill hc mixers, combine of a MoE output token-major (docs/QWEN4.md 21; bit-identical to b_hc_pre)
-    b_hc_pre4w: Kernel,
+    b_hc_pre4w: Kernel, b_mix4: Kernel,
 }
 
 struct Bufs {
@@ -293,6 +293,8 @@ pub struct Q4<'g> {
     pub fuse: bool,
     /// prefill hc mixers: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + mix fused (XTX_Q4_HCPF=1; same results)
     pub hcpf: bool,
+    /// with hcpf: the fused up GEMM + mix (XTX_Q4_HCPF_UPMIX=fused) instead of up GEMM + q4b_mix4
+    pub hcpf_fused: bool,
     /// QSA sparse attention (on when ctx > top-k cells + tail; XTX_Q4_QSA=0 forces dense attention)
     pub qsa: bool,
     /// prefill: head + logits callback only for prompt tokens with index >= logits_from (long-prompt checks)
@@ -336,6 +338,8 @@ pub(crate) fn q4_ic() -> bool { std::env::var("XTX_Q4_IC").map(|v| v == "1").unw
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
 /// XTX_Q4_HCPF=1: token-major prefill hc mixers (docs/QWEN4.md 21; bit-identical, default off until the full-GPU A/B)
 fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v == "1").unwrap_or(false) }
+/// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
+fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
 
 #[path = "q4spec.rs"]
 mod q4spec;
@@ -388,7 +392,7 @@ impl<'g> Q4<'g> {
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_select: kk("q4b_idx_select")?,
-            b_hc_pre4w: kk("q4b_hc_pre4w")?,
+            b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, up_mix: kk("q4_up_mix")?, router: kk("q4_router")?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };
         if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
@@ -565,7 +569,7 @@ impl<'g> Q4<'g> {
         };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
-                      ple: gather, ple_layer, fuse: fuse_on(), hcpf: hcpf_on(), qsa,
+                      ple: gather, ple_layer, fuse: fuse_on(), hcpf: hcpf_on(), hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
                       smp, smp_on: Cell::new(false) };
         h.memset(&md.b.err, 0)?;
@@ -1130,7 +1134,7 @@ impl<'g> Q4<'g> {
                 } else { gemm(base, &mx.down, nr, x.xn16, HD, li, 384)?; }
                 let _o = prof::op(|| Op::new("hc_lo").lt("hc").tok(u));
                 self.run(h, &self.k.b_lo, (u as u32, 1, 1), 256, &mut Args::new().ptr(li).ptr(x.lo16))?;
-                if self.hcpf && mx.up.q == Some(QType::Q8_0) && mx.up.k == 256 && mx.up.nrows == HD {
+                if self.hcpf && self.hcpf_fused && mx.up.q == Some(QType::Q8_0) && mx.up.k == 256 && mx.up.nrows == HD {
                     // up GEMM + mix in one kernel, the gates stay in LDS (bit-identical to the two launches below)
                     let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(u));
                     return self.run(h, &pk.q4_up_mix, (u.div_ceil(64) as u32, (D / 32) as u32, 1), 256, &mut Args::new().ptr(p(base, mx.up.off))
@@ -1139,7 +1143,8 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(u));
                 gemm(base, &mx.up, HD, x.lo16, 256, x.gate, HD)?;
                 let _o = prof::op(|| Op::new("hc_mix").lt("hc").tok(u));
-                self.run(h, &self.k.b_mix, (u as u32, (D / 256) as u32, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
+                let (km, gy) = if self.hcpf { (&self.k.b_mix4, 1) } else { (&self.k.b_mix, (D / 256) as u32) };
+                self.run(h, km, (u as u32, gy, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
                     .ptr(x.gate).ptr(x.mf).ptr(x.m16))
             };
             let mixer = |base: *mut c_void, mx: &Mixer, li: *mut c_void, mode: i32, li_prev: *mut c_void| -> Result<()> { mixer_r(pb.r.ptr, base, mx, li, mode, li_prev) };

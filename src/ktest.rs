@@ -1105,10 +1105,10 @@ pub fn hostcache_bench(a: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `xtx hcpf-test <gguf> [--layer L] [--ms 1,7,..] [--bench-m 2048] [--reps R] [--down-bm B]`: the Qwen4 prefill hc mixer
+/// `xtx hcpf-test <gguf> [--layer L] [--ms 1,7,..] [--bench-m 2048] [--reps R] [--down-bm B] [--upmix split|fused]`: the Qwen4 prefill hc mixer
 /// chain (hc_pre, down GEMM, lo, up GEMM, mix) of layer L's attention mixer (real Q8_0 weights, synthetic activations),
 /// old kernels (q4b_hc_pre, down GEMM at the prefill's BM, up GEMM + q4b_mix) vs the new ones (q4b_hc_pre4w for mode 9,
-/// down GEMM BM --down-bm (64), q4b_up_mix; docs/QWEN4.md 21) for modes 0 / 1 / 9 (+ mode 9 without xn16) and every M
+/// down GEMM BM --down-bm (64), up GEMM + q4b_mix4 or with --upmix fused q4b_up_mix; docs/QWEN4.md 21) for modes 0 / 1 / 9 (+ mode 9 without xn16) and every M
 /// of --ms: R, scs, xn16, li, lo16, mf, m16 compared bytewise (the new path keeps the gates in LDS). Then the median kernel times (events) of both chains at --bench-m, mode 9.
 /// Device memory ~ 210 KB x bench-m + 8 MB (2048: ~0.42 GB).
 pub fn hcpf_test(a: &[String], path: &str) -> Result<()> {
@@ -1131,6 +1131,8 @@ pub fn hcpf_test(a: &[String], path: &str) -> Result<()> {
     let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
     let (k_pre, k_lo, k_mix) = (h.kernel(&m, "q4b_hc_pre")?, h.kernel(&m, "q4b_lo")?, h.kernel(&m, "q4b_mix")?);
     let k_pre4 = h.kernel(&m, "q4b_hc_pre4w")?;
+    let k_mix4 = h.kernel(&m, "q4b_mix4")?;
+    let fused = opt(a, "--upmix").map(|v| v == "fused").unwrap_or(false);
     let down_bm: u32 = opt(a, "--down-bm").map(|v| v.parse()).transpose()?.unwrap_or(64);
     // weights: down padded to 384 rows (zeros past its rows, the model reads the next bytes of the block there)
     let rb = HD / 32 * 34;
@@ -1168,13 +1170,14 @@ pub fn hcpf_test(a: &[String], path: &str) -> Result<()> {
     let lo = |u: usize| h.run(&k_lo, (u as u32, 1, 1), 256, &mut Args::new().buf(&li).buf(&lo16));
     // old: up GEMM -> gate (f32) + q4b_mix; new: q4b_up_mix (the gates stay in LDS, gate buffer untouched)
     let upg = |new: bool, u: usize| -> Result<()> {
-        if new { h.run(&pk.q4_up_mix, (u.div_ceil(64) as u32, 64, 1), 256, &mut Args::new().buf(&uw).buf(&lo16).buf(&rw).buf(&scs)
+        if new && fused { h.run(&pk.q4_up_mix, (u.div_ceil(64) as u32, 64, 1), 256, &mut Args::new().buf(&uw).buf(&lo16).buf(&rw).buf(&scs)
                     .buf(&nw).buf(&mf).buf(&m16).i32(u as i32)) }
         else { pk.gemm(&h, QType::Q8_0, uw.ptr, 0, 256, HD, lo16.ptr, 256, null(), gate.ptr, HD, u, null(), null(), 0, bm_old(u)) }
     };
     let mix = |new: bool, u: usize| -> Result<()> {
-        if new { return Ok(()); }
-        h.run(&k_mix, (u as u32, 8, 1), 256, &mut Args::new().buf(&rw).buf(&scs).buf(&nw).buf(&gate).buf(&mf).buf(&m16))
+        if new && fused { return Ok(()); }
+        let (k, grid) = if new { (&k_mix4, (u as u32, 1, 1)) } else { (&k_mix, (u as u32, 8, 1)) };
+        h.run(k, grid, 256, &mut Args::new().buf(&rw).buf(&scs).buf(&nw).buf(&gate).buf(&mf).buf(&m16))
     };
     let rd = |b: &crate::hip::DevBuf, n: usize| -> Result<Vec<u8>> { let mut v = vec![0u8; n]; h.d2h_ptr(&mut v, b.ptr as *mut c_void)?; Ok(v) };
     let chain = |new: bool, u: usize, mode: i32, xn: bool| -> Result<Vec<Vec<u8>>> {
@@ -1193,7 +1196,7 @@ pub fn hcpf_test(a: &[String], path: &str) -> Result<()> {
         for (mode, xn) in [(0, true), (1, true), (9, true), (9, false)] {
             let (o, n) = (chain(false, u, mode, xn)?, chain(true, u, mode, xn)?);
             for (i, nm) in names.iter().enumerate() {
-                if *nm == "gate" { continue; }   // not materialised by the fused up + mix
+                if *nm == "gate" && fused { continue; }   // not materialised by the fused up + mix
                 checked += 1;
                 if o[i] != n[i] {
                     bad += 1;

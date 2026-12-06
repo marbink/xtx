@@ -813,6 +813,27 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_hc_pre4w(float * __restri
     }
 }
 
+// q4b_mix with one workgroup per token (q4b_mix: 8 workgroups of 256 positions, launched token-fastest, so the running
+// workgroups each touch 8 separate 1 KB pieces of R / gate); thread tid computes d = tid + 256 j, j < 8, with q4b_mix's
+// expression (bit-identical). grid T x 256. Accesses: R / gate [t][0..8192), nw [0..8192), scs [t][0..4), mf / m16
+// [t][0..2048).
+extern "C" __global__ void __launch_bounds__(256) q4b_mix4(const float * __restrict__ R, const float * __restrict__ scs,
+        const float * __restrict__ nw, const float * __restrict__ gate, float * __restrict__ mf, _Float16 * __restrict__ m16) {
+    const int t = blockIdx.x;
+    const float * Rt = R + (long long) t * HC_D;
+    const float * gt = gate + (long long) t * HC_D;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = j * 256 + threadIdx.x;
+        float m = Rt[d] * scs[t * HC] * nw[d] * sigm(gt[d]);
+#pragma unroll
+        for (int s = 1; s < HC; ++s) m += Rt[s * D_EMBD + d] * scs[t * HC + s] * nw[s * D_EMBD + d] * sigm(gt[s * D_EMBD + d]);
+        m *= 1.f / HC;
+        mf[(long long) t * D_EMBD + d] = m;
+        m16[(long long) t * D_EMBD + d] = (_Float16) m;
+    }
+}
+
 // ---------------------------------------------------------------- PLE, batched
 // rows [T][16 x 72 B] -> e [T][2048]. grid T x 64
 extern "C" __global__ void __launch_bounds__(64) q4b_ple_deq(const uint8_t * __restrict__ rows, float * __restrict__ e) {
