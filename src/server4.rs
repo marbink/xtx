@@ -41,7 +41,7 @@ pub(super) struct Engine4<'a, 'g> {
     m: &'a Q4<'g>, h: &'a Hip, tk: &'a Tokenizer, k: Toks4, gv: GVocab, spec: Option<Spec4>, dec: Decoder, ub: usize,
     cur: Vec<i32>, snaps: Vec<Snap4>, clock: u64, eog: Vec<i32>, sh: Arc<Shared>, log: bool,
     vram_base: usize, vram_peak: usize, total: usize,
-    force_tc: bool, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
+    force_tc: bool, protect: crate::chat::Protect, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
     /// host-RAM prompt cache: entries, hard cap (bytes), the pinned pages (allocated <= host_pages_max) and the free ones
     host: Vec<HostE4>, host_budget: usize, hpages: Vec<DevBuf>, hfree: Vec<usize>, host_pages_max: usize,
     /// Opt 10 anchors (as Qwen3.6): policy, <|im_start|> id, counters, device MB per snapshot
@@ -493,8 +493,10 @@ impl<'a, 'g> Eng<'a> for Engine4<'a, 'g> {
             self.force_tc = true;
             let mut c = b.clone(); c["tool_choice"] = json!("required"); forced = c; &forced
         } else { b };
-        let ap = crate::chat4::apply(b, &self.k).map_err(|x| bad(format!("{x:#}")))?;
-        let prompt = self.tk.encode(&ap.prompt, true);
+        // tool-text protection (as the Qwen3.6 path): special-token strings inside tool results / assistant text / history
+        // tool calls stay ordinary text (docs/QWEN4.md section 22)
+        let ap = crate::chat4::apply_protected(b, &self.k, Some(&self.protect)).map_err(|x| bad(format!("{x:#}")))?;
+        let prompt = self.protect.encode(self.tk, &ap.marked);
         let info = if ap.choice_none { None } else { ToolsInfo::from_request_q4(b).map(|i| i.retain(&ap.allowed)) };
         let grammar = match &ap.grammar {
             Some(gb) => {
@@ -579,7 +581,8 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     *sh.info.lock().unwrap() = json!({"model": "qwen4", "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0, "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
-    let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
+    let protect = crate::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
+    let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false, protect,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
         host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,
         test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) };
