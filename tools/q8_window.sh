@@ -23,7 +23,7 @@
 # Output: out/q8w/window-<date>/summary.md (tools/q8_summary.py), steps.log, per-step logs.
 # Duration estimate (whole window, default steps): ~2.5 h (ident ~15 min, depth ~50 min, serve ~20 min, replay ~60 min);
 # hard cap CAP_MIN (default 240) minutes.
-# Env: REPLAY_SET, BENCH_DIR, CORPUS (tools/env.sh), LLAMA_Q4_IMAGE (llama.cpp upstream with qwen4exp; default the newest
+# Env: NO_LLAMA=1 (skip every llama.cpp server step), REPLAY_SET, BENCH_DIR, CORPUS (tools/env.sh), LLAMA_Q4_IMAGE (llama.cpp upstream with qwen4exp; default the newest
 # local llama-upstream:master-* image), REPS (3), DREPS (3), SOAK (300), CAP_MIN, XTX_Q4_MODEL.
 # WINDOW_TEST=1: plumbing test next to other GPU workloads (<= 1.2 GiB): partial xtx model (generate / decode-bench: layer 3
 #   streamed, 16k test LM head; servers: layers 0 + 3 streamed, real LM head, ctx 32768 for the replay prompts), the "llama" server is an xtx partial stand-in, 1 replay item, tiny depths; numbers meaningless.
@@ -92,6 +92,7 @@ upx() {  # TAG extra-flags...: xtx serve, the window flags, on :$PX
 downx() { docker logs $NX > $O/serve_X_$1.log 2>&1; docker stop -t 10 $NX > /dev/null 2>&1; docker rm -f $NX > /dev/null 2>&1; }
 upl() {  # SPEC (none|draft-mtp): llama.cpp upstream llama-server, the window flags, on :$PL (TEST: xtx partial stand-in)
   local st=$1 t0; t0=$(date +%s)
+  [ "${NO_LLAMA:-0}" = 1 ] && { log "llama-server $st skipped (NO_LLAMA=1)"; return 1; }
   if [ $TEST = 1 ]; then
     LNAME=xtx-q8-llama-standin; docker rm -f $LNAME > /dev/null 2>&1
     local nd=""; [ $st = none ] && nd="--spec-type none"
