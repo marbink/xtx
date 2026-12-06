@@ -291,7 +291,7 @@ pub struct Q4<'g> {
     eps: f32,
     /// phase 3a launch fusion (default on; XTX_Q4_FUSE=0: the phase-2 launch sequence)
     pub fuse: bool,
-    /// prefill hc mixers: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + mix fused (XTX_Q4_HCPF=1; same results)
+    /// prefill hc mixers: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + token-major mix (default; XTX_Q4_HCPF=0: old kernels; same results)
     pub hcpf: bool,
     /// with hcpf: the fused up GEMM + mix (XTX_Q4_HCPF_UPMIX=fused) instead of up GEMM + q4b_mix4
     pub hcpf_fused: bool,
@@ -336,8 +336,8 @@ struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
 pub(crate) fn q4_ic() -> bool { std::env::var("XTX_Q4_IC").map(|v| v == "1").unwrap_or(false) }
 
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
-/// XTX_Q4_HCPF=1: token-major prefill hc mixers (docs/QWEN4.md 21; bit-identical, default off until the full-GPU A/B)
-fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v == "1").unwrap_or(false) }
+/// prefill hc mixers (docs/QWEN4.md 21; bit-identical; default on since the 2026-12-06 window, XTX_Q4_HCPF=0: old kernels)
+fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v != "0").unwrap_or(true) }
 /// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
 fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
 

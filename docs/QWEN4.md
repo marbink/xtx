@@ -1153,3 +1153,90 @@ Decision rule: a better MoE tile schedule is worth it if that estimate saves >= 
 refuses to start above 3 GiB of used VRAM, samples VRAM, logs to out/probe/window-<date>/steps.log and writes
 summary.md. `WINDOW_TEST=1` is the plumbing test on the dev share (layer 3 + MTP streamed, 16k test head, ub 128, <= 1.2 GiB;
 numbers meaningless).
+
+## 21. Prefill hc mixers (pass 4, item from probe 8)
+
+Probe 8 (section 20, probe window of 2026-12-06) put the hyper-connection mixers at 116.6 ms of a 414 ms ubatch (ub 2048 at
+depth 2k, 28 %) and 139 of 601 ms at 32k: the largest gap to peak in prefill. Code: kernels/q4.hip (q4b_hc_pre4w),
+kernels/prefill.hip (q4b_up_mix), src/q4model.rs prefill_b (`XTX_Q4_HCPF`), `xtx hcpf-test` (src/ktest.rs),
+tools/hcpf_window.sh + tools/hcpf_summary.py.
+
+**Diagnosis (per ubatch of M = 2048 tokens, from the probe-8 profile per role; bytes from the tensor shapes).** 80 trunk
+mixers x 5 launches (hc_pre, down GEMM, lo, up GEMM, mix) + the PLE and head hc_pre = 402 launches. The launch count is
+not the problem (402 x ~2.4 us = 1 ms); five kernels are:
+
+| op (per mixer) | measured | work | bound |
+|---|---|---|---|
+| hc_pre mode 9 (combine the MoE output; 40 per ubatch) | 1185 us | grid (T, 4 streams): each stream workgroup re-reads the token's 8 routed rows + shared row (72 KB); the grid runs all tokens of stream 0, then stream 1, ..., so the 134 MB of MoE rows come from DRAM 4 times: ~770 MB -> 650 GB/s | unique bytes ~320 MB = 350 us at 917 GB/s |
+| hc_pre mode 1 (token-mixer output; 40) | 172 us | R read + write 134 MB, xn16 34 MB, ya 17 MB | ~200 us floor: at bandwidth |
+| down GEMM [8192 -> 260, run as 384] | 260 us | 12.9 GFLOP (8.7 useful), BM 128: 16 x 3 = 48 workgroups on 96 CUs | 50 TFLOP/s; half the CUs idle |
+| up GEMM [256 -> 8192] | 137 us | 8.6 GFLOP, writes the f32 gates (67 MB) | 63 TFLOP/s |
+| mix | 374 us | reads R + gates 134 MB, writes 25 MB: 425 GB/s; workgroup (t, 256 positions) touches 8 separate 1 KB pieces | ~175 us at 917 GB/s |
+
+(The probe summary's 11.9 TFLOP/s / 3 GB/s for the family average the GEMM FLOPs over the time of the element-wise
+kernels, which carry no byte annotation.) No per-token serial loop and no latency-bound reduction: the mixers are
+DRAM traffic (redundant reads, an f32 round trip of the gates) plus one under-filled GEMM grid.
+
+**Design (all bit-identical; prefill-only; default on, `XTX_Q4_HCPF=0` = the old kernels).**
+- `q4b_hc_pre4w` (mode 9 only): the 4 stream workgroups of a token become one 1024-thread workgroup; group g = stream g
+  runs q4b_hc_pre's workgroup (t, g) element for element (same products and sums, its 256-thread sum as warp_sum + the
+  8 wave sums in wave order = block_sum<256>), so the 4 reads of the MoE rows happen together and the repeats hit the
+  caches. A 256-thread version that forms the output once per element and adds it to the 4 streams was also exact but slower (520 vs 476 us).
+  Modes 0 / 1 are already at bandwidth and keep q4b_hc_pre (the token-major variants were 10-20 % slower there).
+- Down GEMM in 64-row M tiles (96 workgroups): gemm_impl's per-output WMMA chain over K does not depend on BM.
+  32-row tiles (192 workgroups) were slower (250 us: the per-workgroup dequant of 128 weight rows dominates).
+- `q4b_mix4`: q4b_mix with one workgroup per token (thread tid: positions tid + 256 j), same expression per element.
+  q4b_mix's grid (token, 256 positions) runs token-fastest, so the running workgroups each touch 8 separate 1 KB pieces
+  of R / gates; token-major streams 32 KB rows. The up GEMM itself is unchanged.
+- `q4b_up_mix` (opt-in `XTX_Q4_HCPF_UPMIX=fused`): gemm_impl<T_Q8_0, 64>'s main loop over the weight rows
+  s * 2048 + d0 + j (the 4 streams of 32 positions per 128-row N tile; the row choice only selects B columns, so every
+  gate is the up GEMM's value bit for bit), the gates in LDS (64 x 129 floats), q4b_mix's expression in the epilogue:
+  no f32 gate round trip, one launch less. Exact, and 255 us vs 137 + 410 in the isolated hcpf-test, but **576 us in
+  the model** (window 1: 46 ms per ubatch vs 11 + 29 for up GEMM + q4b_mix): with 60 KB of LDS one workgroup runs per
+  CU and the epilogue's scattered R loads are latency-bound. The isolated bench (R hot from the restore copy) was
+  misleading; up GEMM + q4b_mix4 is the default (73.5 vs 90.2 ms of hc mixers per ubatch, full-model profile).
+- Not done: split-K for the down GEMM (changes the summation order), fusing the combine into the MoE down GEMM's
+  epilogue (needs a cross-expert reduction), dropping the 260 -> 384 padding (the third N tile computes 4 useful rows,
+  but with 96 workgroups in one wave the time is set by the full tiles).
+
+**Exactness.** Same values, so no tolerance policy is needed. Checked:
+- `xtx hcpf-test` (layers 2 and 37, real Q8_0 mixer weights, synthetic activations): the old chain (q4b_hc_pre, down
+  BM 64 / 128 as the prefill picks it, up GEMM, q4b_mix) vs the new one, modes 0 / 1 / 9 and 9 without xn16, M = 1, 2, 7,
+  15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 300, 511, 512, 513, 1000, 2048: R, scs, xn16, li, lo16, gate, mf,
+  m16 bytewise equal (`--upmix split`: 672 buffers, `fused`: 588 without the gates; 0 differing).
+- q4-forward prefill, `XTX_Q4_HCPF=0` vs `1`, XTX_CHECK=1, dumps of l_last / hc_mixed / hc_mixed_attn / result_norm and the
+  logits of the last 64 positions bytewise: layer 3 (77 tokens, ub 77); layers 0-3 incl. PLE and GDN (1 token; 1000 at
+  ub 333; 2048 at ub 2048; 5001 at ub 1024, QSA active); **whole model** (3001 tokens at ub 2048, QSA active, 122 files;
+  129 tokens at ub 64; split path also 2047 tokens at ub 1023): all identical, for both the fused and the split path.
+- Decode, the MTP verify / draft step and the ingest's decode kernels are untouched: the diff of the .hip files only
+  adds kernels, src/q4spec.rs is unchanged, and the q4model.rs changes are inside prefill_b (the batched ingest of the
+  MTP block's K / V after a prefill chunk uses the same prefill mixers and is covered by the same identity).
+
+**Results (whole model, gfx1100, other GPU users stopped; `tools/hcpf_window.sh` of 2026-12-06 19:37, HEAD 56d0664 with
+`XTX_Q4_HCPF=1` "new" vs `=0` "old" in the same binary vs base 4eae776).**
+- Identity, XTX_CHECK=1, 21 prompts x 128 greedy tokens: new forced drafts 21 / 21 equal to plain, verify rows 2709
+  compared, 0 differing; MTP2 new / old / base 21 / 21 equal to new plain, acceptance 59.7 % in all three; no guard, no
+  fault; VRAM peak 20.3 GB (ctx 133120).
+- PP, warm median (decode-bench `--pp-reps`, ub 2048, PLE on, real text):
+
+| depth | new | old | base | new / old |
+|---|---|---|---|---|
+| 2048 | 5685 | 5168 | 5152 | 1.100 |
+| 32768 | 4616 | 4141 | 4277 | 1.115 (1.079 vs base; old had a 3857 outlier) |
+| 131072 | 3654 | 3395 | - | 1.076 |
+
+- Profile of one ub-2048 ubatch: depth 2k 406.5 -> 370.6 ms (x1.097), hc mixers 114.4 -> 73.3 ms (hc_pre 54.6 -> 24.8,
+  mix 27.6 -> 18.0, down 20.7 -> 19.1, up 10.9, lo 0.5); depth 32k 554.5 -> 517.1 ms, hc mixers 114.7 -> 73.5 ms.
+- Window 1 (2026-12-06 18:55, fused up + mix as the new path): PP x1.076 / 1.055 / 1.047, hc mixers 116.5 -> 90.5
+  ms; same identity results.
+- Default: on (the window's verdict). Duration of the window: 26 min (estimate in the script: ~37).
+
+**Not measured / open.** Decode TG and MTP rounds were not re-measured (their code and kernels are unchanged; the
+identity rows cover them). Replay / serve prompt latency with the new prefill not measured. What remains of the hc
+mixers (73 ms per ubatch, ~20 % at 2k) is near DRAM traffic: mode-9 hc_pre 0.62 ms vs a ~0.35 ms unique-byte floor,
+mode 1 at bandwidth, the down GEMM at ~0.24 ms for 8.7 useful GFLOP (48 % of WMMA peak with the 384-row padding). Next
+step would be removing f32 round trips across kernels (combine into the MoE down epilogue, xn16 produced by the
+combine already) rather than faster kernels.
+
+Window command (whole GPU, other GPU users stopped): `tools/hcpf_window.sh` (`WINDOW_TEST=1` = plumbing test within
+1.2 GiB; `SKIP_BUILD=1` reuses the builds).
