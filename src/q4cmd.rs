@@ -132,7 +132,13 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(prompt.len()).min(prompt.len());
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, mtp_n(a) > 0)?;
+    // --profile-nd L: draft counts (0..4; 0 = verify of the pending token alone) whose rounds are profiled (default: the
+    // largest fixed --mtp count); docs/QWEN4.md 20 (probe 1: cost per extra verify row)
+    let prof_nd: Option<Vec<usize>> = opt(a, "--profile-nd").map(|v| v.split(',').map(|x| {
+        let n: usize = x.parse().with_context(|| format!("--profile-nd {x}"))?;
+        if n > 4 { bail!("--profile-nd {x}: 0..4 drafts"); }
+        Ok(n) }).collect::<Result<_>>()).transpose()?;
+    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, mtp_n(a) > 0 || prof_nd.is_some())?;
     let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
     let evict = flag(a, "--ple-evict");
     let t_pf = Instant::now();
@@ -354,8 +360,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         dp.destroy(&h)?;
         // --mtp N: the speculative rounds too (segment "q4 mtpN round": drafts, verify, ingest, replay / finish), with the
         // largest fixed draft count of the list
-        let nd = mtps.iter().filter(|x| !x.1).map(|x| x.0).max().unwrap_or(0);
-        if nd > 0 {
+        let nd_max = mtps.iter().filter(|x| !x.1).map(|x| x.0).max().unwrap_or(0);
+        let nds = prof_nd.clone().unwrap_or(if nd_max > 0 { vec![nd_max] } else { vec![] });
+        for nd in nds {
             let s = feed(&m)?;
             let mut dhp = m.draft_head_args(&h, a)?;
             m.draft_head_prompt(&h, dhp.as_mut(), &prompt)?;

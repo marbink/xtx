@@ -219,7 +219,8 @@ impl<'g> Q4<'g> {
             .buf(&vb.router).buf(&vb.ids).buf(&vb.wts).buf(&vb.cnt))?;
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: vb.ids.ptr, nslots: 8 * nb, x_stride: xs };
         let ms = &ly.gu_sh;
-        let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").tok(nb));
+        // profiler: the distinct routed experts of all 8 nb slots (vb.ids holds 8 BMAX ids) + the shared expert's bytes
+        let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").q(qname(&ly.gu)).experts(ly.gu.estride as u64, vb.ids.ptr, 8 * nb).bytes(wbytes(ms)).tok(nb));
         let fused = self.ks.gemv_moe_shared_act(h, ly.gu.q.unwrap(), &ga(&ly.gu, D), vb.mq.ptr, vb.md.ptr, vb.gu.ptr, 3, ms.q.unwrap(), p(base, ms.off),
             ms.k, ms.nrows, vb.mq.ptr, vb.md.ptr, vb.gus.ptr, nb, D, ms.nrows, vb.aq.ptr, vb.ad.ptr, vb.aqs.ptr, vb.ads.ptr, vb.amx.ptr)?;
         if let Some(n) = fused { self.launches.set(self.launches.get() + n); } else {
@@ -228,8 +229,8 @@ impl<'g> Q4<'g> {
             self.launches.set(self.launches.get() + n);
             self.run(h, &vb.k.act_b, (9, 2, u), 256, &mut Args::new().buf(&vb.gu).buf(&vb.gus).buf(&vb.aq).buf(&vb.ad).buf(&vb.aqs).buf(&vb.ads))?;
         }
-        let _o = prof::op(|| Op::new("moe_down").lt("moe").tok(nb));
         let md = &ly.down_sh;
+        let _o = prof::op(|| Op::new("moe_down").lt("moe").q(qname(&ly.down)).experts(ly.down.estride as u64, vb.ids.ptr, 8 * nb).bytes(wbytes(md)).tok(nb));
         let n = self.ks.gemv_moe_shared(h, ly.down.q.unwrap(), &ga(&ly.down, 512), vb.aq.ptr, vb.ad.ptr, vb.y.ptr, 0, md.q.unwrap(), p(base, md.off),
             md.k, md.nrows, vb.aqs.ptr, vb.ads.ptr, vb.ysh.ptr, nb, 512, md.nrows)?;
         self.launches.set(self.launches.get() + n);

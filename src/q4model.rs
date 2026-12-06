@@ -1248,7 +1248,9 @@ impl<'g> Q4<'g> {
                     .ptr(x.sorted).ptr(x.pos_of))?;
                 let max_tiles = (u * 8).div_ceil(64) + 256;
                 self.launches.set(self.launches.get() + 4);
-                let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").q(qname(&ly.gu)).tok(u));
+                // profiler: experts with rows from the cursor (x.cursor: 256 ints), routed FLOPs of the u * 8 rows
+                let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").q(qname(&ly.gu)).cursor(ly.gu.estride as u64, x.cursor)
+                    .flops(2.0 * (8 * u * ly.gu.nrows * ly.gu.k) as f64).tok(u));
                 pk.gemm(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows, x.m16, D, x.sorted,
                         x.gu, 1024, u * 8, x.tiles, x.ntiles, max_tiles, 64)?;
                 let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
@@ -1256,7 +1258,8 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("moe_act").lt("moe").tok(u));
                 self.run(h, &pk.swiglu, ((u * 8) as u32, 2, 1), 256, &mut Args::new().ptr(x.gu).ptr(x.a16))?;
                 self.run(h, &pk.swiglu, (u as u32, 2, 1), 256, &mut Args::new().ptr(x.gsh).ptr(x.ash16))?;
-                let _o = prof::op(|| Op::new("moe_down").lt("moe").q(qname(&ly.down)).tok(u));
+                let _o = prof::op(|| Op::new("moe_down").lt("moe").q(qname(&ly.down)).cursor(ly.down.estride as u64, x.cursor)
+                    .flops(2.0 * (8 * u * ly.down.nrows * ly.down.k) as f64).tok(u));
                 pk.gemm(h, ly.down.q.unwrap(), p(base, ly.down.off), ly.down.estride, ly.down.k, ly.down.nrows, x.a16, 512, null(),
                         x.yd, D, u * 8, x.tiles, x.ntiles, max_tiles, 64)?;
                 let _o = prof::op(|| wop("shexp_down", &ly.down_sh).lt("shexp").tok(u));
