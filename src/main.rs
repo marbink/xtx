@@ -124,6 +124,7 @@ fn main() -> Result<()> {
         Some("fattn-bench") => ktest::fattn_bench(&a),
         Some("prep-test") => ktest::prep_test(&a),
         Some("qsa-select-test") => ktest::qsa_select_test(&a),
+        Some("hcpf-test") => ktest::hcpf_test(&a, pos[2]),
         Some("argmax-bench") => ktest::argmax_bench(&a),
         Some("route-bench") => ktest::route_bench(&a),
         Some("gdn-bench") => ktest::gdn_bench(&a),

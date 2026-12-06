@@ -19,6 +19,8 @@ pub struct PK {
     fdx: HashMap<&'static str, Kernel>,
     /// Qwen4 QSA prefill attention (f16 caches, per-token pool bitmask): hot pass, masked tail pass
     fattn_qsa: (Kernel, Kernel),
+    /// Qwen4 prefill hc mixer: up GEMM (Q8_0) + sigmoid mix in one kernel (docs/QWEN4.md 21)
+    pub q4_up_mix: Kernel,
     /// decode / verify attention kernel: "fdx" WMMA, 4 waves per (token, split) (Opt 9, default), "fdw" WMMA one wave per
     /// split (Opt 8 and before; same results), "fdq" dot2 (the M3-M5 fdec arithmetic); env XTX_DEC_ATTN
     pub dec_attn: String,
@@ -118,7 +120,7 @@ impl PK {
         Ok(Self {
             fattn_qsa: (k("fattn_qsa")?, k("fattn_qsa_t")?),
             gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
-            embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, route: k("moe_route_b")?, count: k("moe_count")?,
+            embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
         })

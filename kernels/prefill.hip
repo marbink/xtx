@@ -167,6 +167,101 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
         const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_impl<T, 128>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
 XTX_FOR_TYPES(GEMM_KERNELS)
+// Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
+// weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128
+// consecutive rows, so a tile holds the 4 streams' gates of 32 positions; same per-output WMMA chain over K = 256 (the
+// row choice only selects B columns), i.e. the gates of q4b_mix bit for bit, kept in LDS instead of the f32 gate buffer.
+// Epilogue = q4b_mix's expression per (token, d): mixed = (1/4) sum_s R_s[d] sc_s nw_s[d] sigmoid(gate_s[d]) -> mf / m16.
+// W: Q8_0 [8192][256]; X = lo16 [M][256] f16; R [M][8192]; scs [M][4]; nw [8192]; mf [M][2048]; m16 [M][2048].
+// grid (ceil(M / 64), 2048 / 32) x 256. Accesses: W rows < 8192, X rows < M (others zero), R / scs / mf / m16 rows
+// r0 + t < M only, d < 2048; LDS Ws 128 x GLDK, Xs 64 x GLDK, G 64 x 129.
+extern "C" __global__ void __launch_bounds__(256) q4b_up_mix(const uint8_t * __restrict__ W, const _Float16 * __restrict__ X,
+        const float * __restrict__ R, const float * __restrict__ scs, const float * __restrict__ nw, float * __restrict__ mf,
+        _Float16 * __restrict__ m16, int M) {
+    typedef T_Q8_0 T;
+    constexpr int BM = 64, BN = 128, TM = BM / 32, K = 256, DE = 2048, NS = 4, GLD = BN + 1;
+    __shared__ __attribute__((aligned(16))) _Float16 Ws[BN * GLDK];
+    __shared__ __attribute__((aligned(16))) _Float16 Xs[BM * GLDK];
+    __shared__ float G[BM * GLD];
+    const int r0 = blockIdx.x * BM, nr = min(BM, M - r0);
+    const int d0 = blockIdx.y * 32;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    constexpr long long rowbytes = (long long)(K / T::QK) * T::BYTES;
+    constexpr int GPB = T::QK / 32;
+    const int wr = tid >> 1, wg = tid & 1;
+    const uint8_t * wrow = W + (long long)((wr >> 5) * DE + d0 + (wr & 31)) * rowbytes;
+    constexpr int XV = BM * 8 / 256;
+    const _Float16 * xp[XV];
+    int xo[XV];
+#pragma unroll
+    for (int v = 0; v < XV; ++v) {
+        const int idx = tid * XV + v, r = idx >> 3, c = idx & 7;
+        xo[v] = r * GLDK + c * 8;
+        xp[v] = r < nr ? X + (long long)(r0 + r) * K + c * 8 : nullptr;
+    }
+    const int wm = wave >> 2, wn = wave & 3;
+    f32x8 acc[TM][2];
+#pragma unroll
+    for (int i = 0; i < TM; ++i) { acc[i][0] = f32x8{}; acc[i][1] = f32x8{}; }
+    for (int k0 = 0; k0 < K; k0 += GBK) {
+        float o[32];
+        const int kg = k0 / 32 + wg;
+        T::deq(wrow + (kg / GPB) * T::BYTES, kg % GPB, o);
+        uint4 xv[XV];
+#pragma unroll
+        for (int v = 0; v < XV; ++v) xv[v] = xp[v] ? *(const uint4 *)(xp[v] + k0) : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+        {
+            _Float16 * dst = Ws + wr * GLDK + wg * 32;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                h16x8 hv;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) hv[i] = (_Float16) o[8 * j + i];
+                *(h16x8 *)(dst + 8 * j) = hv;
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < XV; ++v) *(uint4 *)(Xs + xo[v]) = xv[v];
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < GBK; kk += 16) {
+            h16x16 a[TM], b[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) b[j] = *(const h16x16 *)(Ws + (wn * 32 + j * 16 + (lane & 15)) * GLDK + kk);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                if ((wm * TM + i) * 16 >= nr) break;
+                a[i] = *(const h16x16 *)(Xs + (wm * TM * 16 + i * 16 + (lane & 15)) * GLDK + kk);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) acc[i][j] = wmma(a[i], b[j], acc[i][j]);
+            }
+        }
+    }
+    // gates -> LDS: G[t][s * 32 + j] = gate of token r0 + t, stream s, position d0 + j
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int v = 0; v < 8; ++v)
+                G[(wm * TM * 16 + i * 16 + 2 * v + (lane >> 4)) * GLD + wn * 32 + j * 16 + (lane & 15)] = acc[i][j][v];
+    __syncthreads();
+    for (int e = tid; e < BM * 32; e += 256) {
+        const int tl = e >> 5, dl = e & 31;
+        if (tl >= nr) break;
+        const long long t = r0 + tl;
+        const int d = d0 + dl;
+        const float * Rt = R + t * (NS * DE);
+        const float * gt = G + tl * GLD + dl;
+        float m = Rt[d] * scs[t * NS] * nw[d] * sigm(gt[0]);
+#pragma unroll
+        for (int s = 1; s < NS; ++s) m += Rt[s * DE + d] * scs[t * NS + s] * nw[s * DE + d] * sigm(gt[s * 32]);
+        m *= 1.f / NS;
+        mf[t * DE + d] = m;
+        m16[t * DE + d] = (_Float16) m;
+    }
+}
 
 // ---------------------------------------------------------------- f32 GEMM for F32/BF16 weights (router, ssm_alpha/beta)
 // Y[r][n] = sum_k X[r][k] W[n][k], X f32. Tile 64 rows x 64 n, 256 threads with 4x4 outputs each. K % 32 == 0.

@@ -757,6 +757,62 @@ extern "C" __global__ void __launch_bounds__(256) q4b_mix(const float * __restri
     m16[(long long) t * D_EMBD + d] = (_Float16) m;
 }
 
+// ---------------------------------------------------------------- prefill hc mixers, token-major (docs/QWEN4.md 21)
+// q4b_hc_pre4w: q4b_hc_pre with the 4 stream workgroups of a token merged into one of 1024 threads (group g = tid / 256 =
+// stream s runs q4b_hc_pre's workgroup (t, s) element for element: bit-identical). q4b_hc_pre's grid runs all tokens of
+// stream 0, then of stream 1, ...: in mode 9 every stream re-reads the token's 8 routed MoE rows + the shared row from
+// DRAM (4 x 72 KB per token); here the 4 groups read them together, so the repeats hit the caches.
+// Group-local sum: warp_sum, then the 8 wave sums of the group in wave order (= block_sum<256>). grid T x 1024. Accesses: the index sets of q4b_hc_pre.
+extern "C" __global__ void __launch_bounds__(1024) q4b_hc_pre4w(float * __restrict__ R, int mode, const float * __restrict__ ya,
+        const float * __restrict__ yd, const int * __restrict__ pos_of, const float * __restrict__ wts, const float * __restrict__ ysh,
+        const float * __restrict__ li, const float * __restrict__ nw, float * __restrict__ scs, _Float16 * __restrict__ xn16, float eps) {
+    __shared__ float red[32];
+    const int t = blockIdx.x, s = threadIdx.x >> 8, tid = threadIdx.x & 255;
+    float * Rs = R + (long long) t * HC_D + s * D_EMBD;
+    int po[8]; float wk[9];
+    if (mode == 9) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { po[k] = pos_of[t * 8 + k]; wk[k] = wts[t * 9 + k]; }
+        wk[8] = wts[t * 9 + 8];
+    }
+    const float ws = mode != 0 && li ? 2.f * sigm(li[(long long) t * Q4B_LI + 256 + s] * (1.f / HC)) : 1.f;
+    float v[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = tid + 256 * r;
+        float a = Rs[i];
+        if (mode == 1) a += ya[(long long) t * D_EMBD + i] * ws;
+        else if (mode == 9) {
+            float o = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) o += wk[k] * yd[(long long) po[k] * D_EMBD + i];
+            o += wk[8] * ysh[(long long) t * D_EMBD + i];
+            a += o * ws;
+        }
+        v[r] = a;
+        ss += a * a;
+    }
+    if (mode != 0) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) Rs[tid + 256 * r] = v[r];
+    }
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += red[8 * s + i];
+    const float sc = 1.f / sqrtf(sum / D_EMBD + eps);
+    if (tid == 0) scs[t * HC + s] = sc;
+    if (!xn16) return;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = s * D_EMBD + tid + 256 * r;
+        xn16[(long long) t * HC_D + i] = (_Float16)(v[r] * sc * nw[i]);
+    }
+}
+
 // ---------------------------------------------------------------- PLE, batched
 // rows [T][16 x 72 B] -> e [T][2048]. grid T x 64
 extern "C" __global__ void __launch_bounds__(64) q4b_ple_deq(const uint8_t * __restrict__ rows, float * __restrict__ e) {

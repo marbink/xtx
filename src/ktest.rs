@@ -1104,3 +1104,131 @@ pub fn hostcache_bench(a: &[String]) -> Result<()> {
     println!("hostcache-bench: {mb} MB, {nreg} regions, {} pieces, PASS (bytes identical)", pcs.len());
     Ok(())
 }
+
+/// `xtx hcpf-test <gguf> [--layer L] [--ms 1,7,..] [--bench-m 2048] [--reps R] [--down-bm B]`: the Qwen4 prefill hc mixer
+/// chain (hc_pre, down GEMM, lo, up GEMM, mix) of layer L's attention mixer (real Q8_0 weights, synthetic activations),
+/// old kernels (q4b_hc_pre, down GEMM at the prefill's BM, up GEMM + q4b_mix) vs the new ones (q4b_hc_pre4w for mode 9,
+/// down GEMM BM --down-bm (64), q4b_up_mix; docs/QWEN4.md 21) for modes 0 / 1 / 9 (+ mode 9 without xn16) and every M
+/// of --ms: R, scs, xn16, li, lo16, mf, m16 compared bytewise (the new path keeps the gates in LDS). Then the median kernel times (events) of both chains at --bench-m, mode 9.
+/// Device memory ~ 210 KB x bench-m + 8 MB (2048: ~0.42 GB).
+pub fn hcpf_test(a: &[String], path: &str) -> Result<()> {
+    use std::ffi::c_void;
+    let g = Gguf::open(path)?;
+    let il: usize = opt(a, "--layer").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    let ms: Vec<usize> = opt(a, "--ms").unwrap_or("1,2,7,15,16,17,31,32,33,63,64,65,127,128,129,300,511,512,513,1000,2048")
+        .split(',').map(|s| s.parse().unwrap()).collect();
+    let bench_m: usize = opt(a, "--bench-m").map(|v| v.parse()).transpose()?.unwrap_or(2048);
+    let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(10);
+        let mmax = ms.iter().copied().max().unwrap_or(1).max(bench_m);
+    const D: usize = 2048; const HD: usize = 8192; const LI: usize = 384;
+    let td = g.tensor(&format!("blk.{il}.hc_attn_down_inject.weight"))?;
+    let tu = g.tensor(&format!("blk.{il}.hc_attn_up.weight"))?;
+    let tn = g.tensor(&format!("blk.{il}.hc_attn_norm.weight"))?;
+    if td.qtype != QType::Q8_0 || tu.qtype != QType::Q8_0 || td.dims[0] as usize != HD || tu.dims[0] != 256 || tu.dims[1] as usize != HD
+        || td.dims[1] as usize > LI || tn.qtype != QType::F32 || tn.n_bytes() as usize != HD * 4 { bail!("unexpected hc mixer tensors {:?} {:?} / {:?} {:?}", td.qtype, td.dims, tu.qtype, tu.dims); }
+    let h = Hip::new()?;
+    let pk = PK::load(&h)?;
+    let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
+    let (k_pre, k_lo, k_mix) = (h.kernel(&m, "q4b_hc_pre")?, h.kernel(&m, "q4b_lo")?, h.kernel(&m, "q4b_mix")?);
+    let k_pre4 = h.kernel(&m, "q4b_hc_pre4w")?;
+    let down_bm: u32 = opt(a, "--down-bm").map(|v| v.parse()).transpose()?.unwrap_or(64);
+    // weights: down padded to 384 rows (zeros past its rows, the model reads the next bytes of the block there)
+    let rb = HD / 32 * 34;
+    let mut wd = vec![0u8; LI * rb]; wd[..td.n_bytes() as usize].copy_from_slice(g.bytes(td));
+    let dw = h.alloc(wd.len())?; h.h2d(&dw, &wd)?;
+    let uw = h.alloc(tu.n_bytes() as usize)?; h.h2d(&uw, g.bytes(tu))?;
+    let nw = h.alloc(HD * 4)?; h.h2d(&nw, g.bytes(tn))?;
+    let mut seed = 5u64;
+    let fv = |n: usize, s: &mut u64, sc: f32| -> Vec<u8> { (0..n).flat_map(|_| (lcg(s) * sc).to_le_bytes()).collect() };
+    let up = |b: &crate::hip::DevBuf, v: &[u8]| h.h2d(b, v);
+    let r0 = h.alloc(mmax * HD * 4)?; up(&r0, &fv(mmax * HD, &mut seed, 2.0))?;
+    let rw = h.alloc(mmax * HD * 4)?;
+    let ya = h.alloc(mmax * D * 4)?; up(&ya, &fv(mmax * D, &mut seed, 1.0))?;
+    let yd = h.alloc(mmax * 8 * D * 4)?; up(&yd, &fv(mmax * 8 * D, &mut seed, 1.0))?;
+    let ysh = h.alloc(mmax * D * 4)?; up(&ysh, &fv(mmax * D, &mut seed, 1.0))?;
+    let lip = h.alloc(mmax * LI * 4)?; up(&lip, &fv(mmax * LI, &mut seed, 3.0))?;
+    let wts = h.alloc(mmax * 9 * 4)?;
+    up(&wts, &(0..mmax * 9).flat_map(|_| ((lcg(&mut seed) + 1.0) * 0.25).to_le_bytes()).collect::<Vec<u8>>())?;
+    // pos_of: a permutation of the 8 M routed rows (lcg shuffle)
+    let mut po: Vec<i32> = (0..(mmax * 8) as i32).collect();
+    for i in (1..po.len()).rev() { let j = (((lcg(&mut seed) + 1.0) * 0.5 * (i + 1) as f32) as usize).min(i); po.swap(i, j); }
+    let pof = h.alloc(po.len() * 4)?; up(&pof, &po.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+    let scs = h.alloc(mmax * 16)?; let xn16 = h.alloc(mmax * HD * 2)?; let li = h.alloc(mmax * LI * 4)?;
+    let lo16 = h.alloc(mmax * 256 * 2)?; let gate = h.alloc(mmax * HD * 4)?; let mf = h.alloc(mmax * D * 4)?; let m16 = h.alloc(mmax * D * 2)?;
+    let eps = crate::prefill::fb(1e-6);
+    let pre = |new: bool, u: usize, mode: i32, xn: bool| -> Result<()> {
+        // new: the 1024-thread token-major kernel for mode 9 only (modes 0 / 1 keep q4b_hc_pre, docs/QWEN4.md 21)
+        let (k, grid, nt) = if new && mode == 9 { (&k_pre4, (u as u32, 1, 1), 1024) } else { (&k_pre, (u as u32, 4, 1), 256) };
+        h.run(k, grid, nt, &mut Args::new().buf(&rw).i32(mode).buf(&ya).buf(&yd).buf(&pof).buf(&wts).buf(&ysh)
+            .buf(&lip).buf(&nw).buf(&scs).ptr(if xn { xn16.ptr } else { null() }).i64(eps))
+    };
+    let bm_old = |u: usize| if u >= 512 { 128u32 } else { 64 };
+    let down = |new: bool, u: usize| pk.gemm(&h, QType::Q8_0, dw.ptr, 0, HD, LI, xn16.ptr, HD, null(), li.ptr, LI, u, null(), null(), 0,
+                                             if new { down_bm } else { bm_old(u) });
+    let lo = |u: usize| h.run(&k_lo, (u as u32, 1, 1), 256, &mut Args::new().buf(&li).buf(&lo16));
+    // old: up GEMM -> gate (f32) + q4b_mix; new: q4b_up_mix (the gates stay in LDS, gate buffer untouched)
+    let upg = |new: bool, u: usize| -> Result<()> {
+        if new { h.run(&pk.q4_up_mix, (u.div_ceil(64) as u32, 64, 1), 256, &mut Args::new().buf(&uw).buf(&lo16).buf(&rw).buf(&scs)
+                    .buf(&nw).buf(&mf).buf(&m16).i32(u as i32)) }
+        else { pk.gemm(&h, QType::Q8_0, uw.ptr, 0, 256, HD, lo16.ptr, 256, null(), gate.ptr, HD, u, null(), null(), 0, bm_old(u)) }
+    };
+    let mix = |new: bool, u: usize| -> Result<()> {
+        if new { return Ok(()); }
+        h.run(&k_mix, (u as u32, 8, 1), 256, &mut Args::new().buf(&rw).buf(&scs).buf(&nw).buf(&gate).buf(&mf).buf(&m16))
+    };
+    let rd = |b: &crate::hip::DevBuf, n: usize| -> Result<Vec<u8>> { let mut v = vec![0u8; n]; h.d2h_ptr(&mut v, b.ptr as *mut c_void)?; Ok(v) };
+    let chain = |new: bool, u: usize, mode: i32, xn: bool| -> Result<Vec<Vec<u8>>> {
+        h.d2d(&rw, &r0, u * HD * 4)?;
+        for b in [&scs, &xn16, &li, &lo16, &gate, &mf, &m16] { h.memset(b, 0)?; }
+        pre(new, u, mode, xn)?;
+        if xn { down(new, u)?; lo(u)?; upg(new, u)?; mix(new, u)?; }
+        h.sync()?;
+        Ok(vec![rd(&rw, u * HD * 4)?, rd(&scs, u * 16)?, rd(&xn16, u * HD * 2)?, rd(&li, u * LI * 4)?, rd(&lo16, u * 512)?,
+                rd(&gate, u * HD * 4)?, rd(&mf, u * D * 4)?, rd(&m16, u * D * 2)?])
+    };
+    let names = ["R", "scs", "xn16", "li", "lo16", "gate", "mf", "m16"];
+    let mut bad = 0usize;
+    let mut checked = 0usize;
+    for &u in &ms {
+        for (mode, xn) in [(0, true), (1, true), (9, true), (9, false)] {
+            let (o, n) = (chain(false, u, mode, xn)?, chain(true, u, mode, xn)?);
+            for (i, nm) in names.iter().enumerate() {
+                if *nm == "gate" { continue; }   // not materialised by the fused up + mix
+                checked += 1;
+                if o[i] != n[i] {
+                    bad += 1;
+                    let nd = o[i].iter().zip(&n[i]).filter(|(x, y)| x != y).count();
+                    println!("MISMATCH M {u} mode {mode} xn16 {xn}: {nm} ({nd} differing bytes)");
+                }
+            }
+        }
+    }
+    println!("hcpf-test layer {il}: {} M values x 4 modes, {checked} buffers compared, {bad} differing -> {}", ms.len(),
+             if bad == 0 { "ALL BIT-IDENTICAL" } else { "MISMATCH" });
+    // timing at bench_m, mode 9 with xn16 (the attention mixer after a MoE block), R restored before each hc_pre
+    let u = bench_m;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let time = |f: &dyn Fn() -> Result<()>, restore: bool| -> Result<f64> {
+        let mut v = vec![];
+        for _ in 0..reps + 2 {
+            if restore { h.d2d(&rw, &r0, u * HD * 4)?; }
+            h.record(&e0)?; f()?; h.record(&e1)?; h.sync()?;
+            v.push(h.elapsed(&e0, &e1)? as f64 * 1e3);
+        }
+        v.drain(..2); v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        Ok(v[v.len() / 2])
+    };
+    for new in [false, true] {
+        let tp9 = time(&|| pre(new, u, 9, true), true)?;
+        let tp1 = time(&|| pre(new, u, 1, true), true)?;
+        let td = time(&|| down(new, u), false)?;
+        let tl = time(&|| lo(u), false)?;
+        let tu = time(&|| upg(new, u), false)?;
+        let tm = time(&|| mix(new, u), false)?;
+        println!("hcpf-bench M {u} {}: hc_pre mode9 {tp9:.1} us, mode1 {tp1:.1} us, down {td:.1} us, lo {tl:.1} us, up(+mix if new) {tu:.1} us, mix {tm:.1} us; \
+                  attn mixer (mode 9) {:.1} us, ffn mixer (mode 1) {:.1} us", if new { "new" } else { "old" },
+                 tp9 + td + tl + tu + tm, tp1 + td + tl + tu + tm);
+    }
+    if bad > 0 { bail!("hcpf-test: {bad} buffers differ"); }
+    Ok(())
+}
