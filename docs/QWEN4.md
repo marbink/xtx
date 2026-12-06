@@ -1080,3 +1080,76 @@ The pinned pages do not show in RssAnon (soak growth 22-38 MB with 240 MB reserv
 no longer sees the host cache. The cap is structural now (reserved at load, `host_pinned_mb` in /health).
 Full-GPU confirmation (~30 min): `tools/q8b_window.sh "serve cache soak replay"` (PREV now 61964c6, the Q8b build:
 greedy + seeded reference; the summary adds the equal-work lines vs Q8 and the previous q8b window).
+
+## 20. Probes before pass 4
+
+An independent review proposed several optimisations. Before implementing any of them, four probes measure whether each
+one is worth it. The probes add measurement only: no kernel and no numerical path changes. Code: `decode-bench
+--profile-nd L` (src/q4cmd.rs), profiler annotations of the verify and prefill MoE launches (src/q4spec.rs,
+src/q4model.rs), `xtx ngram-probe` (src/ngram.rs), tools/probe_window.sh, tools/probe_summary.py, tools/probe_ngram.sh.
+
+**Probe 1: cost of each extra verify row.** The claim to test: an MTP2 round costs the plain step + ~1.7 ms per draft,
+the draft step is ~0.21 ms, so each extra verify row costs ~1.5 ms, of which only ~0.45 ms are unavoidable weight
+bytes. The review blames the per-token loops of the verify (embedding, PLE block, attention per token: indexer prep,
+score, select, gather, split attention, merge; ~70 launches per token) and the hc mixer weights read once per token.
+Section 13.4 blames the routed experts of the extra token.
+- Method: `decode-bench --mtp 1,2 --profile F --profile-nd 0,1,2` on a real-text prompt of 2048 / 32768 / 131072
+  tokens, PLE on, the whole model. The stamp profiler records plain decode steps and MTP rounds with 0, 1 and 2 drafts,
+  i.e. a verify of 1, 2 and 3 tokens (`--profile-nd` forces the draft count of the profiled rounds; 0 = the pending
+  token alone). The verify's MoE launches now carry the routed expert ids as a stamp payload (all 8 B slots), so the
+  profile has the distinct-expert bytes of every verify.
+- Summary (tools/probe_summary.py): the round split into drafts / verify / ingest / GDN replay / tail per draft count;
+  the verify time per op family (experts, router, attention GEMVs, attention per-token + QSA, GDN, PLE, hc mixers,
+  norms, LM head, embedding) for B = 1, 2, 3 and its increment per extra token; the extra launches x the measured
+  boundary; the extra annotated bytes (distinct experts, K / V, indexer) at the measured read ceiling = the
+  unavoidable part.
+- Decision rule: if the per-token overhead that item 1 addresses (attention per-token + QSA, PLE, hc mixers,
+  embedding) is below ~0.3 ms per extra token in total, item 1 is not worth implementing; the experts' share then
+  says whether 13.4 holds.
+
+**Probe 2: n-gram / prompt-lookup potential on agent traffic.** CPU only: `xtx ngram-probe` (tools/probe_ngram.sh).
+- Input: the replay set (the file tools/replay_diag.py reads). Every item is rendered with the Qwen4 template
+  (thinking off, as in the replay requests) with its recorded reply appended. Each item is tokenized once with the
+  model's tokenizer. The template's message blocks are delimited by special tokens, so this equals per-block
+  tokenization. Sets: `recorded` = the recorded reply of every item; `history` = every assistant turn of the longest
+  item per session (the agent's earlier outputs). Turn types: tool-call turns vs text turns. Position classes: text
+  before the first `<tool_call>` of a turn vs the tool-call part.
+- Per output position and k = 2, 3, 4 (and a 4 -> 3 -> 2 back-off): the most recent earlier occurrence of the last k
+  context tokens (prompt + output so far). Its continuation of up to D = 4 / 8 tokens is the proposal; the accepted
+  length is the longest prefix equal to the reference output. Reported: match rate, mean accepted length given a
+  match, histogram 0..D, the share of output tokens that are accepted drafts of rounds accepting >= 3.
+- Cost model (flags; defaults from the 2k windows): an n-gram round = a verify of 1 + L rows = plain step 6.6 ms +
+  1.6 ms per extra row (no draft step; the host lookup costs ~0), emitting accepted + 1 tokens. MTP2 = 10.0 ms per
+  round at 2.59 tokens per round. Combination with MTP: a round is either an n-gram round or an MTP2 round. Policies:
+  always n-gram when a proposal exists; gated (n-gram when an EMA of the accepted length of recent proposals predicts
+  more tokens per ms than MTP2; the proposal is scored after each round, which the host can do for free); oracle (the
+  same rule with the actual acceptance, an upper bound). MTP2 elsewhere is charged at its mean rate. Positions where
+  n-gram lookup works are probably also easy for MTP, so the speedups are optimistic. The reference replies were
+  recorded from the agent's original model, not from Qwen4, so acceptance against Qwen4's own outputs can differ.
+- Privacy: the tool prints and writes aggregates only (rates, histograms, modelled speedups). Its results stay out of
+  the repository.
+- Decision rule: worth implementing only if the gated policy gains >= ~10 % over MTP2 on the recorded set AND the
+  oracle bound leaves room for a better gate; else not.
+
+**Probe 4: kernel-boundary fusion potential.** From the probe-1 profiles: launches per plain step and per MTP2 round,
+and the boundary cost of a no-op kernel chain inside a hipGraph (`xtx prof-calib`, the calibration step of the
+window; no new kernel). Candidate fusions from the review: hc_pre into the preceding down / wo / ssm_out GEMV,
+idx_score into idx_prep, and the attention merge into the split attention at short depth. For each: launches saved
+per step / round, and the time saved between two bounds. The lower bound is launches x the no-op boundary. The upper
+bound is the whole attributed time of the removed launch, which is optimistic: hc_pre needs the complete GEMV output,
+so the fusion needs a grid-wide ticket whose serial tail costs time.
+Decision rule: a fusion is worth it if its lower bound is >= ~1 % of the MTP2 round.
+
+**Probe 8: full-model prefill profile.** `decode-bench --pp-reps 2 --profile` on a 34816-token prompt (ub 2048): the
+profiled prefill's ubatches at depth 2048 (`prefill ub 2048 d2k`) and 32768 (`d32k`). The prefill MoE launches now
+carry the expert cursor (experts with rows -> bytes) and their routed FLOPs. Per kernel family: time share,
+TFLOP/s vs the measured WMMA peak (nominal 123), GB/s, and the gap to the peak. Families: MoE grouped GEMM per quant
+type, MoE routing, shared expert, attention GEMMs, attention core, QSA indexer, GDN, hc mixers, PLE, MTP ingest. The
+MoE estimate: at ub 2048 the routing gives ~8 x 2048 / 256 = 64 rows per expert, i.e. about one 64-row M tile. The
+summary prices "every MoE GEMM at the best dense-GEMM rate of the same ubatch".
+Decision rule: a better MoE tile schedule is worth it if that estimate saves >= ~10 % of the ubatch.
+
+**Window.** `tools/probe_window.sh` (whole GPU, other GPU users stopped; steps calib probe1 probe4 probe8, ~25 min, cap 60). It
+refuses to start above 3 GiB of used VRAM, samples VRAM, logs to out/probe/window-<date>/steps.log and writes
+summary.md. `WINDOW_TEST=1` is the plumbing test on the dev share (layer 3 + MTP streamed, 16k test head, ub 128, <= 1.2 GiB;
+numbers meaningless).
