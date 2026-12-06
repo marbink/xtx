@@ -893,3 +893,115 @@ drafts 2/2 identical, verify rows 34 compared / 0 differing; MTP2 2/2), decode-b
 summary tables ran through; the replay path ran against xtx serve (Qwen4, ctx 32768: 4 items, 0 request errors; the
 test-mode ctx 8192 was too small for the replay prompts, now 32768). A streamed partial model needs ~30 min per replay
 pass, so the test mode now replays 1 item. The upstream llama-server path itself (image, flags) runs only in the real window.
+
+## 16. Sampled serving for Qwen4 (llama-server semantics)
+
+Q7 served Qwen4 greedy only. `xtx serve` now samples as llama-server, with the Qwen3.6 M4 device sampler.
+- Request fields as llama-server and Qwen3.6: `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`,
+  `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `seed` (absent: random). Defaults for absent fields come from
+  the flags, then the GGUF `general.sampling.*` keys (the Qwen4 GGUF has temp, top_k and top_p), then the llama.cpp
+  defaults (`server.rs sampling_defaults`, shared with Qwen3.6; /props shows them). A client that leaves out
+  `temperature` now gets the GGUF temperature, as with llama-server. The replay, identity and depth tools send
+  `temperature: 0`.
+- Greedy requests (temperature <= 0 or top_k 1, no penalties) run the unchanged argmax kernels, bit for bit as before.
+  Every other request uses `sample_b` (kernels/model.hip, included by q4.hip). The chain runs penalties, top_k (<= 1024
+  candidates), top_p, min_p, temperature, dist. It is applied to the prefill logits (first token), after each plain
+  decode step (an extra eager launch after the step graph), and to every verify row of an MTP round (inside the
+  captured round graph; graphs are keyed by sampled / greedy).
+- RNG: the uniform draw of a token depends only on (seed, position of that token). Row r of a verify batch at position
+  pos draws for position pos + 1 + r (q4_posv now also writes posv[B]). A decode step and the first token use the same
+  rule. Consequence: a seeded request emits the same tokens with or without MTP, whatever the draft count.
+- MTP acceptance: the drafts stay greedy MTP drafts. A draft is accepted iff it equals the target's sample of the
+  previous row. Every emitted token is therefore a sample of the target distribution given its prefix, so the target
+  distribution is kept exactly (deterministic drafter); drafts only change how many tokens a round yields.
+- Penalties: a device history ring (ctx rounded up to a power of two, + count): the prompt (as llama-server, which
+  feeds the prompt to the sampler), then the committed tokens. `q4_hist_push` appends the round's committed tokens
+  inside the graph; `spec_fixup` rewinds the count by the rolled-back drafts. Row r's window is the history + vt[0..=r].
+- Tool-call grammar with sampling: the token is sampled without the grammar; if the grammar rejects it, the row is masked
+  (`mask_logits`) and the chain runs again without penalties (sample_b already applied them in place) on RNG stream 1.
+  That is a fresh draw, as llama.cpp's resample after the grammar is applied. A rejected draft rolls the round back
+  (`spec_fixup`) to the resampled token, as in greedy mode. The fix-up uses the same position, so it is also identical
+  with and without MTP.
+- logprobs: unchanged (host rows; after penalties in sampled mode, as Qwen3.6).
+- VRAM: sampler buffers ~6 MB (per-row counters 5 x vocab ints, multi-workgroup partials, history ring 0.5 MB at 128k).
+- `xtx q4-sample-test` (src/q4cmd.rs) runs from one prompt state, N seeds, generations of 8 tokens in three modes:
+  plain decode steps, MTP rounds with real drafts, MTP rounds with forced drafts (the plain continuation with every
+  3rd draft replaced, so drafts are accepted and rejected under sampling). Checks:
+  (1) per seed the three sequences are identical, and a repeated seed is identical;
+  (2) the frequencies of the first token match the chain distribution computed on the host from the prefill logits
+      (chi-square, bins with expected >= 5, Wilson-Hilferty z < 3.7; no sample on a zero-probability token);
+  (3) the frequencies of the second token, after each frequent first token, plain and MTP separately, match the chain
+      distribution of the verify row that follows it (a forced round from the same state);
+  (4) different seeds differ.
+- Dev results (partial model, layer 3, test vocabulary 16384, XTX_CHECK=1; out/q8b/sample_test_dev.txt), all PASS:
+  temp 0.5 / top_k 4: plain = MTP for 3000/3000 seeds, forced drafts 500/500 (2000 of 4000 drafts accepted), first
+  token chi-square z 1.78 (TVD 0.014), second token after 3 first tokens PASS; temp 1.3 / top_k 0 with repeat 1.1,
+  presence 0.5, frequency 0.2: identity PASS, z 0.08 over 839 distinct tokens; temp 0.6 / top_k 6 / top_p 0.9 / min_p
+  0.02 with penalties 1.3 / 1 / 0.5: first and second token PASS. Serving (tools/q8b_serve_check.py, layers 0 + 3, real
+  head): greedy outputs identical to the previous build (10 requests), seeded sampled outputs of MTP 2 and MTP 0
+  identical (16 requests, 6 of them grammar-constrained tool calls with fix-ups and roll-backs), seeds deterministic
+  and different seeds differ. On a partial model the forced tool calls do not finish (length), so call well-formedness
+  is only checked on the whole model (window).
+
+## 17. Host-RAM prompt cache and anchors for Qwen4 (Qwen3.6 Opt 10)
+
+Q7 had only device snapshots of the recurrent state, and `--cache-ram` was ignored. Now the Qwen3.6 prompt cache runs
+on the Qwen4 state (src/server4.rs; policy code as server.rs Engine).
+- A prefix's whole state = `Q4::state_regions` (GDN conv rings and delta-rule states, both MTP slots; PLE conv
+  history ring; MTP pending row: 4.8 MB, the device snapshot) + `Q4::kv_regions(pos)`. kv_regions covers, per KV
+  layer (10 trunk attention layers + the MTP layer) and kv head, the K and V prefixes of [0, pos) (16-key tiles, 512
+  B per key), the QSA indexer raw keys of [0, pos) (256 B each) and the first ceil(pos / 4) pooled keys. That is
+  ~25.9 KB per token, so a 10k-token prefix is ~260 MB.
+- Anchors (Opt 10): the prefill also stops for a device snapshot at the end of the first message (2nd `<|im_start|>`,
+  >= --anchor-head-min tokens), at the divergence point from the previous sequence (>= --anchor-branch-min past the
+  resume point) and every --anchor-interval tokens (default off). Eviction order as Qwen3.6 (snap_slot). Prefill
+  pieces stop at the cut positions (prefill_b results do not depend on the chunking; checked below by
+  restored-vs-cold identity).
+- Host RAM: when the device is about to leave its sequence >= --anchor-save-min tokens before the sequence's end (or
+  with < 512 tokens in common), the longest live snapshot (>= 512 tokens) is kept in host RAM: its state + the caches of
+  its prefix, copied through a 32 MB pinned staging buffer (double-buffered). A later request that extends a host
+  entry by more than the best device snapshot + 256 tokens is restored from it: reset, state into a pool slot (which
+  becomes a live snapshot), caches h2d, position. Hard cap: the sum of the entries' allocated bytes (KV + state +
+  tokens + bookkeeping) <= --cache-ram MB, LRU eviction before every save; an entry larger than the budget is not
+  saved. glibc M_MMAP_THRESHOLD is fixed at 1 MB in `xtx serve` (Qwen4), so every entry is its own mapping and goes
+  back to the OS when evicted.
+- VRAM: no new device memory beyond the fixed snapshot pool (--snapshots, default 4 x 4.8 MB = 19 MB) and the sampler
+  buffers; host restores reuse a pool slot.
+- /health `xtx`: `prompt_cache` (Qwen3.6 format: hits end / anchor / host / miss, anchors taken, host saves / restores
+  with total ms, host entries and MB, reuse rate, the pool), `host_cache_mb`, `rss_anon_mb` and `rss_anon_growth_mb`
+  (RssAnon of /proc/self/status, since the end of the load).
+- Tests: tools/q8b_cache_check.py (interleaved multi-turn conversations with a shared long head: per-request
+  cached / prefilled tokens and TTFT, cache counters, greedy outputs compared with a cold server with
+  `--cache-ram 0 --snapshots 0 --anchors off`). tools/m5_serve_test.py --rss-budget-mb checks that the soak's RssAnon
+  growth stays within the budget.
+- Dev results (partial model: layers 0 + 3, i.e. 1 attention layer + MTP, 4.6 KB per token; next to another GPU workload; not speeds of
+  the whole model): 3 interleaved conversations x 3 turns, ~2-2.6k-token prompts, --cache-ram 256: 1 miss, 5 anchor hits
+  (head 903, branch 1683 tokens), 3 host restores of ~2.25k tokens (15 MB each) in 3.6-4.0 ms, saves ~7.6 ms each,
+  reuse rate 0.71; TTFT 0.9-1.2 s vs 2.7-3.6 s cold; greedy outputs identical to the cold server (9 requests); host
+  cache 77 MB, RssAnon growth 87 MB; VRAM unchanged. On the whole model an entry is ~26 KB per token (unmeasured
+  estimate of the restore time at the dev bandwidth, ~4 GB/s: ~65 ms for 10k tokens; measured in the Q8b window).
+- Dev soak (tools/q7_serve_test.sh 300 dev, --cache-ram 256, XTX_CHECK=1): ALL PASS; VRAM 19606 MB flat over 300
+  requests, RssAnon growth 33-42 MB, host cache <= 24 MB (3 saves, 83 restores), 0 server errors, greedy unchanged.
+
+## 18. Q8b window: sampling and host cache on the full model
+
+`tools/q8b_window.sh` (whole GPU: stop other GPU workloads first; ~60-75 min, hard cap CAP_MIN = 80): build, then the
+steps ident, sample, serve, cache, soak and replay (see the script header). Results in out/q8b/window-*/summary.md
+(tools/q8_summary.py replay tables + tools/q8b_summary.py sections; the replay outputs stay in the window directory).
+- ident: XTX_CHECK=1 generate, 128 greedy tokens, `--mtp 2 --mtp-force` and `--mtp 2`, ids vs plain greedy.
+- sample: `xtx q4-sample-test` on the whole model, 2 sampler settings, NS (default 1000) seeds each.
+- serve: tools/q8b_serve_check.py on the previous build (3fb3419, greedy reference), this build MTP2 (greedy outputs
+  identical to it; seeded determinism; seeds differ; sampled tool calls well-formed) and this build MTP0 without any
+  prompt cache (greedy AND seeded sampled outputs identical to MTP2).
+- cache: tools/q8b_cache_check.py on the MTP2 server with `--cache-ram 1024 --anchor-save-min 512` (host hits, TTFT, restore cost) and on the
+  cold MTP0 server: greedy outputs identical.
+- soak: tools/q7_serve_test.sh 300 full (now with --cache-ram 1024 and an RssAnon budget), forced-grammar outputs vs the
+  Q8 window's reference.
+- replay: Q8 flags (+ `--cache-ram 1024`), 2 x (replay_speed + replay_eval), greedy defaults, vs the Q8 window.
+- A sampler records the device VRAM every 2 s; peaks per step in steps.log.
+
+VRAM options (the 21.6 GiB peak of Q8 at ctx 131072, ub 2048): weights ~16.5 GB, KV + indexer caches ~26 KB per token
+(~3.4 GB at 131072), prefill buffers ~663 MB at ub 2048, snapshot pool 4 x 4.8 MB = 19 MB, sampler ~6 MB. The pool is
+not the lever: `--snapshots 2` saves 10 MB. `-c 65536` saves ~1.7 GB, `-c 32768` ~2.5 GB; `-ub 1024` halves the
+prefill buffers (~330 MB) at some prefill speed. The host cache uses no VRAM (host restores reuse a pool slot; the 32
+MB staging buffer is pinned host memory).

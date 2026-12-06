@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Functional + robustness test of xtx serve (works on a partial model: text is garbage, the protocol is what is tested).
 Synthetic prompts only. Usage: python3 tools/m5_serve_test.py URL [--save F | --compare F] [--soak N] [--vram-tol-mb 16] [--greedy-only]
-  --greedy-only   : a greedy-only server (Qwen4): different seeds / temperatures must give the greedy text
+  --greedy-only   : a greedy-only server: different seeds / temperatures must give the greedy text (no longer used)
+  --rss-budget-mb N: the soak also samples /health rss_anon_mb (anonymous resident host memory): its growth since
+                    the end of the load must stay <= N MB (the --cache-ram budget + slack) and host_cache_mb <= the budget
   --save/--compare: greedy outputs of the forced-grammar tool-call requests (run once against --mtp 3 and once against
                     --mtp 0: identical tokens prove that grammar fix-ups inside speculative rounds keep greedy identity)
   --soak N        : N varied requests (prefix reuse, divergence, host-cache save/restore, streaming, cancels, errors,
@@ -163,7 +165,7 @@ if '--compare' in A:
 if '--soak' in A:
     n = int(A[A.index('--soak') + 1]); tol = int(A[A.index('--vram-tol-mb') + 1]) if '--vram-tol-mb' in A else 16
     words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau'.split()
-    vr = []; errs = 0
+    vr = []; rss = []; hcm = []; errs = 0
     long_base = ' '.join(words[i % len(words)] for i in range(int(A[A.index('--long-words') + 1]) if '--long-words' in A else 1500))
     for i in range(n):
         k = i % 7
@@ -183,12 +185,20 @@ if '--soak' in A:
             errs += 1
         if i % 7 == 6 or i == n - 1:
             time.sleep(0.3)
-            vr.append(health()['xtx'].get('vram_now_mb'))
+            hx_ = health()['xtx']
+            vr.append(hx_.get('vram_now_mb')); rss.append(hx_.get('rss_anon_growth_mb')); hcm.append(hx_.get('host_cache_mb'))
     base = vr[1] if len(vr) > 2 else vr[0]
     hx = health()['xtx']
     print(f'soak: {n} requests, client errors {errs}, vram_now_mb samples min {min(vr)} max {max(vr)} (after warmup {base}), '
           f'peak {hx.get("vram_peak_mb")}, host cache {hx.get("host_cache_mb")} MB, cancelled {hx.get("cancelled")}, server errors {hx.get("errors")}')
     check(f'VRAM flat during soak (max - first sample <= {tol} MB)', max(vr[1:] or vr) - base <= tol, vr)
+    if '--rss-budget-mb' in A and rss and rss[0] is not None:
+        rb = int(A[A.index('--rss-budget-mb') + 1])
+        hc = hx.get('prompt_cache', {}).get('host_budget_mb')
+        print(f'soak host RAM: RssAnon growth since load: samples min {min(rss)} max {max(rss)} MB (first {rss[0]}), host_cache_mb max {max(hcm)} (budget {hc}), '
+              f'host saves {hx.get("prompt_cache", {}).get("host_saves")}, restores {hx.get("prompt_cache", {}).get("host_restores")}', flush=True)
+        check(f'host RAM bounded during soak (RssAnon growth since load <= {rb} MB, host cache <= its budget)',
+              max(rss) <= rb and (hc is None or max(hcm) <= hc), rss)
     s, r5 = post('/v1/chat/completions', chat())
     check('greedy output unchanged after soak', r5['choices'][0]['message']['content'] == greedy_ref)
 print('ALL PASS' if ok_all else 'SOME FAILED')
