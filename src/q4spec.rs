@@ -42,8 +42,9 @@ pub struct VBufs {
 }
 
 /// XTX_Q4_VATT: the verify's attention (indexer, top-k, gather, attention, merge) as one launch per op for the B tokens
-/// (bit-identical per token to the decode step; docs/QWEN4.md 22). Default off until the full-GPU A/B; XTX_Q4_VATT=1: on
-pub fn vatt_on() -> bool { std::env::var("XTX_Q4_VATT").map(|v| v == "1").unwrap_or(false) }
+/// (bit-identical per token to the decode step; docs/QWEN4.md 22). Default on since the 2026-12-06 B1 window;
+/// XTX_Q4_VATT=0: one launch per op and token (the old path)
+pub fn vatt_on() -> bool { std::env::var("XTX_Q4_VATT").map(|v| v != "0").unwrap_or(true) }
 /// XTX_Q4_VGATHER=8: the batched verify gathers with q4_kv_gather's 8-byte V pieces (q4v_kv_gather); default: 16-cell tiles
 /// (q4v_kv_gather16) for B >= 2 (B = 1: q4v_kv_gather, the faster one for a single scratch)
 fn gather16() -> bool { std::env::var("XTX_Q4_VGATHER").map(|v| v != "8").unwrap_or(true) }

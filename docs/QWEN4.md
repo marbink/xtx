@@ -1240,3 +1240,108 @@ combine already) rather than faster kernels.
 
 Window command (whole GPU, other GPU users stopped): `tools/hcpf_window.sh` (`WINDOW_TEST=1` = plumbing test within
 1.2 GiB; `SKIP_BUILD=1` reuses the builds).
+
+## 22. MTP verify: batched attention per op (pass 4, B1, from probe 1)
+
+Probe 1 (section 20, probe window of 2026-12-06) measured the extra cost of each additional verified token of an MTP2
+round at 1.18 / 1.74 / 1.55 ms at 2k / 32k / 128k, of which ~0.4 ms are the extra token's expert bytes at the read
+ceiling. The largest avoidable family was "attention per-token" (+0.56 / +1.11 / +0.81 ms per extra token). Code:
+kernels/q4.hip (q4v_idx_prep, q4v_idx_score, q4v_idx_select, q4v_kv_gather, q4v_kv_gather16), kernels/prefill.hip
+(fdxs_hh, attn_merge_bs), src/q4spec.rs (`attn_v`, `XTX_Q4_VATT`), tools/b1_window.sh, tools/b1_summary.py,
+tools/roofline_summary.py.
+
+**Diagnosis (probe-1 profiles; us per MTP round, verify phase).**
+- The verify ran 7 launches per token and attention layer (idx_proj GEMV, q4_idx_prep, q4_idx_score, q4_idx_select,
+  q4_kv_gather, fdx_hh, attn_merge2), token after token: 10 trunk attention layers x 7 = 70 of the +74 launches per
+  extra token. Each is small and latency-bound: q4_idx_prep and q4_idx_select are one workgroup, fdx 18 workgroups,
+  merge 16. Per extra token and layer at 32k (site means): idx_proj 6.2, idx_prep 5.6, score 7.9, select 16.5, gather
+  12.2, fdx 20.6, merge 5.0 us = ~74 us, x 10 layers ~0.7 ms; nothing in them grows with B except the serial repeat.
+- The 32k jump (B1->B2 +0.64, B2->B3 +1.58 ms) is not a pool / select effect: one sample. The layer-3 attn_prep_b
+  site of the MTP2 rounds had p50 5.4 us, p90 5.6 us and a single 29.7 ms sample in 1 of 33 rounds (a stall of the
+  GPU, not of the kernel), which raises its mean to 905 us and the B=3 column by 0.90 ms. Without it B2->B3 is +0.68
+  ms, the same as B1->B2 and as at 2k / 128k. Same kind of artefact at 128k: the "hc mixers" +0.19 ms per token is the
+  layer-1 q4_hc_pre (first launch of the PLE graph B) waiting for the host's PLE row gather (p50 4 us, p90 650 us).
+- So the per-token cost is the serial chain of small launches, not bytes: the K / V scratch and indexer bytes of an
+  extra token are ~42 MB (0.05 ms at the read ceiling).
+
+**Design (`XTX_Q4_VATT`, default on; `XTX_Q4_VATT=0` = the per-token path, kept).** One launch per op and attention
+layer for the B verify tokens, every kernel running the decode kernel's arithmetic per token (the decode kernels'
+bodies moved into `*_impl` device functions that the decode and the batched kernels both call; the token comes from
+the grid):
+- indexer projection: `gemvfb` (the batched bf16 GEMV, gemv_f32_impl's order per token);
+- `q4v_idx_prep` (grid B): all tokens at once. The ordering constraint of the per-token path (a pool is formed when its
+  4th cell is written, possibly from raw keys of earlier tokens of the same batch) is kept without serialising: the
+  in-batch cells of a pool are taken from the batch's projection rows as `(_Float16) proj`, which is exactly the value
+  the raw cache holds for them; cells before the round come from the raw cache. Token t's scores read pools
+  < (pos0 + t + 1) / 4 only, and no later token of the batch forms one of those, so the order of the later stages
+  does not matter;
+- `q4v_idx_score` (grid (pools / 8, B)), `q4v_idx_select` (grid B; per-token score rows and selections, stride 520);
+- `q4v_kv_gather16` (grid (129, 2, B), B >= 2): per-token compact K / V scratch caches. A first version with
+  q4_kv_gather's block shape was slower batched than per token (32k: +18 us per extra token and layer vs +12): its
+  four 8-byte V pieces per 32-byte row came from four blocks, and three scratch caches (14 MB) no longer stay in the
+  6 MB L2, so the partial-sector writes went to memory. One block per 16-cell tile writes whole 32-byte V rows (+8
+  us). Cells of groups past the selection in the last tile get zeros instead of stale data: the attention masks
+  them in both cases (scores -inf, V rows zeroed by vmask). B = 1 keeps the 64-thread kernel (faster for one cache);
+- `fdxs_hh` = fdx_impl<f16, f16, TS = true> (per-token cache pointers and positions; TS = false instantiations
+  unchanged), `attn_merge_bs` = merge_impl with per-token key counts. Short-context path (all pools selected): fdx_hh
+  over the cache with T = B, attn_merge_bs with posp[0] + t.
+Buffers: per-token scores, selections, scratch caches (B x 4.7 MB) and split partials: +26 MB VRAM (measured 20797 vs
+20771 MB per process). The draft step, ingest, decode and prefill are unchanged.
+
+**Exactness.** By construction (same impl functions, same expressions; only pointers and the token index differ) and
+measured, all with XTX_CHECK=1 (no guard fired, no fault):
+- layer 3 + MTP (streamed, 16k test head), forced drafts on 2030 (+56), 4097 (+40) and 9001 (+40)-token prompts at
+  ctx 16384, --mtp 2 and --mtp 4 (B = 3 and 5): verify rows 0 differing, outputs equal to plain;
+- full model, window below: 21 prompts forced drafts 2709 rows, 0 differing; MTP2 new / old 21 / 21 equal to plain,
+  acceptance 59.7 % both; forced drafts on 2030 + 64 (crossing cells 2048 / 2050: the round that leaves the short
+  path, partial pools at every phase), 4097 + 32 and 9001 + 32-token prompts, B = 3 and 5: 0 differing (65 / 33 / 33
+  rows each).
+FMA contraction: the batched kernels inline the same impl functions as the decode kernels; the forced-draft rows
+(bitwise) are the check that the compiler contracted them the same way.
+
+**Results (whole model, gfx1100, other GPU users stopped; `tools/b1_window.sh` of 2026-12-06 21:02, HEAD 60f34ee, new =
+`XTX_Q4_VATT=1`, old = `=0`, same binary).** decode-bench, real-text prompt, PLE on, 128 tokens, `--runs 2` per
+process, 3 new / old process pairs alternating per depth; tok/s median (min-max):
+
+| depth | mode | new | old | new / old | acceptance |
+|---|---|---|---|---|---|
+| 2048 | plain | 146.1 (66.1-146.7) | 146.4 (145.9-147.2) | 0.998 | - |
+| 2048 | MTP2 | 252.3 (245.5-255.3) | 238.9 (227.9-239.5) | 1.056 | 76.5 % both |
+| 32768 | plain | 143.7 (143.6-144.9) | 144.0 (83.9-145.0) | 0.998 | - |
+| 32768 | MTP2 | 239.9 (233.0-243.2) | 218.0 (217.0-224.3) | 1.101 | 69.4 % both |
+| 131072 | plain | 136.9 (134.8-137.2) | 136.4 (136.4-137.1) | 1.004 | - |
+| 131072 | MTP2 | 186.3 (186.3-190.7) | 169.3 (158.1-174.1) | 1.100 | 50.0 % both |
+
+The MTP2 ranges do not overlap at any depth (new min > old max); plain decode is unchanged (it does not run this
+code; the 66.1 / 83.9 minima are single slow processes). Probe-1 profiles (one per variant and depth), per extra
+verified token:
+
+| depth | verify d/token new / old (ms) | attention family d/token new / old (us) | round d/draft new / old (ms) | launches d/token |
+|---|---|---|---|---|
+| 2048 | +0.607 / +1.197 | +78 / +559 | +0.969 / +1.559 | +4 / +74 |
+| 32768 | +0.803 / +1.222 | +153 / +634 | +1.199 / +1.613 | +4 / +74 |
+| 131072 | +0.884 / +1.551 | +209 / +809 | +1.304 / +1.972 | +4 / +74 |
+
+What remains per extra token (per-site p50, 10 layers): at 32k score +41, gather +86, prep +12, idx_proj +7, attention
++10 us; at 128k score +90 and gather +87 us (both read more with depth: pool scores, selected cells). The rest of the
+verify increment is the extra token's experts (~0.4 ms) and GDN (~0.08 ms).
+
+**Distance from the limit** (window summary, tools/roofline_summary.py; bytes = what the profiler annotates per token:
+weights, distinct experts, K / V, indexer keys; read ceiling 918 GB/s, WMMA peak 115.1 TFLOP/s from prof-calib):
+plain decode 146.1 / 143.7 / 136.9 tok/s = 45.5 / 44.8 / 42.7 % of the 320.7 tok/s that 2862 MB per token allow;
+MTP2 252.3 / 239.9 / 186.3 tok/s = 18.0 / 17.1 / 15.9 % of the bound of its round bytes per emitted token (654 / 656
+/ 786 MB). Prefill (unchanged): warm PP 4555 tok/s on the 34816-token prompt = 22.9 % (FLOPs of the d0 ubatch) to
+44.1 % (d32k ubatch) of the WMMA peak; the profiled ubatches themselves run at 28.3-38.2 %. The MTP2 percentage is low
+by construction: the bound counts only bytes, while an MTP2 round is still mostly a chain of latency-bound launches
+(936 per round before B1, ~800 after).
+- VRAM: device peak 21183 MiB over the window (ctx 133120); per process +26 MB for the new buffers.
+- Default: on since this window (`XTX_Q4_VATT=0` = the old path).
+
+**Not measured / open.** Serving (`xtx serve`) and the replay with the new verify; adaptive draft counts (a3, B = 4)
+at depth and MTP3 / MTP4 speed (B = 5 exactness is covered by the forced runs above); `XTX_DEC_ATTN` other than fdx
+and dense attention (`XTX_Q4_QSA=0`) keep the per-token path; the `XTX_IC=kv` study kernels have no fdxs variant.
+The remaining per-token cost of the scores and the gather grows with depth; a gather shared by the B tokens (their
+selections overlap) would cut the second, at the cost of a different scratch layout per token.
+
+Window command (whole GPU, other GPU users stopped): `tools/b1_window.sh` (~72 min; `WINDOW_TEST=1` = plumbing test
+within 1.3 GiB; `SKIP_BUILD=1` reuses the build).
