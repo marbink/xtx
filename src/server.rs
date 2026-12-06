@@ -1103,7 +1103,7 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               the full draft head, 5.0,0.85,0.05 with --draft-vocab; --mtp-cost-compact for the latter
                               only); --mtp-alpha / --mtp-relax / --mtp-prior
                               tune the moving averages (0.15 / 0.05 / 0.8)
-  --cache-ram MB              host RAM for the prompt cache (default 1024; 0 = off)
+  --cache-ram MB              host RAM for the prompt cache (default 1024; 0 = off; Qwen4: pinned at load)
   --snapshots N               device prompt-cache snapshots (default 4, ~71 MB each on the full model, allocated at load,
                               counted in --budget-mb)
   --anchors on|off            Opt 10 anchor snapshots (default on): the prefill also stops for a snapshot of the recurrent

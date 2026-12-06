@@ -1015,3 +1015,92 @@ pub fn qsa_select_test(a: &[String]) -> Result<()> {
     if bad > 0 { bail!("qsa-select-test failed"); }
     Ok(())
 }
+
+/// Q8b host prompt cache: cost of keeping a device prefix in host RAM (docs/QWEN4.md section 17.1). A device buffer of
+/// --mb MB (default 650 = a ~25k-token full-model entry) split into --regions pieces (default 66 = the full model's
+/// kv_regions count) is copied to host RAM (a) as the Q8b save did: 32 MB pinned staging, double-buffered, extended into
+/// fresh Vecs (glibc mmap threshold 1 MB, as xtx serve), the previous entry dropped; (b) hipMemcpy straight into a pinned
+/// arena (pages of --page MB, allocated once); (c) the same as hipMemcpyAsync on the main stream + one sync. Then the
+/// restore: (d) h2d through the staging buffer from the Vec, (e) h2d straight from the pinned pages. Reports ms and GB/s
+/// (median of --reps), checks the copied bytes.
+pub fn hostcache_bench(a: &[String]) -> Result<()> {
+    extern "C" { fn mallopt(param: i32, value: i32) -> i32; }
+    unsafe { mallopt(-3, 1 << 20); }
+    let h = Hip::new()?;
+    let mb: usize = opt(a, "--mb").map(|v| v.parse().unwrap()).unwrap_or(650).min(900);
+    let nreg: usize = opt(a, "--regions").map(|v| v.parse().unwrap()).unwrap_or(66).max(1);
+    let page: usize = opt(a, "--page").map(|v| v.parse().unwrap()).unwrap_or(32) << 20;
+    let reps: usize = opt(a, "--reps").map(|v| v.parse().unwrap()).unwrap_or(5).max(1);
+    let bytes = mb << 20;
+    let dev = h.alloc(bytes)?;
+    let pat: Vec<u8> = (0..bytes).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    h.h2d(&dev, &pat)?;
+    let rl = bytes / nreg;
+    let regs: Vec<(usize, usize)> = (0..nreg).map(|i| (i * rl, if i + 1 == nreg { bytes - i * rl } else { rl })).collect();
+    let dp = |o: usize| unsafe { (dev.ptr as *mut u8).add(o) } as *mut std::ffi::c_void;
+    let stage = (h.host_pinned(32 << 20)?, [h.event()?, h.event()?]);
+    let med = |v: &mut Vec<f64>| { v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v[v.len() / 2] };
+    let rep = |name: &str, v: &mut Vec<f64>| { let m = med(v); println!("{name:<44} {m:8.1} ms  {:6.2} GB/s  (min {:.1} max {:.1})", bytes as f64 / m / 1e6, v[0], v[v.len() - 1]); };
+    // (a) Q8b save path
+    let mut ta = vec![]; let mut keep: Option<Vec<u8>> = None;
+    for _ in 0..reps {
+        let t = std::time::Instant::now();
+        keep = None;
+        let segs: Vec<(*mut std::ffi::c_void, usize, usize)> = regs.iter().map(|&(o, l)| (dp(o), l, 0)).collect();
+        let mut v = Vec::with_capacity(bytes);
+        crate::server::d2h_segs(&h, Some(&stage), &segs, &mut [&mut v])?;
+        keep = Some(v);
+        ta.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    if keep.as_ref().map(|v| v[..] != pat[..]).unwrap_or(true) { bail!("(a) copied bytes differ"); }
+    rep("(a) staging 32 MB -> fresh Vec (Q8b save)", &mut ta);
+    // pinned arena pages
+    let t = std::time::Instant::now();
+    let npages = bytes.div_ceil(page);
+    let pages: Vec<crate::hip::DevBuf> = (0..npages).map(|_| h.host_pinned(page)).collect::<Result<_>>()?;
+    println!("pinned arena: {npages} pages x {} MB allocated in {:.1} ms", page >> 20, t.elapsed().as_secs_f64() * 1e3);
+    let hp = |o: usize| unsafe { (pages[o / page].ptr as *mut u8).add(o % page) } as *mut std::ffi::c_void;
+    // pieces of the regions split at page boundaries: (device offset, host offset, len)
+    let mut pcs = vec![]; let mut ho = 0;
+    for &(o, l) in &regs { let mut d = 0; while d < l { let n = (l - d).min(page - (ho + d) % page); pcs.push((o + d, ho + d, n)); d += n; } ho += l; }
+    let check = |what: &str| -> Result<()> { for (i, pg) in pages.iter().enumerate() { let n = page.min(bytes - i * page); if unsafe { std::slice::from_raw_parts(pg.ptr as *const u8, n) } != &pat[i * page..i * page + n] { bail!("{what}: copied bytes differ (page {i})"); } } Ok(()) };
+    let mut tb = vec![];
+    for _ in 0..reps {
+        for pg in &pages { unsafe { std::ptr::write_bytes(pg.ptr as *mut u8, 0, pg.bytes) }; }
+        let t = std::time::Instant::now();
+        for &(o, hoff, n) in &pcs { h.d2h_ptr(unsafe { std::slice::from_raw_parts_mut(hp(hoff) as *mut u8, n) }, dp(o))?; }
+        tb.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    check("(b)")?;
+    rep("(b) hipMemcpy -> pinned pages", &mut tb);
+    let mut tc = vec![];
+    for _ in 0..reps {
+        for pg in &pages { unsafe { std::ptr::write_bytes(pg.ptr as *mut u8, 0, pg.bytes) }; }
+        let t = std::time::Instant::now();
+        for &(o, hoff, n) in &pcs { h.d2h_async(hp(hoff), dp(o), n)?; }
+        h.stream_sync()?;
+        tc.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    check("(c)")?;
+    rep("(c) hipMemcpyAsync -> pinned pages + sync", &mut tc);
+    // restores
+    let src = keep.unwrap();
+    let mut td = vec![]; let mut te = vec![];
+    for _ in 0..reps {
+        h.memset(&dev, 0)?;
+        let t = std::time::Instant::now();
+        for &(o, l) in &regs { crate::server::h2d_staged(&h, Some(&stage), dp(o), &src[o..o + l])?; }
+        td.push(t.elapsed().as_secs_f64() * 1e3);
+        h.memset(&dev, 0)?;
+        let t = std::time::Instant::now();
+        for &(o, hoff, n) in &pcs { h.h2d_ptr(dp(o), unsafe { std::slice::from_raw_parts(hp(hoff) as *const u8, n) })?; }
+        h.sync()?;
+        te.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut back = vec![0u8; bytes]; h.d2h(&mut back, &dev)?;
+    if back != pat { bail!("(e) restored bytes differ"); }
+    rep("(d) restore: Vec -> staging -> device", &mut td);
+    rep("(e) restore: pinned pages -> device", &mut te);
+    println!("hostcache-bench: {mb} MB, {nreg} regions, {} pieces, PASS (bytes identical)", pcs.len());
+    Ok(())
+}

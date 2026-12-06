@@ -123,6 +123,7 @@ fn main() -> Result<()> {
         Some("argmax-bench") => ktest::argmax_bench(&a),
         Some("route-bench") => ktest::route_bench(&a),
         Some("gdn-bench") => ktest::gdn_bench(&a),
+        Some("hostcache-bench") => ktest::hostcache_bench(&a),
         Some("moe-bench") => ktest::moe_bench(&a, &a[2]),
         Some("launch-bench") => ktest::launch_bench(&a),
         Some("nr-bench") => ktest::nr_bench(&a),

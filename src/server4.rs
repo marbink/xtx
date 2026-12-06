@@ -13,7 +13,8 @@
 //! divergence point, every --anchor-interval tokens); a request whose prompt extends a live snapshot's prefix resumes
 //! there (KV, MTP KV, indexer and pooled-key caches are position-indexed). A sequence the device leaves is kept in host
 //! RAM (KV + indexer caches of its prefix + the snapshot; Q4::kv_regions) within --cache-ram MB (hard cap, LRU), and a
-//! later request that extends it is restored from there instead of prefilled again.
+//! later request that extends it is restored from there instead of prefilled again. Host entries live in pinned pages
+//! reserved at load (DMA both ways, no staging copy; section 19).
 use super::*;
 use crate::grammar4::Toks4;
 use crate::q4model::{Decoder, Spec as Spec4, Q4};
@@ -21,10 +22,12 @@ use crate::q4model::{Decoder, Spec as Spec4, Q4};
 /// a device snapshot slot (allocated once at load): the recurrent state (Q4::state_regions) after the prefix `toks`
 /// (pos tokens), usable while the device caches hold that prefix (toks a prefix of `cur`: live). kind: Opt 10 reason
 struct Snap4 { pos: usize, valid: bool, buf: DevBuf, toks: Vec<i32>, used: u64, kind: SnapKind }
-/// a host-RAM prompt-cache entry (section 17): the prefix, its recurrent state (state_regions bytes) and the
-/// position-indexed caches of [0, pos) (Q4::kv_regions bytes)
-struct HostE4 { toks: Vec<i32>, state: Vec<u8>, kv: Vec<u8>, used: u64 }
-impl HostE4 { fn bytes(&self) -> usize { self.state.capacity() + self.kv.capacity() + 4 * self.toks.capacity() + std::mem::size_of::<Self>() } }
+/// a host-RAM prompt-cache entry (section 17): the prefix and, in its pinned pages (in order), the position-indexed
+/// caches of [0, pos) (Q4::kv_regions bytes, kv of them) followed by its recurrent state (state_regions bytes)
+struct HostE4 { toks: Vec<i32>, pages: Vec<usize>, kv: usize, state: usize, used: u64 }
+/// page of the host prompt cache (section 17.1): pinned host memory, all allocated at load (pinning runs at ~0.6-1.8 GB/s,
+/// too slow for the request path), never freed, reused after evictions; an entry is a list of pages (no fragmentation)
+const HPAGE: usize = 16 << 20;
 
 fn pa(ptr: *mut c_void, off: usize) -> *mut c_void { unsafe { (ptr as *mut u8).add(off) as *mut c_void } }
 
@@ -39,10 +42,10 @@ pub(super) struct Engine4<'a, 'g> {
     cur: Vec<i32>, snaps: Vec<Snap4>, clock: u64, eog: Vec<i32>, sh: Arc<Shared>, log: bool,
     vram_base: usize, vram_peak: usize, total: usize,
     force_tc: bool, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
-    /// host-RAM prompt cache (hard cap host_budget bytes, counted as allocated capacity) + pinned staging buffer
-    host: Vec<HostE4>, host_budget: usize, stage: Option<(DevBuf, [crate::hip::Event; 2])>,
+    /// host-RAM prompt cache: entries, hard cap (bytes), the pinned pages (allocated <= host_pages_max) and the free ones
+    host: Vec<HostE4>, host_budget: usize, hpages: Vec<DevBuf>, hfree: Vec<usize>, host_pages_max: usize,
     /// Opt 10 anchors (as Qwen3.6): policy, <|im_start|> id, counters, device MB per snapshot
-    ac: AnchorCfg, im_start: Option<i32>, cs: CacheStats, snap_mb: f64, rss_base: u64,
+    ac: AnchorCfg, im_start: Option<i32>, cs: CacheStats, snap_mb: f64, rss_base: u64, test_max_new: usize,
 }
 
 /// argmax over the tokens whose bit is set (lowest id on ties, as the device argmax)
@@ -126,38 +129,67 @@ impl<'a, 'g> Engine4<'a, 'g> {
         v.dedup_by_key(|x| x.0);
         v
     }
-    fn host_bytes(&self) -> usize { self.host.iter().map(|e| e.bytes()).sum() }
-    /// bytes of a host entry at pos (kv + state + tokens + bookkeeping), the hard-cap unit
-    fn entry_need(&self, pos: usize) -> usize {
-        self.m.kv_regions(pos).iter().map(|r| r.1).sum::<usize>() + self.snaps.first().map(|s| s.buf.bytes).unwrap_or(0) + 4 * pos + std::mem::size_of::<HostE4>()
+    /// host RAM the entries hold: their pinned pages + token lists (the reserved pinned pages: hpages.len() * HPAGE; both
+    /// together stay <= --cache-ram MB)
+    fn host_bytes(&self) -> usize { (self.hpages.len() - self.hfree.len()) * HPAGE + self.host.iter().map(|e| 4 * e.toks.capacity()).sum::<usize>() }
+    /// pinned pages of a host entry at pos (kv + state)
+    fn entry_pages(&self, pos: usize) -> usize {
+        (self.m.kv_regions(pos).iter().map(|r| r.1).sum::<usize>() + self.snaps.first().map(|s| s.buf.bytes).unwrap_or(0)).div_ceil(HPAGE)
+    }
+    /// the copy pieces of entry e: device regions (kv_regions(pos) then the state, laid out in that order) split at the
+    /// page boundaries -> (device address, host address, bytes)
+    fn entry_pieces(&self, e: &HostE4, regions: &[(*mut c_void, usize)]) -> Result<Vec<(*mut c_void, *mut c_void, usize)>> {
+        let mut v = vec![];
+        let mut ho = 0usize;
+        for &(dp, len) in regions {
+            let mut d = 0;
+            while d < len {
+                let (pg, off) = ((ho + d) / HPAGE, (ho + d) % HPAGE);
+                if pg >= e.pages.len() { bail!("host prompt cache: entry of {} pages too small", e.pages.len()); }
+                let n = (len - d).min(HPAGE - off);
+                v.push((pa(dp, d), pa(self.hpages[e.pages[pg]].ptr, off), n));
+                d += n;
+            }
+            ho += len;
+        }
+        Ok(v)
+    }
+    /// n free pinned pages for a new entry (LRU evictions until there are n)
+    fn take_pages(&mut self, n: usize) -> Result<Vec<usize>> {
+        while self.hfree.len() < n {
+            let i = (0..self.host.len()).min_by_key(|&i| self.host[i].used).context("host prompt cache: no entry to evict")?;
+            let e = self.host.remove(i);
+            self.hfree.extend(e.pages);
+        }
+        Ok(self.hfree.split_off(self.hfree.len() - n))
     }
     /// keep the device sequence in host RAM: the longest live snapshot (>= 512 tokens) with the caches of its prefix.
     /// LRU eviction keeps the total <= --cache-ram (allocated bytes; entries are allocated with exact capacity)
     fn save_to_host(&mut self) -> Result<()> {
-        if self.host_budget == 0 { return Ok(()); }
+        if self.host_pages_max == 0 { return Ok(()); }
         let Some(si) = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
         let pos = self.snaps[si].pos;
         if pos < 512 || pos > self.cur.len() || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.cur[..pos]) { return Ok(()); }
-        let need = self.entry_need(pos);
-        if need > self.host_budget { if self.log { println!("prompt cache: {pos} tokens need {} MB > --cache-ram", need >> 20); } return Ok(()); }
-        while self.host_bytes() + need > self.host_budget {
-            let i = (0..self.host.len()).min_by_key(|&i| self.host[i].used).unwrap();
-            self.host.remove(i);
-        }
+        let need = self.entry_pages(pos);
+        if need > self.host_pages_max { if self.log { println!("prompt cache: {pos} tokens need {} MB > --cache-ram", need * HPAGE >> 20); } return Ok(()); }
         let t0 = Instant::now();
-        self.h.sync()?;
-        let regions = self.m.kv_regions(pos);
-        let kvb: usize = regions.iter().map(|r| r.1).sum();
-        let mut segs: Vec<(*mut c_void, usize, usize)> = regions.into_iter().map(|(dp, len)| (dp, len, 0)).collect();
+        let pages = self.take_pages(need)?;
+        // DMA straight into the pinned pages (no staging copy, no page faults): ~22 GB/s (section 17.1)
+        let mut regions = self.m.kv_regions(pos);
+        let kv: usize = regions.iter().map(|r| r.1).sum();
         let sb = &self.snaps[si].buf;
-        segs.push((sb.ptr, sb.bytes, 1));
-        let (mut kv, mut state) = (Vec::with_capacity(kvb), Vec::with_capacity(sb.bytes));
-        crate::server::d2h_segs(self.h, self.stage.as_ref(), &segs, &mut [&mut kv, &mut state])?;
-        if kv.len() != kvb || state.len() != sb.bytes { bail!("host prompt cache: copied {} + {} bytes, expected {kvb} + {}", kv.len(), state.len(), sb.bytes); }
+        regions.push((sb.ptr, sb.bytes));
         self.clock += 1;
-        self.host.push(HostE4 { toks: self.cur[..pos].to_vec(), state, kv, used: self.clock });
+        let e = HostE4 { toks: self.cur[..pos].to_vec(), pages, kv, state: sb.bytes, used: self.clock };
+        let r = (|| -> Result<()> {
+            for (dp, hp, n) in self.entry_pieces(&e, &regions)? { self.h.d2h_async(hp, dp, n)?; }
+            self.h.stream_sync()
+        })();
+        if let Err(x) = r { self.hfree.extend(e.pages); return Err(x); }
+        self.host.push(e);
         self.cs.host_saves += 1; self.cs.save_ms += t0.elapsed().as_secs_f64() * 1e3;
-        if self.log { println!("prompt cache: saved {pos} tokens to host RAM ({} MB; {} entries, {} MB of {} MB)", need >> 20, self.host.len(), self.host_bytes() >> 20, self.host_budget >> 20); }
+        if self.log { println!("prompt cache: saved {pos} tokens to host RAM ({} MB; {} entries, {} MB of {} MB) in {:.1} ms", need * HPAGE >> 20, self.host.len(),
+                               self.host_bytes() >> 20, self.host_budget >> 20, t0.elapsed().as_secs_f64() * 1e3); }
         Ok(())
     }
     fn cache_info(&self) -> Value {
@@ -171,7 +203,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             "hits": {"end": c.hit_end, "anchor": c.hit_anchor, "host": c.hit_host, "miss": c.miss}, "anchor_hit_tokens": c.anchor_tokens,
             "anchors_taken": {"head": c.taken[3], "branch": c.taken[2], "interval": c.taken[1]},
             "host_saves": c.host_saves, "host_restores": c.host_restores, "host_entries": self.host.len(), "host_mb": self.host_bytes() >> 20,
-            "host_budget_mb": self.host_budget >> 20, "evicted_live": c.evicted_live, "snapshot_ms": (c.snap_ms * 10.0).round() / 10.0,
+            "host_budget_mb": self.host_budget >> 20, "host_pinned_mb": self.hpages.len() * HPAGE >> 20, "evicted_live": c.evicted_live, "snapshot_ms": (c.snap_ms * 10.0).round() / 10.0,
             "host_save_ms": c.save_ms.round(), "host_restore_ms": c.restore_ms.round(), "pool": pool})
     }
     /// bring the device to a state that holds a prefix of `prompt` (< prompt.len()): a host-RAM entry, a live device
@@ -199,21 +231,16 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     self.cur = prompt[..hpos].to_vec();
                     // the recurrent state through a pool slot (no allocation), which then is a valid snapshot at hpos
                     let si = self.snap_slot();
-                    let (state, kv) = (std::mem::take(&mut self.host[hi].state), std::mem::take(&mut self.host[hi].kv));
-                    let r = (|| -> Result<()> {
-                        if state.len() != self.snaps[si].buf.bytes { bail!("host entry state {} bytes != snapshot {}", state.len(), self.snaps[si].buf.bytes); }
-                        crate::server::h2d_staged(self.h, self.stage.as_ref(), self.snaps[si].buf.ptr, &state)?;
-                        self.snap_copy(si, false)?;
-                        let mut off = 0;
-                        for (dp, len) in self.m.kv_regions(hpos) {
-                            if off + len > kv.len() { bail!("host entry KV too small"); }
-                            crate::server::h2d_staged(self.h, self.stage.as_ref(), dp, &kv[off..off + len])?;
-                            off += len;
-                        }
-                        self.m.set_pos(self.h, hpos)
-                    })();
-                    self.host[hi].state = state; self.host[hi].kv = kv;
-                    r?;
+                    let e = &self.host[hi];
+                    let mut regions = self.m.kv_regions(hpos);
+                    let kvb: usize = regions.iter().map(|r| r.1).sum();
+                    if kvb != e.kv || e.state != self.snaps[si].buf.bytes { bail!("host entry {} + {} bytes != {kvb} + {}", e.kv, e.state, self.snaps[si].buf.bytes); }
+                    regions.push((self.snaps[si].buf.ptr, e.state));
+                    // pinned pages -> device (KV in place, the state into pool slot si), then the slot into the live state
+                    for (dp, hp, n) in self.entry_pieces(e, &regions)? { self.h.h2d_async(dp, hp, n)?; }
+                    self.h.stream_sync()?;
+                    self.snap_copy(si, false)?;
+                    self.m.set_pos(self.h, hpos)?;
                     self.clock += 1;
                     self.host[hi].used = self.clock;
                     let toks = self.cur.clone();
@@ -267,7 +294,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
         let t0 = Instant::now();
+        let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
         let (reused, l0) = self.prepare(&r.prompt)?;
+        let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.cs.requests += 1; self.cs.prompt_tokens += p as u64; self.cs.cache_tokens += reused as u64; self.cs.prefill_tokens += (p - reused) as u64;
         // prefill up to the last prompt token in pieces (cancellable), stopping at the Opt 10 anchor positions and at the
         // end for a snapshot, then the last token
@@ -315,6 +344,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let stops: Vec<i32> = if r.ignore_eos { vec![] } else { self.eog.clone() };
+        // test hook XTX_TEST_MAX_NEW=N: at most N generated tokens (prompt-cache studies with a partial model replaying
+        // recorded conversations: the cache policy depends on the prompts only, the generation is not wanted)
+        let max_new = r.max_new.min(self.test_max_new);
         let mut seq: Vec<i32> = r.prompt.clone();   // committed tokens (positions 0..seq.len())
         let mut pending = first;                    // emitted, not yet committed
         let mut emit = vec![first];
@@ -329,13 +361,13 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 if stops.contains(&t) { finish = "stop"; break 'outer; }
                 out.push(t);
                 if r.q4text { crate::toolparse::q4_push(self.tk, &self.k, t, &mut bytes); } else { bytes.extend(self.tk.token_bytes(t)); }
-                if out.len() >= r.max_new { break; }
+                if out.len() >= max_new { break; }
             }
             let old_len = dec.text.len();
             dec.feed(&bytes);
             let text_now = dec.text.as_str();
             if let Some((cut, w)) = first_stop(text_now, old_len, &r.stops) { stop_cut = Some(cut); stop_word = w.clone(); finish = "stop"; break; }
-            if out.len() >= r.max_new { break; }
+            if out.len() >= max_new { break; }
             // only EOG can follow a complete tool-call grammar (llama.cpp samples it next)
             if grammar.as_ref().map(|g| g.g.finished()).unwrap_or(false) { finish = "stop"; break; }
             let hold = r.stops.iter().map(|s| partial_stop(text_now, s)).max().unwrap_or(0);
@@ -439,8 +471,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(c) = stop_cut { text.truncate(c); }
         probs.truncate(out.len());
-        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}, grammar {}, {}",
-                               out.len(), if grammar.is_some() { "on" } else { "off" }, if samp { "sampled" } else { "greedy" }); }
+        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}, grammar {}, {}; \
+                                prompt {prompt_ms:.1} ms (prepare {prep_ms:.1}: host save {:.1}, host restore {:.1}; snapshots {:.1})",
+                               out.len(), if grammar.is_some() { "on" } else { "off" }, if samp { "sampled" } else { "greedy" },
+                               self.cs.save_ms - save0, self.cs.restore_ms - rest0, self.cs.snap_ms - snap0); }
         Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs,
             t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac } })
     }
@@ -531,7 +565,12 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     println!("prompt cache: {nsnap} device snapshots x {snap_mb:.1} MB = {:.1} MB VRAM (GDN conv + state, PLE ring, MTP row); host RAM cache {cache_ram} MB \
               (KV + indexer caches {:.1} KB per token + {snap_mb:.1} MB state per entry); anchors {}", nsnap as f64 * snap_mb, kv_tok / 1024.0,
              if ac.on { "on" } else { "off" });
-    let stage = if cache_ram > 0 { Some((h.host_pinned(32 << 20)?, [h.event()?, h.event()?])) } else { None };
+    // host prompt cache pages: at most --cache-ram MB minus 1/64 (the token lists: 4 B per token, < 1/64 of the >= 256 B
+    // per token of the pages), so the allocated pages + the token lists stay <= --cache-ram MB (hard cap)
+    let host_pages_max = if cache_ram > 0 && kv_tok >= 256.0 { ((cache_ram << 20) - ((cache_ram << 20) >> 6)) / HPAGE } else { 0 };
+    let t = Instant::now();
+    let hpages: Vec<DevBuf> = (0..host_pages_max).map(|_| h.host_pinned(HPAGE)).collect::<Result<_>>()?;
+    if host_pages_max > 0 { println!("prompt cache: {} MB of pinned host RAM ({host_pages_max} pages) in {:.0} ms", host_pages_max * HPAGE >> 20, t.elapsed().as_secs_f64() * 1e3); }
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB", used_load >> 20, (used_load - (total - free0)) >> 20);
     if vram_limit > 0 && (used_load >> 20) > vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {vram_limit}", used_load >> 20); }
@@ -542,7 +581,8 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0, "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
-        host: vec![], host_budget: cache_ram << 20, stage, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0 };
+        host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,
+        test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) };
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }

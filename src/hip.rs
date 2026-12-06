@@ -166,6 +166,10 @@ impl Hip {
     pub fn d2h_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 2, self.stream) }, "memcpy d2h async")
     }
+    /// asynchronous host -> device copy on the stream (pinned src: a DMA, the host returns at once)
+    pub fn h2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 1, self.stream) }, "memcpy h2d async")
+    }
     /// asynchronous device -> device copy on the stream
     pub fn d2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 3, self.stream) }, "memcpy d2d async")
