@@ -753,13 +753,15 @@ pub struct Spec {
     ev: crate::hip::Event,
     /// draft count of the last round (spec_fixup needs it)
     pub last_nd: usize,
+    /// idea N1: host n-gram (prompt lookup) drafts gated against the MTP drafts (XTX_Q4_NGRAM=1); None: MTP drafts only
+    pub ng: Option<crate::ngdraft::NgDraft>,
 }
 impl Spec {
     pub fn new(m: &Q4, h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0 })
+        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0, ng: None })
     }
     /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
@@ -776,7 +778,13 @@ impl Spec {
         Ok(self)
     }
     /// start of a generation: the adaptive policy forgets its acceptance history
-    pub fn reset(&mut self) { self.pol.reset(); }
+    pub fn reset(&mut self) { self.pol.reset(); if let Some(n) = self.ng.as_mut() { n.reset(); } }
+    /// XTX_Q4_NGRAM=1 / --ngram (src/ngdraft.rs): n-gram drafts of up to D <= BMAX - 1 tokens, verified like the MTP drafts
+    pub fn with_ngram(mut self, a: &[String]) -> Result<Self> {
+        self.ng = crate::ngdraft::NgDraft::from_env(a, BMAX - 1)?;
+        if let Some(n) = &self.ng { println!("{}", n.describe()); }
+        Ok(self)
+    }
     /// compact draft head for the drafts of this Spec (set before the first round: graphs are captured with it)
     pub fn with_draft(mut self, dh: Option<DHead>) -> Result<Self> {
         if !self.g.is_empty() { bail!("with_draft after round graphs were captured"); }
@@ -815,10 +823,27 @@ impl Spec {
     /// forced: test mode, these draft tokens replace the MTP drafts (eager). Returns the emitted tokens (pending + the
     /// accepted drafts); the new pending token is the last target.
     pub fn round(&mut self, m: &Q4, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>) -> Result<(Vec<i32>, i32)> {
+        // n-gram drafts (idea N1): the gate picks them over the MTP drafts; they take the forced-draft path (host-supplied
+        // drafts, the same exact verify). Test-forced drafts keep their path (and their fixed count).
+        let prop: Option<Vec<i32>> = if forced.is_none() { self.ng.as_mut().and_then(|n| n.propose(hist, pending, m.vocab() as i32)) } else { None };
+        let ng_round = prop.is_some();
+        let forced = prop.as_deref().or(forced);
+        let (out, nx) = self.round_inner(m, h, hist, pending, forced, ng_round)?;
+        if let Some(n) = self.ng.as_mut() {
+            if forced.is_none() || ng_round {
+                let mut after = out[1..].to_vec();
+                after.push(nx);
+                n.observe(&after);
+            }
+        }
+        Ok((out, nx))
+    }
+
+    fn round_inner(&mut self, m: &Q4, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>, ng_round: bool) -> Result<(Vec<i32>, i32)> {
         let vb = m.vb();
         let pos = hist.len() + m.pos_shift.get();
-        // draft count of this round (forced drafts: always nd); never past the context end
-        let nd = if forced.is_some() { self.nd } else { self.pol.choose(pos).min(self.nd) }.min(m.ctx.saturating_sub(pos + 1));
+        // draft count of this round (test-forced drafts: always nd; n-gram drafts: their length); never past the context end
+        let nd = if ng_round { forced.unwrap().len() } else if forced.is_some() { self.nd } else { self.pol.choose(pos).min(self.nd) }.min(m.ctx.saturating_sub(pos + 1));
         let nb = nd + 1;
         let nv = m.vocab() as i32;
         // host guards (always): positions of the round inside the caches, token ids inside the vocabulary
@@ -880,7 +905,7 @@ impl Spec {
             if p2 != pos + res[0] as usize + 1 { bail!("XTX_CHECK: pos {p2} after the round, expected {}", pos + res[0] as usize + 1); }
         }
         let n = res[0] as usize;
-        self.pol.observe(nd, n);
+        if !ng_round { self.pol.observe(nd, n); }
         self.last_nd = nd;
         let mut out = vec![pending];
         out.extend_from_slice(&res[1..1 + n]);

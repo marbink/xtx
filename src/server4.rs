@@ -463,6 +463,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             }
         }
         let (dr, ac) = if self.spec.is_some() { let s = m.spec_stats(h)?; m.spec_end(h)?; s } else { (0, 0) };
+        let ngs = self.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| format!(", {}", n.stats())).unwrap_or_default();
         h.sync()?;
         let gen_ms = t1.elapsed().as_secs_f64() * 1e3;
         self.cur = seq;
@@ -471,7 +472,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if let Some(c) = stop_cut { text.truncate(c); }
         probs.truncate(out.len());
-        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}, grammar {}, {}; \
+        if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}{ngs}, grammar {}, {}; \
                                 prompt {prompt_ms:.1} ms (prepare {prep_ms:.1}: host save {:.1}, host restore {:.1}; snapshots {:.1})",
                                out.len(), if grammar.is_some() { "on" } else { "off" }, if samp { "sampled" } else { "greedy" },
                                self.cs.save_ms - save0, self.cs.restore_ms - rest0, self.cs.snap_ms - snap0); }
@@ -553,7 +554,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let dec = Decoder::new(&m, &h, graphs)?;
     let spec = if nd > 0 {
         let dh = m.draft_head_args(&h, a)?;
-        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, "off")?;
+        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?;
         println!("mtp: {nd} drafts per round ({})", sp.pol.describe());
         Some(sp)
     } else { None };
@@ -643,6 +644,9 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         info["prompt_cache"] = e.cache_info();
         info["requests"] = json!(e.n_req); info["cancelled"] = json!(e.n_cancel); info["errors"] = json!(e.n_err);
         info["grammar_fixups"] = json!(e.n_fixups); info["grammar_rollbacks"] = json!(e.n_rollbacks);
+        if let Some(n) = e.spec.as_ref().and_then(|s| s.ng.as_ref()) {
+            info["ngram"] = json!({"ng_rounds": n.tot[0], "mtp_rounds": n.tot[1], "ng_tokens": n.tot[2], "mtp_tokens": n.tot[3]});
+        }
     }
     Ok(())
 }

@@ -1387,3 +1387,38 @@ previous patched reference server (`server_tool_text_protected` / `tool_text_tok
   raw `/completion` prompt are not protected (the client writes the whole prompt there), and `/apply-template` renders
   the Qwen3.6 template. There is no kill switch. Not yet checked on the GPU server: a request with a hostile tool
   result through `xtx serve` (prompt token count, `/slots`, cache hits).
+
+## 25. N-gram (prompt lookup) drafting gated against MTP (idea N1)
+
+Probe 2 (section 20) measured, on recorded agent traffic, how often the continuation of the longest earlier match of the last
+k = 4..2 context tokens equals the next tokens. With the post-B1 costs (extra verify row 0.61 ms, MTP2 round 8.9 ms, plain
+step 6.65 ms) a gated hybrid (n-gram verify when the expected tokens per ms beat MTP2, else the MTP round) gained +16-25 % over
+MTP2 at D = 4 on tool-call turns and about +3-8 % on text turns (optimistic: the recorded replies come from another model).
+
+Implementation (default OFF; `XTX_Q4_NGRAM=1` or `--ngram` on `generate` / `serve`):
+
+- `src/ngdraft.rs` (CPU only, unit tested): a hash index per k = 4, 3, 2 of the most recent earlier occurrence of every k-gram of
+  the committed context (prompt + generated tokens + the pending token), maintained incrementally; a lookup tries k = 4, then 3,
+  then 2 and proposes up to D = 4 following tokens (clipped to the context). Anything but an append (new request, other prompt
+  after a cache hit) rebuilds the index; a replaced pending token (grammar fix-up) is harmless (the index only holds grams that
+  end before the last token).
+- Gate: use the proposal of length l when (EMA + 1) / (plain + row * l) > tokens_per_MTP_round / mtp_round, with EMA = 0.3 average
+  of the accepted length of the recent proposals (scored after the fact, also when MTP drafted; the tokens known after the
+  pending one are the emitted drafts plus the next pending token) and tokens_per_MTP_round an EMA (0.1) of the MTP rounds.
+  Costs: `XTX_Q4_NGRAM_COST=plain,row,mtp_round` (ms; default 6.65,0.61,8.9); `XTX_Q4_NGRAM_D` (4), `XTX_Q4_NGRAM_K` (4);
+  `XTX_Q4_NGRAM_GATE=always` uses every proposal and `XTX_Q4_NGRAM_KMIN=1` backs off to single tokens; with the gate off a missing match proposes a pseudo-random slice of the context (rejected drafts of every length: rollback stress).
+- `Spec::round` (src/q4spec.rs) asks the drafter first; a chosen proposal takes the existing forced-draft path of the same round
+  function: the proposal is written to vt[1..], the PLE rows of [pending] + drafts are gathered on the host from that token list
+  (as for MTP drafts, after the copy of vt), then the same batched verify, `spec_accept`, MTP ingest of the B rows, `gdn_replay`
+  (partial accepts) and `q4_spec_finish` run. The verify of B = 1 + nd rows is bit-identical to nd + 1 decode steps whatever the
+  drafts are, so the output cannot depend on this feature; with sampling the verify rows are sampled with the per-(seed, position)
+  RNG and a draft is accepted iff it equals the sampled token (unchanged rule, unchanged distribution, seeded output identical
+  on / off). The MTP state stays consistent: the MTP block's K / V and indexer keys of every verified token are written by the
+  ingest of the round from (pend, trunk residual), independent of where the drafts came from; the MTP drafts of the next round
+  start from the new pend / dpos. The adaptive MTP draft-count policy is not fed by n-gram rounds. Grammar fix-ups
+  (`spec_fixup`) work on n-gram rounds unchanged (the round reports its draft count).
+- Counters: `generate` prints `n-gram: X of Y rounds ...` with the accepted-length histogram; `serve --log-requests` adds the same
+  to the request line and `/health` has `ngram` (cumulative rounds and tokens of n-gram / MTP rounds).
+- Window: `tools/n1_window.sh` (identity of the 21 prompts with XTX_CHECK=1 gated and gate-off, serve identity of greedy / seeded
+  sampling / penalties / forced grammar with tools/n1_serve_ident.py, alternating-process speed of the 21 prompts and of the
+  private replay), `tools/n1_summary.py`.
