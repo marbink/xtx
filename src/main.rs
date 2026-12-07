@@ -13,6 +13,7 @@ mod grammar;
 mod grammar4;
 mod chat4;
 mod ngram;
+mod ngdraft;
 mod toolparse;
 mod dvocab;
 mod adapt;
@@ -42,7 +43,7 @@ const USAGE: &str = "usage:
   Qwen4 (qwen4exp) models: decode-bench and generate take --ple on|off|auto (default auto = on if the PLE table split is
   present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers) --pp-reps R (warm prefill median); --mtp N [DRAFT]
   (decode-bench: --mtp list of N / aN = adaptive with at most N, x --draft-variants N[@K],..; --profile-nd 0,1,2 = draft counts
-  of the profiled rounds; --mtp-adaptive on|step;
+  of the profiled rounds; --mtp-adaptive on|step; generate / serve: --ngram or XTX_Q4_NGRAM=1 (n-gram drafts gated against MTP, --ngram-d D --ngram-k K --ngram-cost plain,row,mtp ms);
   Qwen4: --mtp 2 is the measured best, the draft head defaults to 32768 rows, docs/QWEN4.md 13.1);
   generate --auto-chat (raw / *.chat.txt / *.nothink.txt per prompt file); no chat server yet
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]      (group = 32 elements)

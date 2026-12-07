@@ -448,7 +448,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let mut spec = if nd > 0 {
         let dh = m.draft_head_args(&h, a)?;
         if let Some(d) = &dh { println!("draft head: {} ids, full head in draft steps < {}, {:.1} MB", d.label, d.full_steps, d.bytes as f64 / 1e6); }
-        let sp = crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?;
+        let sp = crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?;
         if sp.pol.on() { println!("mtp policy: {}", sp.pol.describe()); }
         Some(sp)
     } else { None };
@@ -544,6 +544,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
                 let pol = spec.as_ref().filter(|s| s.pol.on()).map(|s| format!(", rounds per nd {}", s.pol.hist_str())).unwrap_or_default();
                 println!("MTP: {rounds} rounds, drafted {dr}, accepted {ac} ({:.1} %), {:.2} tokens per round{pol}",
                          100.0 * ac as f64 / dr.max(1) as f64, (out.len() - 1) as f64 / rounds.max(1) as f64);
+                if let Some(n) = spec.as_ref().and_then(|s| s.ng.as_ref()) { println!("{}", n.stats()); }
             }
             println!("generated ids: {}", out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
             println!("generated text: {:?}", tk.decode(&out));
