@@ -1387,3 +1387,67 @@ previous patched reference server (`server_tool_text_protected` / `tool_text_tok
   raw `/completion` prompt are not protected (the client writes the whole prompt there), and `/apply-template` renders
   the Qwen3.6 template. There is no kill switch. Not yet checked on the GPU server: a request with a hostile tool
   result through `xtx serve` (prompt token count, `/slots`, cache hits).
+
+## 25. Per-kernel roofline: where are we farthest from the hardware limit (R1)
+
+(Numbered 25 here because the F1 branch has a section 24; renumber on merge if needed.)
+
+Tools: `tools/roofline_kernels.py` (report from any stamp-profiler JSON), `tools/r1_window.sh` + `tools/r1_summary.py`
+(the window that adds the missing microbenchmarks), annotations of the MTP verify in `src/q4spec.rs`.
+
+**The tool.** For every op family of a step (role x layer type x phase, aggregated over layers; `--kernels` also per
+kernel) it prints: launches per step / round, measured us (p50 and mean of the stamp-attributed time, which contains one
+launch boundary), annotated MB and GFLOP, the theoretical minimum `max(bytes / read ceiling, FLOPs / WMMA peak,
+launches x 2.7 us)` (ceilings from the profile's own prof-calib: 918 GB/s, 115.1 TFLOP/s), achieved GB/s and % of the
+ceiling, % of the WMMA peak, the gap (measured - minimum), `gap-b` (the gap after also charging one launch boundary per
+launch: what is left if the launch structure is kept), the gap as % of the step, and a class (bandwidth-bound /
+compute-bound at >= 75 % of that ceiling; latency/launch-bound; tail/occupancy-suspect = below the ceiling with fewer
+than 2 workgroups per CU or a ragged last wave; "below ceiling" otherwise; unannotated). Tables are sorted by gap;
+a group table (hc mixers, MoE, attention + indexer, GDN, head, drafter, PLE) comes first.
+`python3 tools/roofline_kernels.py --window OUTDIR` (b1 / probe / r1 windows: `prof_p1_*.json` + `prof_p8.json`).
+
+Data caveats (facts about the existing profiles): the batched verify GEMVs (attn_qkv / attn_out / gdn_* / hc_* /
+router / lm_head) carried no bytes / FLOPs, so the tool takes them from the same layer + role of the plain decode step of
+the same file (weights are read once per batch; marked `*`), and for prefill the hc mixer kernels use the unique-traffic
+estimates of section 21 (marked `~`). `src/q4spec.rs` now annotates them (only evaluated when profiling, the engine's
+default path is unchanged), plus the GDN op's state bytes. The first-pass numbers below use the borrowed values. Rows
+without any bytes only have the launch floor as minimum, so their gap is a lower bound. This also corrects the
+"MTP2 at 16-18 % of its bound" of the first roofline summary: with the verify GEMV bytes included (3687 MB per
+2.51-token round, an estimate) the 252 tok/s at depth 2k is ~40 % of the 625 tok/s bound; plain decode is 146 of
+320 tok/s (46 %, 2862 MB per step, fact).
+
+**First pass (existing data: b1 window, new variant; depth 2k unless noted; attributed ms).** Plain step 6.70 ms vs
+3.12 ms of annotated bytes at the ceiling (sum of per-op minima 3.68 ms; wall 6.85 ms). MTP2 round (B = 3) 9.24 ms
+attributed vs 4.02 ms of bytes (wall 3.917 ms/token x 2.51 = 9.83 ms: ~0.6 ms per round is outside any kernel).
+Prefill ub 2048: 374 ms vs 147 ms of per-op minima. The head GEMV is at the ceiling (417 MB, 470 us = 887 GB/s; verify
+B = 3: 492 us), so the weight-streaming giants are fine; the gap is spread over many small ops (no op above 6 % of a
+step):
+
+| # | where | measured vs minimum | gap (share of step) | class | hypothesis (estimate) | measurement that settles it |
+|---|---|---|---|---|---|---|
+| 1 | MoE routed + shared GEMV (gate/up, down), 200 launches | round: 2367 us vs 1247 (54 % / 50 % of 918 GB/s at 6.1 / 5.1 MB per launch); plain: 1331 vs 628 (52 % / 40 %) | 1120 us (12.1 %) round; 703 us (10.5 %) plain | bandwidth, below ceiling | per-launch size is 2-9 MB: ramp-up + tail of a 2-6 MB stream, the separate shared-expert launch (243 us per step), p50 vs mean skew at B = 1 verify (moe_down mean 798 vs p50 553) | `r1_window.sh mb`: bench-gemv moe_*_e8/e16/e32 vs the bench-read size ladder at the same MiB: equal -> size effect only (fusing, F1, is the lever), below -> kernel MLP (G1) |
+| 2 | hc mixers decode / verify (q4_up_mix, q4_hc_down, q4_hc_pre), 244 launches | round: 1508 us vs 658 | 850 us (9.2 %) round; 710 us (10.6 %) plain | latency/launch + tail | 2.2 MB per kernel on 64 / 65 workgroups (96 CUs): one under-filled wave, 31 % / 38 % of the ceiling; hc_pre has no bytes (4.3 us each x 82) | bench-read 2 MiB at 64 vs 96 / 192 WGs (ladder row) = ceiling of such a kernel; then a 2-wave split of q4_up_mix / q4_hc_down |
+| 3 | GDN: gdn_bw_q4 scan + qkvz + out, 120 launches (decode and verify) | round: 1977 us vs ~1047 | 930 us (10.1 %) round; 574 us (8.6 %) plain | tail/occupancy + below ceiling | scan runs 32 workgroups x 1024 threads (one per head, 64 CUs idle): 11.5 us decode, 14.8 us B = 3 for 4.5 MB (46 % of ceiling); qkvz at 68-80 %, gdn_out (8.9 MB, grid 512, t16 w2) at 53 % | bench-gemv gdn_qkvz / gdn_out B = 1, 3 vs ladder; scan: split the head dimension over 2 WGs (needs an exactness check) |
+| 4 | router (q4_router, 2.1 MB F32, 65 workgroups), 40 launches | round 440 us vs 108 (21 % of ceiling) | 332 us (3.6 %) round; 281 us (4.2 %) plain | latency + tail | 257 rows / 4 per WG = 65 WGs, a single wave over 96 CUs, 8-11 us for a 2.3 us stream | bench-gemv router vs ladder 2 MiB; 2 rows per WG test |
+| 5 | QSA index chain (kv_gather, idx_select, idx_score), 30 launches | round: 345 us at 2k -> 630 us at 32k -> 917 us at 128k (vs ~80 floor) | 3.7 % -> 6.5 % -> 9.1 % of the round | latency, depth-scaling | idx_select is one workgroup per token (12 us at 2k, 31 us at 128k plain), idx_score reads the whole pool (annotated only 0.2 MB), kv_gather 12-35 us | annotate idx_score bytes (pool keys x B); microbench select at pool 512 / 8k / 32k; parallel top-k |
+| 6 | decode / verify attention (fdx_hh B = 1, fdxs_hh B = 3), 10 layers | 235 us vs 46 (19 %); B = 3: 259 vs 137 (53 %) | 190 us (2.8 %) plain; 122 us (1.3 %) round | tail/occupancy | grid [1,2,9] = 18 WGs (54 at B = 3) on 96 CUs even though QSA keeps the key set at ~2k | `r1_window.sh mb` fattn-bench --dec 1 / 3 KV GB/s; raise nsplit |
+| 7 | round tail, single-block kernels + out-of-kernel time | q4_argmax_rows 58 us (grid = B WGs over 248k logits; plain argmax_mb 6.7 us), gdn_replay 61, q4_posv 14, spec_finish 12, mtp_in 14.5 ; wall - attributed ~0.6 ms | ~230 us (2.5 %) + ~600 us (6 %) | latency | one WG per row scans the vocabulary; ~30 us gap between graphs (b2b p50 30 us) | reuse argmax_mb's multi-block form for B rows; cost of the graph boundary: spec-check --bench eager vs graph |
+| 8 | prefill attention (fattn_qsa), 10 layers x ub 2048 | d2k: 46.4 ms at 19 % of the WMMA peak (1031 GFLOP) vs 9.0; d32k: 153 ms at 64 % | 37.4 ms (10.0 %) at 2k; 54.6 ms (10.5 %) at 32k | compute, below peak | at 2k grid [256,2] with causal skew: half the tiles idle / short rows; at 32k nearly efficient | fattn-bench --t 2048 --depth 0 / 2048 / 32768 TFLOP/s (`mb`) |
+| 9 | prefill MoE grouped GEMMs (gemm_iq3_xxs / iq3_s / iq4_xs / q4_k, 80 launches) | 87.7 ms vs 35.8 (42 % / 39 % of the peak; bytes 12.3 GB only 15 % of the ceiling) | 51.9 ms (13.9 %) | compute, below peak | ~64 rows per expert on average (2048 x 8 / 256): BM 64 tiles ragged, dequant (IQ3) ALU competes with WMMA | gemm-bench grouped, m = 2048 / 4096 / 8192: TFLOP/s rising with m = raggedness; dense Q8 baseline at the same M |
+| 10 | prefill GDN: gdn_scan_b + gdn_pre_b (+ qkvz at 62 %, out at 60 %) | scan 28.8 ms (960 us per layer, grid [32,4]) + pre 7.9 ms vs ~0.2 | 36.5 ms (9.8 %) (+ 22.7 ms for the two GEMMs) | latency / unannotated | the scan is a serial recurrence over 2048 tokens on 128 WGs; annotation counts only the 4.3 MB state | per-token FLOP model of the scan and a chunked-scan estimate; ncu-less: vary ub 512 / 1024 / 2048 and read the scan us |
+
+Not in the table (smaller): prefill hc_down on 96 WGs at 31 % of the peak (13.2 ms, 3.5 %), gemmf_f32 router at 7 %
+(9.7 ms, 2.6 %), swiglu (7.9 ms, 2.1 %), idx_score at 32k (39.9 ms, 7.6 %, no bytes annotation: it is the second
+largest unannotated prefill row), hc mixer mode-9 combine near its unique-byte floor (section 21).
+Depth effects (facts): decode / round time grows only 7 % from 2k to 128k (6.70 -> 7.05 ms plain, 9.24 -> 10.04 ms
+round) and the growth is the QSA chain (row 5) plus attention.
+
+**What remains to measure (`tools/r1_window.sh`).** (a) the calibrated per-size / per-grid streaming ceiling of a small
+kernel (bench-read ladder 1..64 MiB x 64..3072 WGs), the number that turns every "% of 918 GB/s" above into "% of what a
+kernel of this size can reach"; (b) the real GEMV shapes (B = 1 and 3, 8 / 16 / 32 experts) against that ceiling;
+(c) the prefill GEMM shapes and attention kernels in isolation; (d) a fresh probe-1 and prefill profile whose verify
+ops carry their own bytes (no borrowing) and the GDN state bytes. Whole GPU, other users stopped:
+`tools/r1_window.sh` (default steps `build calib mb prof pp summary`; `CAP_MIN` 60 min, `REPS` 2 alternating reps;
+`WINDOW_TEST=1` is the plumbing test within 1.2 GiB; `SKIP_BUILD=1`). Only existing commands run (prof-calib,
+bench-read, bench-gemv, gemm-bench, fattn-bench, decode-bench --profile): no new GPU code, so no new address arithmetic
+to bound-check; bench-gemv refuses working sets over 1.2 GB.
