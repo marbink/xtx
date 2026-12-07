@@ -335,6 +335,11 @@ GEMVFU(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFU(iq3_s_x2, T_IQ3_S_X2, 8, 1, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFU(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFU(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
+// Qwen4 shared expert (Q8_0): down K = 512 runs at NW = 4 inside the routed kernel's workgroup (its stand-alone config is
+// (16, 2, 1)); the per-row work depends only on TPR / UNR, so the rows are those of gemv_q8_0_t16_w2_u1 (src/qk.rs, XTX_Q4_MOEFUSE=1)
+GEMVFU(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFU(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFU(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
 
 // ---------------------------------------------------------------- MoE expert dedup across the verify tokens (Opt 4)
 // Same slot grid as gemv_q8_core (blockIdx.y = expert slot s; token s >> 3, every token owns 8 consecutive slots), but an
@@ -450,6 +455,9 @@ GEMVFD(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(iq3_s_x2, T_IQ3_S_X2, 8, 1, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
+GEMVFD(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)     // Qwen4 down + shared Q8_0 (see GEMVFU)
+GEMVFD(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFD(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
 
 // ---------------------------------------------------------------- Opt 9: MoE swiglu folded into the gate/up launch
 // gemvfa{u,d}<NB>_*: the fused routed + shared gate/up GEMV (gemv_fused_impl / gemv_fused_dd_impl, unchanged) followed by
@@ -557,6 +565,10 @@ static __device__ __forceinline__ void gemv_fused_act_impl(
 GEMVFA(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFA(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFA(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
+// Qwen4 gate/up (routed K = 2048) + shared Q8_0 gate/up (default config (32, 4, 2))
+GEMVFA(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
+GEMVFA(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 32, 2, 4)
+GEMVFA(iq3_s_x2, T_IQ3_S_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
 
 // batched f32-activation GEMV (F32/BF16 router and ssm_alpha/beta weights): same order as gemv_f32_impl per token
 template <class T, int NB>

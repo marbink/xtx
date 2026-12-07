@@ -1387,3 +1387,70 @@ previous patched reference server (`server_tool_text_protected` / `tool_text_tok
   raw `/completion` prompt are not protected (the client writes the whole prompt there), and `/apply-template` renders
   the Qwen3.6 template. There is no kill switch. Not yet checked on the GPU server: a request with a hostile tool
   result through `xtx serve` (prompt token count, `/slots`, cache hits).
+
+## 24. F1: fewer launches per decode step and per MTP verify round (fused Qwen4 MoE launches)
+
+Question: where do the ~681 launches of a plain step (6.65 ms; 1.8 ms of launch boundaries at 2.68 us in a hipGraph)
+go, and which fusion is worth it on gfx1100 (no TMA / mbarrier / PDL: plain fusion, or a persistent kernel with an
+atomic-flag grid barrier only if the profile proves it pays). Source: the B1 window profile (the 2026-12-06 21:02 window of tools/b1_window.sh,
+`decode step B` = 661 launches + step A 16, depth 2048, stamp profiler: every attributed time includes one 3.08 us
+boundary), the launch sequence of `Q4::layer` (src/q4model.rs) and `moe_v` (src/q4spec.rs).
+
+**Plain step by kernel family** (us = attributed, sum of site means; saving = estimate, lower bound = launches x 2.68 us):
+
+| family | launches | us | % of step | candidate fusion | launches saved | est. saving us | risk |
+|---|---|---|---|---|---|---|---|
+| GDN qkvz Q6_K / out Q8_0 / recurrence | 29 + 29 + 29 | 822 / 505 / 304 | 12.5 / 7.7 / 4.6 | recurrence + out projection (basalt mid_chain): needs a grid-wide barrier | 29 | 0-80 (barrier ~ boundary) | high, low gain |
+| hc mixers: hc_pre / hc_down / up_mix | 80 + 79 + 79 | 313 / 469 / 563 | 4.8 / 7.1 / 8.6 | hc_pre into the previous GEMV, hc_down + up_mix: ticket / barrier, sum-of-squares order must stay | 79-158 | 100-300 | high |
+| router (`q4_router`, 9.7 us mean vs 2.3 us of bytes) | 39 | 378 | 5.8 | H1's worktree | - | - | - |
+| MoE routed gate/up (IQ3_XXS / IQ4_XS / IQ3_S) | 39 | 523 | 8.0 | with shared gate/up + swiglu (this section) | 39 + 39 | see below | low |
+| MoE shared gate/up (Q8_0) | 39 | 237 | 3.6 | same | | | |
+| MoE swiglu (moe_act) | 39 | 127 | 1.9 | same | | | |
+| MoE routed down (IQ3_S / Q4_K / IQ4_XS) | 39 | 357 | 5.4 | with shared down (this section) | 39 | see below | low |
+| MoE shared down (Q8_0, K = 512) | 39 | 179 | 2.7 | same | | | |
+| attention GEMVs qkv / out | 10 + 10 | 268 / 184 | 4.1 / 2.8 | qkv + idx_proj in one launch | 10 | 27 | low, small |
+| attention prep / fdx / merge | 30 | 54 / 236 / 56 | 5.3 | merge into fdx: ticket | 10 | 27-56 | medium, small |
+| QSA idx_proj / prep / score / select / gather | 50 | 71 / 59 / 61 / 121 / 117 | 6.5 | prep + score; select + gather | 20 | 54 | medium, small |
+| LM head + hc head + argmax + copy | ~7 | ~500 | 7.6 | argmax + copy in one | 1 | 3 | low, tiny |
+| PLE (layer 1), embed | ~6 | ~80 | 1.2 | - | - | - | - |
+
+Order by saved us per step and risk: (1) fused MoE launches, 117 launches, 0.31 ms lower bound (4.7 % of 6.65 ms), up to
+0.54 ms if the shared-expert time hides completely (the shared GEMVs are 0.9-1.1 MB each, 4.6-6.1 us measured for
+1.2 us of bytes: mostly boundary, ramp and tail); the same 3 launches per layer pass go away in the MTP verify (120 of
+719 launches, 1.4 % of a 9.2 ms MTP2 round at the lower bound, 3 % at the upper); (2) hc chain (hc_pre -> hc_down -> up_mix,
+237 launches): the largest pool but each step needs the complete previous output, so it needs a ticket or barrier whose
+serial tail cancels about half of the boundary, and the fused mixer's sums of squares must keep their order for the
+bit-identical verify (not done); (3) QSA / attention small fusions: < 1 % each. A persistent-kernel / grid-barrier
+variant of the GDN middle was not built: a barrier costs about as much as the boundary it replaces on this GPU, and the
+profile shows no latency gap that the barrier would hide (the three GDN kernels are bandwidth-ish, 426-786 GB/s).
+
+**Implemented: `XTX_Q4_MOEFUSE=1` (default off, same binary A/B).** Qwen3.6 already ran the routed + shared-expert GEMV
+as one launch (gemvfu / gemvfd, Opt 1; with the swiglu in the epilogue, gemvfa, Opt 9). Qwen4 never took it: its shared
+expert is Q8_0, whose stand-alone configs are (32, 4, 2) for gate/up (K = 2048) and (16, 2, 1) for the down (K = 512),
+and there were no kernels for these pairs; the routed part uses NW = 4, the fused kernels need one NW. Now:
+- kernels/gemv.hip: `gemvfa{u,d}` (gate/up + swiglu ticket epilogue) for IQ3_XXS / IQ4_XS / IQ3_S routed gate/up with the
+  Q8_0 shared gate/up, `gemvfu` / `gemvfd` for IQ3_S (t8) / Q4_K (t4) / IQ4_XS routed down with the Q8_0 shared down; 54
+  kernels, all instantiations of the existing `gemv_fused_impl`, `gemv_fused_dd_impl`, `gemv_fused_act_impl`;
+- src/qk.rs: `fused_cfg_b`: with the toggle on, a Q8_0 shared part whose NW differs from the routed part's runs with the
+  routed NW (same TPR / UNR, so every row is computed by the same code: the row to workgroup mapping changes, the
+  per-row arithmetic does not); the fusable test is gated by `moefuse()` for Q8_0 shared experts. Everything else (Qwen3.6,
+  the MTP block with its Q4_K shared expert, the fallbacks) is unchanged; a missing kernel falls back to the separate
+  launches as before.
+- Per layer pass: gate/up + shared gate/up + swiglu 3 launches -> 1; down + shared down 2 -> 1. Plain step 681 -> 564
+  launches (-117), MTP2 verify 719 -> 599 (-120). Applies to the decode step and the verify (B = 1..5, dedup variants); MTP draft
+  steps keep theirs (Q4_K shared expert). Launch counts are derived from the profile, not yet measured with the toggle.
+- Bounds (static check before any run): the new kernels are template instantiations of existing bodies; grid y =
+  nslots + ceil(gb / ga) with ga = rows / rows_per_wg(routed), gb = rows / rows_per_wg(shared) (gate/up: 128 + 2 x 128 rows
+  of 4 -> y = nslots + 2; down IQ3_S 128 -> +2, Q4_K 64 -> +4, IQ4_XS 256 -> +1); the shared part indexes
+  bx = (y - nslots) x gridDim.x + x and returns when bx x rows_per_wg >= nrows; the act counters are cnt[c x 16 + group]
+  with c <= 8 nb <= 40 (decode: AMX_CNT_ACT region 41 x 16 words, verify: AMXV = (8 BMAX + 1) x 16 words, both zeroed at
+  allocation and left zero by the kernel).
+- Exactness argument: per row the kernels execute `gemv_q8_core` / `gemvb_core` with the template arguments of the
+  stand-alone kernels (T, TPR, UNR); the swiglu epilogue is the code of `moe_act`. Tests (below) compare every output word.
+
+Tests and window: `xtx moe-bench <gguf> --layers 3,24 --act --moefuse --no-ident` (B = 1..5, 16 rounds each, all words,
+~0.8 GiB: layers 3 / 24 / 33 cover every type pair), `tools/f1_window.sh` (kident, forced drafts + generate identity on
+the 21 prompts of tools/m4_prompts + tools/q6_prompts and the QSA boundary prompts, tg A/B at 2k / 32k, profiles).
+
+Status at commit: built (kernels compile, 54 new symbols present); not yet run on the GPU (busy with another window when
+written). Results go here after tools/f1_window.sh.
