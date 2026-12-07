@@ -63,10 +63,10 @@ impl NgDraft {
         NgDraft { idx: (kmin..=kmax).rev().map(Idx::new).collect(), ctx: vec![], d: d.clamp(1, 7), cost, always: false, ema: 1.0, mtp_tpr: 2.59,
                   ng_rounds: 0, mtp_rounds: 0, ng_tokens: 0, mtp_tokens: 0, hist: [0; 8], tot: [0; 4], pending_prop: vec![], used: false, rng: 1 }
     }
-    /// XTX_Q4_NGRAM=1 (or --ngram): enabled; XTX_Q4_NGRAM_D (4), XTX_Q4_NGRAM_K (4, back-off down to 2),
+    /// Enabled by default (XTX_Q4_NGRAM=0 turns it off; --ngram forces it on); XTX_Q4_NGRAM_D (4), XTX_Q4_NGRAM_K (4, back-off down to 2),
     /// XTX_Q4_NGRAM_COST=plain,row,mtp_round (ms)
     pub fn from_env(a: &[String], max_d: usize) -> anyhow::Result<Option<Self>> {
-        let on = crate::flag(a, "--ngram") || std::env::var("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+        let on = crate::flag(a, "--ngram") || std::env::var("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true);
         if !on { return Ok(None); }
         let g = |f: &str, e: &str| crate::opt(a, f).map(|s| s.to_string()).or_else(|| std::env::var(e).ok());
         let d: usize = g("--ngram-d", "XTX_Q4_NGRAM_D").map(|v| v.parse()).transpose()?.unwrap_or(4).min(max_d);

@@ -335,6 +335,6 @@ impl QKernels {
 pub fn null() -> *mut c_void { null_mut() }
 /// Opt 4 same-binary A/B: XTX_OPT4_OFF=1 runs the verify MoE as 8*B independent expert slots (results identical)
 pub fn opt4_off() -> bool { std::env::var("XTX_OPT4_OFF").map(|v| v == "1").unwrap_or(false) }
-/// XTX_Q4_MOEFUSE=1: Qwen4 routed + shared-expert (Q8_0) gate/up + swiglu and down in one launch each (default off)
-pub fn moefuse() -> bool { std::env::var("XTX_Q4_MOEFUSE").map(|v| v == "1").unwrap_or(false) }
+/// Qwen4 routed + shared-expert (Q8_0) gate/up + swiglu and down in one launch each (default on; XTX_Q4_MOEFUSE=0: separate launches)
+pub fn moefuse() -> bool { std::env::var("XTX_Q4_MOEFUSE").map(|v| v != "0").unwrap_or(true) }
 fn nofuse() -> bool { std::env::var("XTX_NOFUSE").map(|v| v == "1").unwrap_or(false) }

@@ -1553,3 +1553,11 @@ ops carry their own bytes (no borrowing) and the GDN state bytes. Whole GPU, oth
 `WINDOW_TEST=1` is the plumbing test within 1.2 GiB; `SKIP_BUILD=1`). Only existing commands run (prof-calib,
 bench-read, bench-gemv, gemm-bench, fattn-bench, decode-bench --profile): no new GPU code, so no new address arithmetic
 to bound-check; bench-gemv refuses working sets over 1.2 GB.
+
+### Defaults after the combined window (F1 + N1)
+
+A window with the merged build ran the 21 prompts and the full replay with both options on and off. Greedy output was identical on all 21 prompts
+(forced drafts with B = 3 and B = 5, plain MTP2, gated n-gram, and n-gram on nearly every round), and 98 of 98 replay responses were identical
+(tool-call ids ignored). The replay decode rate went from 205.8 to 228.2 tok/s (x1.109, 3 runs each side); the prompt rate and the quality
+metrics did not change. On the 21 short prompts there is no gain (x1.000), because 128 tokens hold little repetition.
+`XTX_Q4_MOEFUSE` and `XTX_Q4_NGRAM` are therefore on by default. Set either one to `0` to get the previous path.
