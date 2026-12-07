@@ -1561,3 +1561,22 @@ A window with the merged build ran the 21 prompts and the full replay with both 
 (tool-call ids ignored). The replay decode rate went from 205.8 to 228.2 tok/s (x1.109, 3 runs each side); the prompt rate and the quality
 metrics did not change. On the 21 short prompts there is no gain (x1.000), because 128 tokens hold little repetition.
 `XTX_Q4_MOEFUSE` and `XTX_Q4_NGRAM` are therefore on by default. Set either one to `0` to get the previous path.
+
+## 27. Step-level options measured after R1 and rejected
+
+After the roofline report (section 26) six options for the decode step and the MTP round were built or simulated and
+measured. Each of the built ones was bit-identical to the old path (21 prompts, plain / MTP2 / MTP4, `XTX_CHECK=1`).
+None is in the tree.
+
+| Option | What it did | Result |
+| --- | --- | --- |
+| G1 | GEMV with more bytes in flight per lane | 0 % to -17 % |
+| BR1 | two independent small kernels on two hipGraph branches (fork / join with events) | gain -3.1 .. +2.2 us per pair, mean about 0; the event nodes cost what the overlap saves |
+| PLE cold cache | table pages resident 0.7 % vs 56 % (weights shard evicted, table read) | replay TG 228.1 / 235.4 cold vs 231.2 / 235.7 warm: <= 1 %, inside the noise |
+| P1 | `hc_pre` folded into `hc_down` and `up_mix`: every `hc_down` workgroup recomputes the combine, q8 and sums of squares of the 8192 residual elements | MTP2 -16 %, plain -19 % (about 15 us per mixer against 4 us saved) |
+| P2 | multi-workgroup greedy argmax of the verify rows | round -7.5 us of 8851 us (0.08 %) |
+| P3 | GDN scan: the 128 state rows of a head split over 2 or 4 workgroups, o rows exchanged with a ticket | MTP2 -0.24 % / +0.04 %, plain -0.43 % / -0.68 % |
+
+Reading: a fusion that needs a barrier between its parts pays the barrier back in recomputation. The scan of one head is
+a chain of latencies (conv, norms, delta rule), so more workgroups do not shorten it. What is left on the step is below
+1 % for each item.
