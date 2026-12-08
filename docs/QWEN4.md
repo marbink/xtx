@@ -1580,3 +1580,33 @@ None is in the tree.
 Reading: a fusion that needs a barrier between its parts pays the barrier back in recomputation. The scan of one head is
 a chain of latencies (conv, norms, delta rule), so more workgroups do not shorten it. What is left on the step is below
 1 % for each item.
+
+## 28. Decode-step fusion: q4_mixer, router phase, selection attention
+
+All items are bit-identical to the old path (generated-token hash equal on the 21 prompts, plain and MTP2, `XTX_CHECK=1`;
+a synthetic harness compares the mixer with the three old kernels and the router).
+
+| Item | What it does | Result (MTP2, n = 128) | Switch |
+| --- | --- | --- | --- |
+| `q4_hc_pre_down` | `hc_pre` and `hc_down` in one launch, one grid barrier | small gain | `XTX_Q4_HCFUSE=1` |
+| `q4_mixer` | combine, down GEMV and up-mix in one launch, two bounded grid barriers | +4 % | `XTX_Q4_HCFUSE=2` |
+| router phase | the F32 router and the routing run as phase 4 of the FFN mixer | +1 % | `XTX_Q4_HCFUSE=3` (default) |
+| `fdxs_sel_hh` | verify attention reads the layer K/V through the selection lists; no gather launch | +4 % at 32k and more | `XTX_Q4_SELATT=0` restores the gather |
+
+Grid barrier: one counter pair per token, all threads fence, thread 0 spins with a bounded count and `s_sleep(1)`; on
+timeout it sets error bit 0x100 and continues (no hang). A barrier replaces a launch and saves about 2 us.
+One bug was found by the harness: a missing `__syncthreads()` between the wave quantisation and the up-mix loop.
+
+Speed now: about 338-340 tok/s at 2k, 285-296 at 32k, about 340 at 127k (plain 166-170).
+
+Tried after this and rejected (the mixer micro-benchmark, B = 1 / B = 3, baseline 17.4 / 21.0 us):
+
+| Option | Result |
+| --- | --- |
+| weights of phases 2-4 loaded into registers before the barriers | 22.5 / 37.8 us with scratch spill; 16.9 / 30.8 us after unrolling (241 VGPRs, occupancy 5): slower at B = 3 |
+| L2 prefetch of the later weights at kernel start | 20.3 / 25.7 us |
+| L2 prefetch after the barrier arrival | 18.9 / 24.3 us |
+| barrier spin without `s_sleep` | 17.4 / 21.0 us: no change |
+
+Remaining candidates (each about 1-2 %): GDN scan over more workgroups (P3 in section 27 found no gain), `idx_select`
+radix fusion with the index chain, FFN gate/up/down fusion into the mixer pattern, adaptive draft depth.
