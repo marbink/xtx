@@ -28,6 +28,12 @@ design, measurements, and the options that were tried and rejected.
   bit-identical to the batch-1 kernel.
 - Prefill GEMM on RDNA3 WMMA (`v_wmma_f32_16x16x16_f16`), with grouped MoE GEMMs.
 - One launch can do the routed experts and the shared expert together (`XTX_Q4_MOEFUSE`, on by default).
+- One launch does the whole hyper-connection mixer: combine, down GEMV, up-mix and, in the FFN mixer, the router and the
+  routing. The workgroups wait for each other at bounded grid barriers. A barrier that times out sets an error bit. It
+  does not hang the GPU. The result is bit-identical to the separate kernels (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`).
+- A GDN launch can read the weights of the next GEMV into the Infinity Cache while its scan runs (`XTX_Q4_GDNPF`). The
+  attention launch can do the same for `attn_output` (`XTX_Q4_ATTPF`). The verify GDN launch also does the
+  `ssm_beta_alpha` GEMV (`XTX_Q4_ABFUSE`).
 
 **Gated DeltaNet (linear attention)**
 - A fused decode step and a verify kernel for B tokens. The state stays in registers.
@@ -36,6 +42,8 @@ design, measurements, and the options that were tried and rejected.
 
 **Attention**
 - Flash-decode and a WMMA kernel for decode and verify. The kernel reads the KV cache one time per verify batch.
+- The verify attention reads the K/V cache through the selection lists of the sparse attention. It needs no gather
+  launch (`XTX_Q4_SELATT`, on by default).
 - WMMA flash-attention prefill with exact masking. The result of a token depends only on keys at or before its
   position. Prefill output does not depend on the ubatch split.
 - Qwen4 sparse attention: a lightning indexer scores pooled keys. The engine selects the top 512 pools and gathers them
@@ -100,7 +108,14 @@ design, measurements, and the options that were tried and rejected.
 All numbers come from one RX 7900 XTX. Every speculative result is identical to plain greedy decoding.
 
 **Decode speed**
-- Plain decode: 146-162 tok/s. MTP with 2 drafts: 250-256 tok/s (21 short prompts, 128 tokens each).
+- Plain decode: 146-162 tok/s. MTP with 2 drafts: 250-256 tok/s (21 short prompts, 128 tokens each, earlier build).
+- Latest build, one prompt of the given depth, 128 generated tokens (`decode-bench`, median of 3 runs):
+
+| Prompt depth | Plain decode | MTP with 2 drafts |
+| --- | --- | --- |
+| 2k | 177 tok/s | 363 tok/s |
+| 32k | 172 tok/s | 308 tok/s |
+| 127k | 166 tok/s | 351 tok/s (before the `attn_output` prefetch) |
 - An agent replay set (98 recorded tool-calling turns, temperature 0): 228-235 tok/s TG and about 3200-3300 tok/s PP.
 
 **Gain of the optimisations of the latest passes** (alternating processes, identical output)
@@ -113,6 +128,11 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | N-gram drafting (replay, temperature 0) | +9.5 % TG |
 | Fused launches and n-gram together | TG 205.8 to 228.2 tok/s (+10.9 %) |
 | N-gram drafting with sampling | +7.7 % at temperature 0.7, +4.7 % at temperature 1.0 |
+| One-launch mixer (`q4_mixer`) | About +4 % MTP2 |
+| Router inside the FFN mixer | About +1 % MTP2 |
+| Verify attention through the selection lists | About +4 % MTP2 at 32k and more |
+| Faster mixer up-phase and routing, `ssm_beta_alpha` in the GDN launch, `ssm_out` prefetch | About +2 % plain, +3 to +4 % MTP2 (each part gives 1 to 2.4 % MTP2) |
+| `attn_output` prefetch | +1.7 to +2.4 % plain, +0.9 to +2.9 % MTP2 |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
 - Read ceiling 917 GB/s. WMMA f16 peak 115-122 TFLOP/s. A launch in a hipGraph costs 2.7-3.8 us.
@@ -123,9 +143,14 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   mostly the cost of each launch.
 
 **Options that were measured and rejected** (details in [docs/QWEN4.md](docs/QWEN4.md))
-- MTP with 3 or 4 drafts and tree verification: slower than 2 drafts.
-- An exact two-stage LM head, router pruning, persistent kernels with grid barriers, forks of the hipGraph, a split of the
-  GDN scan over more workgroups, and a fused hyper-connection combine: no gain or a loss.
+- MTP with 3 or 4 drafts and tree verification: slower than 2 drafts. A draft depth that follows the acceptance history
+  loses 3 to 6 %.
+- An exact two-stage LM head, router pruning, forks of the hipGraph, a host flag for the PLE split, and a split of the GDN
+  scan over more workgroups: no gain or a loss.
+- A combine that every down workgroup repeats (-16 %), weight prefetch in registers or in L2 inside the mixer, a
+  three-pass radix select, and a chunked GDN prefill scan: no gain or a loss.
+- An int8 WMMA path for the prefill MoE GEMM: an ablation shows at most about 4 % of the prefill. `-ub 4096`: the
+  prefill is 4 to 9 % slower at 32k and it needs 660 MiB more VRAM.
 
 ### Qwen3.6-35B-A3B (release 3, earlier build)
 
