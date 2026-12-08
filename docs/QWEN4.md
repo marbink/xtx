@@ -1610,3 +1610,27 @@ Tried after this and rejected (the mixer micro-benchmark, B = 1 / B = 3, baselin
 
 Remaining candidates (each about 1-2 %): GDN scan over more workgroups (P3 in section 27 found no gain), `idx_select`
 radix fusion with the index chain, FFN gate/up/down fusion into the mixer pattern, adaptive draft depth.
+
+### Prefill MoE GEMM: ablation before an int8 WMMA path (rejected)
+
+An int8 WMMA grouped GEMM was estimated at +7-10 % prefill. An ablation of `gemm_impl` (grouped MoE, `gemm-bench`, BM 64,
+2048 tokens x 8 experts, 256 experts) bounds it. Baseline: gate (IQ2_S) 0.725 ms, down (IQ3_S) 0.732 ms.
+
+| Variant | gate | down |
+| --- | --- | --- |
+| no dequant (weights read, no conversion) | 0.598 ms (-17 %) | 0.800 ms (+9 %) |
+| no WMMA (dequant and loads kept) | 0.508 ms (-30 %) | 0.694 ms (-5 %) |
+
+A free dequant would give at most 17 % of the MoE GEMM on the gate and nothing on the down; the MoE GEMMs are 23 % of
+the prefill, so the bound is about 4 % and a real int8 kernel (which adds a per-group scale on the accumulators) would
+keep 1-2 %. The kernel is limited by ragged tiles (about 43 rows of 64) and the load / barrier chain, not by the dequant.
+Not built; no change in the tree.
+
+### Decode-step options closed without a build (analytic bound or earlier data)
+
+- FFN gate/up/down fusion into the mixer: the MoE is already two launches; at most 2 boundaries x 40 layers x 2 us (1.9 %),
+  barrier cost takes most of it.
+- `idx_select` with 3 radix passes (11/11/10 bits): identical output, but +0.5 us at 4097 pools and -3 us only above 32k
+  pools (0.3 % of the round).
+- Host turnaround of the PLE split: the host spin flag measured 0.
+- Draft-confidence depth: the history policy of section 12 loses 3-6 % against nd = 2.
