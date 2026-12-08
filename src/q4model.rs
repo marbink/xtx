@@ -734,12 +734,12 @@ impl<'g> Q4<'g> {
     }
 
     /// XTX_Q4_HCFUSE: 0 = q4_hc_pre, q4_hc_down, q4_up_mix as three launches; 1 = q4_hc_pre_down + q4_up_mix; 2 (default) =
-    /// q4_mixer, one launch with two grid barriers
+    /// q4_mixer, one launch with two grid barriers; 3 (default) = q4_mixer + the router as its fourth phase (FFN mixers)
     fn hcfuse(mx: &Mixer) -> u8 {
         static B: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let l = *B.get_or_init(|| std::env::var("XTX_Q4_HCFUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        let l = *B.get_or_init(|| std::env::var("XTX_Q4_HCFUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
         if mx.down.nrows.div_ceil(4) < HD / 128 { return 0; }
-        if l >= 2 && mx.down.nrows > 512 { 1 } else { l.min(2) }
+        if l >= 2 && mx.down.nrows > 512 { 1 } else { l.min(3) }
     }
     fn fusable(mx: &Mixer) -> bool {
         mx.down.q == Some(QType::Q8_0) && mx.up.q == Some(QType::Q8_0) && mx.down.k == HD && mx.up.k == 256 && mx.up.nrows == HD
@@ -747,22 +747,28 @@ impl<'g> Q4<'g> {
     /// a whole mixer: hc_combine of the pending output (na rows of b.y, weights wts, scatter weights from li_prev) + grouped
     /// norm + down(+inject) -> li, then lo / up / sigmoid-gated mean -> b.mf / mq / md. Fused: 2 launches, else 5.
     #[allow(clippy::too_many_arguments)]
-    fn mixer(&self, h: &Hip, base: *mut c_void, mx: &Mixer, li: &DevBuf, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void) -> Result<()> {
+    fn mixer(&self, h: &Hip, base: *mut c_void, mx: &Mixer, li: &DevBuf, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void, rt: Option<&Layer>) -> Result<bool> {
         // the fused kernels are Q8_0-only (trunk); the MTP block's Q4_K mixers take the 5-launch sequence
         if !self.fuse || !Self::fusable(mx) {
             {
                 let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
                 self.hc_norm(h, r, na, wts, li_prev, p(base, mx.norm))?;
             }
-            return self.mix_rest(h, base, mx, li);
+            self.mix_rest(h, base, mx, li)?;
+            return Ok(false);
         }
         let b = &self.b;
         let lvl = Self::hcfuse(mx);
-        if lvl == 2 {
+        if lvl >= 2 {
+            // level 3: the FFN mixer also runs the router (rt = the layer); the caller skips its router launch
+            let rtl = rt.filter(|ly| lvl >= 3 && ly.router.q == Some(QType::F32));
+            let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), b.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc"));
-            return self.run(h, &self.k.mixer, (64, 1, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32).ptr(r).buf(&b.y)
+            self.run(h, &self.k.mixer, (64, 1, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32).ptr(r).buf(&b.y)
                 .ptr(p(b.y.ptr, sz(8 * D))).i32(0).ptr(wts).i32(na).ptr(li_prev).ptr(p(base, mx.norm)).buf(&b.xnq).buf(&b.xnd).buf(&b.part)
-                .i64(fb(self.eps)).buf(li).ptr(p(base, mx.up.off)).buf(&b.mf).buf(&b.mq).buf(&b.md).buf(&b.bar).buf(&b.err));
+                .i64(fb(self.eps)).buf(li).ptr(p(base, mx.up.off)).buf(&b.mf).buf(&b.mq).buf(&b.md).buf(&b.bar).buf(&b.err)
+                .ptr(wr).buf(&b.router).buf(&b.ids).buf(&b.wts).ptr(cnt))?;
+            return Ok(rtl.is_some());
         }
         if lvl == 1 {
             let _o = prof::op(|| wop("hc_pre_down", &mx.down).lt("hc"));
@@ -779,7 +785,8 @@ impl<'g> Q4<'g> {
         }
         let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc"));
         self.run(h, &self.k.up_mix, ((D / 32) as u32, 1, 1), 256, &mut Args::new().buf(li).ptr(p(base, mx.up.off)).ptr(r).ptr(p(base, mx.norm))
-            .buf(&b.part).i64(fb(self.eps)).buf(&b.mf).buf(&b.mq).buf(&b.md))
+            .buf(&b.part).i64(fb(self.eps)).buf(&b.mf).buf(&b.mq).buf(&b.md))?;
+        Ok(false)
     }
 
     /// QSA for the token at `pos` of attention layer ly (K / V of the token already stored): indexer projections, raw /
@@ -875,9 +882,9 @@ impl<'g> Q4<'g> {
             d(format!("ple_gated_value-{il}"), p(b.pdbg.ptr, 16), HD)?;
             d(format!("ple_conv_out-{il}"), p(b.pdbg.ptr, 16 + HD * 4), HD)?;
             d(format!("ple_out-{il}"), r, HD)?;
-            self.mixer(h, base, &ly.mix_a, &b.li_a, r, 0, null(), null())?;
+            self.mixer(h, base, &ly.mix_a, &b.li_a, r, 0, null(), null(), None)?;
         } else {
-            self.mixer(h, base, &ly.mix_a, &b.li_a, r, na, b.wts.ptr, b.li_f.ptr)?;
+            self.mixer(h, base, &ly.mix_a, &b.li_a, r, na, b.wts.ptr, b.li_f.ptr, None)?;
             if let Some(pl) = prev { d(format!("l_last-{pl}"), r, HD)?; }
         }
         d(format!("hc_mixed_attn-{il}"), b.mf.ptr, D)?;
@@ -918,11 +925,12 @@ impl<'g> Q4<'g> {
             d(format!("linear_attn_out-{il}"), b.y.ptr, D)?;
         }
         // FFN mixer: combine the token-mixer output (scatter weights of the attention mixer), norm, mix
-        self.mixer(h, base, &ly.mix_f, &b.li_f, r, 1, null(), b.li_a.ptr)?;
+        let routed = self.mixer(h, base, &ly.mix_f, &b.li_f, r, 1, null(), b.li_a.ptr, Some(ly))?;
         d(format!("hc_attn_res-{il}"), r, HD)?;
         d(format!("hc_mixed-{il}"), b.mf.ptr, D)?;
         // MoE: router (+ shared gate) on the f32 mixed input, routing, gate/up (+ swiglu), down; combined later
-        if self.fuse && ly.router.q == Some(QType::F32) {
+        if routed {
+        } else if self.fuse && ly.router.q == Some(QType::F32) {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
             self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&b.mf)
                 .buf(&b.router).buf(&b.ids).buf(&b.wts).buf(&b.cnt))?;
@@ -957,7 +965,7 @@ impl<'g> Q4<'g> {
         let nl = self.hp.n_layer();
         let base = self.block(h, nl)?;
         let _ph = prof::phase("lm-head");
-        self.mixer(h, base, &self.head_mix, &b.li_a, r, if pend { 9 } else { 0 }, b.wts.ptr, b.li_f.ptr)?;
+        self.mixer(h, base, &self.head_mix, &b.li_a, r, if pend { 9 } else { 0 }, b.wts.ptr, b.li_f.ptr, None)?;
         if let Some(&last) = self.run_layers.last() { d(format!("l_last-{last}"), r, HD)?; }
         d("result_norm".into(), b.mf.ptr, D)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head"));

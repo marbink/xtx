@@ -296,6 +296,46 @@ extern "C" __global__ void __launch_bounds__(256) q4_up_mix(const float * __rest
     }
 }
 
+// route_par128 on a 256-thread workgroup: thread t holds element t (group w = wave w: the same lanes, the same warp_sum
+// and the same 8-term sum in wave order as route_par128's 2 x 4 groups), so ids / wts are bit-identical.
+static __device__ __forceinline__ void route_par256(const float * lg, int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ unsigned long long kl[256];
+    __shared__ float red[8], svk[8];
+    __shared__ int sik[8];
+    const int t = threadIdx.x, lane = t & 31, v = t >> 5;
+    const float xa = lg[t];
+    const float mx0 = warp_max(xa);
+    if (lane == 0) { red[v] = mx0; }
+    __syncthreads();
+    const float mx = fmaxf(fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3])), fmaxf(fmaxf(red[4], red[5]), fmaxf(red[6], red[7])));
+    __syncthreads();
+    const float ea = expf(xa - mx);
+    const float sa = warp_sum(ea);
+    if (lane == 0) { red[v] = sa; }
+    __syncthreads();
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += red[w];
+    const float pa = ea / s;
+    const unsigned long long ka = ((unsigned long long) __float_as_uint(pa) << 8) | (unsigned) (255 - t);
+    kl[t] = ka;
+    __syncthreads();
+    unsigned ra = 0;
+#pragma unroll 16
+    for (int j = 0; j < 256; ++j) ra += (unsigned)((ka - kl[j]) >> 63);
+    if (ra < 8) { svk[ra] = pa; sik[ra] = t; }
+    __syncthreads();
+    if (t == 0) {
+        float ssum = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ssum += svk[k];
+        ssum = fmaxf(ssum, 6.103515625e-5f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { ids[k] = sik[k]; wts[k] = svk[k] / ssum; }
+        wts[8] = sigm(lg[256]);
+    }
+}
+
 // q4_mixer: q4_hc_pre + q4_hc_down + q4_up_mix in one launch of 64 x B workgroups of 256 threads, two grid barriers (counters
 //   bar[4 tk .. 4 tk + 3]). Phase 1: workgroup b combines elements 128 b .. 128 b + 127 (waves 0-3, as q4_hc_pre_down);
 //   phase 2: down rows w * 64 + b (wave w, rows < nrows: the same per-row arithmetic as q4_hc_down); phase 3: q4_up_mix of
@@ -304,8 +344,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
         float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
-        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err) {
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
     __shared__ __attribute__((aligned(16))) int8_t lq[256];
+    __shared__ float lg[257];
+    __shared__ bool last;
     __shared__ float ld[8];
     __shared__ float g[HC][32];
     __shared__ float sc[HC];
@@ -321,7 +364,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
         else if (na == 1) hc_pre_impl<1>(R, ya_t, ysh_t, wts_t, lp_t, nw, zq, zd, part, blockIdx.x * 128);
         else hc_pre_impl<0>(R, ya_t, ysh_t, wts_t, lp_t, nw, zq, zd, part, blockIdx.x * 128);
     }
-    grid_barrier(bar + 4 * tk, gridDim.x, err);
+    grid_barrier(bar + 8 * tk, gridDim.x, err);
     hc_scales(part, eps, sc);
     {
         const int row = wave * 64 + blockIdx.x;
@@ -338,7 +381,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
             if (lane == 0) li[row] = acc;
         }
     }
-    grid_barrier(bar + 4 * tk + 2, gridDim.x, err);
+    grid_barrier(bar + 8 * tk + 2, gridDim.x, err);
     wave_quant(silu(li[t] * (1.f / HC)), lq, ld, t);
     __syncthreads();   // lq / ld are read by every wave below (in q4_up_mix hc_scales' barrier sits here)
     const int sub = lane % 16;
@@ -362,6 +405,43 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
         mf[i] = m;
         wave_quant(m, mq, md, i);
     }
+    if (!Wr) return;
+    // phase 4 (the FFN mixer): the F32 router + shared-expert gate GEMV [2048 -> 257] of q4_router (row = wave * 64 + workgroup,
+    // 16 lanes per row, the same arithmetic) on the finished mixed input, then the routing by the last workgroup to finish
+    grid_barrier(bar + 8 * tk + 4, gridDim.x, err);
+    {
+        constexpr int NR = 257, TPR = 16;
+        const int row = (lane < TPR) ? wave * 64 + blockIdx.x : NR, sub = lane % TPR;
+        float acc = 0.f;
+        if (row < NR) {
+            constexpr int G = D_EMBD / 32 / TPR;
+            const uint8_t * w = Wr + (long long) row * (D_EMBD / 32) * T_F32::BYTES;
+            float o[G][32];
+#pragma unroll
+            for (int g = 0; g < G; ++g) T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o[g]);
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float4 * x4 = (const float4 *)(mf + 32 * (sub + TPR * g));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float4 vv = x4[i];
+                    acc += o[g][4*i] * vv.x + o[g][4*i + 1] * vv.y + o[g][4*i + 2] * vv.z + o[g][4*i + 3] * vv.w;
+                }
+            }
+        }
+        acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        logits += tk * 264; ids += tk * 8; wts_o += tk * 9; rcnt += tk;
+        if (sub == 0 && row < NR) logits[row] = acc;
+    }
+    __syncthreads();
+    if (t == 0) { __threadfence(); last = atomicAdd(rcnt, 1u) == gridDim.x - 1; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = t; i < 257; i += 256) lg[i] = ld_dev(logits + i);
+    __syncthreads();
+    route_par256(lg, ids, wts_o);
+    if (t == 0) rcnt[0] = 0;
 }
 
 // MoE routing by 128 threads, bit-identical to route_wave (model.hip): thread (wave v, lane l) holds the logits of the

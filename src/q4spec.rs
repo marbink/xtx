@@ -75,7 +75,7 @@ impl VBufs {
             part: a(bm * sz(256))?, li_a: a(bm * sz(264))?, li_f: a(bm * sz(264))?, mf: a(bm * sz(D))?, mq: a(bm * D)?, md: a(bm * sz(D / 32))?,
             proj: a(bm * sz(12288))?, ab: a(bm * sz(64))?, q16: a(bm * 16 * 256 * 2)?, of: a(bm * sz(4096))?, oq: a(bm * 4096)?,
             od: a(bm * sz(128))?, y: a(bm * 8 * sz(D))?, ysh: a(bm * sz(D))?, ya: a(bm * sz(D))?, router: a(bm * sz(264))?,
-            ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, bar: a(bm * 16)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
+            ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, bar: a(bm * 32)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
             sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
             iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?,
@@ -140,14 +140,18 @@ impl<'g> Q4<'g> {
     /// grouped norm, down(+inject) -> li + 264 t, up + gated mean -> vb.mf / mq / md rows
     #[allow(clippy::too_many_arguments)]
     fn mixer_v(&self, h: &Hip, base: *mut c_void, mx: &Mixer, nb: usize, li: *mut c_void, r: *mut c_void, na: i32, ya: *mut c_void,
-               ysh: *mut c_void, ytok: usize, wts: *mut c_void, li_prev: *mut c_void, pre_only: bool) -> Result<()> {
+               ysh: *mut c_void, ytok: usize, wts: *mut c_void, li_prev: *mut c_void, pre_only: bool, rt: Option<&Layer>) -> Result<bool> {
         let vb = self.vb();
         let u = nb as u32;
-        if !pre_only && Self::hcfuse(mx) == 2 {
+        if !pre_only && Self::hcfuse(mx) >= 2 {
+            let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && ly.router.q == Some(QType::F32));
+            let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), vb.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc").tok(nb));
-            return self.run(h, &self.k.mixer, (64, u, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
+            self.run(h, &self.k.mixer, (64, u, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
                 .ptr(r).ptr(ya).ptr(ysh).i32(ytok as i32).ptr(wts).i32(na).ptr(li_prev).ptr(p(base, mx.norm)).buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part)
-                .i64(fb(self.eps)).ptr(li).ptr(p(base, mx.up.off)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md).buf(&vb.bar).buf(&self.b.err));
+                .i64(fb(self.eps)).ptr(li).ptr(p(base, mx.up.off)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md).buf(&vb.bar).buf(&self.b.err)
+                .ptr(wr).buf(&vb.router).buf(&vb.ids).buf(&vb.wts).ptr(cnt))?;
+            return Ok(rtl.is_some());
         }
         if !pre_only && Self::hcfuse(mx) == 1 {
             let _o = prof::op(|| wop("hc_pre_down", &mx.down).lt("hc").tok(nb));
@@ -155,19 +159,21 @@ impl<'g> Q4<'g> {
                 .ptr(r).ptr(ya).ptr(ysh).i32(ytok as i32).ptr(wts).i32(na).ptr(li_prev).ptr(p(base, mx.norm)).buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part)
                 .i64(fb(self.eps)).ptr(li).buf(&vb.bar).buf(&self.b.err))?;
             let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(nb));
-            return self.run(h, &self.k.up_mix, ((D / 32) as u32, u, 1), 256, &mut Args::new().ptr(li).ptr(p(base, mx.up.off)).ptr(r).ptr(p(base, mx.norm))
-                .buf(&vb.part).i64(fb(self.eps)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md));
+            self.run(h, &self.k.up_mix, ((D / 32) as u32, u, 1), 256, &mut Args::new().ptr(li).ptr(p(base, mx.up.off)).ptr(r).ptr(p(base, mx.norm))
+                .buf(&vb.part).i64(fb(self.eps)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md))?;
+            return Ok(false);
         }
         let _o = prof::op(|| Op::new("hc_pre").lt("hc").tok(nb));
         self.run(h, &self.k.hc_pre, ((HD / 256) as u32, u, 1), 256, &mut Args::new().ptr(r).ptr(ya).ptr(ysh).i32(ytok as i32).ptr(wts).i32(na)
             .ptr(li_prev).ptr(p(base, mx.norm)).buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part))?;
-        if pre_only { return Ok(()); }
+        if pre_only { return Ok(false); }
         let _o = prof::op(|| wop("hc_down", &mx.down).lt("hc").tok(nb));
         self.run(h, &self.k.hc_down, (mx.down.nrows.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
             .buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part).i64(fb(self.eps)).ptr(li))?;
         let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(nb));
         self.run(h, &self.k.up_mix, ((D / 32) as u32, u, 1), 256, &mut Args::new().ptr(li).ptr(p(base, mx.up.off)).ptr(r).ptr(p(base, mx.norm))
-            .buf(&vb.part).i64(fb(self.eps)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md))
+            .buf(&vb.part).i64(fb(self.eps)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md))?;
+        Ok(false)
     }
 
     /// verify: embedding of vt[0..nb) (part != 2) and the trunk layers of the part (1: before the PLE layer, 2: from it,
@@ -195,13 +201,13 @@ impl<'g> Q4<'g> {
             let _l = prof::layer(il as i32, if ly.attn { "attn" } else { "gdn" });
             let na = if ri > 0 { 9 } else { 0 };
             if let Some(pl) = &ly.ple {
-                self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, na, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, true)?;
+                self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, na, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, true, None)?;
                 for t in 0..nb {
                     self.ple_block(h, base, pl, rr(t), p(vb.posv.ptr, 4 * t), p(vb.hrows.ptr, t * 16 * PLE_ROW), false)?;
                 }
-                self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, 0, null(), null(), 0, null(), null(), false)?;
+                self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, 0, null(), null(), 0, null(), null(), false, None)?;
             } else {
-                self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, na, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false)?;
+                self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, na, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false, None)?;
             }
             if ly.attn {
                 let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(nb));
@@ -236,13 +242,13 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(nb));
                 self.gemvb(h, base, &ly.ssm_out, vb.oq.ptr, vb.od.ptr, vb.ya.ptr, nb, ly.ssm_out.k)?;
             }
-            self.mixer_v(h, base, &ly.mix_f, nb, vb.li_f.ptr, vb.r.ptr, 1, vb.ya.ptr, null(), D, null(), vb.li_a.ptr, false)?;
-            self.moe_v(h, base, ly, nb)?;
+            let routed = self.mixer_v(h, base, &ly.mix_f, nb, vb.li_f.ptr, vb.r.ptr, 1, vb.ya.ptr, null(), D, null(), vb.li_a.ptr, false, Some(ly))?;
+            self.moe_v(h, base, ly, nb, routed)?;
         }
         if part == 1 { return Ok(()); }
         let hb = self.block(h, nl)?;
         let pend = !self.run_layers.is_empty();
-        self.mixer_v(h, hb, &self.head_mix, nb, vb.li_a.ptr, vb.r.ptr, if pend { 9 } else { 0 }, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false)?;
+        self.mixer_v(h, hb, &self.head_mix, nb, vb.li_a.ptr, vb.r.ptr, if pend { 9 } else { 0 }, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false, None)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head").tok(nb));
         let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, hb, &self.head, vb.mq.ptr, vb.md.ptr, vb.logits.ptr, nb, D)?;
@@ -325,13 +331,15 @@ impl<'g> Q4<'g> {
     }
 
     /// router + MoE of nb tokens (vb.mf / mq / md rows) -> routed rows vb.y (slot 8t + k), shared rows vb.ysh, wts
-    fn moe_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize) -> Result<()> {
+    fn moe_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, routed: bool) -> Result<()> {
         let vb = self.vb();
         let u = nb as u32;
         if ly.router.q != Some(QType::F32) { bail!("MTP verify: F32 router expected"); }
-        let _o = prof::op(|| wop("router", &ly.router).lt("moe").tok(nb));
-        self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)
-            .buf(&vb.router).buf(&vb.ids).buf(&vb.wts).buf(&vb.cnt))?;
+        if !routed {
+            let _o = prof::op(|| wop("router", &ly.router).lt("moe").tok(nb));
+            self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)
+                .buf(&vb.router).buf(&vb.ids).buf(&vb.wts).buf(&vb.cnt))?;
+        }
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: vb.ids.ptr, nslots: 8 * nb, x_stride: xs };
         let ms = &ly.gu_sh;
         // profiler: the distinct routed experts of all 8 nb slots (vb.ids holds 8 BMAX ids) + the shared expert's bytes
@@ -451,7 +459,7 @@ impl<'g> Q4<'g> {
         let mut nod = |_: String, _: *mut c_void, _: usize| -> Result<()> { Ok(()) };
         self.layer(h, nl, vb.mr.ptr, vb.dpos.ptr, None, null(), &mut nod)?;
         let mb = self.block(h, nl + 2)?;
-        self.mixer(h, mb, &mw.head_mix, &b.li_a, vb.mr.ptr, 9, b.wts.ptr, b.li_f.ptr)?;
+        self.mixer(h, mb, &mw.head_mix, &b.li_a, vb.mr.ptr, 9, b.wts.ptr, b.li_f.ptr, None)?;
         let hb = self.block(h, nl)?;
         // compact draft head (steps >= full_steps): N rows, argmax row -> token id through the map (argmax_mb only reads
         // map[idx] for idx < n; its no-maximum sentinel passes through and is clamped + flagged by the q4_tok guard)
@@ -491,7 +499,7 @@ impl<'g> Q4<'g> {
         // raw indexer keys and the pools completed by the batch with the batched prefill kernels. K / V + indexer keys only.
         if Self::fusable(&ly.mix_a) && std::env::var("XTX_Q4_INGEST").map(|v| v != "token").unwrap_or(true) {
             let u = nb as u32;
-            self.mixer_v(h, mb, &ly.mix_a, nb, vb.li_a.ptr, vb.mrv.ptr, 0, null(), null(), 0, null(), null(), false)?;
+            self.mixer_v(h, mb, &ly.mix_a, nb, vb.li_a.ptr, vb.mrv.ptr, 0, null(), null(), 0, null(), null(), false, None)?;
             let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(nb));
             self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
@@ -512,7 +520,7 @@ impl<'g> Q4<'g> {
         // per token with the decode functions (XTX_Q4_INGEST=token, or Q4_K mixers with XTX_Q4_MTP_Q8=0)
         for t in 0..nb {
             let post = p(vb.posv.ptr, 4 * t);
-            self.mixer(h, mb, &ly.mix_a, &b.li_a, p(vb.mrv.ptr, t * sz(HD)), 0, null(), null())?;
+            self.mixer(h, mb, &ly.mix_a, &b.li_a, p(vb.mrv.ptr, t * sz(HD)), 0, null(), null(), None)?;
             self.gemv(h, mb, &ly.qkv, b.mq.ptr, b.md.ptr, b.proj.ptr)?;
             self.launches.set(self.launches.get() + 1);
             self.pk.prep(h, self.kv, b.proj.ptr, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, post, self.ctx, 1, b.q16.ptr,
