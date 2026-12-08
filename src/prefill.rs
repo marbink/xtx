@@ -6,6 +6,10 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+/// weight prefetch by extra attention workgroups: (pointer, 16-byte units, extra workgroup columns of the grid)
+pub type Pf = (*mut c_void, i64, u32);
+pub const PF_NONE: Pf = (std::ptr::null_mut(), 0, 0);
+
 pub struct PK {
     _m: Module,
     gemm: HashMap<(QType, u32), Kernel>,
@@ -223,11 +227,17 @@ impl PK {
     #[allow(clippy::too_many_arguments)]
     pub fn fdq(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
                nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
+        self.fdq_pf(h, kv, q16, kc, vc, ctx, nt, posp, nsplit, po, pml, PF_NONE)
+    }
+    /// fdq with a weight prefetch (fdx path only): pf = (pointer, 16-byte units, extra workgroup columns); see fdx_pf
+    #[allow(clippy::too_many_arguments)]
+    pub fn fdq_pf(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
+               nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
         if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
         if self.dec_attn == "fdx" {
-            return h.run(&self.fdx[kv.tag()], (nt as u32, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
+            return h.run(&self.fdx[kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
                 .ptr(kc).ptr(vc).i64(kv.hsk(ctx) as i64).i64(kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp)
-                .i32(nsplit as i32).ptr(po).ptr(pml));
+                .i32(nsplit as i32).ptr(po).ptr(pml).ptr(pf.0).i64(pf.1));
         }
         if self.dec_attn == "fdw" {
             let cw = match nt { 1 => 1, 2 => 2, _ => 4 };
@@ -243,19 +253,21 @@ impl PK {
     /// cells each) at positions posp[t pst] (MTP verify over the per-token QSA scratch)
     #[allow(clippy::too_many_arguments)]
     pub fn fdxs(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
-                posp: *mut c_void, pst: usize, kts: usize, vts: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
+                posp: *mut c_void, pst: usize, kts: usize, vts: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
         if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
-        h.run(&self.fdxs, (nt as u32, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
-            .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).i64(kts as i64).i64(vts as i64).i32(nsplit as i32).ptr(po).ptr(pml))
+        h.run(&self.fdxs, (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
+            .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).i64(kts as i64).i64(vts as i64).i32(nsplit as i32).ptr(po).ptr(pml)
+            .ptr(pf.0).i64(pf.1))
     }
     /// fdxs_sel_hh over nt (1..=5) tokens: caches kc / vc of the layer (head strides hsk / hsv), token t's compact keys through
     /// the list sel + t sels (positions posp[t pst])
     #[allow(clippy::too_many_arguments)]
     pub fn fdxs_sel(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
-                posp: *mut c_void, pst: usize, sel: *mut c_void, sels: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
+                posp: *mut c_void, pst: usize, sel: *mut c_void, sels: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
         if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
-        h.run(&self.fdxs_sel, (nt as u32, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
-            .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).ptr(sel).i32(sels as i32).i32(nsplit as i32).ptr(po).ptr(pml))
+        h.run(&self.fdxs_sel, (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
+            .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).ptr(sel).i32(sels as i32).i32(nsplit as i32).ptr(po).ptr(pml)
+            .ptr(pf.0).i64(pf.1))
     }
     /// attn_prep_b launch: Q/K norm + RoPE (+ rotation) for t tokens; K/V stored at pos0.. into the caches of one layer
     #[allow(clippy::too_many_arguments)]

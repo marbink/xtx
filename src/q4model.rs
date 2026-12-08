@@ -152,6 +152,16 @@ pub fn pf_range(base: *mut c_void, m: &Mat) -> (*mut c_void, i64) {
     let (be, bb) = m.q.map(|q| q.block()).unwrap_or((1, 4));
     (p(base, m.off), (m.nrows * (m.k / be) * bb / 16) as i64)
 }
+/// XTX_Q4_ATTPF=N: about N extra workgroups of the decode / verify attention launch read the layer's attn_output weights
+/// (Infinity Cache prefetch for the attn_out GEMV, as XTX_Q4_GDNPF); 0 = off. Outputs unchanged.
+pub fn attpf() -> u32 { static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ATTPF").ok().and_then(|v| v.parse().ok()).unwrap_or(96)) }
+/// the attention prefetch of matrix m for a grid of nsplit splits (2 kv heads): whole extra workgroup columns
+pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::prefill::Pf {
+    let n = attpf();
+    if n == 0 { return crate::prefill::PF_NONE; }
+    let (ptr, n16) = pf_range(base, m);
+    (ptr, n16, (n as usize).div_ceil(2 * nsplit.max(1)) as u32)
+}
 fn mixv_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV").map(|v| v != "0").unwrap_or(true)) }
 
 /// one hyper-connection mixer: grouped norm [4][2048] F32, down (+ inject) [8192 -> 256 (+4)], up [256 -> 8192]
@@ -846,7 +856,7 @@ impl<'g> Q4<'g> {
         } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
         let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
         self.launches.set(self.launches.get() + 1);
-        self.pk.fdq(h, self.kv, q16, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr)?;
+        self.pk.fdq_pf(h, self.kv, q16, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr, att_pf(base, &ly.wo, ansplit))?;
         let _o = prof::op(|| Op::new("attn_merge"));
         self.run(h, &self.pk.merge, (16, 1, 1), 256, &mut Args::new().buf(&b.po).buf(&b.pml).i32(ansplit as i32).i32(1).ptr(apos)
             .ptr(proj).i32(0).ptr(of).ptr(null()).ptr(oq).ptr(od).i32(self.kv.vrot as i32))

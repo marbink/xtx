@@ -849,15 +849,25 @@ FDW_KERNEL(qq, true, true)
 // through its selection list sel + tok sels (sel[0] = group count, groups from sel[2]): compact key j lives in cell
 // 4 sel[2 + j / 4] + j % 4, i.e. the cell q4v_kv_gather16 copies to scratch cell j (groups past the list read group 0: those
 // keys lie past the token's position and are masked like the stale scratch cells; positions posp[tok pst] as TS).
+// Workgroups with blockIdx.x >= T (XTX_Q4_ATTPF; launched only when pf is set): read the weights [pf, pf + 16 pf16) of
+// the GEMV that follows the attention (attn_output) once, so that it finds them in the Infinity Cache; they write nothing.
+static __device__ __forceinline__ void fdx_pf(const uint4 * __restrict__ pf, long long pf16, int T, float * __restrict__ sink) {
+    const long long wg = ((long long) (blockIdx.x - T) * gridDim.y + blockIdx.y) * gridDim.z + blockIdx.z;
+    const long long nt = (long long) (gridDim.x - T) * gridDim.y * gridDim.z * blockDim.x;
+    unsigned x = 0;
+    for (long long i = wg * blockDim.x + threadIdx.x; i < pf16; i += nt) { const uint4 v = pf[i]; x ^= v.x ^ v.y ^ v.z ^ v.w; }
+    if (x == 0x9e3779b9u && pf16 < 0) sink[0] = 0.f;   // never true (pf16 >= 0): keeps the loads
+}
 template <bool KQ, bool VQ, bool TS = false, bool SEL = false>
 static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp,
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int pst = 0, long long kts = 0, long long vts = 0,
-        const int * __restrict__ sel = nullptr, int sels = 0) {
+        const int * __restrict__ sel = nullptr, int sels = 0, const uint4 * __restrict__ pf = nullptr, long long pf16 = 0) {
     __shared__ float ssh[4][8][32];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int tok = blockIdx.x, sp = blockIdx.z, kv = blockIdx.y;
-    if (tok >= T || sp >= nsplit) return;                 // workgroup-uniform
+    if (tok >= T) { if (pf) fdx_pf(pf, pf16, T, pml); return; }   // workgroup-uniform
+    if (sp >= nsplit) return;                             // workgroup-uniform
     int pos;
     const int * selt = nullptr; int ng = 0;
     if constexpr (TS) { pos = posp[(long long) tok * pst]; kc += tok * kts; vc += tok * vts; }
@@ -1009,19 +1019,20 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 }
 #define FDX_KERNEL(name, KQ, VQ) \
     extern "C" __global__ void __launch_bounds__(128) fdx_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
-        long long hsk, long long hsv, int ctx, int T, const int * posp, int nsplit, float * po, float * pml) { \
-        fdx_impl<KQ, VQ>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml); }
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int nsplit, float * po, float * pml, \
+        const uint4 * pf, long long pf16) { \
+        fdx_impl<KQ, VQ>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, 0, 0, 0, nullptr, 0, pf, pf16); }
 FDX_KERNEL(hh, false, false)
 // MTP verify, f16 caches: token t over its own scratch (kc + t kts, vc + t vts bytes) at position posp[t pst]. grid (T, 2, nsplit)
 extern "C" __global__ void __launch_bounds__(128) fdxs_hh(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
         long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, long long kts, long long vts, int nsplit, float * po,
-        float * pml) {
-    fdx_impl<false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, kts, vts); }
+        float * pml, const uint4 * pf, long long pf16) {
+    fdx_impl<false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, kts, vts, nullptr, 0, pf, pf16); }
 // MTP verify straight over the layer's caches through the selection lists (no gather launch): grid (T, 2, nsplit)
 extern "C" __global__ void __launch_bounds__(128) fdxs_sel_hh(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
         long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, const int * sel, int sels, int nsplit, float * po,
-        float * pml) {
-    fdx_impl<false, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, 0, 0, sel, sels); }
+        float * pml, const uint4 * pf, long long pf16) {
+    fdx_impl<false, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, 0, 0, sel, sels, pf, pf16); }
 FDX_KERNEL(qh, true, false)
 FDX_KERNEL(hq, false, true)
 FDX_KERNEL(qq, true, true)

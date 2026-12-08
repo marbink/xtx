@@ -315,7 +315,7 @@ impl<'g> Q4<'g> {
             // short path for B tokens
             let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::model::ATT_FPK, vb.posv.ptr));
             self.launches.set(self.launches.get() + 1);
-            self.pk.fdq(h, self.kv, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr)?;
+            self.pk.fdq_pf(h, self.kv, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             return self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new().buf(&va.po).buf(&va.pml).i32(nsp as i32).buf(&vb.posv).i32(0)
                 .buf(&vb.proj).i32(ldg as i32).buf(&vb.of).ptr(null()).buf(&vb.oq).buf(&vb.od).i32(self.kv.vrot as i32));
@@ -344,10 +344,11 @@ impl<'g> Q4<'g> {
         let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::model::ATT_FPK, selp));
         self.launches.set(self.launches.get() + 1);
         if selatt {
-            self.pk.fdxs_sel(h, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr)?;
+            self.pk.fdxs_sel(h, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr,
+                             crate::q4model::att_pf(base, &ly.wo, nsp))?;
         } else {
             self.pk.fdxs(h, vb.q16.ptr, va.ks.ptr, va.vs.ptr, self.kv.hsk(QSA_SCR), self.kv.hsv(QSA_SCR), QSA_SCR, nb, selp, SELS, va.kts, va.vts, nsp,
-                         va.po.ptr, va.pml.ptr)?;
+                         va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
         }
         let _o = prof::op(|| Op::new("attn_merge").tok(nb));
         self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new().buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
