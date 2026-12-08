@@ -183,6 +183,27 @@ extern "C" __global__ void __launch_bounds__(128) q4_hc_down(const uint8_t * __r
     if (lane == 0) out[row] = acc;
 }
 
+// grid barrier of the fused mixer kernels: all threads publish their writes (fence), thread 0 counts arrivals in a[0] and
+// waits (bounded) until `n` workgroups of the token arrived, every thread then fences (acquire) before reading the others'
+// results; the last leaver (a[1]) resets both counters for the next launch. A timeout sets bit 8 of err and goes on.
+#define BAR_SPINS (1u << 22)
+static __device__ __forceinline__ void grid_barrier(unsigned * a, unsigned n, unsigned * err) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        atomicAdd(a, 1u);
+        unsigned spins = 0;
+        while (__hip_atomic_load(a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < n) {
+            if (++spins > BAR_SPINS) { if (err) atomicOr(err, 0x100u); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        __threadfence();
+        if (atomicAdd(a + 1, 1u) == n - 1) { a[0] = 0; a[1] = 0; }
+    }
+    __syncthreads();
+    __threadfence();
+}
+
 // q4_hc_pre_down: q4_hc_pre + q4_hc_down in one launch (one boundary and one launch latency less per mixer). The first
 //   HC_D / 128 workgroups of a token run q4_hc_pre's per-element code on 128 elements (4 waves of 32: the same quantisation
 //   groups and partial sums, bit-identical); a grid barrier (bar[2 tk] arrivals, bar[2 tk + 1] leavers, reset by the last
@@ -190,7 +211,6 @@ extern "C" __global__ void __launch_bounds__(128) q4_hc_down(const uint8_t * __r
 //   gridDim.x x gridDim.y workgroups resident (about 65 x B small workgroups: always true on an otherwise idle stream); the
 //   wait is bounded (BAR_SPINS), a timeout sets bit 8 of err and the kernel goes on (wrong values, no hang).
 //   grid ceil(nrows / 4) (>= HC_D / 128) x B x 128.
-#define BAR_SPINS (1u << 22)
 extern "C" __global__ void __launch_bounds__(128) q4_hc_pre_down(const uint8_t * __restrict__ W, int nrows, float * __restrict__ R,
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
@@ -261,6 +281,74 @@ extern "C" __global__ void __launch_bounds__(256) q4_up_mix(const float * __rest
         const long long row = (long long) s * D_EMBD + blockIdx.x * 32 + dl;
         float acc = 0.f;
         if (sub < 256 / 32) acc += dot<T_Q8_0>(W + (row * (256 / 32) + sub) * T_Q8_0::BYTES, 0, lq + sub * 32, ld + sub, nullptr);
+        acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        if (sub == 0) g[s][dl] = acc;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const int i = blockIdx.x * 32 + lane;
+        float m = R[i] * sc[0] * nw[i] * sigm(g[0][lane]);
+#pragma unroll
+        for (int s = 1; s < HC; ++s) m += R[s * D_EMBD + i] * sc[s] * nw[s * D_EMBD + i] * sigm(g[s][lane]);
+        m *= 1.f / HC;
+        mf[i] = m;
+        wave_quant(m, mq, md, i);
+    }
+}
+
+// q4_mixer: q4_hc_pre + q4_hc_down + q4_up_mix in one launch of 64 x B workgroups of 256 threads, two grid barriers (counters
+//   bar[4 tk .. 4 tk + 3]). Phase 1: workgroup b combines elements 128 b .. 128 b + 127 (waves 0-3, as q4_hc_pre_down);
+//   phase 2: down rows w * 64 + b (wave w, rows < nrows: the same per-row arithmetic as q4_hc_down); phase 3: q4_up_mix of
+//   the workgroup's 32 positions, reading all of li (256 values) and R. Bit-identical to the three kernels.
+extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err) {
+    __shared__ __attribute__((aligned(16))) int8_t lq[256];
+    __shared__ float ld[8];
+    __shared__ float g[HC][32];
+    __shared__ float sc[HC];
+    const int tk = blockIdx.y, t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    R += (long long) tk * HC_D; zq += (long long) tk * HC_D; zd += tk * (HC_D / 32); part += tk * (HC_D / 32); li += tk * 264;
+    mf += tk * D_EMBD; mq += tk * D_EMBD; md += tk * (D_EMBD / 32);
+    if (t < 128) {
+        const float * ya_t = ya ? ya + (long long) tk * ytok : nullptr;
+        const float * ysh_t = ysh ? ysh + (long long) tk * D_EMBD : nullptr;
+        const float * wts_t = wts ? wts + tk * 9 : nullptr;
+        const float * lp_t = li_prev ? li_prev + tk * 264 : nullptr;
+        if (na == 9) hc_pre_impl<9>(R, ya_t, ysh_t, wts_t, lp_t, nw, zq, zd, part, blockIdx.x * 128);
+        else if (na == 1) hc_pre_impl<1>(R, ya_t, ysh_t, wts_t, lp_t, nw, zq, zd, part, blockIdx.x * 128);
+        else hc_pre_impl<0>(R, ya_t, ysh_t, wts_t, lp_t, nw, zq, zd, part, blockIdx.x * 128);
+    }
+    grid_barrier(bar + 4 * tk, gridDim.x, err);
+    hc_scales(part, eps, sc);
+    {
+        const int row = wave * 64 + blockIdx.x;
+        if (row < nrows) {
+            constexpr int NBLK = HC_D / 32;
+            const uint8_t * wr = Wd + (long long) row * NBLK * T_Q8_0::BYTES;
+            float acc = 0.f;
+#pragma unroll
+            for (int j = 0; j < NBLK / 32; ++j) {
+                const int u = lane + 32 * j;
+                acc += dot<T_Q8_0>(wr + u * T_Q8_0::BYTES, 0, zq + u * 32, zd + u, nullptr) * sc[u / (D_EMBD / 32)];
+            }
+            acc = warp_sum(acc);
+            if (lane == 0) li[row] = acc;
+        }
+    }
+    grid_barrier(bar + 4 * tk + 2, gridDim.x, err);
+    wave_quant(silu(li[t] * (1.f / HC)), lq, ld, t);
+    __syncthreads();   // lq / ld are read by every wave below (in q4_up_mix hc_scales' barrier sits here)
+    const int sub = lane % 16;
+#pragma unroll 1
+    for (int pp = 0; pp < 8; ++pp) {
+        const int lr = wave * 16 + pp * 2 + lane / 16;
+        const int s = lr >> 5, dl = lr & 31;
+        const long long row = (long long) s * D_EMBD + blockIdx.x * 32 + dl;
+        float acc = 0.f;
+        if (sub < 256 / 32) acc += dot<T_Q8_0>(Wu + (row * (256 / 32) + sub) * T_Q8_0::BYTES, 0, lq + sub * 32, ld + sub, nullptr);
         acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
         if (sub == 0) g[s][dl] = acc;
     }

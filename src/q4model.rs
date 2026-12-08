@@ -166,7 +166,7 @@ struct K {
     embed: Kernel, hc_norm: Kernel, hc_lo: Kernel, hc_mix: Kernel, ple_deq: Kernel, ple_block: Kernel, gdn: Kernel,
     copy_i32: Kernel, route: Kernel, act: Kernel, argmax_mb: Kernel,
     // phase 3a fused kernels (bit-identical to the unfused sequence; XTX_Q4_FUSE=0 selects the old launches)
-    hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
+    hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
     // QSA
     idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
     // batched prefill (phase 3b)
@@ -407,7 +407,7 @@ impl<'g> Q4<'g> {
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
-            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, up_mix: kk("q4_up_mix")?, router: kk("q4_router")?, gdn_ab: kk("gdn_bw_q4_ab")?,
+            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk("q4_mixer")?, up_mix: kk("q4_up_mix")?, router: kk("q4_router")?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };
         if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
         let mixer = |pl: &mut Plan, norm: &str, down: &[String], up: &str| -> Result<Mixer> {
@@ -559,7 +559,7 @@ impl<'g> Q4<'g> {
             conv: a(n_gdn.max(1) * sz(RING * 8192))?, state: a(n_gdn.max(1) * sz(gstride))?,
             kc: a(n_attn.max(1) * hp.n_head_kv * kv.hsk(ctx))?, vc: a(n_attn.max(1) * hp.n_head_kv * kv.hsv(ctx))?,
             e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
-            hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, bar: a(64)?, part: a(sz(256))?,
+            hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, bar: a(128)?, part: a(sz(256))?,
             idxr: a(if qsa { n_attn * ctx * 256 } else { 4 })?, idxp: a(if qsa { n_attn * ctx / 4 * 256 } else { 4 })?, iproj: a(sz(640))?,
             qidx: a(sz(512))?, scores: a(sz(ctx / 4))?, sel: a(4 * 520)?,
             ks: a(if qsa { 2 * kv.hsk(QSA_SCR) } else { 4 })?, vs: a(if qsa { 2 * kv.hsv(QSA_SCR) } else { 4 })?,
@@ -733,10 +733,13 @@ impl<'g> Q4<'g> {
         self.run(h, &self.k.hc_mix, (1, 1, 1), 256, &mut Args::new().buf(&b.xnf).buf(&b.gate).buf(&b.mf).buf(&b.mq).buf(&b.md))
     }
 
-    /// XTX_Q4_HCFUSE=0: q4_hc_pre and q4_hc_down as two launches (default: one, q4_hc_pre_down)
-    fn hcfuse(mx: &Mixer) -> bool {
-        static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *B.get_or_init(|| std::env::var("XTX_Q4_HCFUSE").map(|v| v != "0").unwrap_or(true)) && mx.down.nrows.div_ceil(4) >= HD / 128
+    /// XTX_Q4_HCFUSE: 0 = q4_hc_pre, q4_hc_down, q4_up_mix as three launches; 1 = q4_hc_pre_down + q4_up_mix; 2 (default) =
+    /// q4_mixer, one launch with two grid barriers
+    fn hcfuse(mx: &Mixer) -> u8 {
+        static B: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let l = *B.get_or_init(|| std::env::var("XTX_Q4_HCFUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        if mx.down.nrows.div_ceil(4) < HD / 128 { return 0; }
+        if l >= 2 && mx.down.nrows > 512 { 1 } else { l.min(2) }
     }
     fn fusable(mx: &Mixer) -> bool {
         mx.down.q == Some(QType::Q8_0) && mx.up.q == Some(QType::Q8_0) && mx.down.k == HD && mx.up.k == 256 && mx.up.nrows == HD
@@ -754,7 +757,14 @@ impl<'g> Q4<'g> {
             return self.mix_rest(h, base, mx, li);
         }
         let b = &self.b;
-        if Self::hcfuse(mx) {
+        let lvl = Self::hcfuse(mx);
+        if lvl == 2 {
+            let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc"));
+            return self.run(h, &self.k.mixer, (64, 1, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32).ptr(r).buf(&b.y)
+                .ptr(p(b.y.ptr, sz(8 * D))).i32(0).ptr(wts).i32(na).ptr(li_prev).ptr(p(base, mx.norm)).buf(&b.xnq).buf(&b.xnd).buf(&b.part)
+                .i64(fb(self.eps)).buf(li).ptr(p(base, mx.up.off)).buf(&b.mf).buf(&b.mq).buf(&b.md).buf(&b.bar).buf(&b.err));
+        }
+        if lvl == 1 {
             let _o = prof::op(|| wop("hc_pre_down", &mx.down).lt("hc"));
             let g = mx.down.nrows.div_ceil(4) as u32;
             self.run(h, &self.k.hc_pre_down, (g, 1, 1), 128, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32).ptr(r).buf(&b.y)
