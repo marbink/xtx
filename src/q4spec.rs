@@ -243,11 +243,13 @@ impl<'g> Q4<'g> {
                 if abfuse_on() {
                     if nb > BMAX { bail!("MTP verify: {nb} tokens > {BMAX}"); }
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
-                    self.run(h, &vb.k.gdn_abv, (32, 1, 1), 1024, &mut Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
+                    let npf = crate::q4model::gdnpf();
+                    let (pfp, pf16) = if npf > 0 { crate::q4model::pf_range(base, &ly.ssm_out) } else { (null(), 0) };
+                    self.run(h, &vb.k.gdn_abv, (32 + npf, 1, 1), 1024, &mut Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
                         .ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
                         .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
                         .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
-                        .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0))?;
+                        .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0).ptr(pfp).i64(pf16))?;
                 } else {
                     self.run(h, &vb.k.ab, (64, u, 1), 32, &mut Args::new().ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md).buf(&vb.ab))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));

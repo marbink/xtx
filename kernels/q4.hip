@@ -678,6 +678,15 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4(const float * __res
         float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace) {
     gdn_bw_impl<true>(qkvz, ab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, B, outf, outq, outd, sav, eps, inplace);
 }
+// workgroups past the 32 heads of a GDN launch (XTX_Q4_GDNPF): read the next kernel's weights [pf, pf + 16 pf16) once
+// while the 32 head workgroups run their latency-bound scan, so that the GEMV after the launch finds them in the Infinity
+// Cache (the scan leaves most CUs and most of the DRAM bandwidth idle). No outputs; reads only inside the range.
+static __device__ __forceinline__ void gdn_pf(const uint4 * __restrict__ pf, long long pf16, float * __restrict__ sink) {
+    const long long nt = (long long) (gridDim.x - 32) * blockDim.x;
+    unsigned x = 0;
+    for (long long i = (long long) (blockIdx.x - 32) * blockDim.x + threadIdx.x; i < pf16; i += nt) { const uint4 v = pf[i]; x ^= v.x ^ v.y ^ v.z ^ v.w; }
+    if (x == 0x9e3779b9u && pf16 < 0) sink[0] = 0.f;   // never true (pf16 >= 0): keeps the loads
+}
 // the same with the ssm_beta_alpha GEMV folded in (B = 1): waves 0 / 1 of head h compute rows h (beta) and 32 + h (alpha)
 // of the Q8_0 [2048 -> 64] GEMV from the q8 mixed input (lane mapping / order of gemv_q8_0_t32_w4_u2: 32 lanes per row,
 // units sub and sub + 32) into LDS, which gdn_bw_impl reads as its ab vector (only entries h and 32 + h are used).
@@ -686,9 +695,10 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_ab(const float * __
         const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
         const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
         long long slot_stride, const int * __restrict__ posp, float * __restrict__ outf, int8_t * __restrict__ outq,
-        float * __restrict__ outd, float eps) {
+        float * __restrict__ outd, float eps, const uint4 * __restrict__ pf, long long pf16) {
     __shared__ float sab[64];
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
+    if (h >= 32) { gdn_pf(pf, pf16, outd); return; }
     if (wave < 2) {
         const int row = wave * 32 + h;
         const uint8_t * wr = Wab + (long long) row * (D_EMBD / 32) * T_Q8_0::BYTES;
@@ -711,9 +721,10 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abv(const float * _
         const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
         const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
         long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
-        float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace) {
+        float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace, const uint4 * __restrict__ pf, long long pf16) {
     __shared__ float sab[5 * 64];
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
+    if (h >= 32) { gdn_pf(pf, pf16, outd); return; }
     if (wave < 2 * B && wave < 10) {
         const int tk = wave >> 1, row = (wave & 1) * 32 + h;
         const int8_t * xq_t = xq + (long long) tk * D_EMBD;

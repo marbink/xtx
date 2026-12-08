@@ -144,6 +144,14 @@ impl Plan {
 
 /// XTX_Q4_MIXV=0: the fused mixer kernel q4_mixer; default: q4_mixer_v (8-lane up rows, fewer routing comparisons;
 /// bit-identical, kernels/q4.hip)
+/// XTX_Q4_GDNPF=N: N extra workgroups of the GDN launch read the layer's ssm_out weights while the scan runs (they are then
+/// in the Infinity Cache for the gdn_out GEMV); 0 = off. Default 96. Outputs unchanged (the extra workgroups write nothing).
+pub fn gdnpf() -> u32 { static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_GDNPF").ok().and_then(|v| v.parse().ok()).unwrap_or(96)) }
+/// (pointer, 16-byte units) of a matrix's weights for gdn_pf: the whole matrix, rounded down to 16 bytes
+pub fn pf_range(base: *mut c_void, m: &Mat) -> (*mut c_void, i64) {
+    let (be, bb) = m.q.map(|q| q.block()).unwrap_or((1, 4));
+    (p(base, m.off), (m.nrows * (m.k / be) * bb / 16) as i64)
+}
 fn mixv_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV").map(|v| v != "0").unwrap_or(true)) }
 
 /// one hyper-connection mixer: grouped norm [4][2048] F32, down (+ inject) [8192 -> 256 (+4)], up [256 -> 8192]
@@ -912,10 +920,12 @@ impl<'g> Q4<'g> {
             let gi = ly.gdn_idx;
             if self.fuse && ly.ab.q == Some(QType::Q8_0) && ly.ab.k == D && ly.ab.nrows == 64 {
                 let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + wbytes(&ly.ab)));
-                self.run(h, &self.k.gdn_ab, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).ptr(p(base, ly.ab.off)).buf(&b.mq).buf(&b.md)
+                let npf = gdnpf();
+                let (pfp, pf16) = if npf > 0 { pf_range(base, &ly.ssm_out) } else { (null(), 0) };
+                self.run(h, &self.k.gdn_ab, (32 + npf, 1, 1), 1024, &mut Args::new().buf(&b.proj).ptr(p(base, ly.ab.off)).buf(&b.mq).buf(&b.md)
                     .ptr(p(base, ly.convw)).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
                     .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).ptr(pos)
-                    .buf(&b.of).buf(&b.oq).buf(&b.od).i64(fb(self.eps)))?;
+                    .buf(&b.of).buf(&b.oq).buf(&b.od).i64(fb(self.eps)).ptr(pfp).i64(pf16))?;
             } else {
                 let _o = prof::op(|| wop("gdn_ab", &ly.ab));
                 self.gemv(h, base, &ly.ab, b.mq.ptr, b.md.ptr, b.ab.ptr)?;
