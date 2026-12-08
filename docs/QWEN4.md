@@ -1634,3 +1634,33 @@ Not built; no change in the tree.
   pools (0.3 % of the round).
 - Host turnaround of the PLE split: the host spin flag measured 0.
 - Draft-confidence depth: the history policy of section 12 loses 3-6 % against nd = 2.
+
+## 29. Review pass: mixer routing, beta/alpha in the GDN launch, Infinity Cache prefetch
+
+All three changes are bit-identical to the old path (micro-harnesses compare every output, state and side buffer; the
+21-prompt / replay identity check is still to run). Each has a switch that restores the old path.
+
+| Item | What it does | Micro-benchmark | Switch |
+| --- | --- | --- | --- |
+| `q4_mixer_v` | phase 3 with 8 lanes per up row (the former lanes 8..15 only added exact zeros); routing ranks from 64 per-wave candidates (wave rank by `v_readlane`, then 64 LDS keys instead of 256) | FFN mixer with router: B = 1 17.35 -> 16.33 us, B = 3 21.1 -> 18.4 us | `XTX_Q4_MIXV=0` |
+| `gdn_bw_q4_abv` | the verify's ssm_beta_alpha GEMV inside the GDN launch (as `gdn_bw_q4_ab` does for decode) | B = 3: 17.2 -> 13.3 us per GDN layer | `XTX_Q4_ABFUSE=0` |
+| GDN prefetch | N extra workgroups of the GDN launch read the layer's `ssm_out` weights (8.9 MB) while the 32 head workgroups scan, so the gdn_out GEMV reads them from the Infinity Cache (bench-gemv ssm_out B = 3: cold 13.3 us, hot 6.6 us) | GDN + gdn_out: B = 1 26.0 -> 23.2 us, B = 3 28.9 -> 24.2 us | `XTX_Q4_GDNPF=0` (default 96) |
+
+Mixer phase ablation (B = 1 / B = 3, back-to-back launches): combine + barrier 4.7 / 4.7 us, down 2.5 / 3.5, up-mix 3.9 /
+3.9, barrier 0.6 / 0.9, router GEMV 2.8 / 2.9, routing by the last workgroup 2.2 / 4.2 (rank loop alone 1.6 / 3.3).
+
+Measured and rejected:
+
+| Option | Result |
+| --- | --- |
+| phase-2 weights in registers before the first barrier (136 VGPRs, all workgroups resident) | 17.64 / 21.20 us vs 17.32 / 21.08: no gain |
+| router weights in registers from kernel start | 233 VGPRs, 6 waves per SIMD: 17.8 / 26.5 us. At B = 3 the 192 workgroups no longer fit (the grid needs <= 192 VGPRs for B = 3); the per-token barriers then serialise the tokens. This is also why the register prefetch of section 28 was slow at B = 3. |
+| router loads split over both half-waves (lane swap) | 16.61 / 19.01 vs 16.33 / 18.42 us |
+| up-mix loads issued together (16 lanes, unrolled) | 17.67 / 21.19 us: slower |
+| routing second stage with `v_readlane` instead of LDS | 16.77 / 19.05 us: slower |
+| extra workgroups in the mixer prefetch the next qkvz (Q6_K, 20.6 MB, whole / half / quarter) | mixer + qkvz 40.7-42.6 us -> 43.3-108 us: the launch waits for the prefetch, which competes for DRAM with the mixer |
+| Q6_K verify configuration | bench-gemv attn_qkv_gate B = 3: the default (32 lanes, 4 waves) is already the fastest (27.8 us; B = 1 26.2 us) |
+
+Notes: at 136 VGPRs (10 waves per SIMD) the mixer fits 240 workgroups, so B = 4 / 5 (MTP depth 3 / 4) verify mixers run
+partly serialised. A larger prefill ubatch helps the grouped MoE GEMMs (gemm-bench BM 128, per 2048 tokens: gate 0.643 ->
+0.549 ms, down 0.723 -> 0.671 ms at ub 4096), a configuration choice (VRAM), not a code change.
