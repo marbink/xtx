@@ -171,7 +171,7 @@ struct K {
     idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
     // batched prefill (phase 3b)
     b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_mix: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
-    b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_select: Kernel,
+    b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel,
     // prefill hc mixers, combine of a MoE output token-major (docs/QWEN4.md 21; bit-identical to b_hc_pre)
     b_hc_pre4w: Kernel, b_mix4: Kernel,
 }
@@ -337,6 +337,8 @@ pub(crate) fn q4_ic() -> bool { std::env::var("XTX_Q4_IC").map(|v| v == "1").unw
 
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
 /// prefill hc mixers (docs/QWEN4.md 21; bit-identical; default on since the 2026-12-06 window, XTX_Q4_HCPF=0: old kernels)
+/// XTX_Q4_IDXT=0 -> the 64 x 16 tile prefill indexer score kernel (bit-identical output, 2.4x slower)
+fn idxt_on() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("XTX_Q4_IDXT").map(|v| v != "0").unwrap_or(true)) }
 fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v != "0").unwrap_or(true) }
 /// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
 fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
@@ -391,7 +393,7 @@ impl<'g> Q4<'g> {
             idx_prep: kk("q4_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk("q4_idx_select")?, kv_gather: kk("q4_kv_gather")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
-            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_select: kk("q4b_idx_select")?,
+            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, up_mix: kk("q4_up_mix")?, router: kk("q4_router")?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };
@@ -1211,7 +1213,8 @@ impl<'g> Q4<'g> {
                                 let npool = (pos0 + t0 + nt) >> 2;
                                 if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
                                     let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
-                                    self.run(h, &self.k.b_idx_score, (npool.div_ceil(64) as u32, nt.div_ceil(16) as u32, 1), 256, &mut Args::new().ptr(pool)
+                                    let (ks, gx, gy) = if idxt_on() { (&self.k.b_idx_score3, npool.div_ceil(96), nt.div_ceil(32)) } else { (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)) };
+                                    self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
                                         .ptr(x.qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(x.scores))?;
                                 }
                                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
