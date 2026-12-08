@@ -31,7 +31,7 @@ pub struct VBufs {
     pub vt: DevBuf, st: DevBuf, nacc: DevBuf, res: DevBuf, stats: DevBuf, posv: DevBuf, dpos: DevBuf, pub par: DevBuf,
     r: DevBuf, pub pend: DevBuf, mr: DevBuf, mrv: DevBuf, xnq: DevBuf, xnd: DevBuf, part: DevBuf, li_a: DevBuf, li_f: DevBuf,
     mf: DevBuf, mq: DevBuf, md: DevBuf, proj: DevBuf, ab: DevBuf, q16: DevBuf, of: DevBuf, oq: DevBuf, od: DevBuf,
-    y: DevBuf, ysh: DevBuf, ya: DevBuf, router: DevBuf, ids: DevBuf, wts: DevBuf, cnt: DevBuf, gu: DevBuf, gus: DevBuf,
+    y: DevBuf, ysh: DevBuf, ya: DevBuf, router: DevBuf, ids: DevBuf, wts: DevBuf, cnt: DevBuf, bar: DevBuf, gu: DevBuf, gus: DevBuf,
     aq: DevBuf, ad: DevBuf, aqs: DevBuf, ads: DevBuf, amx: DevBuf, sav: DevBuf, logits: DevBuf, cq: DevBuf, cd: DevBuf,
     /// batched MTP ingest: indexer projections [B][640] and roped indexer queries [B][512] (unused)
     iproj: DevBuf, qidx: DevBuf,
@@ -75,7 +75,7 @@ impl VBufs {
             part: a(bm * sz(256))?, li_a: a(bm * sz(264))?, li_f: a(bm * sz(264))?, mf: a(bm * sz(D))?, mq: a(bm * D)?, md: a(bm * sz(D / 32))?,
             proj: a(bm * sz(12288))?, ab: a(bm * sz(64))?, q16: a(bm * 16 * 256 * 2)?, of: a(bm * sz(4096))?, oq: a(bm * 4096)?,
             od: a(bm * sz(128))?, y: a(bm * 8 * sz(D))?, ysh: a(bm * sz(D))?, ya: a(bm * sz(D))?, router: a(bm * sz(264))?,
-            ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
+            ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, bar: a(bm * 8)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
             sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
             iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?,
@@ -91,7 +91,7 @@ impl VBufs {
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
             v.va = Some(va);
         }
-        for b in [&v.vt, &v.st, &v.nacc, &v.res, &v.stats, &v.posv, &v.dpos, &v.par, &v.pend, &v.mr, &v.cnt, &v.amx, &v.ids, &v.wts] { h.memset(b, 0)?; }
+        for b in [&v.vt, &v.st, &v.nacc, &v.res, &v.stats, &v.posv, &v.dpos, &v.par, &v.pend, &v.mr, &v.cnt, &v.bar, &v.amx, &v.ids, &v.wts] { h.memset(b, 0)?; }
         Ok(v)
     }
 }
@@ -143,6 +143,15 @@ impl<'g> Q4<'g> {
                ysh: *mut c_void, ytok: usize, wts: *mut c_void, li_prev: *mut c_void, pre_only: bool) -> Result<()> {
         let vb = self.vb();
         let u = nb as u32;
+        if !pre_only && Self::hcfuse(mx) {
+            let _o = prof::op(|| wop("hc_pre_down", &mx.down).lt("hc").tok(nb));
+            self.run(h, &self.k.hc_pre_down, (mx.down.nrows.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
+                .ptr(r).ptr(ya).ptr(ysh).i32(ytok as i32).ptr(wts).i32(na).ptr(li_prev).ptr(p(base, mx.norm)).buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part)
+                .i64(fb(self.eps)).ptr(li).buf(&vb.bar).buf(&self.b.err))?;
+            let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(nb));
+            return self.run(h, &self.k.up_mix, ((D / 32) as u32, u, 1), 256, &mut Args::new().ptr(li).ptr(p(base, mx.up.off)).ptr(r).ptr(p(base, mx.norm))
+                .buf(&vb.part).i64(fb(self.eps)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md));
+        }
         let _o = prof::op(|| Op::new("hc_pre").lt("hc").tok(nb));
         self.run(h, &self.k.hc_pre, ((HD / 256) as u32, u, 1), 256, &mut Args::new().ptr(r).ptr(ya).ptr(ysh).i32(ytok as i32).ptr(wts).i32(na)
             .ptr(li_prev).ptr(p(base, mx.norm)).buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part))?;

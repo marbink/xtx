@@ -118,8 +118,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_mix(const float * __rest
 template <int NA>
 static __device__ __forceinline__ void hc_pre_impl(float * __restrict__ R, const float * __restrict__ ya, const float * __restrict__ ysh,
         const float * __restrict__ wts, const float * __restrict__ li, const float * __restrict__ nw, int8_t * __restrict__ zq,
-        float * __restrict__ zd, float * __restrict__ part) {
-    const int i = blockIdx.x * 256 + threadIdx.x, s = i / D_EMBD, d = i % D_EMBD;
+        float * __restrict__ zd, float * __restrict__ part, const int base) {
+    const int i = base + threadIdx.x, s = i / D_EMBD, d = i % D_EMBD;
     float a = R[i];
     if (NA > 0) {
         float o = 0.f;
@@ -144,9 +144,9 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_pre(float * __restrict__
     if (ysh) ysh += (long long) tk * D_EMBD;
     if (wts) wts += tk * 9;
     if (li) li += tk * 264;
-    if (na == 9) hc_pre_impl<9>(R, ya, ysh, wts, li, nw, zq, zd, part);
-    else if (na == 1) hc_pre_impl<1>(R, ya, ysh, wts, li, nw, zq, zd, part);
-    else hc_pre_impl<0>(R, ya, ysh, wts, li, nw, zq, zd, part);
+    if (na == 9) hc_pre_impl<9>(R, ya, ysh, wts, li, nw, zq, zd, part, blockIdx.x * 256);
+    else if (na == 1) hc_pre_impl<1>(R, ya, ysh, wts, li, nw, zq, zd, part, blockIdx.x * 256);
+    else hc_pre_impl<0>(R, ya, ysh, wts, li, nw, zq, zd, part, blockIdx.x * 256);
 }
 // per-stream scales from the 256 partials (64 per stream), same order in every workgroup: 128 threads, wave w sums
 // partials 32w.. (stream w / 2) and 128 + 32w.. (stream 2 + w / 2); returns sc[4] in LDS
@@ -168,6 +168,60 @@ extern "C" __global__ void __launch_bounds__(128) q4_hc_down(const uint8_t * __r
     __shared__ float sc[HC];
     const int tk = blockIdx.y;   // token (grid.y = B): zq + 8192 tk, zd / part + 256 tk, out + 264 tk
     zq += (long long) tk * HC_D; zd += tk * (HC_D / 32); part += tk * (HC_D / 32); out += tk * 264;
+    hc_scales(part, eps, sc);
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= nrows) return;
+    constexpr int NBLK = HC_D / 32;
+    const uint8_t * wr = W + (long long) row * NBLK * T_Q8_0::BYTES;
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < NBLK / 32; ++j) {
+        const int u = lane + 32 * j;
+        acc += dot<T_Q8_0>(wr + u * T_Q8_0::BYTES, 0, zq + u * 32, zd + u, nullptr) * sc[u / (D_EMBD / 32)];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) out[row] = acc;
+}
+
+// q4_hc_pre_down: q4_hc_pre + q4_hc_down in one launch (one boundary and one launch latency less per mixer). The first
+//   HC_D / 128 workgroups of a token run q4_hc_pre's per-element code on 128 elements (4 waves of 32: the same quantisation
+//   groups and partial sums, bit-identical); a grid barrier (bar[2 tk] arrivals, bar[2 tk + 1] leavers, reset by the last
+//   leaver) then orders the combine before every workgroup's down rows, which read all of zq / zd / part. Needs all
+//   gridDim.x x gridDim.y workgroups resident (about 65 x B small workgroups: always true on an otherwise idle stream); the
+//   wait is bounded (BAR_SPINS), a timeout sets bit 8 of err and the kernel goes on (wrong values, no hang).
+//   grid ceil(nrows / 4) (>= HC_D / 128) x B x 128.
+#define BAR_SPINS (1u << 22)
+extern "C" __global__ void __launch_bounds__(128) q4_hc_pre_down(const uint8_t * __restrict__ W, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ out, unsigned * bar, unsigned * err) {
+    __shared__ float sc[HC];
+    const int tk = blockIdx.y;
+    R += (long long) tk * HC_D; zq += (long long) tk * HC_D; zd += tk * (HC_D / 32); part += tk * (HC_D / 32); out += tk * 264;
+    if (blockIdx.x < HC_D / 128) {
+        const float * ya_t = ya ? ya + (long long) tk * ytok : nullptr;
+        const float * ysh_t = ysh ? ysh + (long long) tk * D_EMBD : nullptr;
+        const float * wts_t = wts ? wts + tk * 9 : nullptr;
+        const float * li_t = li_prev ? li_prev + tk * 264 : nullptr;
+        if (na == 9) hc_pre_impl<9>(R, ya_t, ysh_t, wts_t, li_t, nw, zq, zd, part, blockIdx.x * 128);
+        else if (na == 1) hc_pre_impl<1>(R, ya_t, ysh_t, wts_t, li_t, nw, zq, zd, part, blockIdx.x * 128);
+        else hc_pre_impl<0>(R, ya_t, ysh_t, wts_t, li_t, nw, zq, zd, part, blockIdx.x * 128);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned * a = bar + 2 * tk;
+        const unsigned n = gridDim.x;
+        __threadfence();
+        atomicAdd(a, 1u);
+        unsigned spins = 0;
+        while (__hip_atomic_load(a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < n) {
+            if (++spins > BAR_SPINS) { if (err) atomicOr(err, 0x100u); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        __threadfence();
+        if (atomicAdd(a + 1, 1u) == n - 1) { a[0] = 0; a[1] = 0; }
+    }
+    __syncthreads();
     hc_scales(part, eps, sc);
     const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= nrows) return;
