@@ -28,6 +28,8 @@ pub struct PK {
     pub merge_b: Kernel,
     /// Qwen4 MTP verify over per-token QSA scratch caches (docs/QWEN4.md 22): fdx_hh with token strides, merge by key count
     pub fdxs: Kernel,
+    /// fdxs_sel_hh: the same over the layer's caches through the per-token selection lists (no gather launch)
+    pub fdxs_sel: Kernel,
     pub merge_bs: Kernel,
     kv_deq: Kernel,
     attn_acc: Kernel,
@@ -122,7 +124,7 @@ impl PK {
         }
         Ok(Self {
             fattn_qsa: (k("fattn_qsa")?, k("fattn_qsa_t")?),
-            gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
+            gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, fdxs_sel: k("fdxs_sel_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
@@ -245,6 +247,15 @@ impl PK {
         if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
         h.run(&self.fdxs, (nt as u32, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
             .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).i64(kts as i64).i64(vts as i64).i32(nsplit as i32).ptr(po).ptr(pml))
+    }
+    /// fdxs_sel_hh over nt (1..=5) tokens: caches kc / vc of the layer (head strides hsk / hsv), token t's compact keys through
+    /// the list sel + t sels (positions posp[t pst])
+    #[allow(clippy::too_many_arguments)]
+    pub fn fdxs_sel(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
+                posp: *mut c_void, pst: usize, sel: *mut c_void, sels: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
+        if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
+        h.run(&self.fdxs_sel, (nt as u32, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
+            .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).ptr(sel).i32(sels as i32).i32(nsplit as i32).ptr(po).ptr(pml))
     }
     /// attn_prep_b launch: Q/K norm + RoPE (+ rotation) for t tokens; K/V stored at pos0.. into the caches of one layer
     #[allow(clippy::too_many_arguments)]

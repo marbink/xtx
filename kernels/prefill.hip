@@ -845,16 +845,23 @@ FDW_KERNEL(qq, true, true)
 // cannot see a sign-of-zero difference since it sums onto +0). Same outputs (po, pml) bit for bit; grid (T, 2, nsplit).
 // TS (MTP verify over per-token QSA scratch caches, docs/QWEN4.md 22): token tok reads the caches kc + tok kts / vc + tok vts
 // (bytes) at position posp[tok * pst]; everything else as TS = false.
-template <bool KQ, bool VQ, bool TS = false>
+// SEL (MTP verify without the gather launch): token tok reads the ORIGINAL caches (kc / vc of the layer, head strides hsk / hsv)
+// through its selection list sel + tok sels (sel[0] = group count, groups from sel[2]): compact key j lives in cell
+// 4 sel[2 + j / 4] + j % 4, i.e. the cell q4v_kv_gather16 copies to scratch cell j (groups past the list read group 0: those
+// keys lie past the token's position and are masked like the stale scratch cells; positions posp[tok pst] as TS).
+template <bool KQ, bool VQ, bool TS = false, bool SEL = false>
 static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp,
-        int nsplit, float * __restrict__ po, float * __restrict__ pml, int pst = 0, long long kts = 0, long long vts = 0) {
+        int nsplit, float * __restrict__ po, float * __restrict__ pml, int pst = 0, long long kts = 0, long long vts = 0,
+        const int * __restrict__ sel = nullptr, int sels = 0) {
     __shared__ float ssh[4][8][32];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int tok = blockIdx.x, sp = blockIdx.z, kv = blockIdx.y;
     if (tok >= T || sp >= nsplit) return;                 // workgroup-uniform
     int pos;
+    const int * selt = nullptr; int ng = 0;
     if constexpr (TS) { pos = posp[(long long) tok * pst]; kc += tok * kts; vc += tok * vts; }
+    else if constexpr (SEL) { pos = posp[(long long) tok * pst]; selt = sel + (long long) tok * sels; ng = selt[0]; }
     else pos = posp[0] + tok;
     const int span = fa_span(pos + 1, nsplit);
     const int j0 = sp * span, jend = min(pos + 1, j0 + span);
@@ -884,10 +891,20 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
             if (jb + pt * 16 > pos) continue;
+            int vcA = 0, vcB = 0;
+            if constexpr (SEL) {
+                const int gA = 4 * (kt0 + pt) + 2 * hi;
+                vcA = 4 * (gA < ng ? selt[2 + gA] : 0); vcB = 4 * (gA + 1 < ng ? selt[3 + gA] : 0);
+            }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
                 if constexpr (VQ) vq[pt][e] = KLD2(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                else if constexpr (SEL) {
+                    const uint2 pa = KLD2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
+                    const uint2 pb = KLD2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                    vr[pt][e] = make_uint4(pa.x, pa.y, pb.x, pb.y);
+                }
                 else vr[pt][e] = KLD4((const _Float16 *) vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
             }
             if constexpr (VQ) {
@@ -906,6 +923,11 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
                 ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (jt + col) * 8);
 #pragma unroll
                 for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+            } else if constexpr (SEL) {
+                const int gk = 4 * (kt0 + w) + (col >> 2);
+                const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
+#pragma unroll
+                for (int c = 0; c < 16; ++c) kr[c] = KLD4((const _Float16 *) kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
             } else {
 #pragma unroll
                 for (int c = 0; c < 16; ++c) kr[c] = KLD4((const _Float16 *) kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
@@ -995,6 +1017,11 @@ extern "C" __global__ void __launch_bounds__(128) fdxs_hh(const _Float16 * q, co
         long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, long long kts, long long vts, int nsplit, float * po,
         float * pml) {
     fdx_impl<false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, kts, vts); }
+// MTP verify straight over the layer's caches through the selection lists (no gather launch): grid (T, 2, nsplit)
+extern "C" __global__ void __launch_bounds__(128) fdxs_sel_hh(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
+        long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, const int * sel, int sels, int nsplit, float * po,
+        float * pml) {
+    fdx_impl<false, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, 0, 0, sel, sels); }
 FDX_KERNEL(qh, true, false)
 FDX_KERNEL(hq, false, true)
 FDX_KERNEL(qq, true, true)

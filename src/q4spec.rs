@@ -125,6 +125,10 @@ fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
     Ok(v.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
+/// XTX_Q4_SELATT=0: the verify gathers the selected cells to scratch caches (q4v_kv_gather16) and attends over them
+/// (fdxs_hh); default: fdxs_sel_hh reads the layer's caches through the selection lists, no gather launch
+fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
+
 impl<'g> Q4<'g> {
     fn vb(&self) -> &VBufs { self.vb.as_ref().expect("model built without --mtp") }
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
@@ -313,7 +317,8 @@ impl<'g> Q4<'g> {
             self.run(h, &va.select, (u, 1, 1), 1024, &mut Args::new().buf(&va.scores).i32(va.lds as i32).buf(&vb.posv).i32(topk as i32)
                 .buf(&va.sel).i32(SELS as i32))?;
         }
-        {
+        let selatt = selatt_on();
+        if !selatt {
             let _o = prof::op(|| Op::new("kv_gather").lt("qsa").tok(nb));
             let (k, g, bs) = if nb >= 2 && gather16() { (&va.gather16, (topk + 1).div_ceil(4), 256) } else { (&va.gather, topk + 1, 64) };
             self.run(h, k, (g as u32, 2, u), bs, &mut Args::new().ptr(kcl).ptr(vcl).i64(self.kv.hsk(ctx) as i64)
@@ -323,8 +328,12 @@ impl<'g> Q4<'g> {
         let selp = p(va.sel.ptr, 4);
         let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::model::ATT_FPK, selp));
         self.launches.set(self.launches.get() + 1);
-        self.pk.fdxs(h, vb.q16.ptr, va.ks.ptr, va.vs.ptr, self.kv.hsk(QSA_SCR), self.kv.hsv(QSA_SCR), QSA_SCR, nb, selp, SELS, va.kts, va.vts, nsp,
-                     va.po.ptr, va.pml.ptr)?;
+        if selatt {
+            self.pk.fdxs_sel(h, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr)?;
+        } else {
+            self.pk.fdxs(h, vb.q16.ptr, va.ks.ptr, va.vs.ptr, self.kv.hsk(QSA_SCR), self.kv.hsv(QSA_SCR), QSA_SCR, nb, selp, SELS, va.kts, va.vts, nsp,
+                         va.po.ptr, va.pml.ptr)?;
+        }
         let _o = prof::op(|| Op::new("attn_merge").tok(nb));
         self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new().buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
             .buf(&vb.proj).i32(ldg as i32).buf(&vb.of).ptr(null()).buf(&vb.oq).buf(&vb.od).i32(self.kv.vrot as i32))
