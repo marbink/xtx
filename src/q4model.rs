@@ -339,6 +339,16 @@ fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(
 /// prefill hc mixers (docs/QWEN4.md 21; bit-identical; default on since the 2026-12-06 window, XTX_Q4_HCPF=0: old kernels)
 /// XTX_Q4_IDXT=0 -> the 64 x 16 tile prefill indexer score kernel (bit-identical output, 2.4x slower)
 fn idxt_on() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("XTX_Q4_IDXT").map(|v| v != "0").unwrap_or(true)) }
+/// M tile rows of the grouped MoE GEMMs: 128 for ubatches of >= 2048 rows (one weight dequantisation per expert instead of
+/// two for the ~76 rows an expert gets; +0.7 % at 2k .. +4.5 % at 32k prompt tokens, -0.4 % at 1k), else 64. Same results
+/// (bit-identical logits). XTX_Q4_MOEBM=64|128 forces a size.
+fn moebm(u: usize) -> u32 {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    match *V.get_or_init(|| std::env::var("XTX_Q4_MOEBM").ok().and_then(|v| v.parse().ok()).filter(|&v| v == 64 || v == 128)) {
+        Some(v) => v,
+        None => if u >= 2048 { 128 } else { 64 },
+    }
+}
 fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v != "0").unwrap_or(true) }
 /// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
 fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
@@ -1270,7 +1280,7 @@ impl<'g> Q4<'g> {
                 self.run(h, &pk.route, (u.div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.rl).i32(257).ptr(x.ids).ptr(x.wts).i32(u as i32))?;
                 let np = (u * 8) as i32;
                 self.run(h, &pk.count, ((u * 8).div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x.ids).i32(np).ptr(x.counts))?;
-                self.run(h, &pk.scan, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles).i32(64))?;
+                self.run(h, &pk.scan, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles).i32(moebm(u) as i32))?;
                 self.run(h, &pk.scatter, ((u * 8).div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x.ids).i32(np).ptr(x.cursor)
                     .ptr(x.sorted).ptr(x.pos_of))?;
                 let max_tiles = (u * 8).div_ceil(64) + 256;
@@ -1279,7 +1289,7 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").q(qname(&ly.gu)).cursor(ly.gu.estride as u64, x.cursor)
                     .flops(2.0 * (8 * u * ly.gu.nrows * ly.gu.k) as f64).tok(u));
                 pk.gemm(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows, x.m16, D, x.sorted,
-                        x.gu, 1024, u * 8, x.tiles, x.ntiles, max_tiles, 64)?;
+                        x.gu, 1024, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
                 let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
                 gemm(base, &ly.gu_sh, ly.gu_sh.nrows, x.m16, D, x.gsh, 1024)?;
                 let _o = prof::op(|| Op::new("moe_act").lt("moe").tok(u));
@@ -1288,7 +1298,7 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("moe_down").lt("moe").q(qname(&ly.down)).cursor(ly.down.estride as u64, x.cursor)
                     .flops(2.0 * (8 * u * ly.down.nrows * ly.down.k) as f64).tok(u));
                 pk.gemm(h, ly.down.q.unwrap(), p(base, ly.down.off), ly.down.estride, ly.down.k, ly.down.nrows, x.a16, 512, null(),
-                        x.yd, D, u * 8, x.tiles, x.ntiles, max_tiles, 64)?;
+                        x.yd, D, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
                 let _o = prof::op(|| wop("shexp_down", &ly.down_sh).lt("shexp").tok(u));
                 gemm(base, &ly.down_sh, ly.down_sh.nrows, x.ash16, 512, x.ysh, D)?;
             }
