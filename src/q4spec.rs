@@ -23,7 +23,7 @@ pub const BMAX: usize = 5;
 const SAV: usize = 32 * 258;              // gdn_bw saved operands per token per layer (floats)
 const AMXV: usize = (8 * BMAX + 1) * 16 * 4;
 
-pub struct SK { posv: Kernel, ab: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
+pub struct SK { posv: Kernel, ab: Kernel, gdn_abv: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
                 copy_n: Kernel, argmax_rows: Kernel, act_b: Kernel }
 
 pub struct VBufs {
@@ -63,7 +63,7 @@ impl VBufs {
     /// qsa: (hsk, hsv) of the QSA scratch (QSA_SCR cells) when QSA is on: the batched verify attention's buffers (XTX_Q4_VATT)
     pub fn new(h: &Hip, m: &Module, n_gdn: usize, vocab: usize, ctx: usize, qsa: Option<(usize, usize)>) -> Result<Self> {
         let kk = |n: &str| h.kernel(m, n);
-        let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
+        let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, gdn_abv: kk("gdn_bw_q4_abv")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
                      mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: kk("q4_argmax_rows")?,
                      act_b: kk("moe_act_b")? };
         let a = |n: usize| h.alloc(n);
@@ -127,6 +127,9 @@ fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
 
 /// XTX_Q4_SELATT=0: the verify gathers the selected cells to scratch caches (q4v_kv_gather16) and attends over them
 /// (fdxs_hh); default: fdxs_sel_hh reads the layer's caches through the selection lists, no gather launch
+/// XTX_Q4_ABFUSE=0: the verify's ssm_beta_alpha GEMV runs as its own launch (q4v_ab) before gdn_bw_q4; default: inside the
+/// GDN launch (gdn_bw_q4_abv, bit-identical)
+fn abfuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ABFUSE").map(|v| v != "0").unwrap_or(true)) }
 fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
 
 impl<'g> Q4<'g> {
@@ -236,13 +239,23 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| { let o = wop("gdn_qkvz", &ly.qkvz).tok(nb); o.bytes(o.bytes + wbytes(&ly.ab)).flops(o.flops + 2.0 * (ly.ab.nrows * ly.ab.k) as f64) });
                 self.gemvb(h, base, &ly.qkvz, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
                 if ly.ab.q != Some(QType::Q8_0) || ly.ab.k != D || ly.ab.nrows != 64 { bail!("MTP verify: ssm_beta_alpha Q8_0 [2048 -> 64] expected"); }
-                self.run(h, &vb.k.ab, (64, u, 1), 32, &mut Args::new().ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md).buf(&vb.ab))?;
                 let gi = ly.gdn_idx;
-                let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
-                self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&vb.proj).buf(&vb.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
-                    .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
-                    .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
-                    .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0))?;
+                if abfuse_on() {
+                    if nb > BMAX { bail!("MTP verify: {nb} tokens > {BMAX}"); }
+                    let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
+                    self.run(h, &vb.k.gdn_abv, (32, 1, 1), 1024, &mut Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
+                        .ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
+                        .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
+                        .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
+                        .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0))?;
+                } else {
+                    self.run(h, &vb.k.ab, (64, u, 1), 32, &mut Args::new().ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md).buf(&vb.ab))?;
+                    let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
+                    self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&vb.proj).buf(&vb.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
+                        .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
+                        .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
+                        .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0))?;
+                }
                 let _o = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(nb));
                 self.gemvb(h, base, &ly.ssm_out, vb.oq.ptr, vb.od.ptr, vb.ya.ptr, nb, ly.ssm_out.k)?;
             }

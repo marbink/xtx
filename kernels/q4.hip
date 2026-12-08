@@ -298,6 +298,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_up_mix(const float * __rest
 
 // route_par128 on a 256-thread workgroup: thread t holds element t (group w = wave w: the same lanes, the same warp_sum
 // and the same 8-term sum in wave order as route_par128's 2 x 4 groups), so ids / wts are bit-identical.
+// FAST = 1 (q4_mixer_v): the same ranks from fewer comparisons. A key's rank inside its wave (32 keys, read with
+// v_readlane) is counted first; only the keys of wave rank < 8 can be in the top 8 (a key above a top-8 key is itself in the
+// top 8), so these 64 candidates go to LDS and a candidate's rank is the count of candidates above it. For a top-8 key
+// that is its exact rank (every key above it is a candidate); any other key gets a rank >= 8, as before.
+template <int FAST>
 static __device__ __forceinline__ void route_par256(const float * lg, int * __restrict__ ids, float * __restrict__ wts) {
     __shared__ unsigned long long kl[256];
     __shared__ float red[8], svk[8];
@@ -318,11 +323,28 @@ static __device__ __forceinline__ void route_par256(const float * lg, int * __re
     for (int w = 0; w < 8; ++w) s += red[w];
     const float pa = ea / s;
     const unsigned long long ka = ((unsigned long long) __float_as_uint(pa) << 8) | (unsigned) (255 - t);
-    kl[t] = ka;
-    __syncthreads();
     unsigned ra = 0;
+    if (FAST) {
+        const unsigned klo = (unsigned) ka, khi = (unsigned) (ka >> 32);
+        unsigned rw = 0;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const unsigned long long kj = ((unsigned long long) (unsigned) __builtin_amdgcn_readlane(khi, j) << 32)
+                                        | (unsigned) __builtin_amdgcn_readlane(klo, j);
+            rw += (unsigned)((ka - kj) >> 63);
+        }
+        if (rw < 8) kl[8 * v + rw] = ka;
+        __syncthreads();
+        if (rw < 8) {
 #pragma unroll 16
-    for (int j = 0; j < 256; ++j) ra += (unsigned)((ka - kl[j]) >> 63);
+            for (int j = 0; j < 64; ++j) ra += (unsigned)((ka - kl[j]) >> 63);
+        } else ra = 8;
+    } else {
+        kl[t] = ka;
+        __syncthreads();
+#pragma unroll 16
+        for (int j = 0; j < 256; ++j) ra += (unsigned)((ka - kl[j]) >> 63);
+    }
     if (ra < 8) { svk[ra] = pa; sik[ra] = t; }
     __syncthreads();
     if (t == 0) {
@@ -340,7 +362,11 @@ static __device__ __forceinline__ void route_par256(const float * lg, int * __re
 //   bar[4 tk .. 4 tk + 3]). Phase 1: workgroup b combines elements 128 b .. 128 b + 127 (waves 0-3, as q4_hc_pre_down);
 //   phase 2: down rows w * 64 + b (wave w, rows < nrows: the same per-row arithmetic as q4_hc_down); phase 3: q4_up_mix of
 //   the workgroup's 32 positions, reading all of li (256 values) and R. Bit-identical to the three kernels.
-extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+// q4_mixer_v (V = 1, default; XTX_Q4_MIXV=0 selects q4_mixer): phase 3 with 8 lanes per up row (the row's 8 blocks; in
+//   q4_mixer lanes 8..15 of a 16-lane row held 0 and the first butterfly step added exact zeros), 4 rows per wave and step,
+//   4 steps instead of 8; the routing ranks with route_par256<1>. Bit-identical to q4_mixer.
+template <int V>
+static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
         float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
@@ -384,16 +410,32 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
     grid_barrier(bar + 8 * tk + 2, gridDim.x, err);
     wave_quant(silu(li[t] * (1.f / HC)), lq, ld, t);
     __syncthreads();   // lq / ld are read by every wave below (in q4_up_mix hc_scales' barrier sits here)
-    const int sub = lane % 16;
+    if (V) {
+        // keep the form acc = 0 + dot: with a bare dot the compiler may contract its last product into the first
+        // butterfly add (an fma with the neighbour's value), which rounds differently
+        const int sub = lane % 8;
 #pragma unroll 1
-    for (int pp = 0; pp < 8; ++pp) {
-        const int lr = wave * 16 + pp * 2 + lane / 16;
-        const int s = lr >> 5, dl = lr & 31;
-        const long long row = (long long) s * D_EMBD + blockIdx.x * 32 + dl;
-        float acc = 0.f;
-        if (sub < 256 / 32) acc += dot<T_Q8_0>(Wu + (row * (256 / 32) + sub) * T_Q8_0::BYTES, 0, lq + sub * 32, ld + sub, nullptr);
-        acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
-        if (sub == 0) g[s][dl] = acc;
+        for (int pp = 0; pp < 4; ++pp) {
+            const int lr = wave * 16 + pp * 4 + lane / 8;
+            const int s = lr >> 5, dl = lr & 31;
+            const long long row = (long long) s * D_EMBD + blockIdx.x * 32 + dl;
+            float acc = 0.f;
+            acc += dot<T_Q8_0>(Wu + (row * (256 / 32) + sub) * T_Q8_0::BYTES, 0, lq + sub * 32, ld + sub, nullptr);
+            acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+            if (sub == 0) g[s][dl] = acc;
+        }
+    } else {
+        const int sub = lane % 16;
+#pragma unroll 1
+        for (int pp = 0; pp < 8; ++pp) {
+            const int lr = wave * 16 + pp * 2 + lane / 16;
+            const int s = lr >> 5, dl = lr & 31;
+            const long long row = (long long) s * D_EMBD + blockIdx.x * 32 + dl;
+            float acc = 0.f;
+            if (sub < 256 / 32) acc += dot<T_Q8_0>(Wu + (row * (256 / 32) + sub) * T_Q8_0::BYTES, 0, lq + sub * 32, ld + sub, nullptr);
+            acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+            if (sub == 0) g[s][dl] = acc;
+        }
     }
     __syncthreads();
     if (wave == 0) {
@@ -440,8 +482,24 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
     __threadfence();
     for (int i = t; i < 257; i += 256) lg[i] = ld_dev(logits + i);
     __syncthreads();
-    route_par256(lg, ids, wts_o);
+    route_par256<V>(lg, ids, wts_o);
     if (t == 0) rcnt[0] = 0;
+}
+extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
+    q4_mixer_impl<0>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_mixer_v(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
+    q4_mixer_impl<1>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
 }
 
 // MoE routing by 128 threads, bit-identical to route_wave (model.hip): thread (wave v, lane l) holds the logits of the
@@ -642,6 +700,33 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_ab(const float * __
     }
     __syncthreads();
     gdn_bw_impl<true>(qkvz, sab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, 1, outf, outq, outd, nullptr, eps, 1);
+}
+
+// MTP verify form of gdn_bw_q4_ab (B <= 5 tokens, XTX_Q4_ABFUSE): waves 2 tk / 2 tk + 1 of head h compute rows h (beta) and
+// 32 + h (alpha) of token tk with q4v_ab's lane mapping and order (32 lanes per row, units lane and lane + 32, the same
+// butterfly) from the token's q8 mixed input (xq + 2048 tk, xd + 64 tk) into LDS; gdn_bw_impl reads ab[tk * 64 + ...] there.
+// Replaces the q4v_ab launch before gdn_bw_q4; bit-identical.
+extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abv(const float * __restrict__ qkvz, const uint8_t * __restrict__ Wab,
+        const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+        const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
+        long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
+        float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace) {
+    __shared__ float sab[5 * 64];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
+    if (wave < 2 * B && wave < 10) {
+        const int tk = wave >> 1, row = (wave & 1) * 32 + h;
+        const int8_t * xq_t = xq + (long long) tk * D_EMBD;
+        const float * xd_t = xd + tk * (D_EMBD / 32);
+        const uint8_t * wr = Wab + (long long) row * (D_EMBD / 32) * T_Q8_0::BYTES;
+        float acc = 0.f;
+        acc += dot<T_Q8_0>(wr + lane * T_Q8_0::BYTES, 0, xq_t + lane * 32, xd_t + lane, nullptr);
+        acc += dot<T_Q8_0>(wr + (lane + 32) * T_Q8_0::BYTES, 0, xq_t + (lane + 32) * 32, xd_t + lane + 32, nullptr);
+        acc += xshf<16>(acc); acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        if (lane == 0) sab[tk * 64 + row] = acc;
+    }
+    __syncthreads();
+    gdn_bw_impl<true>(qkvz, sab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, B, outf, outq, outd, sav, eps, inplace);
 }
 
 // ---------------------------------------------------------------- QSA (Qwen sparse attention): lightning indexer + top-k
