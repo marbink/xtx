@@ -1664,3 +1664,12 @@ Measured and rejected:
 Notes: at 136 VGPRs (10 waves per SIMD) the mixer fits 240 workgroups, so B = 4 / 5 (MTP depth 3 / 4) verify mixers run
 partly serialised. A larger prefill ubatch helps the grouped MoE GEMMs (gemm-bench BM 128, per 2048 tokens: gate 0.643 ->
 0.549 ms, down 0.723 -> 0.671 ms at ub 4096), a configuration choice (VRAM), not a code change.
+
+## 30. Second review pass: attention prefetch, MTP depth gating, ub 4096, chunked GDN scan
+
+| Item | Result | Verdict |
+| --- | --- | --- |
+| attn_output prefetch: extra workgroups of the decode / verify attention launch (`fdx_hh`, `fdxs_hh`, `fdxs_sel_hh`) read the layer's `attn_output` weights (8.9 MB) into the Infinity Cache | bench-gemv attn_output: B = 1 cold 12.85 / hot 5.48 us, B = 3 13.23 / 6.37 us. Attention + attn_out: T = 1 26.68 -> 23.65 us, T = 3 29.91 -> 25.02 us (6 extra columns, 108 workgroups; 36 workgroups less gain, 162 at T = 3 slower). Outputs identical. | kept, `XTX_Q4_ATTPF=0` restores the old path (default 96) |
+| MTP depth gate: skip draft 2 when the drafter's top-1 margin after draft 1 is low | Bound from the aggregate rates (P(draft 1) 0.97, P(drafts 1 and 2) 0.55, about 0.75 ms per draft): a gate on the verify size only pays when P(draft 2 \| draft 1) < 14 %, oracle at most 2.3 %; a gate before draft 2 needs one more host sync and pays below 26 %, oracle about 4 % before the sync cost. A real margin signal gives about 1 %. | not built; first collect a margin histogram x accept counts |
+| `-ub 4096` | gemm-bench per 2048 rows (BM 128): MoE gate 0.643 -> 0.549, down 0.723 -> 0.671, up 0.629 -> 0.525, ssm_out 0.514 -> 0.416 ms; dense attn_qkv_gate 1.413 -> 1.451, attn_q 0.829 -> 0.867 ms (slower). Prefill buffers 663 -> 1326 MiB. | configuration only; expected prompt rate about +2-4 % at short prompts |
+| chunked (WY) GDN prefill scan | f32 chunked form (C = 64) vs an f64 reference: max error 2.0e-8 (gdn_scan_b 9.9e-9) for outputs of rms 6.8e-3; f16 matrix inputs give 4e-5 (bf16 1.4e-3). First f32 implementation (no WMMA): 5.8 ms vs 0.93 ms per layer at 2048 tokens. The chunk form has the same FLOPs as the token scan (d = 128 >= C); a gain needs WMMA tiles and one workgroup per head to cut the 4x reads of W / q / k; model: 0.35-0.55 ms per layer, 4-6 % of prefill at best. | not built: gain at the threshold for a large rewrite |
