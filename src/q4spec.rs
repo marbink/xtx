@@ -54,7 +54,7 @@ const SELS: usize = 520;
 /// per-token QSA buffers of the batched verify attention: pool scores [B][ctx / 4], selections [B][SELS], compact K / V
 /// scratch caches per token (2 kv heads of QSA_SCR cells each), split partials of B tokens (po / pml, fdq layout)
 pub struct VAtt {
-    prep: Kernel, score: Kernel, select: Kernel, gather: Kernel, gather16: Kernel,
+    prep: Kernel, score: Kernel, score_b: Kernel, select: Kernel, gather: Kernel, gather16: Kernel,
     scores: DevBuf, sel: DevBuf, ks: DevBuf, vs: DevBuf, po: DevBuf, pml: DevBuf,
     lds: usize, kts: usize, vts: usize,
 }
@@ -85,7 +85,7 @@ impl VBufs {
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
             let nsp = QSA_SCR / 256;
-            let va = VAtt { prep: kk("q4v_idx_prep")?, score: kk("q4v_idx_score")?, select: kk("q4v_idx_select")?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, select: kk("q4v_idx_select")?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?, ks: a(bm * 2 * hsk)?, vs: a(bm * 2 * hsv)?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
@@ -130,6 +130,12 @@ fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
 /// XTX_Q4_ABFUSE=0: the verify's ssm_beta_alpha GEMV runs as its own launch (q4v_ab) before gdn_bw_q4; default: inside the
 /// GDN launch (gdn_bw_q4_abv, bit-identical)
 fn abfuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ABFUSE").map(|v| v != "0").unwrap_or(true)) }
+/// XTX_Q4_VSCORE=0: the verify pool scores with one workgroup grid per token (q4v_idx_score); default: one pass over the pool for
+/// all tokens, persistent grid of XTX_Q4_VSCORE_G workgroups (q4v_idx_score_b, same arithmetic)
+fn vscore_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VSCORE").map(|v| v != "0").unwrap_or(true)) }
+static VSCORE_G_CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+#[allow(non_snake_case)]
+fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_VSCORE_G").ok().and_then(|v| v.parse().ok()).unwrap_or(384)) }
 fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
 
 impl<'g> Q4<'g> {
@@ -324,8 +330,13 @@ impl<'g> Q4<'g> {
         if topk + 3 > SELS { bail!("QSA top-k {topk} > {}", SELS - 3); }
         {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64).tok(nb));
-            self.run(h, &va.score, ((ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
-                .i32(va.lds as i32))?;
+            if vscore_on() {
+                self.run(h, &va.score_b, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                    .i32(va.lds as i32).i32(nb as i32))?;
+            } else {
+                self.run(h, &va.score, ((ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                    .i32(va.lds as i32))?;
+            }
         }
         {
             let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));

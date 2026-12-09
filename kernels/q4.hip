@@ -855,6 +855,49 @@ extern "C" __global__ void __launch_bounds__(256) q4v_idx_score(const _Float16 *
     const int tk = blockIdx.y;
     idx_score_impl(pool, q + (long long) tk * 512, posp[0] + tk, scores + (long long) tk * lds);
 }
+// MTP verify, one pass over the pool for all B tokens (docs/OPTIMIZATION_ROADMAP.md OPT-02): persistent grid (G workgroups x 8 waves,
+// wave = one pool at a time, pools j = gw, gw + 8 G, ..), the B roped queries of the lane in registers, the pool key vector loaded once
+// and scored for every token with exactly the arithmetic of idx_score_impl (token t: pos0 + t, scores + lds t, pools < (pos0 + t + 1) >> 2).
+// The grid does not depend on the position (hipGraph).
+template <int B>
+static __device__ __forceinline__ void idx_score_b_impl(const _Float16 * __restrict__ pool, const float * __restrict__ q, const int pos0,
+        float * __restrict__ scores, const int lds) {
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const int nvis_max = (pos0 + B) >> 2;                // token B - 1 sees (pos0 + B) >> 2 pools
+    const float w = 1.f / sqrtf((float) IDX_D);
+    float4 qv[B][IDX_H];
+#pragma unroll
+    for (int t = 0; t < B; ++t)
+#pragma unroll
+        for (int hh = 0; hh < IDX_H; ++hh) qv[t][hh] = *(const float4 *)(q + (long long) t * 512 + hh * IDX_D + lane * 4);
+    const int stride = gridDim.x * 8;
+    for (int j = blockIdx.x * 8 + wv; j < nvis_max; j += stride) {
+        const uint2 kw = *(const uint2 *)(pool + (long long) j * IDX_D + lane * 4);
+        const _Float16 * kh = (const _Float16 *) &kw;
+        const float k0 = (float) kh[0], k1 = (float) kh[1], k2 = (float) kh[2], k3 = (float) kh[3];
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            float sc = 0.f;
+#pragma unroll
+            for (int hh = 0; hh < IDX_H; ++hh) {
+                const float qk = warp_sum(qv[t][hh].x * k0 + qv[t][hh].y * k1 + qv[t][hh].z * k2 + qv[t][hh].w * k3);
+                sc += fmaxf(qk, 0.f) * w;
+            }
+            if (lane == 0 && j < ((pos0 + t + 1) >> 2)) scores[(long long) t * lds + j] = sc;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    const int pos0 = posp[0];
+    switch (B) {
+    case 1: idx_score_b_impl<1>(pool, q, pos0, scores, lds); break;
+    case 2: idx_score_b_impl<2>(pool, q, pos0, scores, lds); break;
+    case 3: idx_score_b_impl<3>(pool, q, pos0, scores, lds); break;
+    case 4: idx_score_b_impl<4>(pool, q, pos0, scores, lds); break;
+    default: idx_score_b_impl<5>(pool, q, pos0, scores, lds); break;
+    }
+}
 // block-wide exclusive prefix sum of v over the 1024 threads (thread order); wt = 32 ints of LDS; *total = the sum
 static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total) {
     const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
