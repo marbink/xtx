@@ -564,15 +564,15 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
     }
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = f32x8{};
-    for (int jb = j0; jb < jh; jb += 64) {
+    // one 64-key block: bits = the 16 pool bits of the block (QM)
+    auto step = [&](const int jb, const unsigned bits) __attribute__((always_inline)) {
         // QM: kp bit pt = some token of the pair keeps a key of the 16-key tile pt (wave-uniform). A tile no token keeps
         // contributes exp(-inf) = 0 to the online softmax: its Q.K and P.V products are skipped (a block with none is
         // skipped whole). need = a superset of the kept tiles: causal and (the tail pool may be in the tile or one of its
         // 4 pools is selected; the pools of a 64-key block are 16 bits of one mask word).
-        unsigned kp = 15u, bits = 0u;
+        unsigned kp = 15u;
         const int g0 = jb >> 2, tailp = (pcol + 1) >> 2;
         if constexpr (QM) {
-            bits = (qm[g0 >> 5] >> (g0 & 31)) & 0xffffu;
             kp = 0u;
 #pragma unroll
             for (int pt = 0; pt < 4; ++pt) {
@@ -580,7 +580,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
                 const bool need = pcol >= tb && (((tb + 15) >> 2) >= tailp || ((bits >> (4 * pt)) & 15u) != 0u);
                 if (__any(need)) kp |= 1u << pt;
             }
-            if (kp == 0u) continue;
+            if (kp == 0u) return;
         }
         f32x8 s[4];
 #pragma unroll
@@ -639,6 +639,46 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
                 o[dt] = wmma(a, b, o[dt]);
             }
         }
+        };
+    if constexpr (QM) {
+        // OPT-11: the 4096-key chunk's 32 mask words of the pair's two tokens are loaded at once (one load per lane per 4 words, instead of one
+        // dependent load per 64-key block), the words with no kept pool in either token are skipped (ctz over the union), blocks in the
+        // always-kept tail region (the incomplete-pool tail, near the diagonal) take the original per-block path. The kept blocks are
+        // visited in the same ascending order with the same bits, so the arithmetic is unchanged.
+        const int jt = max(j0, (((lastA + 1) >> 2) * 4 - 64) & ~63);          // blocks from jt on are not skipped
+        const int jskip_end = min(jh, jt);
+        const int nwq = qnw;
+        const unsigned * qrow_m = qmask + (long long) min(tcol, T - 1) * qnw;
+        for (int jc = j0 & ~4095; jc < jskip_end; jc += 4096) {
+            const int w0i = (jc >> 7) + 4 * (lane & 7);
+            unsigned wk[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) wk[k] = (w0i + k < nwq) ? qrow_m[w0i + k] : 0u;
+            // union over the two tokens of the words that hold a kept pool: bit i of M = word i of the chunk
+            unsigned M = 0u;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const unsigned bl = (unsigned) __ballot(wk[k] != 0u);          // bit l: lane l's word k is non-zero
+                const unsigned both = (bl | (bl >> 8)) & 0xffu;                // token A lanes 0..7 or token B lanes 8..15
+                for (int l = 0; l < 8; ++l) M |= ((both >> l) & 1u) << (4 * l + k);
+            }
+            M = __builtin_amdgcn_readfirstlane(M);
+            while (M) {
+                const int i = __builtin_ctz(M); M &= M - 1;
+                unsigned v = (i & 3) == 0 ? wk[0] : (i & 3) == 1 ? wk[1] : (i & 3) == 2 ? wk[2] : wk[3];
+                const unsigned got = (unsigned) __shfl((int) v, (i >> 2) + (lane & 8), 32);
+                for (int h = 0; h < 2; ++h) {
+                    const int jb = jc + i * 128 + h * 64;
+                    if (jb >= j0 && jb < jskip_end) step(jb, (got >> (16 * h)) & 0xffffu);
+                }
+            }
+        }
+        for (int jb = max(jt, j0); jb < jh; jb += 64) {
+            const int g0 = jb >> 2;
+            step(jb, (qm[g0 >> 5] >> (g0 & 31)) & 0xffffu);
+        }
+    } else {
+        for (int jb = j0; jb < jh; jb += 64) step(jb, 0u);
     }
     if (tcol >= T) return;
     float * pob = po + (((long long) sp * T + tcol) * 16 + hcol) * 256;
