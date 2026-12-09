@@ -24,7 +24,7 @@ const SAV: usize = 32 * 258;              // gdn_bw saved operands per token per
 const AMXV: usize = (8 * BMAX + 1) * 16 * 4;
 
 pub struct SK { posv: Kernel, ab: Kernel, gdn_abv: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
-                copy_n: Kernel, argmax_rows: Kernel, act_b: Kernel }
+                copy_n: Kernel, argmax_rows: Kernel, argmax_rows_mb: Kernel, act_b: Kernel }
 
 pub struct VBufs {
     k: SK,
@@ -35,12 +35,16 @@ pub struct VBufs {
     aq: DevBuf, ad: DevBuf, aqs: DevBuf, ads: DevBuf, amx: DevBuf, sav: DevBuf, logits: DevBuf, cq: DevBuf, cd: DevBuf,
     /// batched MTP ingest: indexer projections [B][640] and roped indexer queries [B][512] (unused)
     iproj: DevBuf, qidx: DevBuf,
+    /// OPT-08 q4_argmax_rows_mb: per-workgroup partials (BMAX x 64 floats + ints) and one ticket counter per row (zero between launches)
+    apart: DevBuf, acnt: DevBuf,
     /// host-mapped: PLE rows of the B tokens, vt copy after the drafts, round result [n, st[0..B)]
     hrows: DevBuf, hvt: DevBuf, hres: DevBuf,
     /// batched verify attention (XTX_Q4_VATT, docs/QWEN4.md 22); None: the per-token path
     va: Option<VAtt>,
 }
 
+/// XTX_Q4_ARGMAX_MB=0: the verify argmax as one workgroup per row (q4_argmax_rows) instead of 64 per row (default 1, OPT-08)
+fn argmax_mb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ARGMAX_MB").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_VATT: the verify's attention (indexer, top-k, gather, attention, merge) as one launch per op for the B tokens
 /// (bit-identical per token to the decode step; docs/QWEN4.md 22). Default on since the 2026-12-06 B1 window;
 /// XTX_Q4_VATT=0: one launch per op and token (the old path)
@@ -64,7 +68,7 @@ impl VBufs {
     pub fn new(h: &Hip, m: &Module, n_gdn: usize, vocab: usize, ctx: usize, qsa: Option<(usize, usize)>) -> Result<Self> {
         let kk = |n: &str| h.kernel(m, n);
         let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, gdn_abv: kk("gdn_bw_q4_abv")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
-                     mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: kk("q4_argmax_rows")?,
+                     mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: kk("q4_argmax_rows")?, argmax_rows_mb: kk("q4_argmax_rows_mb")?,
                      act_b: kk("moe_act_b")? };
         let a = |n: usize| h.alloc(n);
         let bm = BMAX;
@@ -78,7 +82,7 @@ impl VBufs {
             ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, bar: a(bm * 32)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
             sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
-            iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?,
+            iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?, apart: a(bm * 64 * 8)?, acnt: a(64)?,
             hrows: h.host_alloc(bm * 16 * PLE_ROW)?, hvt: h.host_alloc(64)?, hres: h.host_alloc(64)?,
             va: None,
         };
@@ -91,7 +95,7 @@ impl VBufs {
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
             v.va = Some(va);
         }
-        for b in [&v.vt, &v.st, &v.nacc, &v.res, &v.stats, &v.posv, &v.dpos, &v.par, &v.pend, &v.mr, &v.cnt, &v.bar, &v.amx, &v.ids, &v.wts] { h.memset(b, 0)?; }
+        for b in [&v.vt, &v.st, &v.nacc, &v.res, &v.stats, &v.posv, &v.dpos, &v.par, &v.pend, &v.mr, &v.cnt, &v.bar, &v.amx, &v.ids, &v.wts, &v.acnt] { h.memset(b, 0)?; }
         Ok(v)
     }
 }
@@ -291,6 +295,9 @@ impl<'g> Q4<'g> {
                 .buf(&sm.hist).i32(sm.hmask as i32).buf(&vb.vt).ptr(p(vb.posv.ptr, 4)).buf(&vb.st).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt));
         }
         let _o = prof::op(|| Op::new("argmax").lt("head").tok(nb));
+        if argmax_mb_on() {
+            return self.run(h, &vb.k.argmax_rows_mb, (64, u, 1), 256, &mut Args::new().buf(&vb.logits).i32(self.vocab() as i32).buf(&vb.st).buf(&vb.apart).buf(&vb.acnt));
+        }
         self.run(h, &vb.k.argmax_rows, (u, 1, 1), 1024, &mut Args::new().buf(&vb.logits).i32(self.vocab() as i32).buf(&vb.st))
     }
 

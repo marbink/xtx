@@ -1810,6 +1810,51 @@ extern "C" __global__ void __launch_bounds__(1024) q4_argmax_rows(const float * 
         if (t == 0) out[r] = idx;
     }
 }
+// OPT-08: q4_argmax_rows over G workgroups per row (grid G x B, 256 threads): per-workgroup partial (value, index) in part (B x G floats,
+// then B x G ints), the last workgroup of a row (ticket cnt[r], reset by it) reduces the G partials. The same result as
+// q4_argmax_rows: the maximum, ties to the lower index (the combine rule is order-free), and the no-maximum sentinel 0x7fffffff
+// for an all-NaN / all -inf row.
+extern "C" __global__ void __launch_bounds__(256) q4_argmax_rows_mb(const float * __restrict__ x, int n, int * __restrict__ out,
+        float * part, unsigned * cnt) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ bool last;
+    const int r = blockIdx.y, G = gridDim.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const float * xr = x + (long long) r * n;
+    float v = -INFINITY; int idx = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = xr[i]; if (a > v) { v = a; idx = i; } }
+    auto red = [&](float & v, int & idx) {
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) { bv[w] = v; bi[w] = idx; }
+        __syncthreads();
+        if (t < 32) {
+            v = t < 8 ? bv[t] : -INFINITY; idx = t < 8 ? bi[t] : 0x7fffffff;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
+                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+            }
+        }
+    };
+    red(v, idx);
+    float * pv = part + r * G;
+    int * pi = (int *) (part + gridDim.y * G) + r * G;
+    if (t == 0) {
+        pv[blockIdx.x] = v; pi[blockIdx.x] = idx;
+        __threadfence();
+        last = atomicAdd(cnt + r, 1u) == (unsigned) (G - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = t < G ? ld_dev(pv + t) : -INFINITY;
+    idx = t < G ? ld_dev(pi + t) : 0x7fffffff;
+    __syncthreads();
+    red(v, idx);
+    if (t == 0) { out[r] = idx; cnt[r] = 0; }
+}
 // end of a Qwen4 round (grid 1 x 256): pend = th[n] (trunk residual rows of the verify, 8192 floats each), vt[0] = st[n],
 // pos += n + 1, dpos = pos, par ^= 1; hvt (host-mapped, optional) = the round result for the host
 extern "C" __global__ void __launch_bounds__(256) q4_spec_finish(const float * __restrict__ th, float * __restrict__ pend,
