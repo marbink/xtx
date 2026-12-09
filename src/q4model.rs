@@ -165,6 +165,8 @@ pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::prefill::Pf {
 /// XTX_Q4_SELATT_DEC=0: plain decode and the MTP draft steps gather the selected cells (q4_kv_gather) and attend over the scratch
 /// (fdx_hh); default: fdxs_sel_hh reads the layer caches through the selection list (as the verify does), no gather launch
 fn selatt_dec() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT_DEC").map(|v| v != "0").unwrap_or(true)) }
+/// XTX_Q4_QSAFUSE=0: attn_prep and idx_prep as two launches (default 1: one launch, q4_attn_idx_prep; bit-identical)
+pub(crate) fn qsafuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_QSAFUSE").map(|v| v != "0").unwrap_or(true)) }
 fn mixv_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV").map(|v| v != "0").unwrap_or(true)) }
 
 /// one hyper-connection mixer: grouped norm [4][2048] F32, down (+ inject) [8192 -> 256 (+4)], up [256 -> 8192]
@@ -193,7 +195,7 @@ struct K {
     // phase 3a fused kernels (bit-identical to the unfused sequence; XTX_Q4_FUSE=0 selects the old launches)
     hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
     // QSA
-    idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
+    idx_prep: Kernel, attn_idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
     // batched prefill (phase 3b)
     b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_mix: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
     b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel,
@@ -427,7 +429,7 @@ impl<'g> Q4<'g> {
             embed: kk("q4_embed")?, hc_norm: kk("q4_hc_norm")?, hc_lo: kk("q4_hc_lo")?, hc_mix: kk("q4_hc_mix")?, ple_deq: kk("q4_ple_deq")?,
             ple_block: kk("q4_ple_block")?, gdn: kk("gdn_bw_q4")?, copy_i32: kk("q4_copy_i32")?, route: kk("moe_route")?, act: kk("moe_act")?,
             argmax_mb: kk("argmax_mb")?,
-            idx_prep: kk("q4_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk("q4_idx_select")?, kv_gather: kk("q4_kv_gather")?,
+            idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk("q4_idx_select")?, kv_gather: kk("q4_kv_gather")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?,
@@ -821,17 +823,20 @@ impl<'g> Q4<'g> {
     /// pooled indexer keys + roped query, pool scores, top-k selection -> b.sel, gather of the selected groups -> b.ks / b.vs
     #[allow(clippy::too_many_arguments)]
     fn qsa_select(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void,
-                  mf: *mut c_void) -> Result<()> {
+                  mf: *mut c_void, pre: bool) -> Result<()> {
         let b = &self.b;
         let (ctx, kvl) = (self.ctx, ly.kv_idx);
-        {
-            let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa"));
-            self.gemv_f32(h, base, &ly.idx, mf, b.iproj.ptr)?;
-        }
         let (raw, pool) = (p(b.idxr.ptr, kvl * ctx * 256), p(b.idxp.ptr, kvl * ctx / 4 * 256));
-        let _o = prof::op(|| Op::new("idx_prep").lt("qsa"));
-        self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-            .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        // pre: the indexer projection and idx_prep already ran (q4_attn_idx_prep, fused with attn_prep)
+        if !pre {
+            {
+                let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa"));
+                self.gemv_f32(h, base, &ly.idx, mf, b.iproj.ptr)?;
+            }
+            let _o = prof::op(|| Op::new("idx_prep").lt("qsa"));
+            self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        }
         // short context: the indexer caches are maintained, the selection (every pool + the tail) is the whole prefix
         if self.qsa_short.get() { return Ok(()); }
         let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64));
@@ -850,7 +855,7 @@ impl<'g> Q4<'g> {
     /// roped query, proj: its q / gate projection row)
     #[allow(clippy::too_many_arguments)]
     fn attn_tok(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void,
-                mf: *mut c_void, q16: *mut c_void, proj: *mut c_void, of: *mut c_void, oq: *mut c_void, od: *mut c_void) -> Result<()> {
+                mf: *mut c_void, q16: *mut c_void, proj: *mut c_void, of: *mut c_void, oq: *mut c_void, od: *mut c_void, pre: bool) -> Result<()> {
         let b = &self.b;
         let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
         // QSA: indexer, top-k pools + tail -> compact K / V scratch; the decode attention runs over the scratch with the
@@ -858,7 +863,7 @@ impl<'g> Q4<'g> {
         // short-context fast path: the same keys in the same order (the scratch would be a prefix copy of the cache),
         // the same split count as the scratch, the token position = the selection's last cell: bit-identical
         let (akc, avc, actx, apos, ansplit) = if self.qsa {
-            self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl, mf)?;
+            self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl, mf, pre)?;
             if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, QSA_SCR / 256) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256) }
         } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
         let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
@@ -928,11 +933,27 @@ impl<'g> Q4<'g> {
             let kvl = ly.kv_idx;
             let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
             let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-            let _o = prof::op(|| Op::new("attn_prep"));
-            self.launches.set(self.launches.get() + 1);
-            self.pk.prep(h, self.kv, b.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, pos, self.ctx, 1, b.q16.ptr,
-                         1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
-            self.attn_tok(h, base, ly, pos, theta_scale, kcl, vcl, b.mf.ptr, b.q16.ptr, b.proj.ptr, b.of.ptr, b.oq.ptr, b.od.ptr)?;
+            let fused = self.qsa && qsafuse_on();
+            if fused {
+                // indexer projection, then attn_prep + idx_prep in one launch (independent buffers: bit-identical)
+                {
+                    let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa"));
+                    self.gemv_f32(h, base, &ly.idx, b.mf.ptr, b.iproj.ptr)?;
+                }
+                let (raw, pool) = (p(b.idxr.ptr, ly.kv_idx * self.ctx * 256), p(b.idxp.ptr, ly.kv_idx * self.ctx / 4 * 256));
+                let _o = prof::op(|| Op::new("attn_prep"));
+                self.launches.set(self.launches.get() + 1);
+                self.run(h, &self.k.attn_idx_prep, (19, 1, 1), 512, &mut Args::new().buf(&b.proj).i32(9216).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
+                    .ptr(pos).buf(&b.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                    .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64).buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .ptr(pos).buf(&b.qidx))?;
+            } else {
+                let _o = prof::op(|| Op::new("attn_prep"));
+                self.launches.set(self.launches.get() + 1);
+                self.pk.prep(h, self.kv, b.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, pos, self.ctx, 1, b.q16.ptr,
+                             1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+            }
+            self.attn_tok(h, base, ly, pos, theta_scale, kcl, vcl, b.mf.ptr, b.q16.ptr, b.proj.ptr, b.of.ptr, b.oq.ptr, b.od.ptr, fused)?;
             let _o = prof::op(|| wop("attn_out", &ly.wo));
             self.gemv(h, base, &ly.wo, b.oq.ptr, b.od.ptr, b.y.ptr)?;
             d(format!("attn_output-{il}"), b.y.ptr, D)?;

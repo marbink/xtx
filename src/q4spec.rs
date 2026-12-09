@@ -54,7 +54,7 @@ const SELS: usize = 520;
 /// per-token QSA buffers of the batched verify attention: pool scores [B][ctx / 4], selections [B][SELS], compact K / V
 /// scratch caches per token (2 kv heads of QSA_SCR cells each), split partials of B tokens (po / pml, fdq layout)
 pub struct VAtt {
-    prep: Kernel, score: Kernel, score_b: Kernel, select: Kernel, gather: Kernel, gather16: Kernel,
+    prep: Kernel, prep_f: Kernel, score: Kernel, score_b: Kernel, select: Kernel, gather: Kernel, gather16: Kernel,
     scores: DevBuf, sel: DevBuf, ks: DevBuf, vs: DevBuf, po: DevBuf, pml: DevBuf,
     lds: usize, kts: usize, vts: usize,
 }
@@ -85,7 +85,7 @@ impl VBufs {
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
             let nsp = QSA_SCR / 256;
-            let va = VAtt { prep: kk("q4v_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, select: kk("q4v_idx_select")?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, select: kk("q4v_idx_select")?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?, ks: a(bm * 2 * hsk)?, vs: a(bm * 2 * hsv)?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
@@ -227,16 +227,20 @@ impl<'g> Q4<'g> {
                 self.gemvb(h, base, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
                 let kvl = ly.kv_idx;
                 let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
-                let _o = prof::op(|| Op::new("attn_prep").tok(nb));
-                self.launches.set(self.launches.get() + 1);
-                self.pk.prep(h, self.kv, vb.proj.ptr, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
-                             1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
-                if vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx" {
-                    self.attn_v(h, base, ly, nb, theta_scale, kcl, vcl)?;
+                let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";
+                let fuse = qsa_v && crate::q4model::qsafuse_on();
+                if !fuse {
+                    let _o = prof::op(|| Op::new("attn_prep").tok(nb));
+                    self.launches.set(self.launches.get() + 1);
+                    self.pk.prep(h, self.kv, vb.proj.ptr, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
+                                 1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+                }
+                if qsa_v {
+                    self.attn_v(h, base, ly, nb, theta_scale, kcl, vcl, fuse)?;
                 } else {
                     for t in 0..nb {
                         self.attn_tok(h, base, ly, p(vb.posv.ptr, 4 * t), theta_scale, kcl, vcl, p(vb.mf.ptr, t * sz(D)), p(vb.q16.ptr, t * 16 * 256 * 2),
-                                      p(vb.proj.ptr, t * sz(ly.qkv.nrows)), p(vb.of.ptr, t * sz(4096)), p(vb.oq.ptr, t * 4096), p(vb.od.ptr, t * sz(128)))?;
+                                      p(vb.proj.ptr, t * sz(ly.qkv.nrows)), p(vb.of.ptr, t * sz(4096)), p(vb.oq.ptr, t * 4096), p(vb.od.ptr, t * sz(128)), false)?;
                     }
                 }
                 let _o = prof::op(|| wop("attn_out", &ly.wo).tok(nb));
@@ -295,7 +299,7 @@ impl<'g> Q4<'g> {
     /// The pooled keys a token completes are formed from the projection rows of the batch, so all tokens prepare at once:
     /// token t's scores read pools < (pos0 + t + 1) / 4 only, none of which a later token of the batch forms.
     #[allow(clippy::too_many_arguments)]
-    fn attn_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void) -> Result<()> {
+    fn attn_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void, fuse: bool) -> Result<()> {
         let vb = self.vb();
         let va = vb.va.as_ref().unwrap();
         let u = nb as u32;
@@ -308,7 +312,15 @@ impl<'g> Q4<'g> {
             self.launches.set(self.launches.get() + n);
         }
         let (raw, pool) = (p(self.b.idxr.ptr, kvl * ctx * 256), p(self.b.idxp.ptr, kvl * ctx / 4 * 256));
-        {
+        if fuse {
+            // attn_prep + idx_prep in one launch (q4v_attn_idx_prep, bit-identical)
+            let _o = prof::op(|| Op::new("attn_prep").tok(nb));
+            self.launches.set(self.launches.get() + 1);
+            self.run(h, &va.prep_f, (19, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
+                .buf(&self.b.pos).buf(&vb.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                .i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                .buf(&vb.posv).buf(&vb.qidx))?;
+        } else {
             let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(nb));
             self.run(h, &va.prep, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
                 .buf(&vb.posv).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
