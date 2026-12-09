@@ -513,7 +513,10 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh,
         const unsigned * __restrict__ qmask = nullptr, int qnw = 0) {
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int ct = blockIdx.x * cw + w % cw, sp = blockIdx.z * (4 / cw) + w / cw, kv = blockIdx.y;
+    // QM (QSA prefill): the workgroups are launched from the last token tile to the first (the tiles with the most keys first), so
+    // the short tiles fill the tail; which workgroup computes which tile does not change any arithmetic
+    const int bx = QM ? (int) gridDim.x - 1 - (int) blockIdx.x : (int) blockIdx.x;
+    const int ct = bx * cw + w % cw, sp = blockIdx.z * (4 / cw) + w / cw, kv = blockIdx.y;
     const int nct = (T + 1) / 2;
     const int pos0 = posp[0];
     const int total = pos0 + T;
