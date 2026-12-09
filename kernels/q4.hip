@@ -365,7 +365,7 @@ static __device__ __forceinline__ void route_par256(const float * lg, int * __re
 // q4_mixer_v (V = 1, default; XTX_Q4_MIXV=0 selects q4_mixer): phase 3 with 8 lanes per up row (the row's 8 blocks; in
 //   q4_mixer lanes 8..15 of a 16-lane row held 0 and the first butterfly step added exact zeros), 4 rows per wave and step,
 //   4 steps instead of 8; the routing ranks with route_par256<1>. Bit-identical to q4_mixer.
-template <int V>
+template <int V, bool S = false>
 static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
@@ -458,6 +458,21 @@ static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict_
         if (row < NR) {
             constexpr int G = D_EMBD / 32 / TPR;
             const uint8_t * w = Wr + (long long) row * (D_EMBD / 32) * T_F32::BYTES;
+            if constexpr (S) {
+                // streamed (OPT-03): one group of 32 weights at a time (60 instead of 138 VGPR, occupancy 16 instead of 10: 384 instead
+                // of 240 co-resident workgroups for the grid barriers), same group / element order of the accumulation
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float o[32];
+                    T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o);
+                    const float4 * x4 = (const float4 *)(mf + 32 * (sub + TPR * g));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float4 vv = x4[i];
+                        acc += o[4*i] * vv.x + o[4*i + 1] * vv.y + o[4*i + 2] * vv.z + o[4*i + 3] * vv.w;
+                    }
+                }
+            } else {
             float o[G][32];
 #pragma unroll
             for (int g = 0; g < G; ++g) T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o[g]);
@@ -469,6 +484,7 @@ static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict_
                     const float4 vv = x4[i];
                     acc += o[g][4*i] * vv.x + o[g][4*i + 1] * vv.y + o[g][4*i + 2] * vv.z + o[g][4*i + 3] * vv.w;
                 }
+            }
             }
         }
         acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
@@ -500,6 +516,14 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer_v(const uint8_t * __r
         int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
         const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
     q4_mixer_impl<1>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_mixer_vs(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
+    q4_mixer_impl<1, true>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
 }
 
 // MoE routing by 128 threads, bit-identical to route_wave (model.hip): thread (wave v, lane l) holds the logits of the
