@@ -1013,14 +1013,12 @@ static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total
 #endif
 #define Q4_SEL_R 64
 #define Q4_SEL_W (Q4_SEL_R * 1024 / 32)
+// the 4 x 8-bit radix select of the topk-th largest bits (*prefix) and of how many pools equal to it to take (*kq)
 template <int RB>
-static __device__ __forceinline__ void sel_bits(const float * __restrict__ src, int nvis, int topk, unsigned * hist,
-        unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+static __device__ __forceinline__ void sel_radix(const unsigned (&u)[RB], int nvis, int topk, unsigned * hist, unsigned * sh, int * wt,
+        unsigned * prefix_o, unsigned * k_o) {
     const int t = threadIdx.x, lane = t & 31;
     const int R = (nvis + 1023) >> 10;
-    unsigned u[RB];
-#pragma unroll
-    for (int i = 0; i < RB; ++i) { const int j = t + 1024 * i; u[i] = (i < R && j < nvis) ? __float_as_uint(src[j]) : 0u; }
     unsigned prefix = 0, mask = 0, k = topk;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
@@ -1057,6 +1055,14 @@ static __device__ __forceinline__ void sel_bits(const float * __restrict__ src, 
         __syncthreads();
         prefix = sh[0]; k = sh[1]; mask |= 255u << shift;
     }
+    *prefix_o = prefix; *k_o = k;
+}
+// bitmaps of the pools > T (gtb) and the first k pools == T in index order (added to gtb); u = the scores' bits of this thread
+template <int RB>
+static __device__ __forceinline__ void sel_tail(const unsigned (&u)[RB], int nvis, unsigned prefix, unsigned k, int * wt,
+        unsigned * gtb, unsigned * eqb) {
+    const int t = threadIdx.x, lane = t & 31;
+    const int R = (nvis + 1023) >> 10;
     // bitmaps: word (t >> 5) + 32 i of a wave = pools 1024 i + 32 (t >> 5) .. + 31 = the wave's 32 lanes
 #pragma unroll
     for (int i = 0; i < RB; ++i) {
@@ -1080,6 +1086,120 @@ static __device__ __forceinline__ void sel_bits(const float * __restrict__ src, 
     if (2 * t < nw) gtb[2 * t] |= take(e0, r0);
     if (2 * t + 1 < nw) gtb[2 * t + 1] |= take(e1, r0 + __popc(e0));
     __syncthreads();
+}
+template <int RB>
+static __device__ __forceinline__ void sel_bits(const float * __restrict__ src, int nvis, int topk, unsigned * hist,
+        unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    const int t = threadIdx.x;
+    const int R = (nvis + 1023) >> 10;
+    unsigned u[RB];
+#pragma unroll
+    for (int i = 0; i < RB; ++i) { const int j = t + 1024 * i; u[i] = (i < R && j < nvis) ? __float_as_uint(src[j]) : 0u; }
+    unsigned prefix, k;
+    sel_radix<RB>(u, nvis, topk, hist, sh, wt, &prefix, &k);
+    sel_tail<RB>(u, nvis, prefix, k, wt, gtb, eqb);
+}
+// OPT-06 (XTX_Q4_SEL2): the same selection with one pass over the scores for a 12-bit histogram (bits >> 20), the candidates
+// = the pools in the threshold bin and above (<= Q4_SEL2_CAP, else the 4 x 8-bit passes above), and two 10-bit radix passes over
+// the threshold bin's candidates only; the bitmaps / the first-k-equal rule are those of sel_bits (index order), so the
+// selection is the same set of pools. LDS: hist 4096 words (the 8-bit passes use the first 256), cand aliases gtb / eqb.
+#define Q4_SEL2_CAP 4096
+template <int RB>
+static __device__ __forceinline__ void sel_bits2(const float * __restrict__ src, int nvis, int topk, unsigned * hist,
+        unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    const int t = threadIdx.x, lane = t & 31;
+    const int R = (nvis + 1023) >> 10;
+    unsigned u[RB];
+#pragma unroll
+    for (int i = 0; i < RB; ++i) { const int j = t + 1024 * i; u[i] = (i < R && j < nvis) ? __float_as_uint(src[j]) : 0u; }
+    for (int b = t; b < 4096; b += 1024) hist[b] = 0;
+    if (t == 0) sh[3] = 0;
+    __syncthreads();
+    {
+        unsigned cb = 0xffffffffu, cc = 0;
+#pragma unroll
+        for (int i = 0; i < RB; ++i) {
+            const int j = t + 1024 * i;
+            if (i < R && j < nvis) {
+                const unsigned b = u[i] >> 20;
+                if (b != cb) { if (cc) atomicAdd(&hist[cb], cc); cb = b; cc = 0; }
+                ++cc;
+            }
+        }
+        if (cc) atomicAdd(&hist[cb], cc);
+    }
+    __syncthreads();
+    // threshold bin: thread t owns the 4 bins 4095 - 4t .. 4092 - 4t (descending); above = pools in the higher bins
+    {
+        const unsigned h0 = hist[4095 - 4 * t], h1 = hist[4094 - 4 * t], h2 = hist[4093 - 4 * t], h3 = hist[4092 - 4 * t];
+        int tot;
+        const int above = blk_excl_scan((int) (h0 + h1 + h2 + h3), wt, &tot);
+        const unsigned hh[4] = {h0, h1, h2, h3};
+        if ((unsigned) above < (unsigned) topk && (unsigned) above + h0 + h1 + h2 + h3 >= (unsigned) topk) {
+            unsigned run = (unsigned) above;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (run + hh[q] >= (unsigned) topk) { sh[0] = 4095 - 4 * t - q; sh[1] = run; sh[2] = hh[q]; break; }
+                run += hh[q];
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned t12 = sh[0], nabove = sh[1], ncand = sh[1] + sh[2];
+    unsigned prefix, k;
+    if (ncand > Q4_SEL2_CAP) {
+        __syncthreads();
+        sel_radix<RB>(u, nvis, topk, hist, sh, wt, &prefix, &k);
+        sel_tail<RB>(u, nvis, prefix, k, wt, gtb, eqb);
+        return;
+    }
+    unsigned * cand = gtb;                                   // gtb + eqb are contiguous (one array in the caller)
+#pragma unroll
+    for (int i = 0; i < RB; ++i) {
+        if (i >= R) continue;
+        const int j = t + 1024 * i;
+        const unsigned long long m = __ballot(j < nvis && (u[i] >> 20) >= t12);
+        const unsigned mm = (unsigned) m;
+        if (mm) {
+            unsigned base = 0;
+            if (lane == 0) base = atomicAdd(&sh[3], (unsigned) __popc(mm));
+            base = __shfl(base, 0, 32);
+            if (j < nvis && (u[i] >> 20) >= t12) cand[base + __popc(mm & ((1u << lane) - 1u))] = u[i];
+        }
+    }
+    __syncthreads();
+    // two 10-bit passes over the candidates of the threshold bin: bits 19..10, then 9..0
+    unsigned want = (unsigned) topk - nabove;                // the want-th largest of the threshold bin
+    unsigned pre = t12;                                      // value >> 20, then >> 10, then the full bits
+    for (int pass = 0; pass < 2; ++pass) {
+        const int shift = pass == 0 ? 10 : 0;
+        hist[t] = 0;
+        __syncthreads();
+        for (unsigned c = t; c < ncand; c += 1024) {
+            const unsigned x = cand[c];
+            if ((x >> (shift + 10)) == pre) atomicAdd(&hist[(x >> shift) & 1023], 1u);
+        }
+        __syncthreads();
+        const int v = (int) hist[1023 - t];
+        int tot;
+        const int above = blk_excl_scan(v, wt, &tot);
+        if ((unsigned) above < want && (unsigned) (above + v) >= want) { sh[0] = (pre << 10) | (unsigned) (1023 - t); sh[1] = want - (unsigned) above; }
+        __syncthreads();
+        pre = sh[0]; want = sh[1];
+        __syncthreads();
+    }
+    sel_tail<RB>(u, nvis, pre, want, wt, gtb, eqb);
+}
+template <int RB>
+static __device__ __forceinline__ void sel_list2(const float * __restrict__ scores, int nvis, int topk, int * __restrict__ sel,
+        unsigned * hist, unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    sel_bits2<RB>(scores, nvis, topk, hist, sh, wt, gtb, eqb);
+    const int t = threadIdx.x, nw = (nvis + 31) >> 5;
+    const unsigned w0 = 2 * t < nw ? gtb[2 * t] : 0u, w1 = 2 * t + 1 < nw ? gtb[2 * t + 1] : 0u;
+    int tot;
+    int out = 2 + blk_excl_scan(__popc(w0) + __popc(w1), wt, &tot);
+    for (unsigned w = w0; w; w &= w - 1) sel[out++] = 64 * t + __ffs(w) - 1;
+    for (unsigned w = w1; w; w &= w - 1) sel[out++] = 64 * t + 32 + __ffs(w) - 1;
 }
 template <int RB>
 static __device__ __forceinline__ void sel_list(const float * __restrict__ scores, int nvis, int topk, int * __restrict__ sel,
@@ -1114,6 +1234,39 @@ static __device__ __forceinline__ void idx_select_impl(const float * __restrict_
     else if (R <= 16) sel_list<16>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
     else if (R <= 32) sel_list<32>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
     else sel_list<64>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+}
+static __device__ __forceinline__ void idx_select_impl2(const float * __restrict__ scores, const int pos, int topk, int * __restrict__ sel) {
+    __shared__ unsigned hist[4096];
+    __shared__ unsigned sh[4];
+    __shared__ int wt[32];
+    __shared__ unsigned bm[2 * Q4_SEL_W];                // gtb = bm, eqb = bm + Q4_SEL_W (the 4096 candidates alias them)
+    unsigned * gtb = bm, * eqb = bm + Q4_SEL_W;
+    const int t = threadIdx.x;
+    const int nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
+    const int ntop = min(nvis, topk);
+    if (t == 0) { sel[0] = ntop + (ntail > 0); sel[1] = 4 * ntop + ntail - 1; if (ntail) sel[2 + ntop] = nvis; }
+    if (nvis <= topk) {
+        for (int g = t; g < nvis; g += 1024) sel[2 + g] = g;
+        return;
+    }
+    const int R = (nvis + 1023) >> 10;
+    if (R <= 2) sel_list<2>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 4) sel_list2<4>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 8) sel_list2<8>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    // R > 8 (more than 8192 pools = 32k context): the 4 x 8-bit version, measured faster in the model there (OPT-06, us per MTP2 round of
+    // 10 layers, 4 x 8-bit vs 12-bit + candidates: 32k 207 vs 179.5, 48k 187.7 vs 183.9, 64k 220.4 vs 227.6, 127k 235 vs 264)
+    else if (R <= 16) sel_list<16>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 32) sel_list<32>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else sel_list<64>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+}
+extern "C" __global__ void __launch_bounds__(1024) q4_idx_select2(const float * __restrict__ scores, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel) {
+    idx_select_impl2(scores, posp[0], topk, sel);
+}
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_select2(const float * __restrict__ scores, int lds, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel, int sels) {
+    const int tk = blockIdx.x;
+    idx_select_impl2(scores + (long long) tk * lds, posp[0] + tk, topk, sel + (long long) tk * sels);
 }
 extern "C" __global__ void __launch_bounds__(1024) q4_idx_select(const float * __restrict__ scores, const int * __restrict__ posp,
         int topk, int * __restrict__ sel) {

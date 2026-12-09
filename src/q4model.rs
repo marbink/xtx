@@ -166,6 +166,9 @@ pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::prefill::Pf {
 /// (fdx_hh); default: fdxs_sel_hh reads the layer caches through the selection list (as the verify does), no gather launch
 fn selatt_dec() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT_DEC").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_QSAFUSE=0: attn_prep and idx_prep as two launches (default 1: one launch, q4_attn_idx_prep; bit-identical)
+/// XTX_Q4_SEL2=0: q4_idx_select / q4v_idx_select in place of q4_idx_select2 / q4v_idx_select2 (12-bit histogram + candidates up to 8192
+/// pools = 32k context, the same selection; default 1, OPT-06)
+pub(crate) fn sel2_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SEL2").map(|v| v != "0").unwrap_or(true)) }
 pub(crate) fn qsafuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_QSAFUSE").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_MIXV_VGPR=1: q4_mixer_vs, the router phase streams its F32 weights one group at a time (60 instead of 138 VGPR, 384 instead of
 /// 240 co-resident workgroups; bit-identical; default off: no measurable gain with B <= 5, docs/OPTIMIZATION_ROADMAP.md OPT-03)
@@ -432,7 +435,7 @@ impl<'g> Q4<'g> {
             embed: kk("q4_embed")?, hc_norm: kk("q4_hc_norm")?, hc_lo: kk("q4_hc_lo")?, hc_mix: kk("q4_hc_mix")?, ple_deq: kk("q4_ple_deq")?,
             ple_block: kk("q4_ple_block")?, gdn: kk("gdn_bw_q4")?, copy_i32: kk("q4_copy_i32")?, route: kk("moe_route")?, act: kk("moe_act")?,
             argmax_mb: kk("argmax_mb")?,
-            idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk("q4_idx_select")?, kv_gather: kk("q4_kv_gather")?,
+            idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk(if sel2_on() { "q4_idx_select2" } else { "q4_idx_select" })?, kv_gather: kk("q4_kv_gather")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?,

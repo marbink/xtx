@@ -952,7 +952,7 @@ pub fn qsa_select_test(a: &[String]) -> Result<()> {
     let topk = 512usize;
     let h = Hip::new()?;
     let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
-    let ks = h.kernel(&m, "q4_idx_select")?;
+    let ks = h.kernel(&m, &std::env::var("XTX_SEL_KERNEL").unwrap_or("q4_idx_select".into()))?;
     let kb = h.kernel(&m, "q4b_idx_select")?;
     let ctx = 262144usize;
     let (lds, nw) = (ctx / 4, ctx / 128);
