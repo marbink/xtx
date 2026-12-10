@@ -164,7 +164,7 @@ pub fn fattn_test(a: &[String]) -> Result<()> {
     let meta: Vec<String> = std::fs::read_to_string(format!("{dir}/meta.txt"))?.split_whitespace().map(|s| s.to_string()).collect();
     let u = |i: usize| -> usize { meta[i].parse().unwrap() };
     let (t, pos0, ctx, nsplit) = (u(0), u(1), u(2), u(3));
-    let kv = crate::prefill::KvFmt { kq8: u(4) != 0, vq8: u(5) != 0, krot: false, vrot: u(6) != 0 };
+    let kv = crate::prefill::KvFmt { kq8: u(4) != 0, vq8: u(5) != 0, krot: false, vrot: u(6) != 0, vq4: false };
     let dec = meta[7] == "d";
     let chunk: Option<usize> = meta[7].strip_prefix('c').map(|c| c.parse().unwrap());   // c<N>: chunked q8 prefill path
     let h = Hip::new()?;
@@ -205,7 +205,7 @@ pub fn prep_test(a: &[String]) -> Result<()> {
     let dir = opt(a, "--dir").unwrap();
     let meta: Vec<usize> = std::fs::read_to_string(format!("{dir}/meta.txt"))?.split_whitespace().map(|s| s.parse().unwrap()).collect();
     let (t, pos0, ctx) = (meta[0], meta[1], meta[2]);
-    let kv = crate::prefill::KvFmt { kq8: meta[3] != 0, vq8: meta[4] != 0, krot: meta[5] != 0, vrot: meta[6] != 0 };
+    let kv = crate::prefill::KvFmt { kq8: meta[3] != 0, vq8: meta[4] != 0, krot: meta[5] != 0, vrot: meta[6] != 0, vq4: false };
     let h = Hip::new()?;
     let pk = PK::load(&h)?;
     let up = |f: &str| -> Result<crate::hip::DevBuf> { let b = rd(&format!("{dir}/{f}"))?; let d = h.alloc(b.len())?; h.h2d(&d, &b)?; Ok(d) };

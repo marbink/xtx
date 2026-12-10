@@ -233,7 +233,7 @@ impl<'g> Q4<'g> {
                 let kvl = ly.kv_idx;
                 let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
                 let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";
-                let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.kq8 && !self.kv.vq8;
+                let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.kq8 && !self.kv.v_quant();
                 if !fuse {
                     let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                     self.launches.set(self.launches.get() + 1);

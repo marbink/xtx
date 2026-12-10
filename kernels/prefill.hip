@@ -354,6 +354,18 @@ static __device__ __forceinline__ uint4 deq8s(uint2 q, _Float16 s) {
     const uint32_t s2 = __builtin_bit_cast(uint32_t, h2{s, s});
     return deq8(q, make_uint4(s2, s2, s2, s2));
 }
+// 8 q4 values (uint32, nibble i = key i, stored n = q + 8) * per-element f16 scales (uint4) -> 8 halves: (n - 8) * d, correctly rounded f16
+static __device__ __forceinline__ uint4 deq4(uint32_t q, uint4 sc) {
+    uint32_t r[4];
+    const uint32_t s[4] = {sc.x, sc.y, sc.z, sc.w};
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t b = (q >> (8 * p)) & 0xffu;
+        const h2 v = h2{(_Float16)((int)(b & 15u) - 8), (_Float16)((int)(b >> 4) - 8)};
+        r[p] = __builtin_bit_cast(uint32_t, v * __builtin_bit_cast(h2, s[p]));
+    }
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
 // exchange of the two 8-half halves of a 16-half WMMA row across the two 16-lane halves (v_permlanex16)
 static __device__ __forceinline__ h16x16 frag_mine(uint4 mine, int hi) {
     uint4 oth;
@@ -384,9 +396,17 @@ static __device__ __forceinline__ h16x16 frag_k(const uint8_t * kc, int ctx, int
     if constexpr (Q8) return frag_k8(kc, ctx, kt, dt, col, hi);
     else return frag_x16((const _Float16 *) kc + ((long long)(kt * 16 + dt) << 8) + col * 16, hi);
 }
-template <bool Q8>
+// OPT-14b q4 V cache: tile (16 keys x 16 dims) = 128 bytes, dim row (d & 15) = 8 bytes = 16 keys as nibbles (key j & 15 in byte
+// (j & 15) / 2, low nibble first); scales as q8_0 (halves [dim group][ctx]) at vc + ctx * 128
+static __device__ __forceinline__ h16x16 frag_v4(const uint8_t * vc, int ctx, int kt, int dt, int col, int hi) {
+    const uint32_t q = *(const uint32_t *)(vc + ((long long)(kt * 16 + dt) << 7) + col * 8 + hi * 4);
+    const uint4 s = *(const uint4 *)((const _Float16 *)(vc + (long long) ctx * 128) + (long long)(dt >> 1) * ctx + kt * 16 + hi * 8);
+    return frag_mine(deq4(q, s), hi);
+}
+template <int VT>
 static __device__ __forceinline__ h16x16 frag_v(const uint8_t * vc, int ctx, int kt, int dt, int col, int hi) {
-    if constexpr (Q8) return frag_v8(vc, ctx, kt, dt, col, hi);
+    if constexpr (VT == 2) return frag_v4(vc, ctx, kt, dt, col, hi);
+    else if constexpr (VT == 1) return frag_v8(vc, ctx, kt, dt, col, hi);
     else return frag_x16((const _Float16 *) vc + ((long long)(kt * 16 + dt) << 8) + col * 16, hi);
 }
 // V^T fragment with the keys (columns, 0..15) past r zeroed
@@ -418,7 +438,7 @@ static __device__ __forceinline__ bool qsa_keep(const unsigned * __restrict__ qm
     const int g = j >> 2;
     return g >= ((pcol + 1) >> 2) || ((qm[g >> 5] >> (g & 31)) & 1u);
 }
-template <bool KQ, bool VQ, bool MASKED, bool QM = false>
+template <bool KQ, int VQ, bool MASKED, bool QM = false>
 static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * __restrict__ qrow, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, const int ctx, const int col, const int hi, const int pcol, const int j1, const int lastA,
         const int lastB, f32x8 (&o)[16], float & m, float & l, const unsigned * __restrict__ qm = nullptr) {
@@ -507,7 +527,7 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
             }
         }
     }
-template <bool KQ, bool VQ, bool CH, bool TAIL, bool QM = false>
+template <bool KQ, int VQ, bool CH, bool TAIL, bool QM = false>
 static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp, int cw,
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh,
@@ -702,6 +722,8 @@ FATTN_KERNEL(hh, false, false)
 FATTN_KERNEL(qh, true, false)
 FATTN_KERNEL(hq, false, true)
 FATTN_KERNEL(qq, true, true)
+FATTN_KERNEL(hp, false, 2)
+FATTN_KERNEL(qp, true, 2)
 // Qwen4 QSA prefill: f16 caches, the per-token pool bitmask (qmask rows of qnw words)
 extern "C" __global__ void __launch_bounds__(128) fattn_qsa(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
         long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml,
@@ -726,6 +748,8 @@ extern "C" __global__ void __launch_bounds__(128) fattn_qsa_t(const _Float16 * q
 FATTN_QSA_KERNEL(qh, true, false)
 FATTN_QSA_KERNEL(hq, false, true)
 FATTN_QSA_KERNEL(qq, true, true)
+FATTN_QSA_KERNEL(hp, false, 2)
+FATTN_QSA_KERNEL(qp, true, 2)
 // chunked pass over f16 tiles (q8_0 prefill through the f16 scratch): key range [jlo, jhi) only (cont unused); the
 // partial results of chunks > 0 are folded into the running ones by attn_acc
 extern "C" __global__ void __launch_bounds__(128) fattn_chunk(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
@@ -914,7 +938,7 @@ static __device__ __forceinline__ void fdx_pf(const uint4 * __restrict__ pf, lon
     for (long long i = wg * blockDim.x + threadIdx.x; i < pf16; i += nt) { const uint4 v = pf[i]; x ^= v.x ^ v.y ^ v.z ^ v.w; }
     if (x == 0x9e3779b9u && pf16 < 0) sink[0] = 0.f;   // never true (pf16 >= 0): keeps the loads
 }
-template <bool KQ, bool VQ, bool TS = false, bool SEL = false>
+template <bool KQ, int VQ, bool TS = false, bool SEL = false>
 static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp,
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int pst = 0, long long kts = 0, long long vts = 0,
@@ -965,7 +989,15 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
-                if constexpr (VQ) {
+                if constexpr (VQ == 2) {
+                    if constexpr (SEL) {
+                        // q4 V: two groups of 4 keys (cells vcA, vcB): 2 bytes (4 nibbles) from each
+                        const uint32_t pa = *(const uint16_t *)(vc + ((long long)((vcA >> 4) * 16 + dt) << 7) + col * 8 + ((vcA & 15) >> 1));
+                        const uint32_t pb = *(const uint16_t *)(vc + ((long long)((vcB >> 4) * 16 + dt) << 7) + col * 8 + ((vcB & 15) >> 1));
+                        vq[pt][e] = make_uint2(pa | (pb << 16), 0u);
+                    } else vq[pt][e] = make_uint2(*(const uint32_t *)(vc + ((long long)((kt0 + pt) * 16 + dt) << 7) + col * 8 + hi * 4), 0u);
+                }
+                else if constexpr (VQ == 1) {
                     if constexpr (SEL) {
                         // OPT-14b: the 8 keys of the lane are two groups of 4 (cells vcA, vcB): 4 bytes from each
                         const uint32_t pa = *(const uint32_t *)(vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
@@ -980,14 +1012,14 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
                 }
                 else vr[pt][e] = KLD4((const _Float16 *) vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
             }
-            if constexpr (VQ) {
+            if constexpr (VQ != 0) {
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2) {
                     if constexpr (SEL) {
-                        const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx;
+                        const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * (VQ == 2 ? 128 : 256)) + (long long)(2 * w + e2) * ctx;
                         const uint2 sa = *(const uint2 *)(sb + vcA), sbv = *(const uint2 *)(sb + vcB);
                         vs[pt][e2] = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
-                    } else vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+                    } else vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * (VQ == 2 ? 128 : 256)) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
                 }
             }
         }
@@ -1078,7 +1110,8 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 h16x16 a;
-                if constexpr (VQ) a = frag_mine(deq8(vq[pt][e], vs[pt][e >> 1]), hi);
+                if constexpr (VQ == 2) a = frag_mine(deq4(vq[pt][e].x, vs[pt][e >> 1]), hi);
+                else if constexpr (VQ == 1) a = frag_mine(deq8(vq[pt][e], vs[pt][e >> 1]), hi);
                 else a = frag_mine(vr[pt][e], hi);
                 o[e] = wmma(vmask(a, r), b, o[e]);
             }
@@ -1117,9 +1150,13 @@ extern "C" __global__ void __launch_bounds__(128) fdxs_sel_hh(const _Float16 * q
 FDXS_SEL_KERNEL(qh, true, false)
 FDXS_SEL_KERNEL(hq, false, true)
 FDXS_SEL_KERNEL(qq, true, true)
+FDXS_SEL_KERNEL(hp, false, 2)
+FDXS_SEL_KERNEL(qp, true, 2)
 FDX_KERNEL(qh, true, false)
 FDX_KERNEL(hq, false, true)
 FDX_KERNEL(qq, true, true)
+FDX_KERNEL(hp, false, 2)
+FDX_KERNEL(qp, true, 2)
 
 // decode attention (1..NT query tokens at positions pos0..pos0+NT-1), memory-streaming version: workgroup = (split, kv
 // head), 256 threads, keys in blocks of 64, the next block's K and V loaded into registers while the current one is
@@ -1413,6 +1450,21 @@ static __device__ __forceinline__ void q8_store(float x, int8_t * dst, _Float16 
     *dst = (int8_t) roundf(x * id);
     if ((threadIdx.x & 31) == 0) *sdst = (_Float16) d;
 }
+static __device__ __forceinline__ long long v4_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 7) + (d & 15) * 8 + ((j & 15) >> 1); }
+// q4 V store (OPT-14b): scale d = amax / 7 per 32 dims of the key, n = round(x / d) + 8 in 1..15; the two keys that share a byte are
+// written by different tokens, so the nibble is set with atomics on its 32-bit word
+static __device__ __forceinline__ void q4_store_v(float x, uint8_t * vh, int pos, int t, int ctx) {
+    const float amax = warp_max(fabsf(x));
+    const float d = amax / 7.f;
+    const float id = d != 0.f ? 1.f / d : 0.f;
+    const unsigned n = (unsigned)((int) fminf(fmaxf(roundf(x * id), -7.f), 7.f) + 8);
+    const long long off = v4_off(pos, t);
+    unsigned * w = (unsigned *)(vh + (off & ~3ll));
+    const int sh = 8 * (int)(off & 3) + 4 * (pos & 1);
+    atomicAnd(w, ~(0xfu << sh));
+    atomicOr(w, n << sh);
+    if ((threadIdx.x & 31) == 0) ((_Float16 *)(vh + (long long) ctx * 128))[(long long)(t >> 5) * ctx + pos] = (_Float16) d;
+}
 extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float * __restrict__ qkv, int ld, const float * __restrict__ qnw,
         const float * __restrict__ knw, uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, const int * __restrict__ posp,
         int ctx, _Float16 * __restrict__ q16, float qscale, float eps, float theta_scale, int n_rot, long long hsk, long long hsv,
@@ -1450,7 +1502,8 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float * __re
         float v = row[NH * 2 * D + 2 * D + kv * D + t];
         if (vrot) v = fwht<64>(v, shr);
         uint8_t * vh = vc + kv * hsv;
-        if (vq8) q8_store(v, (int8_t *) vh + v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + (long long)(t >> 5) * ctx + pos);
+        if (vq8 == 2) q4_store_v(v, vh, pos, t, ctx);
+        else if (vq8) q8_store(v, (int8_t *) vh + v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + (long long)(t >> 5) * ctx + pos);
         else ((_Float16 *) vh)[v_off(pos, t)] = (_Float16) v;
     }
 }

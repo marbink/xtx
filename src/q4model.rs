@@ -596,7 +596,7 @@ impl<'g> Q4<'g> {
         } else { used.iter().map(|&i| plans[i].bytes).sum() };
         let kv = crate::prefill::kv_fmt();
         let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(ctx) + kv.hsv(ctx));
-        if qsa && (kv.kq8 || kv.vq8) && !(selatt_dec() && q4spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
+        if qsa && (kv.kq8 || kv.vq8 || kv.vq4) && !(selatt_dec() && q4spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
         let idx_bytes = if qsa { n_attn * (ctx * 256 + ctx / 4 * 256) + ctx + 2 * 2 * kv.hsk(QSA_SCR) } else { 0 };
         let gstride = if mtp { 2 * GSTATE } else { GSTATE };
         let state_b = n_gdn * (RING * 8192 * 4 + gstride * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
@@ -712,7 +712,10 @@ impl<'g> Q4<'g> {
                 let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
                 let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
                 if self.kv.kq8 { v.push((kh, tiles * 256)); v.push((p(kh, self.ctx * 256), tiles * 16)); } else { v.push((kh, tiles * 512)); }
-                if self.kv.vq8 {
+                if self.kv.vq4 {
+                    v.push((vh, tiles * 128));
+                    for blk in 0..8 { v.push((p(vh, self.ctx * 128 + blk * self.ctx * 2), tiles * 2)); }
+                } else if self.kv.vq8 {
                     v.push((vh, tiles * 256));
                     for blk in 0..8 { v.push((p(vh, self.ctx * 256 + blk * self.ctx * 2), tiles * 2)); }
                 } else { v.push((vh, tiles * 512)); }
@@ -982,7 +985,7 @@ impl<'g> Q4<'g> {
             let kvl = ly.kv_idx;
             let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
             let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-            let fused = self.qsa && qsafuse_on() && !self.kv.kq8 && !self.kv.vq8;
+            let fused = self.qsa && qsafuse_on() && !self.kv.kq8 && !self.kv.v_quant();
             if fused {
                 // indexer projection, then attn_prep + idx_prep in one launch (independent buffers: bit-identical)
                 {
@@ -1502,7 +1505,7 @@ impl<'g> Q4<'g> {
         let p0 = self.pos(h)?;
         if p0 == 0 || p0 % 16 != 0 { bail!("--fill-depth: prompt length must be a positive multiple of 16 (is {p0})"); }
         if d > self.ctx || d < p0 { bail!("--fill-depth {d}: must be within [prompt, ctx]"); }
-        if self.kv.kq8 || self.kv.vq8 { bail!("--fill-depth: f16 KV only"); }
+        if self.kv.kq8 || self.kv.v_quant() { bail!("--fill-depth: f16 KV only"); }
         let b = &self.b;
         let (hk, hv) = (self.kv.hsk(self.ctx), self.kv.hsv(self.ctx));
         for l in 0..self.n_attn {

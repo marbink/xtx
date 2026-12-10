@@ -59,18 +59,21 @@ pub struct PK {
 /// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/prefill.hip), plus the Hadamard
 /// rotations llama.cpp applies to quantised caches (K and Q by H_256 when K is q8_0, V by H_64 when V is q8_0)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KvFmt { pub kq8: bool, pub vq8: bool, pub krot: bool, pub vrot: bool }
-impl Default for KvFmt { fn default() -> Self { KvFmt { kq8: false, vq8: false, krot: false, vrot: false } } }
+pub struct KvFmt { pub kq8: bool, pub vq8: bool, pub krot: bool, pub vrot: bool, pub vq4: bool }
+impl Default for KvFmt { fn default() -> Self { KvFmt { kq8: false, vq8: false, krot: false, vrot: false, vq4: false } } }
 impl KvFmt {
-    pub fn new(kq8: bool, vq8: bool, rot: bool) -> Self { KvFmt { kq8, vq8, krot: kq8 && rot, vrot: vq8 && rot } }
+    pub fn new(kq8: bool, vq8: bool, rot: bool) -> Self { KvFmt { kq8, vq8, krot: kq8 && rot, vrot: vq8 && rot, vq4: false } }
+    /// V cache in q4 (OPT-14b: 4-bit values, 32-dim f16 scales; K f16 or q8_0): data ctx * 128 + scales ctx * 16 bytes per head
+    pub fn with_v_q4(mut self, rot: bool) -> Self { self.vq8 = false; self.vq4 = true; self.vrot = rot; self }
+    pub fn v_quant(&self) -> bool { self.vq8 || self.vq4 }
     /// bytes per kv head of one layer: f16 ctx*256*2; q8_0 ctx*256 int8 + ctx*8 f16 scales
     pub fn head_bytes(q8: bool, ctx: usize) -> usize { if q8 { ctx * 272 } else { ctx * 512 } }
     pub fn hsk(&self, ctx: usize) -> usize { Self::head_bytes(self.kq8, ctx) }
-    pub fn hsv(&self, ctx: usize) -> usize { Self::head_bytes(self.vq8, ctx) }
-    pub fn tag(&self) -> &'static str { match (self.kq8, self.vq8) { (false, false) => "hh", (true, false) => "qh", (false, true) => "hq", (true, true) => "qq" } }
+    pub fn hsv(&self, ctx: usize) -> usize { if self.vq4 { ctx * 144 } else { Self::head_bytes(self.vq8, ctx) } }
+    pub fn tag(&self) -> &'static str { if self.vq4 { return if self.kq8 { "qp" } else { "hp" }; } match (self.kq8, self.vq8) { (false, false) => "hh", (true, false) => "qh", (false, true) => "hq", (true, true) => "qq" } }
     pub fn name(q8: bool) -> &'static str { if q8 { "q8_0" } else { "f16" } }
     pub fn describe(&self) -> String {
-        format!("K {} V {}{}", Self::name(self.kq8), Self::name(self.vq8),
+        format!("K {} V {}{}", Self::name(self.kq8), if self.vq4 { "q4" } else { Self::name(self.vq8) },
                 if self.krot || self.vrot { format!(" (Hadamard rotation{}{})", if self.krot { " K/Q H256" } else { "" }, if self.vrot { " V H64" } else { "" }) } else { String::new() })
     }
     /// --kv-type f16|q8_0 (both), -ctk/--cache-type-k, -ctv/--cache-type-v (llama.cpp spelling), --kv-rot on|off
@@ -80,10 +83,12 @@ impl KvFmt {
         let parse = |v: &str| -> anyhow::Result<bool> { match v { "f16" => Ok(false), "q8_0" | "q8" => Ok(true), _ => anyhow::bail!("KV cache type {v}: only f16 and q8_0 are supported") } };
         let both = get(&["--kv-type"]).map(|v| parse(&v)).transpose()?;
         let k = get(&["-ctk", "--cache-type-k"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false);
-        let v = get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false);
+        let vq4 = matches!(get(&["-ctv", "--cache-type-v"]).as_deref(), Some("q4_0") | Some("q4"));
+        let v = if vq4 { false } else { get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false) };
         let env_off = std::env::var("LLAMA_ATTN_ROT_DISABLE").ok().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
         let rot = match get(&["--kv-rot"]).as_deref() { Some("on") | Some("1") => true, Some("off") | Some("0") => false, Some(x) => anyhow::bail!("--kv-rot {x}: on|off"), None => !env_off };
-        Ok(Self::new(k, v, rot))
+        let f = Self::new(k, v, rot);
+        Ok(if vq4 { f.with_v_q4(rot) } else { f })
     }
 }
 
@@ -120,6 +125,12 @@ impl PK {
             fdx.insert(tag, k(&format!("fdx_{tag}"))?);
             for nt in 1..=5 { fdq.insert((tag, nt), k(&format!("fdq_{tag}_{nt}"))?); }
         }
+        // q4 V caches (OPT-14b): prefill, QSA and the default decode attention (fdx) only; no fdq / fdw variants
+        for tag in ["hp", "qp"] {
+            fattn.insert(tag, k(&format!("fattn_{tag}"))?);
+            fattn_t.insert(tag, k(&format!("fattn_{tag}_t"))?);
+            fdx.insert(tag, k(&format!("fdx_{tag}"))?);
+        }
         if crate::model::ic_nt("kv") {
             // Infinity Cache study (XTX_IC=kv): decode / verify / draft attention K/V loads non-temporal
             let im = h.load_module(&std::fs::read("kernels/prefill_ic.hsaco").context("kernels/prefill_ic.hsaco (run ./build.sh)")?)?;
@@ -128,7 +139,7 @@ impl PK {
         }
         let mut fattn_qsa = HashMap::new();
         let mut fdxs_sel = HashMap::new();
-        for tag in ["hh", "qh", "hq", "qq"] {
+        for tag in ["hh", "qh", "hq", "qq", "hp", "qp"] {
             let sfx = if tag == "hh" { String::new() } else { format!("_{tag}") };
             fattn_qsa.insert(tag, (k(&format!("fattn_qsa{sfx}"))?, k(&format!("fattn_qsa_t{sfx}"))?));
             fdxs_sel.insert(tag, k(&format!("fdxs_sel_{tag}"))?);
@@ -283,6 +294,6 @@ impl PK {
                 posp: *mut c_void, ctx: usize, t: usize, q16: *mut c_void, qscale: f32, eps: f32, theta_scale: f32, n_rot: usize) -> Result<()> {
         h.run(&self.prep_b, (18, t as u32, 1), 256, &mut Args::new().ptr(qkv).i32(ld as i32).ptr(qn).ptr(kn).ptr(kc).ptr(vc).ptr(posp)
             .i32(ctx as i32).ptr(q16).i64(fb(qscale)).i64(fb(eps)).i64(fb(theta_scale)).i32(n_rot as i32).i64(kv.hsk(ctx) as i64)
-            .i64(kv.hsv(ctx) as i64).i32(kv.kq8 as i32).i32(kv.vq8 as i32).i32(kv.krot as i32).i32(kv.vrot as i32))
+            .i64(kv.hsv(ctx) as i64).i32(kv.kq8 as i32).i32(if kv.vq4 { 2 } else { kv.vq8 as i32 }).i32(kv.krot as i32).i32(kv.vrot as i32))
     }
 }

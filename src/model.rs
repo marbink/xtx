@@ -462,6 +462,7 @@ impl<'g> Model<'g> {
         let weights = if stream { used.iter().map(|&i| plans[i].bytes).max().unwrap() } else { used.iter().map(|&i| plans[i].bytes).sum() };
         let n_gdn = ngdn; let n_attn = nkv;
         let kv = crate::prefill::kv_fmt();
+        if kv.vq4 { bail!("V cache q4: Qwen4 (QSA) models only"); }
         let kv_bytes = n_kv_layers * c.n_kv * (kv.hsk(ctx) + kv.hsv(ctx));
         let state_b = n_gdn * (RING * 8192 * 4 + 2 * GSTATE * 4) + kv_bytes;
         let pchunk = PCHUNK.min(ctx);
