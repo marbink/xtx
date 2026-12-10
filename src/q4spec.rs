@@ -141,6 +141,8 @@ static VSCORE_G_CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 #[allow(non_snake_case)]
 fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_VSCORE_G").ok().and_then(|v| v.parse().ok()).unwrap_or(384)) }
 pub(crate) fn selatt_enabled() -> bool { selatt_on() }
+/// XTX_Q4_INGEST_IDXB=0: the MTP ingest projects the indexer queries / keys token by token (default: one batched launch, bit-identical)
+fn ingest_idxb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST_IDXB").map(|v| v != "0").unwrap_or(true)) }
 fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
 
 impl<'g> Q4<'g> {
@@ -564,7 +566,13 @@ impl<'g> Q4<'g> {
                          1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
             if self.qsa {
                 let _o = prof::op(|| Op::new("idx_proj").lt("qsa").tok(nb));
-                for t in 0..nb { self.gemv_f32(h, mb, &ly.idx, p(vb.mf.ptr, t * sz(D)), p(vb.iproj.ptr, t * sz(640)))?; }
+                if ingest_idxb_on() {
+                    // OPT-08 item 4: one batched launch over the nb tokens (gemvfb, the verify's indexer projection; per token the same arithmetic)
+                    let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(mb, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
+                    self.launches.set(self.launches.get() + n);
+                } else {
+                    for t in 0..nb { self.gemv_f32(h, mb, &ly.idx, p(vb.mf.ptr, t * sz(D)), p(vb.iproj.ptr, t * sz(640)))?; }
+                }
                 let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
                 self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
                     .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
