@@ -365,7 +365,8 @@ static __device__ __forceinline__ void route_par256(const float * lg, int * __re
 // q4_mixer_v (V = 1, default; XTX_Q4_MIXV=0 selects q4_mixer): phase 3 with 8 lanes per up row (the row's 8 blocks; in
 //   q4_mixer lanes 8..15 of a 16-lane row held 0 and the first butterfly step added exact zeros), 4 rows per wave and step,
 //   4 steps instead of 8; the routing ranks with route_par256<1>. Bit-identical to q4_mixer.
-template <int V, bool S = false>
+using TR_BF16 = T_BF16;
+template <int V, bool S = false, class TR = T_F32>
 static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
@@ -457,14 +458,14 @@ static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict_
         float acc = 0.f;
         if (row < NR) {
             constexpr int G = D_EMBD / 32 / TPR;
-            const uint8_t * w = Wr + (long long) row * (D_EMBD / 32) * T_F32::BYTES;
+            const uint8_t * w = Wr + (long long) row * (D_EMBD / 32) * TR::BYTES;
             if constexpr (S) {
                 // streamed (OPT-03): one group of 32 weights at a time (60 instead of 138 VGPR, occupancy 16 instead of 10: 384 instead
                 // of 240 co-resident workgroups for the grid barriers), same group / element order of the accumulation
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     float o[32];
-                    T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o);
+                    TR::deq(w + (sub + TPR * g) * TR::BYTES, 0, o);
                     const float4 * x4 = (const float4 *)(mf + 32 * (sub + TPR * g));
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -475,7 +476,7 @@ static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict_
             } else {
             float o[G][32];
 #pragma unroll
-            for (int g = 0; g < G; ++g) T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o[g]);
+            for (int g = 0; g < G; ++g) TR::deq(w + (sub + TPR * g) * TR::BYTES, 0, o[g]);
 #pragma unroll
             for (int g = 0; g < G; ++g) {
                 const float4 * x4 = (const float4 *)(mf + 32 * (sub + TPR * g));
@@ -509,6 +510,14 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer(const uint8_t * __res
         const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
     q4_mixer_impl<0>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
 }
+extern "C" __global__ void __launch_bounds__(256) q4_mixer_rb(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
+    q4_mixer_impl<0, false, TR_BF16>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
+}
 extern "C" __global__ void __launch_bounds__(256) q4_mixer_v(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
@@ -517,6 +526,14 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer_v(const uint8_t * __r
         const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
     q4_mixer_impl<1>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
 }
+extern "C" __global__ void __launch_bounds__(256) q4_mixer_v_rb(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
+    q4_mixer_impl<1, false, TR_BF16>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
+}
 extern "C" __global__ void __launch_bounds__(256) q4_mixer_vs(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
         const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
         const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
@@ -524,6 +541,14 @@ extern "C" __global__ void __launch_bounds__(256) q4_mixer_vs(const uint8_t * __
         int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
         const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
     q4_mixer_impl<1, true>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_mixer_vs_rb(const uint8_t * __restrict__ Wd, int nrows, float * __restrict__ R,
+        const float * __restrict__ ya, const float * __restrict__ ysh, int ytok, const float * __restrict__ wts, int na,
+        const float * __restrict__ li_prev, const float * __restrict__ nw, int8_t * __restrict__ zq, float * __restrict__ zd,
+        float * __restrict__ part, float eps, float * __restrict__ li, const uint8_t * __restrict__ Wu, float * __restrict__ mf,
+        int8_t * __restrict__ mq, float * __restrict__ md, unsigned * bar, unsigned * err,
+        const uint8_t * __restrict__ Wr, float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts_o, unsigned * rcnt) {
+    q4_mixer_impl<1, true, TR_BF16>(Wd, nrows, R, ya, ysh, ytok, wts, na, li_prev, nw, zq, zd, part, eps, li, Wu, mf, mq, md, bar, err, Wr, logits, ids, wts_o, rcnt);
 }
 
 // MoE routing by 128 threads, bit-identical to route_wave (model.hip): thread (wave v, lane l) holds the logits of the
@@ -580,7 +605,8 @@ static __device__ __forceinline__ void route_par128(const float * lg, int * __re
 
 // q4_router: F32 router + shared-expert gate GEMV [2048 -> 257] (gemv_f32_impl<T_F32, 16, 4> arithmetic) + the routing of
 //   moe_route (route_wave) by the last workgroup to finish (ticket counter, reset by it). grid ceil(257 / 4) x 128.
-extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __restrict__ W, const float * __restrict__ x,
+template <class TR>
+static __device__ __forceinline__ void q4_router_impl(const uint8_t * __restrict__ W, const float * __restrict__ x,
         float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts, unsigned * cnt) {
     constexpr int NR = 257, TPR = 16, NW = 4;
     __shared__ float lg[NR];
@@ -596,10 +622,10 @@ extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __re
         // the lane's 4 groups (gg = sub + 16 g) loaded up front (4 x 128 bytes in flight per lane instead of 1), then the
         // same products in the same order as the group loop
         constexpr int G = D_EMBD / 32 / TPR;
-        const uint8_t * w = W + (long long) row * (D_EMBD / 32) * T_F32::BYTES;
+        const uint8_t * w = W + (long long) row * (D_EMBD / 32) * TR::BYTES;
         float o[G][32];
 #pragma unroll
-        for (int g = 0; g < G; ++g) T_F32::deq(w + (sub + TPR * g) * T_F32::BYTES, 0, o[g]);
+        for (int g = 0; g < G; ++g) TR::deq(w + (sub + TPR * g) * TR::BYTES, 0, o[g]);
 #pragma unroll
         for (int g = 0; g < G; ++g) {
             const float4 * x4 = (const float4 *)(x + 32 * (sub + TPR * g));
@@ -621,6 +647,14 @@ extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __re
     __syncthreads();
     route_par128(lg, ids, wts);
     if (t == 0) cnt[0] = 0;
+}
+extern "C" __global__ void __launch_bounds__(128) q4_router(const uint8_t * __restrict__ W, const float * __restrict__ x,
+        float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts, unsigned * cnt) {
+    q4_router_impl<T_F32>(W, x, logits, ids, wts, cnt);
+}
+extern "C" __global__ void __launch_bounds__(128) q4_router_rb(const uint8_t * __restrict__ W, const float * __restrict__ x,
+        float * __restrict__ logits, int * __restrict__ ids, float * __restrict__ wts, unsigned * cnt) {
+    q4_router_impl<T_BF16>(W, x, logits, ids, wts, cnt);
 }
 
 // ---------------------------------------------------------------- PLE (per-layer n-gram embedding), layer 1

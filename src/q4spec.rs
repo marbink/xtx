@@ -161,7 +161,7 @@ impl<'g> Q4<'g> {
         let vb = self.vb();
         let u = nb as u32;
         if !pre_only && Self::hcfuse(mx) >= 2 {
-            let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && ly.router.q == Some(QType::F32));
+            let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && crate::q4model::router_fusable(&ly.router));
             let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), vb.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc").tok(nb));
             self.run(h, &self.k.mixer, (64, u, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
@@ -389,7 +389,7 @@ impl<'g> Q4<'g> {
     fn moe_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, routed: bool) -> Result<()> {
         let vb = self.vb();
         let u = nb as u32;
-        if ly.router.q != Some(QType::F32) { bail!("MTP verify: F32 router expected"); }
+        if !crate::q4model::router_fusable(&ly.router) { bail!("MTP verify: F32 router expected"); }
         if !routed {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe").tok(nb));
             self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)

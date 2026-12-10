@@ -100,6 +100,28 @@ impl Plan {
         Ok((Mat { off, q: Some(QType::Q8_0), k, nrows: n, estride: 0 }, err))
     }
 
+    /// F32 rows of several tensors rounded to BF16 (round to nearest even) on the host (XTX_Q4_ROUTER_BF16)
+    fn rows_bf16(&mut self, g: &Gguf, names: &[String]) -> Result<Mat> {
+        let ts: Vec<_> = names.iter().map(|n| g.tensor(n)).collect::<Result<_>>()?;
+        let k = ts[0].dims[0] as usize;
+        if ts.iter().any(|t| t.qtype != QType::F32 || t.dims[0] as usize != k) { bail!("{names:?}: F32 tensors of one row length expected"); }
+        let mut out: Vec<u8> = Vec::new();
+        let mut nrows = 0usize;
+        let mut changed = 0usize;
+        for t in &ts {
+            for c in g.bytes(t).chunks_exact(4) {
+                let u = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let r = if (u & 0x7fff_ffff) > 0x7f80_0000 { (u >> 16) | 0x40 } else { (u + 0x7fff + ((u >> 16) & 1)) >> 16 };
+                if (r << 16) != u { changed += 1; }
+                out.extend_from_slice(&(r as u16).to_le_bytes());
+            }
+            nrows += t.dims.get(1).map(|v| *v as usize).unwrap_or(1);
+        }
+        if std::env::var("XTX_Q4_ROUTER_BF16_LOG").is_ok() { eprintln!("router BF16: {} of {} values change", changed, out.len() / 2); }
+        let off = self.place(out.len());
+        self.host.push((off, out));
+        Ok(Mat { off, q: Some(QType::BF16), k, nrows, estride: 0 })
+    }
     fn place(&mut self, len: usize) -> usize { let o = self.bytes.div_ceil(256) * 256; self.bytes = o + len; o }
     fn rows(&mut self, g: &Gguf, names: &[String]) -> Result<Mat> {
         let ts: Vec<_> = names.iter().map(|n| g.tensor(n)).collect::<Result<_>>()?;
@@ -173,6 +195,26 @@ pub(crate) fn qsafuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::
 /// XTX_Q4_MIXV_VGPR=1: q4_mixer_vs, the router phase streams its F32 weights one group at a time (60 instead of 138 VGPR, 384 instead of
 /// 240 co-resident workgroups; bit-identical; default off: no measurable gain with B <= 5, docs/OPTIMIZATION_ROADMAP.md OPT-03)
 fn mixvs_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV_VGPR").map(|v| v != "0").unwrap_or(false)) }
+/// OPT-14a: the 40 MoE routers (ffn_gate_inp + shared gate, 257 x 2048) are stored as BF16 instead of F32 when every value is exactly
+/// representable in BF16 (the case of the Qwen4 GGUF: 0 of 526336 values change, so the result is bit-identical and the router
+/// reads half the bytes). XTX_Q4_ROUTER_BF16=0 turns it off, =1 forces the rounding even if values change (not bit-exact).
+static ROUTER_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub(crate) fn router_bf16_on() -> bool { ROUTER_BF16.get().copied().unwrap_or(false) }
+fn router_bf16_init(g: &Gguf) {
+    ROUTER_BF16.get_or_init(|| {
+        match std::env::var("XTX_Q4_ROUTER_BF16").ok().as_deref() { Some("0") => return false, Some(_) => return true, None => {} }
+        let mut any = false;
+        for t in &g.tensors {
+            if !(t.name.ends_with(".ffn_gate_inp.weight") || t.name.ends_with(".ffn_gate_inp_shexp.weight")) { continue; }
+            if t.qtype != QType::F32 { return false; }
+            any = true;
+            if g.bytes(t).chunks_exact(4).any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xffff != 0) { return false; }
+        }
+        any
+    });
+}
+/// the router is in a type the fused kernels read (F32, or BF16 with XTX_Q4_ROUTER_BF16)
+pub(crate) fn router_fusable(m: &Mat) -> bool { m.q == Some(QType::F32) || (router_bf16_on() && m.q == Some(QType::BF16)) }
 fn mixv_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV").map(|v| v != "0").unwrap_or(true)) }
 
 /// one hyper-connection mixer: grouped norm [4][2048] F32, down (+ inject) [8192 -> 256 (+4)], up [256 -> 8192]
@@ -427,6 +469,7 @@ impl<'g> Q4<'g> {
         let ple_on = match ple { Some(true) => { if !has_table { bail!("--ple on: the PLE table (second split or a --ple-file shard) is missing"); } true }
                                  Some(false) => false, None => has_table } && !hp.ple_layers.is_empty();
         let ple_layer = hp.ple_layers.first().copied().unwrap_or(usize::MAX);
+        router_bf16_init(g);
         let ks = QKernels::load(h)?;
         let pk = PK::load(h)?;
         let m = h.load_module(&std::fs::read("kernels/q4.hsaco").context("kernels/q4.hsaco (run ./build.sh)")?)?;
@@ -440,7 +483,7 @@ impl<'g> Q4<'g> {
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
-            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" })?, up_mix: kk("q4_up_mix")?, router: kk("q4_router")?, gdn_ab: kk("gdn_bw_q4_ab")?,
+            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(&format!("{}{}", if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" }, if router_bf16_on() { "_rb" } else { "" }))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };
         if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
         let mixer = |pl: &mut Plan, norm: &str, down: &[String], up: &str| -> Result<Mixer> {
@@ -508,7 +551,7 @@ impl<'g> Q4<'g> {
                                     nq: pl.raw(g, &n("ple_norm_query.weight"))?, nc: pl.raw(g, &n("ple_norm_conv.weight"))?,
                                     cw: pl.raw(g, &n("ple_conv1d.weight"))? });
             }
-            ly.router = pl.rows(g, &[n("ffn_gate_inp.weight"), n("ffn_gate_inp_shexp.weight")])?;
+            ly.router = if router_bf16_on() { pl.rows_bf16(g, &[n("ffn_gate_inp.weight"), n("ffn_gate_inp_shexp.weight")])? } else { pl.rows(g, &[n("ffn_gate_inp.weight"), n("ffn_gate_inp_shexp.weight")])? };
             ly.gu = pl.experts(g, &[n("ffn_gate_exps.weight"), n("ffn_up_exps.weight")])?;
             ly.down = pl.experts(g, &[n("ffn_down_exps.weight")])?;
             ly.gu_sh = pl.rows(g, &[n("ffn_gate_shexp.weight"), n("ffn_up_shexp.weight")])?;
@@ -794,7 +837,7 @@ impl<'g> Q4<'g> {
         let lvl = Self::hcfuse(mx);
         if lvl >= 2 {
             // level 3: the FFN mixer also runs the router (rt = the layer); the caller skips its router launch
-            let rtl = rt.filter(|ly| lvl >= 3 && ly.router.q == Some(QType::F32));
+            let rtl = rt.filter(|ly| lvl >= 3 && router_fusable(&ly.router));
             let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), b.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc"));
             self.run(h, &self.k.mixer, (64, 1, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32).ptr(r).buf(&b.y)
@@ -993,7 +1036,7 @@ impl<'g> Q4<'g> {
         d(format!("hc_mixed-{il}"), b.mf.ptr, D)?;
         // MoE: router (+ shared gate) on the f32 mixed input, routing, gate/up (+ swiglu), down; combined later
         if routed {
-        } else if self.fuse && ly.router.q == Some(QType::F32) {
+        } else if self.fuse && router_fusable(&ly.router) {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
             self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&b.mf)
                 .buf(&b.router).buf(&b.ids).buf(&b.wts).buf(&b.cnt))?;
