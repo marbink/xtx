@@ -713,6 +713,19 @@ extern "C" __global__ void __launch_bounds__(128) fattn_qsa_t(const _Float16 * q
         int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) {
     fattn_impl<false, false, false, true, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw);
 }
+// q8_0 K and / or V caches (OPT-14b): the same kernels over the q8_0 layout of the cache
+#define FATTN_QSA_KERNEL(name, KQ, VQ) \
+    extern "C" __global__ void __launch_bounds__(128) fattn_qsa_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
+            long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml, \
+            int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) { \
+        fattn_impl<KQ, VQ, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw); } \
+    extern "C" __global__ void __launch_bounds__(128) fattn_qsa_t_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
+            long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml, \
+            int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) { \
+        fattn_impl<KQ, VQ, false, true, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw); }
+FATTN_QSA_KERNEL(qh, true, false)
+FATTN_QSA_KERNEL(hq, false, true)
+FATTN_QSA_KERNEL(qq, true, true)
 // chunked pass over f16 tiles (q8_0 prefill through the f16 scratch): key range [jlo, jhi) only (cont unused); the
 // partial results of chunks > 0 are folded into the running ones by attn_acc
 extern "C" __global__ void __launch_bounds__(128) fattn_chunk(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
@@ -952,7 +965,14 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
-                if constexpr (VQ) vq[pt][e] = KLD2(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                if constexpr (VQ) {
+                    if constexpr (SEL) {
+                        // OPT-14b: the 8 keys of the lane are two groups of 4 (cells vcA, vcB): 4 bytes from each
+                        const uint32_t pa = *(const uint32_t *)(vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
+                        const uint32_t pb = *(const uint32_t *)(vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                        vq[pt][e] = make_uint2(pa, pb);
+                    } else vq[pt][e] = KLD2(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                }
                 else if constexpr (SEL) {
                     const uint2 pa = KLD2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
                     const uint2 pb = KLD2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
@@ -962,8 +982,13 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
             }
             if constexpr (VQ) {
 #pragma unroll
-                for (int e2 = 0; e2 < 2; ++e2)
-                    vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    if constexpr (SEL) {
+                        const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx;
+                        const uint2 sa = *(const uint2 *)(sb + vcA), sbv = *(const uint2 *)(sb + vcB);
+                        vs[pt][e2] = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
+                    } else vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+                }
             }
         }
         if (!qready) { __syncthreads(); qready = true; }   // qsh written (first block; the loop is workgroup-uniform)
@@ -973,9 +998,17 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
         if (jt <= pos) {
             uint4 kr[16]; uint2 kq[16]; uint4 ks;
             if constexpr (KQ) {
+                if constexpr (SEL) {
+                    const int gk = 4 * (kt0 + w) + (col >> 2);
+                    const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
+                    ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) cellk * 8);
+#pragma unroll
+                    for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+                } else {
                 ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (jt + col) * 8);
 #pragma unroll
                 for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+                }
             } else if constexpr (SEL) {
                 const int gk = 4 * (kt0 + w) + (col >> 2);
                 const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
@@ -1076,6 +1109,14 @@ extern "C" __global__ void __launch_bounds__(128) fdxs_sel_hh(const _Float16 * q
         long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, const int * sel, int sels, int nsplit, float * po,
         float * pml, const uint4 * pf, long long pf16) {
     fdx_impl<false, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, 0, 0, sel, sels, pf, pf16); }
+#define FDXS_SEL_KERNEL(name, KQ, VQ) \
+    extern "C" __global__ void __launch_bounds__(128) fdxs_sel_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
+            long long hsk, long long hsv, int ctx, int T, const int * posp, int pst, const int * sel, int sels, int nsplit, float * po, \
+            float * pml, const uint4 * pf, long long pf16) { \
+        fdx_impl<KQ, VQ, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, nsplit, po, pml, pst, 0, 0, sel, sels, pf, pf16); }
+FDXS_SEL_KERNEL(qh, true, false)
+FDXS_SEL_KERNEL(hq, false, true)
+FDXS_SEL_KERNEL(qq, true, true)
 FDX_KERNEL(qh, true, false)
 FDX_KERNEL(hq, false, true)
 FDX_KERNEL(qq, true, true)

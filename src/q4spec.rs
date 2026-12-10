@@ -140,6 +140,7 @@ fn vscore_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLo
 static VSCORE_G_CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 #[allow(non_snake_case)]
 fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_VSCORE_G").ok().and_then(|v| v.parse().ok()).unwrap_or(384)) }
+pub(crate) fn selatt_enabled() -> bool { selatt_on() }
 fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
 
 impl<'g> Q4<'g> {
@@ -232,7 +233,7 @@ impl<'g> Q4<'g> {
                 let kvl = ly.kv_idx;
                 let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
                 let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";
-                let fuse = qsa_v && crate::q4model::qsafuse_on();
+                let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.kq8 && !self.kv.vq8;
                 if !fuse {
                     let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                     self.launches.set(self.launches.get() + 1);
@@ -374,7 +375,7 @@ impl<'g> Q4<'g> {
         let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::model::ATT_FPK, selp));
         self.launches.set(self.launches.get() + 1);
         if selatt {
-            self.pk.fdxs_sel(h, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr,
+            self.pk.fdxs_sel(h, self.kv, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr,
                              crate::q4model::att_pf(base, &ly.wo, nsp))?;
         } else {
             self.pk.fdxs(h, vb.q16.ptr, va.ks.ptr, va.vs.ptr, self.kv.hsk(QSA_SCR), self.kv.hsv(QSA_SCR), QSA_SCR, nb, selp, SELS, va.kts, va.vts, nsp,

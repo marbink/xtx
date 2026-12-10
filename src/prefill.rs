@@ -22,7 +22,7 @@ pub struct PK {
     fdw: HashMap<&'static str, Kernel>,
     fdx: HashMap<&'static str, Kernel>,
     /// Qwen4 QSA prefill attention (f16 caches, per-token pool bitmask): hot pass, masked tail pass
-    fattn_qsa: (Kernel, Kernel),
+    fattn_qsa: HashMap<&'static str, (Kernel, Kernel)>,
     /// Qwen4 prefill hc mixer: up GEMM (Q8_0) + sigmoid mix in one kernel (docs/QWEN4.md 21)
     pub q4_up_mix: Kernel,
     /// decode / verify attention kernel: "fdx" WMMA, 4 waves per (token, split) (Opt 9, default), "fdw" WMMA one wave per
@@ -33,7 +33,7 @@ pub struct PK {
     /// Qwen4 MTP verify over per-token QSA scratch caches (docs/QWEN4.md 22): fdx_hh with token strides, merge by key count
     pub fdxs: Kernel,
     /// fdxs_sel_hh: the same over the layer's caches through the per-token selection lists (no gather launch)
-    pub fdxs_sel: Kernel,
+    pub fdxs_sel: HashMap<&'static str, Kernel>,
     pub merge_bs: Kernel,
     kv_deq: Kernel,
     attn_acc: Kernel,
@@ -126,9 +126,16 @@ impl PK {
             for tag in ["hh", "qh", "hq", "qq"] { fdx.insert(tag, h.kernel(&im, &format!("fdx_{tag}"))?); }
             std::mem::forget(im);
         }
+        let mut fattn_qsa = HashMap::new();
+        let mut fdxs_sel = HashMap::new();
+        for tag in ["hh", "qh", "hq", "qq"] {
+            let sfx = if tag == "hh" { String::new() } else { format!("_{tag}") };
+            fattn_qsa.insert(tag, (k(&format!("fattn_qsa{sfx}"))?, k(&format!("fattn_qsa_t{sfx}"))?));
+            fdxs_sel.insert(tag, k(&format!("fdxs_sel_{tag}"))?);
+        }
         Ok(Self {
-            fattn_qsa: (k("fattn_qsa")?, k("fattn_qsa_t")?),
-            gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, fdxs_sel: k("fdxs_sel_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
+            fattn_qsa, fdxs_sel,
+            gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
@@ -183,11 +190,12 @@ impl PK {
     /// Qwen4 QSA prefill attention (f16 caches, nsplit 1): as fattn, plus the exact per-token key mask of the selected
     /// pools (qmask: [t][qnw] u32 bitmask rows over the pools; incomplete-pool tail keys always kept)
     #[allow(clippy::too_many_arguments)]
-    pub fn fattn_qsa(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, t: usize,
+    pub fn fattn_qsa(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, t: usize,
                      posp: *mut c_void, po: *mut c_void, pml: *mut c_void, qmask: *mut c_void, qnw: usize) -> Result<()> {
         let nct = t.div_ceil(2);
         let plh = unsafe { (pml as *mut f32).add(t * 16 * 2) } as *mut c_void;
-        for k in [&self.fattn_qsa.0, &self.fattn_qsa.1] {
+        let qk = &self.fattn_qsa[kv.tag()];
+        for k in [&qk.0, &qk.1] {
             h.run(k, (nct.div_ceil(4) as u32, 2, 1), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64)
                 .i64(hsv as i64).i32(ctx as i32).i32(t as i32).ptr(posp).i32(4).i32(1).ptr(po).ptr(pml)
                 .i32(0).i32(i32::MAX).i32(0).ptr(plh).ptr(qmask).i32(qnw as i32))?;
@@ -262,10 +270,10 @@ impl PK {
     /// fdxs_sel_hh over nt (1..=5) tokens: caches kc / vc of the layer (head strides hsk / hsv), token t's compact keys through
     /// the list sel + t sels (positions posp[t pst])
     #[allow(clippy::too_many_arguments)]
-    pub fn fdxs_sel(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
+    pub fn fdxs_sel(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
                 posp: *mut c_void, pst: usize, sel: *mut c_void, sels: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
         if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
-        h.run(&self.fdxs_sel, (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
+        h.run(&self.fdxs_sel[kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
             .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).ptr(sel).i32(sels as i32).i32(nsplit as i32).ptr(po).ptr(pml)
             .ptr(pf.0).i64(pf.1))
     }

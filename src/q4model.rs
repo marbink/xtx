@@ -596,7 +596,7 @@ impl<'g> Q4<'g> {
         } else { used.iter().map(|&i| plans[i].bytes).sum() };
         let kv = crate::prefill::kv_fmt();
         let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(ctx) + kv.hsv(ctx));
-        if qsa && (kv.kq8 || kv.vq8) { bail!("QSA sparse attention: f16 KV cache only (q8_0 KV is not supported with QSA yet)"); }
+        if qsa && (kv.kq8 || kv.vq8) && !(selatt_dec() && q4spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
         let idx_bytes = if qsa { n_attn * (ctx * 256 + ctx / 4 * 256) + ctx + 2 * 2 * kv.hsk(QSA_SCR) } else { 0 };
         let gstride = if mtp { 2 * GSTATE } else { GSTATE };
         let state_b = n_gdn * (RING * 8192 * 4 + gstride * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
@@ -866,7 +866,7 @@ impl<'g> Q4<'g> {
     }
 
     /// the decode attention reads the layer caches through the selection list (no gather launch): f16 KV only
-    fn selatt_direct(&self) -> bool { selatt_dec() && !self.kv.kq8 && !self.kv.vq8 }
+    fn selatt_direct(&self) -> bool { selatt_dec() }
 
     /// QSA for the token at `pos` of attention layer ly (K / V of the token already stored): indexer projections, raw /
     /// pooled indexer keys + roped query, pool scores, top-k selection -> b.sel, gather of the selected groups -> b.ks / b.vs
@@ -918,7 +918,7 @@ impl<'g> Q4<'g> {
         let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
         self.launches.set(self.launches.get() + 1);
         if self.qsa && !self.qsa_short.get() && self.selatt_direct() {
-            self.pk.fdxs_sel(h, q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, 1, apos, 0, b.sel.ptr, 0, ansplit, b.po.ptr, b.pml.ptr,
+            self.pk.fdxs_sel(h, self.kv, q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, 1, apos, 0, b.sel.ptr, 0, ansplit, b.po.ptr, b.pml.ptr,
                              att_pf(base, &ly.wo, ansplit))?;
         } else {
             self.pk.fdq_pf(h, self.kv, q16, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr, att_pf(base, &ly.wo, ansplit))?;
@@ -982,7 +982,7 @@ impl<'g> Q4<'g> {
             let kvl = ly.kv_idx;
             let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
             let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-            let fused = self.qsa && qsafuse_on();
+            let fused = self.qsa && qsafuse_on() && !self.kv.kq8 && !self.kv.vq8;
             if fused {
                 // indexer projection, then attn_prep + idx_prep in one launch (independent buffers: bit-identical)
                 {
@@ -1374,7 +1374,7 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("attn").kv((self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64, u, crate::model::ATT_FPK, posp));
                     self.launches.set(self.launches.get() + 2);
                     if masked {
-                        pk.fattn_qsa(h, x.q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, u, posp, x.po, x.pml, x.mask, self.ctx / 128)?;
+                        pk.fattn_qsa(h, self.kv, x.q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, u, posp, x.po, x.pml, x.mask, self.ctx / 128)?;
                     } else {
                         pk.fattn(h, self.kv, x.q16, kcl, vcl, self.ctx, u, posp, 1, x.po, x.pml)?;
                     }
