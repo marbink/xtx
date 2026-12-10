@@ -1018,6 +1018,27 @@ extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b(const _Float16
     default: idx_score_b_impl<5>(pool, q, pos0, scores, lds); break;
     }
 }
+// one entry point per B (OPT-02 follow-up): the register arrays are sized for B, not for the worst case B = 5 of the switch above
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b1(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<1>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b2(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<2>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b3(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<3>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b4(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<4>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b5(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<5>(pool, q, posp[0], scores, lds);
+}
 // block-wide exclusive prefix sum of v over the 1024 threads (thread order); wt = 32 ints of LDS; *total = the sum
 static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total) {
     const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;

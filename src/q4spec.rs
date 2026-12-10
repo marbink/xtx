@@ -58,7 +58,7 @@ const SELS: usize = 520;
 /// per-token QSA buffers of the batched verify attention: pool scores [B][ctx / 4], selections [B][SELS], compact K / V
 /// scratch caches per token (2 kv heads of QSA_SCR cells each), split partials of B tokens (po / pml, fdq layout)
 pub struct VAtt {
-    prep: Kernel, prep_f: Kernel, score: Kernel, score_b: Kernel, select: Kernel, gather: Kernel, gather16: Kernel,
+    prep: Kernel, prep_f: Kernel, score: Kernel, score_b: Kernel, score_bn: Vec<Kernel>, select: Kernel, gather: Kernel, gather16: Kernel,
     scores: DevBuf, sel: DevBuf, ks: DevBuf, vs: DevBuf, po: DevBuf, pml: DevBuf,
     lds: usize, kts: usize, vts: usize,
 }
@@ -89,7 +89,7 @@ impl VBufs {
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
             let nsp = QSA_SCR / 256;
-            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, select: kk(if crate::q4model::sel2_on() { "q4v_idx_select2" } else { "q4v_idx_select" })?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=5).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(if crate::q4model::sel2_on() { "q4v_idx_select2" } else { "q4v_idx_select" })?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?, ks: a(bm * 2 * hsk)?, vs: a(bm * 2 * hsv)?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
@@ -143,6 +143,8 @@ fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_V
 pub(crate) fn selatt_enabled() -> bool { selatt_on() }
 /// XTX_Q4_INGEST_IDXB=0: the MTP ingest projects the indexer queries / keys token by token (default: one batched launch, bit-identical)
 fn ingest_idxb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST_IDXB").map(|v| v != "0").unwrap_or(true)) }
+/// XTX_Q4_VSCORE_SPLIT=0: q4v_idx_score_b (one entry point, switch on B) in place of q4v_idx_score_b1..5 (default; same arithmetic)
+fn vscore_split_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VSCORE_SPLIT").map(|v| v != "0").unwrap_or(true)) }
 fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
 
 impl<'g> Q4<'g> {
@@ -353,7 +355,7 @@ impl<'g> Q4<'g> {
         {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64).tok(nb));
             if vscore_on() {
-                self.run(h, &va.score_b, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                self.run(h, if vscore_split_on() { &va.score_bn[nb.clamp(1, 5) - 1] } else { &va.score_b }, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
                     .i32(va.lds as i32).i32(nb as i32))?;
             } else {
                 self.run(h, &va.score, ((ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
