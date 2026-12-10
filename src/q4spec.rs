@@ -400,6 +400,11 @@ impl<'g> Q4<'g> {
             self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)
                 .buf(&vb.router).buf(&vb.ids).buf(&vb.wts).buf(&vb.cnt))?;
         }
+        // dev statistics (OPT-05): XTX_ROUTE_DUMP=FILE appends [kind 0, layer, ntok, ids[ntok * 8]] of every verify batch (eager runs only: --no-graph)
+        if std::env::var_os("XTX_ROUTE_DUMP").is_some() {
+            let il = self.layers.iter().position(|l| std::ptr::eq(l, ly)).unwrap_or(0);
+            crate::model::route_dump(h, 0, il, vb.ids.ptr, nb)?;
+        }
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: vb.ids.ptr, nslots: 8 * nb, x_stride: xs };
         let ms = &ly.gu_sh;
         // profiler: the distinct routed experts of all 8 nb slots (vb.ids holds 8 BMAX ids) + the shared expert's bytes
