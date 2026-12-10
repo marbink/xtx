@@ -29,7 +29,7 @@ struct St {
     ng_rounds: u64, ng_rows: u64, ng_emitted: u64, ng_acc: u64, acc_ge3_tokens: u64, fallback_tokens: u64, out_tokens: u64,
     // modelled time (ms) of the hybrids with MTP2: gated (online: n-gram round when an EMA of the accepted length of recent
     // proposals, scored after the fact, predicts more tokens per ms than MTP2) and oracle (when the actual acceptance does)
-    t_gated: f64, t_oracle: f64,
+    t_gated: f64, t_oracle: f64, t_gk: f64,
 }
 
 /// cost model (ms): plain verify of one row, MTP2 per emitted token, each extra verify row
@@ -153,8 +153,8 @@ pub fn cmd(a: &[String]) -> Result<()> {
     for name in names {
         let v = &res[name];
         println!("\n== {name}: {} turns, {} output tokens", nturns[name], v[0].out_tokens);
-        println!("{:>8} {:>3} {:>8} {:>9} {:>8} {:>8} {:>9} {:>9} {:>7} {:>9} {:>9} {:>7} {:>7}  histogram of accepted length 0..D (% of matched positions)",
-                 "k", "D", "match %", "mean acc", "txt m%", "call m%", "cov>=3 %", "tok/rnd", "ng tok%", "vs plain", "vs MTP2", "gated", "oracle");
+        println!("{:>8} {:>3} {:>8} {:>9} {:>8} {:>8} {:>9} {:>9} {:>7} {:>9} {:>9} {:>7} {:>7} {:>7}  histogram of accepted length 0..D (% of matched positions)",
+                 "k", "D", "match %", "mean acc", "txt m%", "call m%", "cov>=3 %", "tok/rnd", "ng tok%", "vs plain", "vs MTP2", "gated", "oracle", "gate-k");
         let mut rows = vec![];
         for (ci, c) in cfgs.iter().enumerate() {
             let s = &v[ci];
@@ -169,12 +169,13 @@ pub fn cmd(a: &[String]) -> Result<()> {
             let sp_plain = if t_p > 0.0 { (n * t_plain) / t_p } else { 0.0 };
             let sp_g = if s.t_gated > 0.0 { n * base_mtp / s.t_gated } else { 0.0 };
             let sp_o = if s.t_oracle > 0.0 { n * base_mtp / s.t_oracle } else { 0.0 };
+            let sp_gk = if s.t_gk > 0.0 { n * base_mtp / s.t_gk } else { 0.0 };
             let tpr_ng = if s.ng_rounds > 0 { s.ng_emitted as f64 / s.ng_rounds as f64 } else { 0.0 };
             let hist: Vec<f64> = s.hist.iter().map(|&x| (pct(x, s.matched) * 10.0).round() / 10.0).collect();
             let kl = if c.backoff { format!("{}..{}", ks.iter().max().unwrap(), ks.iter().min().unwrap()) } else { c.k.to_string() };
-            println!("{:>8} {:>3} {:>8.1} {:>9.2} {:>8.1} {:>8.1} {:>9.1} {:>9.2} {:>7.1} {:>9.3} {:>9.3} {:>7.3} {:>7.3}  {:?}", kl, c.d, pct(s.matched, s.pos), mean_acc,
+            println!("{:>8} {:>3} {:>8.1} {:>9.2} {:>8.1} {:>8.1} {:>9.1} {:>9.2} {:>7.1} {:>9.3} {:>9.3} {:>7.3} {:>7.3} {:>7.3}  {:?}", kl, c.d, pct(s.matched, s.pos), mean_acc,
                      pct(s.cls_matched[0], s.cls_pos[0]), pct(s.cls_matched[1], s.cls_pos[1]), pct(s.acc_ge3_tokens, s.out_tokens), tpr_ng,
-                     pct(s.ng_emitted, s.out_tokens), sp_plain, sp_mtp, sp_g, sp_o, hist);
+                     pct(s.ng_emitted, s.out_tokens), sp_plain, sp_mtp, sp_g, sp_o, sp_gk, hist);
             rows.push(json!({"k": kl, "D": c.d, "positions": s.pos, "match_rate": pct(s.matched, s.pos) / 100.0, "mean_accepted_given_match": mean_acc,
                 "hist_accepted": s.hist, "text_positions": s.cls_pos[0], "text_match_rate": pct(s.cls_matched[0], s.cls_pos[0]) / 100.0,
                 "text_mean_acc": if s.cls_matched[0] > 0 { s.cls_acc[0] as f64 / s.cls_matched[0] as f64 } else { 0.0 },
@@ -182,7 +183,7 @@ pub fn cmd(a: &[String]) -> Result<()> {
                 "call_mean_acc": if s.cls_matched[1] > 0 { s.cls_acc[1] as f64 / s.cls_matched[1] as f64 } else { 0.0 },
                 "covered_by_rounds_acc_ge3": pct(s.acc_ge3_tokens, s.out_tokens) / 100.0, "ngram_rounds": s.ng_rounds, "ngram_rows": s.ng_rows,
                 "ngram_tokens_per_round": tpr_ng, "ngram_emitted_share": pct(s.ng_emitted, s.out_tokens) / 100.0,
-                "speedup_vs_plain_ngram_only": sp_plain, "speedup_vs_mtp2_hybrid": sp_mtp, "speedup_vs_mtp2_gated": sp_g, "speedup_vs_mtp2_oracle": sp_o}));
+                "speedup_vs_plain_ngram_only": sp_plain, "speedup_vs_mtp2_hybrid": sp_mtp, "speedup_vs_mtp2_gated": sp_g, "speedup_vs_mtp2_oracle": sp_o, "speedup_vs_mtp2_gate_per_order": sp_gk}));
         }
         out_j.insert(name.clone(), json!({"turns": nturns[name], "output_tokens": v[0].out_tokens, "configs": rows}));
     }
@@ -252,6 +253,23 @@ fn stats(ids: &[i32], s: usize, e: usize, first_tc: usize, props: &[Option<(usiz
     }
     // gated / oracle hybrids (MTP2 elsewhere, at its mean cost per token)
     let worth = |acc: f64, l: usize| (acc + 1.0) / (c.plain + c.row * l as f64) > 1.0 / c.mtp_tok;
+    // per-order gate (OPT-13): one EMA per match order (suffix match length at the proposal, capped at 4)
+    {
+        let (mut i, mut t) = (0usize, 0f64);
+        let mut ema = [1.0f64; 5];
+        while i < n {
+            if let Some((j, l)) = props[i] {
+                let acc = accepted(j, l, i);
+                let ord = (1..=4usize).take_while(|&q| s + i >= q && j >= q && ids[j - q] == ids[s + i - q]).count().clamp(1, 4);
+                let use_ng = worth(ema[ord], l);
+                ema[ord] = 0.7 * ema[ord] + 0.3 * acc as f64;
+                if use_ng { t += c.plain + c.row * l as f64; i += (acc + 1).min(n - i); continue; }
+            }
+            t += c.mtp_tok;
+            i += 1;
+        }
+        st.t_gk += t;
+    }
     for oracle in [false, true] {
         let (mut i, mut t, mut ema) = (0usize, 0f64, 1.0f64);
         while i < n {
