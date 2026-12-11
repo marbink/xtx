@@ -482,6 +482,8 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
                 }
             l = l * corr + ls;
             m = mn;
+            // exact: o * 1.0 = o, so the rescale is skipped when no lane's running maximum moved (wave-uniform)
+            if (!__all(corr == 1.f))
 #pragma unroll
             for (int i = 0; i < 16; ++i) o[i] *= corr;
         if constexpr (!MASKED) {
@@ -618,7 +620,10 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
         // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi)
         float mx = -INFINITY;
 #pragma unroll
-        for (int pt = 0; pt < 4; ++pt)
+        for (int pt = 0; pt < 4; ++pt) {
+            // a tile no token of the pair keeps (kp bit clear, uniform) is masked whole: its exp terms are exactly 0 and its maximum -inf, so the
+            // mask, maximum and exponentials are skipped (P of that tile is not used below either)
+            if (QM && !((kp >> pt) & 1u)) continue;
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const int j = jb + pt * 16 + 2 * v + hi;
@@ -627,20 +632,24 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
                 if constexpr (QM) { if (j <= pcol && !((j >> 2) >= tailp || ((bits >> (4 * pt + v / 2)) & 1u))) s[pt][v] = -INFINITY; }
                 mx = fmaxf(mx, s[pt][v]);
             }
+        }
         mx = fmaxf(mx, xshf<16>(mx));
         const float mn = fmaxf(m, mx);
-        const float corr = mn == -INFINITY ? 1.f : expf(m - mn);
+        const float corr = (mn == -INFINITY || mn == m) ? 1.f : expf(m - mn);   // expf(0) = 1 exactly
         float ls = 0.f;
 #pragma unroll
-        for (int pt = 0; pt < 4; ++pt)
+        for (int pt = 0; pt < 4; ++pt) {
+            if (QM && !((kp >> pt) & 1u)) continue;
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const float pv = mn == -INFINITY ? 0.f : expf(s[pt][v] - mn);
                 s[pt][v] = pv;
                 ls += pv;
             }
+        }
         l = l * corr + ls;
         m = mn;
+        if (!__all(corr == 1.f))
 #pragma unroll
         for (int i = 0; i < 16; ++i) o[i] *= corr;
 #pragma unroll
