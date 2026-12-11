@@ -14,6 +14,7 @@ pub struct PK {
     _m: Module,
     gemm: HashMap<(QType, u32), Kernel>,
     gemmf: HashMap<QType, Kernel>,
+    gemmw: HashMap<QType, Kernel>,
     /// prefill flash attention per KV format (key: KvFmt::tag), decode/verify attention per (format, tokens 1..=5)
     fattn: HashMap<&'static str, Kernel>,
     /// Opt 10: the masked tail pass of each fattn kernel
@@ -115,6 +116,9 @@ impl PK {
         gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
         gemmf.insert(QType::BF16, h.kernel(&m, "gemmf_bf16")?);
         gemmf.insert(QType::F16, h.kernel(&m, "gemmf_f16")?);
+        let mut gemmw = HashMap::new();
+        gemmw.insert(QType::F32, h.kernel(&m, "gemmw_f32")?);
+        gemmw.insert(QType::BF16, h.kernel(&m, "gemmw_bf16")?);
         let k = |n: &str| h.kernel(&m, n);
         let (mut fattn, mut fattn_t, mut fdq, mut fdw, mut fdx) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         for tag in ["hh", "qh", "hq", "qq"] {
@@ -146,7 +150,7 @@ impl PK {
         }
         Ok(Self {
             fattn_qsa, fdxs_sel,
-            gemm, gemmf, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
+            gemm, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
@@ -166,6 +170,13 @@ impl PK {
         if gx == 0 { return Ok(()); }
         h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
             .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
+    }
+    /// OPT-09: bf16 WMMA GEMM for F32 (exactly bf16 values) / BF16 weights, f32 activations; split 2 = two bf16 terms of X, 1 = one
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemmw(&self, h: &Hip, q: QType, w: *mut c_void, k: usize, n: usize, x: *mut c_void, ldx: usize, y: *mut c_void, ldy: usize, m: usize, split: i32) -> Result<()> {
+        let kern = self.gemmw.get(&q).with_context(|| format!("no gemmw kernel for {q:?}"))?;
+        h.run(kern, (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1), 128, &mut Args::new().ptr(w).i32(k as i32).i32(n as i32)
+            .ptr(x).i32(ldx as i32).ptr(y).i32(ldy as i32).i32(m as i32).i32(split))
     }
     /// f32-activation GEMM for F32/BF16 weights
     #[allow(clippy::too_many_arguments)]

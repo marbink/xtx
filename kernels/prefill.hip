@@ -309,6 +309,81 @@ static __device__ __forceinline__ void gemmf_impl(const uint8_t * __restrict__ W
             if (r < M && n < N) Y[(long long) r * ldy + n] = acc[i][j];
         }
 }
+// OPT-09: bf16 WMMA GEMM for the f32-activation projections (router, ple_kv, idx_proj). The weights are bf16 (or f32 holding
+// exactly bf16 values: the high half is taken), so W enters v_wmma_f32_16x16x16_bf16 without rounding. The f32 activation is
+// X = Xh + Xl (two bf16 terms, ~16 mantissa bits) with split = 2, or Xh alone with split = 1. Tile 64 tokens x 64 outputs,
+// 4 waves of 16 tokens x 64 outputs, K step 64. K must be a multiple of 64.
+typedef short s16x16 __attribute__((ext_vector_type(16)));
+static __device__ __forceinline__ unsigned short f2bf(float f) { unsigned u = __float_as_uint(f); u += 0x7fffu + ((u >> 16) & 1u); return (unsigned short) (u >> 16); }
+static __device__ __forceinline__ float bf2f(unsigned short b) { return __uint_as_float((unsigned) b << 16); }
+#define WLDK 72
+template <bool WF32>
+static __device__ __forceinline__ void gemmw_impl(const uint8_t * __restrict__ W, int K, int N, const float * __restrict__ X, int ldx,
+        float * __restrict__ Y, int ldy, int M, int split) {
+    __shared__ __attribute__((aligned(16))) unsigned short Ws[64 * WLDK];
+    __shared__ __attribute__((aligned(16))) unsigned short Xh[64 * WLDK];
+    __shared__ __attribute__((aligned(16))) unsigned short Xl[64 * WLDK];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int r0 = blockIdx.x * 64, n0 = blockIdx.y * 64;
+    const int lr = tid >> 1, c0 = (tid & 1) * 32;                  // loader: tile row, first of 32 k values
+    const bool xok = r0 + lr < M, wok = n0 + lr < N;
+    const float * xp = X + (long long) (r0 + lr) * ldx + c0;
+    const uint8_t * wp = W + (long long) (n0 + lr) * K * (WF32 ? 4 : 2) + c0 * (WF32 ? 4 : 2);
+    f32x8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = f32x8{};
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        uint2 xh[8], xl[8];
+        uint4 wv[4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float4 v = xok ? *(const float4 *) (xp + k0 + 4 * j) : make_float4(0.f, 0.f, 0.f, 0.f);
+            unsigned short h0 = f2bf(v.x), h1 = f2bf(v.y), h2 = f2bf(v.z), h3 = f2bf(v.w);
+            xh[j] = make_uint2((unsigned) h0 | ((unsigned) h1 << 16), (unsigned) h2 | ((unsigned) h3 << 16));
+            unsigned short l0 = f2bf(v.x - bf2f(h0)), l1 = f2bf(v.y - bf2f(h1)), l2 = f2bf(v.z - bf2f(h2)), l3 = f2bf(v.w - bf2f(h3));
+            xl[j] = make_uint2((unsigned) l0 | ((unsigned) l1 << 16), (unsigned) l2 | ((unsigned) l3 << 16));
+        }
+        if constexpr (WF32) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint4 a = make_uint4(0, 0, 0, 0), b = make_uint4(0, 0, 0, 0);
+                if (wok) { a = *(const uint4 *) (wp + k0 * 4 + 32 * j); b = *(const uint4 *) (wp + k0 * 4 + 32 * j + 16); }
+                wv[j] = make_uint4((a.x >> 16) | (a.y & 0xffff0000u), (a.z >> 16) | (a.w & 0xffff0000u),
+                                   (b.x >> 16) | (b.y & 0xffff0000u), (b.z >> 16) | (b.w & 0xffff0000u));
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wv[j] = wok ? *(const uint4 *) (wp + k0 * 2 + 16 * j) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { *(uint2 *) (Xh + lr * WLDK + c0 + 4 * j) = xh[j]; *(uint2 *) (Xl + lr * WLDK + c0 + 4 * j) = xl[j]; }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) *(uint4 *) (Ws + lr * WLDK + c0 + 8 * j) = wv[j];
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            const s16x16 ah = *(const s16x16 *) (Xh + (wave * 16 + (lane & 15)) * WLDK + kk);
+            s16x16 al = ah;
+            if (split == 2) al = *(const s16x16 *) (Xl + (wave * 16 + (lane & 15)) * WLDK + kk);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const s16x16 b = *(const s16x16 *) (Ws + (j * 16 + (lane & 15)) * WLDK + kk);
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, b, acc[j]);
+                if (split == 2) acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, b, acc[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int t = r0 + wave * 16 + 2 * v + (lane >> 4), n = n0 + j * 16 + (lane & 15);
+            if (t < M && n < N) Y[(long long) t * ldy + n] = acc[j][v];
+        }
+}
+extern "C" __global__ void __launch_bounds__(128) gemmw_bf16(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M, int split) { gemmw_impl<false>(W, K, N, X, ldx, Y, ldy, M, split); }
+extern "C" __global__ void __launch_bounds__(128) gemmw_f32(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M, int split) { gemmw_impl<true>(W, K, N, X, ldx, Y, ldy, M, split); }
 extern "C" __global__ void __launch_bounds__(256) gemmf_f32(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_F32>(W, K, N, X, ldx, Y, ldy, M); }
 extern "C" __global__ void __launch_bounds__(256) gemmf_bf16(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_BF16>(W, K, N, X, ldx, Y, ldy, M); }
 extern "C" __global__ void __launch_bounds__(256) gemmf_f16(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_F16>(W, K, N, X, ldx, Y, ldy, M); }

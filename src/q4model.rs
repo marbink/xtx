@@ -428,6 +428,14 @@ fn moebm(u: usize) -> u32 {
 }
 /// XTX_Q4_PLE_BATCH (default on, =0 off): the verify's ple_kv projection of the B tokens in one batched launch
 pub fn ple_batch_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PLE_BATCH").map(|v| v != "0").unwrap_or(true)) }
+/// OPT-09 XTX_Q4_WMMAF: bf16 WMMA for the prefill f32 projections. 0 (default) scalar GEMM; 1 router + idx_proj with two bf16 terms
+/// of X, ple_kv with one; 2 all two terms; 3 all one term. Returns the number of X terms for projection `kind` (0 router, 1 ple_kv, 2 idx_proj)
+fn wmmaf_split(kind: usize) -> Option<i32> {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    match *M.get_or_init(|| std::env::var("XTX_Q4_WMMAF").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) {
+        1 => Some(if kind == 1 { 1 } else { 2 }), 2 => Some(2), 3 => Some(1), _ => None,
+    }
+}
 fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v != "0").unwrap_or(true) }
 /// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
 fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
@@ -1273,9 +1281,13 @@ impl<'g> Q4<'g> {
                 self.launches.set(self.launches.get() + 1);
                 pk.gemm(h, m.q.unwrap(), p(base, m.off), 0, m.k, nrows, xin, ldx, null(), y, ldy, u, null(), null(), 0, bm)
             };
-            let gemmf = |base: *mut c_void, m: &Mat, xin: *mut c_void, ldx: usize, y: *mut c_void, ldy: usize| -> Result<()> {
+            // kind 0 router, 1 ple_kv, 2 idx_proj: scalar f32 GEMM, or (XTX_Q4_WMMAF) the bf16 WMMA GEMM
+            let gemmf = |kind: usize, base: *mut c_void, m: &Mat, xin: *mut c_void, ldx: usize, y: *mut c_void, ldy: usize| -> Result<()> {
                 self.launches.set(self.launches.get() + 1);
-                pk.gemmf(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xin, ldx, y, ldy, u)
+                match wmmaf_split(kind) {
+                    Some(sp) if m.k % 64 == 0 => pk.gemmw(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xin, ldx, y, ldy, u, sp),
+                    _ => pk.gemmf(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xin, ldx, y, ldy, u),
+                }
             };
             // combine of the pending block output (mode 0 none / 1 token mixer y / 9 MoE) + RMS -> scs (+ xn16 if nw given)
             let hc_pre_r = |r: *mut c_void, mode: i32, li_prev: *mut c_void, nw: *mut c_void, xn: bool| -> Result<()> {
@@ -1329,7 +1341,7 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("ple_deq").lt("ple").tok(u));
                     self.run(h, &self.k.b_ple_deq, (u as u32, 1, 1), 64, &mut Args::new().buf(&pb.rows).ptr(x.e))?;
                     let _o = prof::op(|| wop("ple_kv", &pl.kv).lt("ple").tok(u));
-                    gemmf(base, &pl.kv, x.e, D, x.pkv, HD + D)?;
+                    gemmf(1, base, &pl.kv, x.e, D, x.pkv, HD + D)?;
                     let _o = prof::op(|| Op::new("ple_block").lt("ple").tok(u));
                     self.run(h, &self.k.b_ple_a, (u as u32, HC as u32, 1), 256, &mut Args::new().buf(&pb.r).ptr(x.pkv).ptr(p(base, pl.nk))
                         .ptr(p(base, pl.nq)).ptr(p(base, pl.nc)).ptr(x.xs).i64(fb(self.eps)))?;
@@ -1358,7 +1370,7 @@ impl<'g> Q4<'g> {
                     if self.qsa {
                         let (raw, pool) = (p(b.idxr.ptr, kvl * self.ctx * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
                         let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa").tok(u));
-                        gemmf(base, &ly.idx, x.mf, D, x.iproj, 640)?;
+                        gemmf(2, base, &ly.idx, x.mf, D, x.iproj, 640)?;
                         let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(u));
                         self.run(h, &self.k.b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(x.iproj).i32(640).ptr(p(base, ly.iqn)).ptr(raw)
                             .ptr(posp).ptr(x.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
@@ -1427,7 +1439,7 @@ impl<'g> Q4<'g> {
                 d(&format!("hc_mixed-{il}"), x.mf, D)?;
                 // MoE: router -> top-8 -> grouping -> grouped gate/up GEMM -> swiglu -> grouped down; shared expert dense
                 let _o = prof::op(|| wop("router", &ly.router).lt("moe").tok(u));
-                gemmf(base, &ly.router, x.mf, D, x.rl, 257)?;
+                gemmf(0, base, &ly.router, x.mf, D, x.rl, 257)?;
                 let _o = prof::op(|| Op::new("moe_route").lt("moe").tok(u));
                 self.run(h, &pk.route, (u.div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.rl).i32(257).ptr(x.ids).ptr(x.wts).i32(u as i32))?;
                 let np = (u * 8) as i32;
