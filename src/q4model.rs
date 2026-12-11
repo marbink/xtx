@@ -426,6 +426,8 @@ fn moebm(u: usize) -> u32 {
         None => if u >= 2048 { 128 } else { 64 },
     }
 }
+/// XTX_Q4_PLE_BATCH=1: the verify's ple_kv projection of the B tokens in one batched launch (default off until measured)
+pub fn ple_batch_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PLE_BATCH").map(|v| v == "1").unwrap_or(false)) }
 fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v != "0").unwrap_or(true) }
 /// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
 fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
@@ -946,8 +948,18 @@ impl<'g> Q4<'g> {
         self.run(h, &self.k.ple_deq, (1, 1, 1), 64, &mut Args::new().ptr(rows).buf(&b.e))?;
         let _o = prof::op(|| wop("ple_kv", &pl.kv).lt("ple"));
         self.gemv_f32(h, base, &pl.kv, b.e.ptr, b.pkv.ptr)?;
+        self.ple_core(h, base, pl, r, pos, b.pkv.ptr, dbg)
+    }
+    /// ple_deq of one token's PLE row into the f32 embedding vector `e` (D floats)
+    fn ple_deq_to(&self, h: &Hip, rows: *mut c_void, e: *mut c_void) -> Result<()> {
+        let _o = prof::op(|| Op::new("ple_deq").lt("ple"));
+        self.run(h, &self.k.ple_deq, (1, 1, 1), 64, &mut Args::new().ptr(rows).ptr(e))
+    }
+    /// the PLE block proper, with the token's projection pkv (HD + D floats) already computed
+    fn ple_core(&self, h: &Hip, base: *mut c_void, pl: &Ple, r: *mut c_void, pos: *mut c_void, pkv: *mut c_void, dbg: bool) -> Result<()> {
+        let b = &self.b;
         let _o = prof::op(|| Op::new("ple_block").lt("ple"));
-        self.run(h, &self.k.ple_block, (HC as u32, 1, 1), 256, &mut Args::new().ptr(r).buf(&b.pkv).ptr(p(base, pl.nk)).ptr(p(base, pl.nq))
+        self.run(h, &self.k.ple_block, (HC as u32, 1, 1), 256, &mut Args::new().ptr(r).ptr(pkv).ptr(p(base, pl.nk)).ptr(p(base, pl.nq))
             .ptr(p(base, pl.nc)).ptr(p(base, pl.cw)).buf(&b.pring).ptr(pos).i64(fb(self.eps)).ptr(if dbg { b.pdbg.ptr } else { null() }))
     }
 

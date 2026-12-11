@@ -35,6 +35,8 @@ pub struct VBufs {
     aq: DevBuf, ad: DevBuf, aqs: DevBuf, ads: DevBuf, amx: DevBuf, sav: DevBuf, logits: DevBuf, cq: DevBuf, cd: DevBuf,
     /// batched MTP ingest: indexer projections [B][640] and roped indexer queries [B][512] (unused)
     iproj: DevBuf, qidx: DevBuf,
+    /// OPT audit A1: PLE embeddings [B][D] and projections [B][HD + D] of the batched ple_kv GEMV
+    pe: DevBuf, pkv: DevBuf,
     /// OPT-08 q4_argmax_rows_mb: per-workgroup partials (BMAX x 64 floats + ints) and one ticket counter per row (zero between launches)
     apart: DevBuf, acnt: DevBuf,
     /// host-mapped: PLE rows of the B tokens, vt copy after the drafts, round result [n, st[0..B)]
@@ -82,7 +84,7 @@ impl VBufs {
             ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, bar: a(bm * 32)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
             sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
-            iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?, apart: a(bm * 64 * 8)?, acnt: a(64)?,
+            iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?, pe: a(bm * sz(D))?, pkv: a(bm * sz(HD + D))?, apart: a(bm * 64 * 8)?, acnt: a(64)?,
             hrows: h.host_alloc(bm * 16 * PLE_ROW)?, hvt: h.host_alloc(64)?, hres: h.host_alloc(64)?,
             va: None,
         };
@@ -224,8 +226,20 @@ impl<'g> Q4<'g> {
             let na = if ri > 0 { 9 } else { 0 };
             if let Some(pl) = &ly.ple {
                 self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, na, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, true, None)?;
-                for t in 0..nb {
-                    self.ple_block(h, base, pl, rr(t), p(vb.posv.ptr, 4 * t), p(vb.hrows.ptr, t * 16 * PLE_ROW), false)?;
+                if crate::q4model::ple_batch_on() && nb > 1 && pl.kv.q.is_some() {
+                    // the ple_kv projection (BF16 [D -> HD + D], 42 MB) of all nb tokens in one batched launch (the same per-token arithmetic as the
+                    // single-token GEMV), then the per-token blocks in order (they update the ring)
+                    for t in 0..nb { self.ple_deq_to(h, p(vb.hrows.ptr, t * 16 * PLE_ROW), p(vb.pe.ptr, t * sz(D)))?; }
+                    {
+                        let _o = prof::op(|| wop("ple_kv", &pl.kv).lt("ple").tok(nb));
+                        let n = self.ks.gemvfb_raw(h, pl.kv.q.unwrap(), p(base, pl.kv.off), pl.kv.k, pl.kv.nrows, vb.pe.ptr, vb.pkv.ptr, nb, D, HD + D)?;
+                        self.launches.set(self.launches.get() + n);
+                    }
+                    for t in 0..nb { self.ple_core(h, base, pl, rr(t), p(vb.posv.ptr, 4 * t), p(vb.pkv.ptr, t * sz(HD + D)), false)?; }
+                } else {
+                    for t in 0..nb {
+                        self.ple_block(h, base, pl, rr(t), p(vb.posv.ptr, 4 * t), p(vb.hrows.ptr, t * 16 * PLE_ROW), false)?;
+                    }
                 }
                 self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, 0, null(), null(), 0, null(), null(), false, None)?;
             } else {
