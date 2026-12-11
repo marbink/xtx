@@ -1245,6 +1245,64 @@ static __device__ __forceinline__ void sel_bits2(const float * __restrict__ src,
     }
     sel_tail<RB>(u, nvis, pre, want, wt, gtb, eqb);
 }
+// OPT-06 (XTX_Q4_SEL3): the 4 x 8-bit radix select of sel_radix as 3 passes of 11 / 11 / 10 bits (bits 31..21, 20..10, 9..0; LDS
+// hist 2048 words): one pass (histogram, two block syncs, scan) fewer for the long-context rows (> 8192 pools) where sel_bits2 loses.
+// The selected bits T and k are the same as of sel_radix (the radix of the top-k-th value is unique), so the selection is the same.
+template <int RB>
+static __device__ __forceinline__ void sel_radix3(const unsigned (&u)[RB], int nvis, int topk, unsigned * hist, unsigned * sh, int * wt,
+        unsigned * prefix_o, unsigned * k_o) {
+    const int t = threadIdx.x;
+    const int R = (nvis + 1023) >> 10;
+    unsigned prefix = 0, mask = 0, k = topk;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const int nb = pass == 2 ? 10 : 11, nbins = 1 << nb;
+        hist[t] = 0; if (nb == 11) hist[t + 1024] = 0;
+        __syncthreads();
+        unsigned cb = 0, cc = 0;
+#pragma unroll
+        for (int i = 0; i < RB; ++i) {
+            const int j = t + 1024 * i;
+            if (i < R && j < nvis && (u[i] & mask) == prefix) {
+                const unsigned b = (u[i] >> shift) & (nbins - 1);
+                if (b != cb) { if (cc) atomicAdd(&hist[cb], cc); cb = b; cc = 0; }
+                ++cc;
+            }
+        }
+        if (cc) atomicAdd(&hist[cb], cc);
+        __syncthreads();
+        // bins from the top: thread t owns bins nbins - 1 - PB t - q (q < PB = nbins / 1024)
+        const int pb = nbins >> 10;
+        const unsigned h0 = hist[nbins - 1 - pb * t], h1 = pb == 2 ? hist[nbins - 2 - pb * t] : 0u;
+        int tot;
+        const int above = blk_excl_scan((int) (h0 + h1), wt, &tot);
+        if ((unsigned) above < k && (unsigned) above + h0 + h1 >= k) {
+            if ((unsigned) above + h0 >= k) { sh[0] = prefix | ((unsigned) (nbins - 1 - pb * t) << shift); sh[1] = k - above; }
+            else { sh[0] = prefix | ((unsigned) (nbins - 2 - pb * t) << shift); sh[1] = k - above - h0; }
+        }
+        __syncthreads();
+        prefix = sh[0]; k = sh[1]; mask |= (unsigned) (nbins - 1) << shift;
+    }
+    *prefix_o = prefix; *k_o = k;
+}
+template <int RB>
+static __device__ __forceinline__ void sel_list3(const float * __restrict__ scores, int nvis, int topk, int * __restrict__ sel,
+        unsigned * hist, unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    const int t = threadIdx.x;
+    const int R = (nvis + 1023) >> 10;
+    unsigned u[RB];
+#pragma unroll
+    for (int i = 0; i < RB; ++i) { const int j = t + 1024 * i; u[i] = (i < R && j < nvis) ? __float_as_uint(scores[j]) : 0u; }
+    unsigned prefix, k;
+    sel_radix3<RB>(u, nvis, topk, hist, sh, wt, &prefix, &k);
+    sel_tail<RB>(u, nvis, prefix, k, wt, gtb, eqb);
+    const int nw = (nvis + 31) >> 5;
+    const unsigned w0 = 2 * t < nw ? gtb[2 * t] : 0u, w1 = 2 * t + 1 < nw ? gtb[2 * t + 1] : 0u;
+    int tot;
+    int out = 2 + blk_excl_scan(__popc(w0) + __popc(w1), wt, &tot);
+    for (unsigned w = w0; w; w &= w - 1) sel[out++] = 64 * t + __ffs(w) - 1;
+    for (unsigned w = w1; w; w &= w - 1) sel[out++] = 64 * t + 32 + __ffs(w) - 1;
+}
 template <int RB>
 static __device__ __forceinline__ void sel_list2(const float * __restrict__ scores, int nvis, int topk, int * __restrict__ sel,
         unsigned * hist, unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
@@ -1313,6 +1371,37 @@ static __device__ __forceinline__ void idx_select_impl2(const float * __restrict
     else if (R <= 16) sel_list<16>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
     else if (R <= 32) sel_list<32>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
     else sel_list<64>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+}
+static __device__ __forceinline__ void idx_select_impl3(const float * __restrict__ scores, const int pos, int topk, int * __restrict__ sel) {
+    __shared__ unsigned hist[4096];
+    __shared__ unsigned sh[4];
+    __shared__ int wt[32];
+    __shared__ unsigned bm[2 * Q4_SEL_W];
+    unsigned * gtb = bm, * eqb = bm + Q4_SEL_W;
+    const int t = threadIdx.x;
+    const int nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
+    const int ntop = min(nvis, topk);
+    if (t == 0) { sel[0] = ntop + (ntail > 0); sel[1] = 4 * ntop + ntail - 1; if (ntail) sel[2 + ntop] = nvis; }
+    if (nvis <= topk) {
+        for (int g = t; g < nvis; g += 1024) sel[2 + g] = g;
+        return;
+    }
+    const int R = (nvis + 1023) >> 10;
+    if (R <= 2) sel_list<2>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 4) sel_list2<4>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 8) sel_list2<8>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 16) sel_list3<16>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else if (R <= 32) sel_list3<32>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+    else sel_list3<64>(scores, nvis, topk, sel, hist, sh, wt, gtb, eqb);
+}
+extern "C" __global__ void __launch_bounds__(1024) q4_idx_select3(const float * __restrict__ scores, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel) {
+    idx_select_impl3(scores, posp[0], topk, sel);
+}
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_select3(const float * __restrict__ scores, int lds, const int * __restrict__ posp,
+        int topk, int * __restrict__ sel, int sels) {
+    const int tk = blockIdx.x;
+    idx_select_impl3(scores + (long long) tk * lds, posp[0] + tk, topk, sel + (long long) tk * sels);
 }
 extern "C" __global__ void __launch_bounds__(1024) q4_idx_select2(const float * __restrict__ scores, const int * __restrict__ posp,
         int topk, int * __restrict__ sel) {
