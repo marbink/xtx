@@ -417,6 +417,48 @@ extern "C" __global__ void __launch_bounds__(256) argmax_mb(const float * __rest
     // < n are looked up: the no-maximum sentinel (NaN logits) passes through unmapped (token-id guards downstream)
     if (t == 0) { tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1; }
 }
+// argmax_mb plus the top-2 margin (best minus second-best logit, 0 for a tie) written to margin[0] (host-mapped for the draft steps of an
+// MTP round): the draft head's confidence, used to decide how many drafts a round verifies. Same token result as argmax_mb;
+// part2[G] holds the second-best value of each workgroup (the winner's workgroup contributes its own second best).
+extern "C" __global__ void __launch_bounds__(256) argmax_mb_m(const float * __restrict__ x, int n, int * __restrict__ tok,
+        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map,
+        float * __restrict__ part2, float * __restrict__ margin) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ int wi;
+    __shared__ bool last;
+    const int t = threadIdx.x, G = gridDim.x;
+    float v = -INFINITY, v2 = -INFINITY; int idx = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v2 = v; v = a; idx = i; } else if (a > v2) v2 = a; }
+    const float o1 = v, o2 = v2; const int oi = idx;
+    amax_block(v, idx, bv, bi);
+    if (t == 0) wi = idx;
+    __syncthreads();
+    float c = oi == wi ? o2 : o1; int dm = 0;
+    amax_block(c, dm, bv, bi);       // after the first reduction: shared arrays are free again once all threads passed the barrier above
+    if (t == 0) {
+        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx; part2[blockIdx.x] = c;
+        __threadfence();
+        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = t < G ? ld_dev(part + t) : -INFINITY;
+    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
+    const float s2 = t < G ? ld_dev(part2 + t) : -INFINITY;
+    const float p1 = v; const int pi = idx;
+    __syncthreads();
+    amax_block(v, idx, bv, bi);
+    if (t == 0) wi = idx;
+    __syncthreads();
+    float c2 = pi == wi ? s2 : p1; int dm2 = 0;
+    amax_block(c2, dm2, bv, bi);
+    if (t == 0) {
+        tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1;
+        margin[0] = v - c2;
+    }
+}
 
 // ================================================================ MTP: batched verify kernels (B <= 5 tokens)
 // Every kernel below computes, for each token, exactly the arithmetic of its batch-1 counterpart above (same

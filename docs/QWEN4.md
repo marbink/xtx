@@ -1862,3 +1862,23 @@ TTFT median 240 to 233 ms (turns with 2000 new tokens or more: 1106 to 1059 ms);
 
 Gate with this default: the 21 prompts give `328a4b74` (unchanged: 129 rows compared, 0 differing; most of their prefill batches are shorter than 64 tokens and use the sequential scan); the generated hashes of decode-bench change at 4k to `f0481c8b` and at 130k to `9e723425` (35k `36906f09` unchanged). With `XTX_GDN_CHUNK=0` the hashes of section 32 are valid again.
 Switch: `XTX_GDN_CHUNK=0` gives the exact sequential scan (hashes of section 32); `XTX_GDN_CHUNK_MIN` (default 64) = smallest batch that uses the chunked kernel.
+
+## 35. Draft verify width from the top-2 logit margin (`XTX_Q4_MARGIN`, opt-in, no gain: off)
+
+Idea 1 of the study of the public repo rx7900xtx-local-llm: verify a draft only when the draft head is confident. Kernel `argmax_mb_m`
+(`kernels/model.hip`): the argmax of a draft step plus the margin (best minus second best logit, 0 for a tie), written to host-mapped memory.
+Switches: `XTX_Q4_MARGIN=log` (nothing changes, every full round prints `mar m1 m2 n pos [m3]` on stderr: the margins and the accepted count),
+`XTX_Q4_MARGIN=T` (verify draft k + 1 only while the margins of the drafts 2..k + 1 are >= T; the first draft is always verified) and
+`XTX_Q4_MARGIN_D1=T1` (a round with a first margin < T1 verifies no draft). The host waits for the drafts before it launches the verify.
+The verify is exact for every width: the 21-prompt hash is `328a4b74` for MTP2 and MTP3 with T = 3, with T1 = 1, and with the extreme T = T1 = 100 (XTX_CHECK=1).
+
+Signal: on 4145 full rounds of the agent replay the margin predicts the acceptance very well (AUC 0.89 for draft 2 given draft 1 accepted, 0.87 for
+draft 1; P(draft 1) = 0.69, P(draft 2 | draft 1) = 0.70). The offline model, with a saving of 1.5 ms per dropped verify column, predicted +4 % (draft 2 only)
+and +6.4 % (both drafts). Measured saving per column: MTP1 round 6.77 ms, MTP2 round 7.75 ms (4k, same prompt) = 0.98 ms per draft, of which ~0.2 ms is the draft step
+(still paid); the verify row is ~0.8 ms.
+
+A/B on the replay (98 turns, 3 alternating runs, median): MTP2 base tg 268.2 tok/s; T = 3: 267.9 (-0.1 %), draft acceptance 59.8 -> 65.3 %;
+T = 3 + T1 = 1: 263.9 (-1.6 %), acceptance 67.9 %. MTP3 (`--spec-draft-n-max 3`): fixed 253.2 (-5.6 %, acceptance 54.0 %); with T = 3: 266.6 (-0.7 %,
+acceptance 66.9 %). pp and TTFT unchanged (233-234 ms median). With the real 0.8 ms per column the ceiling of the idea is about +2 %, and the wait of the host for the drafts
+(the GPU idles for a moment in every round) costs about as much. Not kept on by default; the code stays as an opt-in for another model (a model with a more expensive verify row
+or a lower draft acceptance). To make it pay, the decision would have to be taken on the device (hipGraph has no conditional node on this ROCm).

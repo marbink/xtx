@@ -41,10 +41,26 @@ pub struct VBufs {
     apart: DevBuf, acnt: DevBuf,
     /// host-mapped: PLE rows of the B tokens, vt copy after the drafts, round result [n, st[0..B)]
     hrows: DevBuf, hvt: DevBuf, hres: DevBuf,
+    /// XTX_Q4_MARGIN: top-2 logit margin of every draft step (host-mapped, written by argmax_mb_m) and the workgroup second-best scratch
+    hmar: DevBuf, mp2: DevBuf,
     /// batched verify attention (XTX_Q4_VATT, docs/QWEN4.md 22); None: the per-token path
     va: Option<VAtt>,
 }
 
+/// XTX_Q4_MARGIN: how many of the MTP drafts a round verifies, from the top-2 logit margin of the drafts (idea 1 of the study of
+/// rx7900xtx-local-llm; the verify is exact for every width, so only speed changes). off (default) | log (verify all drafts as before and
+/// print "mar" lines with the margins and the accepted count of every full round, for tuning) | a number T: verify the second draft only when
+/// its margin is >= T; XTX_Q4_MARGIN_D1=T1: a round whose first margin is < T1 verifies no draft (a plain step).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Margin { Off, Log, Thr(f32, f32) }
+pub fn margin_mode() -> Margin {
+    static B: std::sync::OnceLock<Margin> = std::sync::OnceLock::new();
+    *B.get_or_init(|| match std::env::var("XTX_Q4_MARGIN").ok().as_deref() {
+        None | Some("") | Some("off") | Some("0") => Margin::Off,
+        Some("log") => Margin::Log,
+        Some(t) => Margin::Thr(t.parse().unwrap_or(f32::INFINITY), std::env::var("XTX_Q4_MARGIN_D1").ok().and_then(|v| v.parse().ok()).unwrap_or(f32::NEG_INFINITY)),
+    })
+}
 /// XTX_Q4_ARGMAX_MB=0: the verify argmax as one workgroup per row (q4_argmax_rows) instead of 64 per row (default 1, OPT-08)
 fn argmax_mb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ARGMAX_MB").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_VATT: the verify's attention (indexer, top-k, gather, attention, merge) as one launch per op for the B tokens
@@ -85,7 +101,7 @@ impl VBufs {
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
             sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
             iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?, pe: a(bm * sz(D))?, pkv: a(bm * sz(HD + D))?, apart: a(bm * 64 * 8)?, acnt: a(64)?,
-            hrows: h.host_alloc(bm * 16 * PLE_ROW)?, hvt: h.host_alloc(64)?, hres: h.host_alloc(64)?,
+            hrows: h.host_alloc(bm * 16 * PLE_ROW)?, hvt: h.host_alloc(64)?, hres: h.host_alloc(64)?, hmar: h.host_alloc(64)?, mp2: a(1024)?,
             va: None,
         };
         let mut v = v;
@@ -552,6 +568,10 @@ impl<'g> Q4<'g> {
         drop(_nr);
         let n = head.nrows;
         let g = n.div_ceil(1024).clamp(1, 256) as u32;
+        if margin_mode() != Margin::Off {
+            return self.run(h, &self.k.argmax_mbm, (g, 1, 1), 256, &mut Args::new().buf(&b.logits).i32(n as i32).ptr(p(vb.vt.ptr, 4 * (i + 1))).buf(&vb.dpos)
+                .buf(&b.amx).ptr(p(b.amx.ptr, AMX_CNT_ARGMAX)).ptr(null()).ptr(map).buf(&vb.mp2).ptr(p(vb.hmar.ptr, 4 * i)));
+        }
         self.run(h, &self.k.argmax_mb, (g, 1, 1), 256, &mut Args::new().buf(&b.logits).i32(n as i32).ptr(p(vb.vt.ptr, 4 * (i + 1))).buf(&vb.dpos)
             .buf(&b.amx).ptr(p(b.amx.ptr, AMX_CNT_ARGMAX)).ptr(null()).ptr(map))
     }
@@ -952,6 +972,7 @@ impl Spec {
         let pos = hist.len() + m.pos_shift.get();
         // draft count of this round (test-forced drafts: always nd; n-gram drafts: their length); never past the context end
         let nd = if ng_round { forced.unwrap().len() } else if forced.is_some() { self.nd } else { self.pol.choose(pos).min(self.nd) }.min(m.ctx.saturating_sub(pos + 1));
+        let nd_drafted = nd;
         let nb = nd + 1;
         let nv = m.vocab() as i32;
         // host guards (always): positions of the round inside the caches, token ids inside the vocabulary
@@ -983,6 +1004,22 @@ impl Spec {
             }
             vec![]
         };
+        // XTX_Q4_MARGIN=T: wait for the drafts (the PLE path waits for them anyway) and verify only the first draft when the second one is unsure
+        let (nd, nb, short) = match margin_mode() {
+            Margin::Thr(t2, t1) if forced.is_none() && nd_drafted >= 2 && nd_drafted <= 8 => {
+                h.record(&self.ev)?; h.event_sync(&self.ev)?;
+                let mar = |i: usize| unsafe { *(vb.hmar.ptr as *const f32).add(i) };
+                // the first draft always (unless its margin is < T1: no draft), draft k + 1 only while every margin so far is >= T
+                let mut nd2 = if mar(0) < t1 { 0 } else { 1 };
+                while nd2 >= 1 && nd2 < nd_drafted && mar(nd2) >= t2 { nd2 += 1; }
+                if nd2 == nd { (nd, nb, short) } else {
+                    let sh = m.qsa && pos + nd2 <= QSA_SHORT_MAX && !no_short();
+                    m.qsa_short.set(sh);
+                    (nd2, nd2 + 1, sh)
+                }
+            }
+            _ => (nd, nb, short),
+        };
         if m.ple.is_none() {
             if forced.is_none() { /* drafts already enqueued */ }
             self.launch(m, h, nd, short, 3)?;
@@ -1013,6 +1050,10 @@ impl Spec {
             if p2 != pos + res[0] as usize + 1 { bail!("XTX_CHECK: pos {p2} after the round, expected {}", pos + res[0] as usize + 1); }
         }
         let n = res[0] as usize;
+        if margin_mode() == Margin::Log && !ng_round && forced.is_none() && nd_drafted >= 2 {
+            let mm = |i: usize| unsafe { *(vb.hmar.ptr as *const f32).add(i) };
+            eprintln!("mar {:.3} {:.3} {} {} {:.3}", mm(0), mm(1), n, pos, if nd_drafted > 2 { mm(2) } else { f32::NAN });
+        }
         if !ng_round { self.pol.observe(nd, n); }
         self.last_nd = nd;
         let mut out = vec![pending];

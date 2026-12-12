@@ -244,7 +244,7 @@ struct Layer {
 
 struct K {
     embed: Kernel, hc_norm: Kernel, hc_lo: Kernel, hc_mix: Kernel, ple_deq: Kernel, ple_block: Kernel, gdn: Kernel,
-    copy_i32: Kernel, route: Kernel, act: Kernel, argmax_mb: Kernel,
+    copy_i32: Kernel, route: Kernel, act: Kernel, argmax_mb: Kernel, argmax_mbm: Kernel,
     // phase 3a fused kernels (bit-identical to the unfused sequence; XTX_Q4_FUSE=0 selects the old launches)
     hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
     // QSA
@@ -492,7 +492,7 @@ impl<'g> Q4<'g> {
         let k = K {
             embed: kk("q4_embed")?, hc_norm: kk("q4_hc_norm")?, hc_lo: kk("q4_hc_lo")?, hc_mix: kk("q4_hc_mix")?, ple_deq: kk("q4_ple_deq")?,
             ple_block: kk("q4_ple_block")?, gdn: kk("gdn_bw_q4")?, copy_i32: kk("q4_copy_i32")?, route: kk("moe_route")?, act: kk("moe_act")?,
-            argmax_mb: kk("argmax_mb")?,
+            argmax_mb: kk("argmax_mb")?, argmax_mbm: kk("argmax_mb_m")?,
             idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
