@@ -1013,7 +1013,7 @@ impl<'g> Model<'g> {
                     let _o = prof::op(|| Op::new("gdn_ring").tok(u));
                     self.run(h, &pk.ring, (32, 1, 1), 256, &mut Args::new().buf(&pb.proj).i32(12288).ptr(ring).buf(&b.pos).i32(u as i32))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES).tok(u).flops(4.0 * (32 * 128 * 128 * u) as f64));
-                    self.run(h, &pk.gscan, (32, 4, 1), 256, &mut Args::new().buf(&pb.qn).buf(&pb.kn).buf(&pb.kq).buf(&pb.conv).buf(&pb.eg)
+                    self.run(h, if u >= pk.gdn_chunk_min { &pk.gscan_c } else { &pk.gscan }, (32, 4, 1), 256, &mut Args::new().buf(&pb.qn).buf(&pb.kn).buf(&pb.kq).buf(&pb.conv).buf(&pb.eg)
                         .buf(&pb.beta).ptr(p(b.state.ptr, gi * sz(2 * GSTATE))).buf(&b.par).i64(GSTATE as i64).i32(u as i32).buf(&pb.o))?;
                     let _o = prof::op(|| Op::new("gdn_norm").tok(u));
                     self.run(h, &pk.gout, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().buf(&pb.o).buf(&pb.proj).i32(12288)

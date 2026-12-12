@@ -1267,3 +1267,56 @@ pub fn hcpf_test(a: &[String], path: &str) -> Result<()> {
     if bad > 0 { bail!("hcpf-test: {bad} buffers differ"); }
     Ok(())
 }
+
+/// gdn-chunk-test [--t 2048] [--decay 0.8] [--reps 5]: gdn_scan_c (chunked WMMA, opt-in) against gdn_scan_b (exact sequential
+/// recurrence) on random inputs shaped like the model (unit q/k, decay in [decay, 1), beta in (0, 1), state 0.05 random):
+/// relative error of the outputs and of the final state, and the time of both kernels.
+pub fn gdn_chunk_test(a: &[String]) -> Result<()> {
+    const GS: usize = 32 * 128 * 128;
+    let t: usize = opt(a, "--t").map(|v| v.parse().unwrap()).unwrap_or(2048);
+    let dmin: f32 = opt(a, "--decay").map(|v| v.parse().unwrap()).unwrap_or(0.8);
+    let reps: usize = opt(a, "--reps").map(|v| v.parse().unwrap()).unwrap_or(5);
+    let h = Hip::new()?;
+    let pk = PK::load(&h)?;
+    let mut seed = 5u64;
+    let fb = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut qn = vec![0f32; t * 16 * 128]; let mut kn = vec![0f32; t * 16 * 128]; let mut kq = vec![0f32; t * 16];
+    for r in 0..t * 16 {
+        let mut q: Vec<f32> = (0..128).map(|_| lcg(&mut seed)).collect(); let mut k: Vec<f32> = (0..128).map(|_| lcg(&mut seed)).collect();
+        let nq = q.iter().map(|x| x * x).sum::<f32>().sqrt(); let nk = k.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in q.iter_mut() { *x /= nq; } for x in k.iter_mut() { *x /= nk; }
+        kq[r] = q.iter().zip(&k).map(|(a, b)| a * b).sum();
+        qn[r * 128..(r + 1) * 128].copy_from_slice(&q); kn[r * 128..(r + 1) * 128].copy_from_slice(&k);
+    }
+    let v: Vec<f32> = (0..t * 4096).map(|_| lcg(&mut seed)).collect();
+    let eg: Vec<f32> = (0..t * 32).map(|_| dmin + (1.0 - dmin) * (lcg(&mut seed) * 0.5 + 0.5)).collect();
+    let beta: Vec<f32> = (0..t * 32).map(|_| 0.05 + 0.9 * (lcg(&mut seed) * 0.5 + 0.5)).collect();
+    let st0: Vec<f32> = (0..GS).map(|_| lcg(&mut seed) * 0.05).collect();
+    let up = |x: &[f32]| -> Result<crate::hip::DevBuf> { let b = h.alloc(x.len() * 4)?; h.h2d(&b, &fb(x))?; Ok(b) };
+    let (dq, dk, dkq, dv, deg, dbeta) = (up(&qn)?, up(&kn)?, up(&kq)?, up(&v)?, up(&eg)?, up(&beta)?);
+    let par = h.alloc(4)?; h.memset(&par, 0)?;
+    let e0 = h.event()?; let e1 = h.event()?;
+    let mut res: Vec<(Vec<f32>, Vec<f32>)> = vec![];
+    for (name, kern) in [("gdn_scan_b", &pk.gscan), ("gdn_scan_c", &pk.gscan_c)] {
+        let state = h.alloc(GS * 4)?; let o = h.alloc(t * 4096 * 4)?;
+        let mut run = || -> Result<()> { h.h2d(&state, &fb(&st0))?; h.run(kern, (32, 4, 1), 256, &mut Args::new().buf(&dq).buf(&dk).buf(&dkq).buf(&dv).buf(&deg).buf(&dbeta).buf(&state).buf(&par).i64(GS as i64).i32(t as i32).buf(&o)) };
+        run()?; h.sync()?;
+        let mut best = f64::MAX;
+        for _ in 0..reps { h.sync()?; h.record(&e0)?; h.run(kern, (32, 4, 1), 256, &mut Args::new().buf(&dq).buf(&dk).buf(&dkq).buf(&dv).buf(&deg).buf(&dbeta).buf(&state).buf(&par).i64(GS as i64).i32(t as i32).buf(&o))?; h.record(&e1)?; best = best.min(h.elapsed(&e0, &e1)? as f64); }
+        run()?; h.sync()?;
+        let mut ob = vec![0u8; t * 4096 * 4]; h.d2h(&mut ob, &o)?; let mut sb = vec![0u8; GS * 4]; h.d2h(&mut sb, &state)?;
+        let f = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+        println!("{name}: T={t} best {best:.3} ms");
+        res.push((f(&ob), f(&sb)));
+    }
+    let cmp = |what: &str, x: &[f32], y: &[f32]| {
+        let (mut num, mut den, mut mx, mut bad) = (0f64, 0f64, 0f32, 0usize);
+        for (a, b) in x.iter().zip(y) { let d = (a - b).abs(); num += (d * d) as f64; den += (a * a) as f64; mx = mx.max(d); if !b.is_finite() { bad += 1; } }
+        println!("{what}: rel L2 error {:.3e}, max abs diff {mx:.3e} (rms of reference {:.3e}), non-finite {bad}", (num / den).sqrt(), (den / x.len() as f64).sqrt());
+    };
+    cmp("o", &res[0].0, &res[1].0); cmp("state", &res[0].1, &res[1].1);
+    // error per token position (a few chunks), to see whether it grows along the batch
+    let per = |lo: usize, hi: usize| { let (mut num, mut den) = (0f64, 0f64); for i in lo * 4096..hi * 4096 { let d = res[0].0[i] - res[1].0[i]; num += (d * d) as f64; den += (res[0].0[i] * res[0].0[i]) as f64; } (num / den).sqrt() };
+    println!("o rel error by position: first 32 {:.2e}, middle {:.2e}, last 32 {:.2e}", per(0, 32.min(t)), per(t / 2, (t / 2 + 32).min(t)), per(t.saturating_sub(32), t));
+    Ok(())
+}

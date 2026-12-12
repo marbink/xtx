@@ -1980,6 +1980,189 @@ extern "C" __global__ void __launch_bounds__(256) gdn_scan_b(const float * __res
 #pragma unroll
     for (int i = 0; i < 4; ++i) ((float4 *) st)[i] = make_float4(s[4*i], s[4*i+1], s[4*i+2], s[4*i+3]);
 }
+// ---------------------------------------------------------------------------------------------------------------
+// Chunked ("WY") gated delta rule on WMMA f16 (default for batches of >= 64 tokens, XTX_GDN_CHUNK=0 selects gdn_scan_b; NOT bit-identical to gdn_scan_b: f16 operands,
+// another summation order). Same arguments and launch as gdn_scan_b (grid 32 x 4, 256 threads).
+// Chunk of C = 32 tokens, g_t decay, gam_t = prod_{s<=t} g_s (cum = log gam), beta_t, S0 = state at the chunk start:
+//   (I + L) D = diag(beta) (V - diag(gam) K S0^T),  L[s][r] = beta_s (gam_s/gam_r) (k_s.k_r)  (r < s)   [d'_s = D row s]
+//   O = diag(gam) Q S0^T + M D,                      M[t][s] = (gam_t/gam_s) (q_t.k_s)          (s <= t)
+//   S_new = gam_C S0 + sum_s (gam_C/gam_s) d'_s k_s^T
+// All ratios are <= 1 (computed as exp(cum_t - cum_s)), so nothing under- or overflows. The block (head h, 32 state rows
+// j) keeps its f32 state as WMMA accumulators (wave w owns the 16 columns i of tile w) and a f16 copy in LDS for the two
+// state products K S^T and Q S^T. The triangular solve is done in 16 x 16 blocks (f32 inverses of the two diagonal blocks, then WMMA). Tokens beyond T are
+// padded with k = q = v = 0, g = 1, beta = 0 (no effect on the state).
+#define GC 32
+#define GKP 136   // halves per LDS row of K / Q / S (128 + 8: no bank conflicts for the b128 fragment loads)
+#define GSP 40    // halves per LDS row of K^T / M / D (32 + 8)
+#define GFP 36    // floats per LDS row of the 32 x 32 f32 tiles
+extern "C" __global__ void __launch_bounds__(256) gdn_scan_c(const float * __restrict__ qn, const float * __restrict__ kn,
+        const float * __restrict__ kq, const float * __restrict__ v, const float * __restrict__ eg, const float * __restrict__ beta,
+        float * __restrict__ state, const int * __restrict__ par, long long slot_stride, int T, float * __restrict__ o) {
+    __shared__ _Float16 Ks[GC * GKP], Qs[GC * GKP], S16[32 * GKP], M16[GC * GSP], D16[32 * GSP], Dc16[32 * GSP];
+    __shared__ float Gk[GC * GFP], Pm[16 * GFP];
+    __shared__ float cum[GC], gam[GC], bet[GC], kqs[GC];
+    const int h = blockIdx.x, kh = h & 15, jb = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int lc = lane & 15, hf = lane >> 4;
+    state += par[0] * slot_stride;
+    float * sg = state + ((long long) h * 128 + jb * 32) * 128;      // [32 j][128 i]
+    f32x8 as[2];
+#pragma unroll
+    for (int jt = 0; jt < 2; ++jt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            as[jt][e] = sg[(jt * 16 + 2 * e + hf) * 128 + w * 16 + lc];
+            S16[(jt * 16 + 2 * e + hf) * GKP + w * 16 + lc] = (_Float16) as[jt][e];
+        }
+    // global loads of a chunk into registers (a version that issued them one chunk ahead spilled registers and was slower)
+    float4 kv[4], qv[4];
+    float sg_g = 1.f, sg_b = 0.f, sg_kq = 0.f;
+    auto gload = [&](const int c0) __attribute__((always_inline)) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int idx = tid + 256 * r, s = idx >> 5, c = (idx & 31) * 4, t = c0 + s;
+            kv[r] = qv[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < T) { kv[r] = *(const float4 *)(kn + ((long long) t * 16 + kh) * 128 + c); qv[r] = *(const float4 *)(qn + ((long long) t * 16 + kh) * 128 + c); }
+        }
+        const int t = c0 + (tid & 31);
+        sg_g = 1.f; sg_b = 0.f; sg_kq = 0.f;
+        if (t < T) { sg_g = eg[t * 32 + h]; sg_b = beta[t * 32 + h]; sg_kq = kq[t * 16 + kh]; }
+    };
+    for (int c0 = 0; c0 < T; c0 += GC) {
+        __syncthreads();   // S16 of the last chunk written; every reader of the last chunk's LDS tiles is done
+        gload(c0);
+        // ---- store the chunk (K, Q as f16, K also transposed, V, scalars, decay prefix sum)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int idx = tid + 256 * r, s = idx >> 5, c = (idx & 31) * 4;
+            Ks[s * GKP + c] = (_Float16) kv[r].x; Ks[s * GKP + c + 1] = (_Float16) kv[r].y; Ks[s * GKP + c + 2] = (_Float16) kv[r].z; Ks[s * GKP + c + 3] = (_Float16) kv[r].w;
+            Qs[s * GKP + c] = (_Float16) qv[r].x; Qs[s * GKP + c + 1] = (_Float16) qv[r].y; Qs[s * GKP + c + 2] = (_Float16) qv[r].z; Qs[s * GKP + c + 3] = (_Float16) qv[r].w;
+        }
+        if (tid < 32) {
+            float l = logf(fmaxf(sg_g, 1e-30f));
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) { const float x = __shfl_up(l, off, 32); if (lane >= off) l += x; }
+            cum[tid] = l; gam[tid] = expf(l); bet[tid] = sg_b; kqs[tid] = sg_kq;
+        }
+        __syncthreads();
+        // ---- products with WMMA: jobs 0-3 K K^T (-> L, f32), 4-7 Q K^T (-> M, f16), 8-11 K S^T (-> rhs), 12-15 Q S^T (R, kept in
+        // registers by waves 4-7). rhs[s][j] = beta_s (v_sj - gam_s (K S^T)[s][j]); the rows s < 16 also go to D16[j][s] (f16).
+        f32x8 R = {};
+        for (int job = w; job < 16; job += 8) {
+            const int kind = job >> 2, tl = job & 3, tt = tl >> 1, tj = tl & 1;
+            const _Float16 * Ap = ((kind & 1) ? Qs : Ks) + (tt * 16 + lc) * GKP;
+            const _Float16 * Bp = (kind < 2 ? Ks : S16) + (tj * 16 + lc) * GKP;
+            f32x8 acc = {};
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) acc = wmma(frag_x16f(Ap + ks * 16), frag_x16f(Bp + ks * 16), acc);
+            if (kind == 3) { R = acc; continue; }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = tt * 16 + 2 * e + hf, c = tj * 16 + lc;
+                if (kind == 0) Gk[t * GFP + c] = c < t ? bet[t] * expf(cum[t] - cum[c]) * acc[e] : 0.f;
+                else if (kind == 1) M16[t * GSP + c] = (_Float16)(c < t ? expf(cum[t] - cum[c]) * acc[e] : c == t ? kqs[t] : 0.f);
+                else {
+                    const float vx = c0 + t < T ? v[(long long)(c0 + t) * 4096 + h * 128 + jb * 32 + c] : 0.f;
+                    const float rhs = bet[t] * (vx - gam[t] * acc[e]);
+                    if (t >= 16) Pm[(t - 16) * GFP + c] = rhs;
+                    if (t < 16) D16[c * GSP + t] = (_Float16) rhs;
+                }
+            }
+        }
+        __syncthreads();
+        // ---- (I + L) D = rhs in 16 x 16 blocks: D1 = T11 rhs1, D2 = T22 (rhs2 - L21 D1), T = the inverses of the two diagonal
+        // blocks (f32 forward substitution, wave 0: lane = (block, column)); Ln = -L21 as f16 (in the dead Ks tile), T in the dead Qs tile
+        _Float16 * const Tm = Qs, * const Ln = Qs + GC * GSP;
+        if (w == 0) {
+            const int b0 = (lane >> 4) * 16, cc = lane & 15;
+            float t[16];
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                float a0 = r == cc ? 1.f : 0.f, a1 = 0.f;
+#pragma unroll
+                for (int q = 0; q < r; q += 2) { a0 -= Gk[(b0 + r) * GFP + b0 + q] * t[q]; if (q + 1 < r) a1 -= Gk[(b0 + r) * GFP + b0 + q + 1] * t[q + 1]; }
+                t[r] = a0 + a1;
+            }
+#pragma unroll
+            for (int r = 0; r < 16; ++r) Tm[(b0 + r) * GSP + b0 + cc] = (_Float16) t[r];
+        } else {
+            for (int idx = tid - 32; idx < 256; idx += 224) Ln[(16 + (idx >> 4)) * GSP + (idx & 15)] = (_Float16)(-Gk[(16 + (idx >> 4)) * GFP + (idx & 15)]);
+        }
+        __syncthreads();
+        const float gC = cum[GC - 1];
+        if (w < 2) {                                  // D1 = T11 rhs1
+            f32x8 d = {};
+            d = wmma(frag_x16f(Tm + lc * GSP), frag_x16f(D16 + (w * 16 + lc) * GSP), d);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int sr = 2 * e + hf, j = w * 16 + lc;
+                D16[j * GSP + sr] = (_Float16) d[e];
+                Dc16[j * GSP + sr] = (_Float16)(expf(gC - cum[sr]) * d[e]);
+            }
+        }
+        __syncthreads();
+        if (w >= 2 && w < 4) {                        // rhs2 - L21 D1
+            const int jt = w - 2;
+            f32x8 d;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) d[e] = Pm[(2 * e + hf) * GFP + jt * 16 + lc];
+            d = wmma(frag_x16f(Ln + (16 + lc) * GSP), frag_x16f(D16 + (jt * 16 + lc) * GSP), d);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) D16[(jt * 16 + lc) * GSP + 16 + 2 * e + hf] = (_Float16) d[e];
+        }
+        __syncthreads();
+        if (w >= 2 && w < 4) {                        // D2 = T22 (rhs2 - L21 D1)
+            const int jt = w - 2;
+            f32x8 d = {};
+            d = wmma(frag_x16f(Tm + (16 + lc) * GSP + 16), frag_x16f(D16 + (jt * 16 + lc) * GSP + 16), d);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int sr = 16 + 2 * e + hf, j = jt * 16 + lc;
+                D16[j * GSP + sr] = (_Float16) d[e];
+                Dc16[j * GSP + sr] = (_Float16)(expf(gC - cum[sr]) * d[e]);
+            }
+        }
+        __syncthreads();
+        // ---- outputs (waves 4-7: tile tl = w - 4) and the state update (every wave: columns i of tile w, both j tiles)
+        if (w >= 4) {
+            const int tl = w - 4, tt = tl >> 1, tj = tl & 1;
+            f32x8 oo = R;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) oo[e] = R[e] * gam[tt * 16 + 2 * e + hf];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+                oo = wmma(frag_x16f(M16 + (tt * 16 + lc) * GSP + ks * 16), frag_x16f(D16 + (tj * 16 + lc) * GSP + ks * 16), oo);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = c0 + tt * 16 + 2 * e + hf;
+                if (t < T) o[((long long) t * 32 + h) * 128 + jb * 32 + tj * 16 + lc] = oo[e] * 0.08838834764831845f;
+            }
+        }
+        {
+            const float gCm = gam[GC - 1];
+            h16x16 kt[2];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+#pragma unroll
+                for (int k = 0; k < 16; ++k) kt[ks][k] = Ks[(ks * 16 + k) * GKP + w * 16 + lc];
+#pragma unroll
+            for (int jt = 0; jt < 2; ++jt) {
+                f32x8 a = as[jt];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) a[e] *= gCm;
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks)
+                    a = wmma(frag_x16f(Dc16 + (jt * 16 + lc) * GSP + ks * 16), kt[ks], a);
+                as[jt] = a;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) S16[(jt * 16 + 2 * e + hf) * GKP + w * 16 + lc] = (_Float16) a[e];
+            }
+        }
+    }
+#pragma unroll
+    for (int jt = 0; jt < 2; ++jt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sg[(jt * 16 + 2 * e + hf) * 128 + w * 16 + lc] = as[jt][e];
+}
 // gated RMSNorm per (token, v head), one wave each (8 per block): y = o / rms(o) * normw * silu(z) -> f16 [T][4096].
 // z = qkvz[t][8192 + h*128 + i]. grid ceil(T*32/8) x 256
 extern "C" __global__ void __launch_bounds__(256) gdn_out_b(const float * __restrict__ o, const float * __restrict__ qkvz, int ld,

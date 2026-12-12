@@ -1430,7 +1430,7 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("gdn_ring").tok(u));
                     self.run(h, &pk.ring, (32, 1, 1), 256, &mut Args::new().ptr(x.proj).i32(12288).ptr(ring).ptr(posp).i32(u as i32))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES).tok(u));
-                    self.run(h, &pk.gscan, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v).ptr(x.eg)
+                    self.run(h, if u >= pk.gdn_chunk_min { &pk.gscan_c } else { &pk.gscan }, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v).ptr(x.eg)
                         .ptr(x.beta).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
                     let _o = prof::op(|| Op::new("gdn_norm").tok(u));
                     self.run(h, &self.k.b_gdn_out, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.o).ptr(x.proj).i32(12288)

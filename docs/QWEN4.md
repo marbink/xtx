@@ -1824,3 +1824,41 @@ End to end on the ROCm 10.2.0 build (warm prefill, median of 3 alternating runs,
 hashes at 4k / 35k / 130k are equal to the base (`a31c6404`, `36906f09`, `b52fb716`).
 `gemm-bench` prints an FNV checksum of the result for bit-identity checks (the MoE case is not stable between processes
 because the scatter order of the rows is not; use the model gate for the MoE kernels).
+
+## 34. Gated DeltaNet prefill scan in chunks on WMMA (`XTX_GDN_CHUNK`, default on)
+
+OPT-12 of the roadmap. Kernel `gdn_scan_c` (`kernels/prefill.hip`), same arguments and launch as `gdn_scan_b`. The sequential scan of
+`gdn_scan_b` is latency bound (one token after the other, 128 workgroups). The chunked form (WY representation, as `chunk_gated_delta_rule`
+of llama.cpp and vLLM) processes C = 32 tokens at once. With gam_t = the running product of g_s (inside the chunk), S0 = the state at the chunk start:
+
+    (I + L) D = diag(beta) (V - diag(gam) K S0^T)     L[s][r] = beta_s (gam_s / gam_r) (k_s . k_r), r < s
+    O = diag(gam) Q S0^T + M D                         M[t][s] = (gam_t / gam_s) (q_t . k_s), s <= t   (diagonal: k.q in f32)
+    S_new = gam_C S0 + (sum over s) (gam_C / gam_s) D_s k_s^T
+
+All ratios are exp(cum_t - cum_s) <= 1: nothing under- or overflows. Workgroup = (v head, 32 state rows), 256 threads: the f32 state is
+kept in WMMA accumulators (wave w owns 16 columns); a f16 copy in LDS feeds K S^T and Q S^T. The triangular solve is done in 16 x 16 blocks:
+f32 forward substitution for the inverses of the two diagonal blocks (one wave, 32 lanes), then three small WMMAs. LDS 42 KB.
+
+Development steps (`gdn-chunk-test`, T = 2048, ms): first version with a serial f32 solve 1.07 (the sequential scan 1.05); solve in the WMMA
+form with the L / M / rhs epilogues inside the product jobs 0.80; LDS from 58 KB to 42 KB (no K^T copy, no V copy, half of the rhs) so
+that all 128 workgroups run at the same time (3 per WGP, before 2 rounds) 0.47. Tried and rejected: chunk prefetch into registers
+(256 VGPR, spills: 1.7 ms), four products per wave on four waves (0.96).
+
+Accuracy (`xtx gdn-chunk-test --t N [--decay d]`, relative L2 error against `gdn_scan_b`): outputs 3.1e-4 to 5.1e-4, state 2.2e-4 to 4.2e-4 for
+T = 1 .. 8192 and decay 0.3 .. 0.99; no growth along the batch. Teacher-forced on the model (last 256 positions): KL(sequential || chunked) 0.0050
+at 16k and 0.0077 at 60k tokens, top-1 equal 98.4 % / 94.9 %, NLL -0.004 / -0.003. For comparison the move from ROCm 7.2.1 to 10.2.0 gave KL 0.0052 / 0.0054.
+
+A/B on the ROCm 10.2.0 build (decode-bench, median of 3 alternating runs; cold = first prefill, warm = median of 3 repeats):
+
+| Context | pp cold tok/s (s) before / after | pp warm before / after | tg plain | tg MTP2 | TTFT s before / after |
+| --- | --- | --- | --- | --- | --- |
+| 4k | 4112 (1.00) / 4143 (0.99), +0.8 % | 5750 / 6009, +4.5 % | 170.5 / 170.1 | 262.0 / 265.3 | 1.01 / 1.00 |
+| 35k | 5004 (6.96) / 5095 (6.83), +1.8 % | 5229 / 5422, +3.7 % | 174.5 / 173.6 | 365.0 / 361.5 | 6.97 / 6.84 |
+| 130k | 4615 (28.17) / 4745 (27.40), +2.8 % | 4625 / 4776, +3.3 % | 162.7 / 161.7 | 265.2 / 236.7 (*) | 28.18 / 27.41 |
+
+(*) The generated text of that synthetic prompt changes, and the draft acceptance with it (66.4 % to 54.9 %); in the replay of real agent traffic the
+acceptance goes up. Replay (98 turns, 3 alternating runs): pp 3743 to 3904 tok/s (+4.3 %), tg 265.1 to 266.2 (+0.4 %), draft acceptance 58.1 to 59.8 %,
+TTFT median 240 to 233 ms (turns with 2000 new tokens or more: 1106 to 1059 ms); tool calls made 95.7 to 96.7 %, valid JSON 98.9 to 100 %, other metrics equal.
+
+Gate with this default: the 21 prompts give `328a4b74` (unchanged: 129 rows compared, 0 differing; most of their prefill batches are shorter than 64 tokens and use the sequential scan); the generated hashes of decode-bench change at 4k to `f0481c8b` and at 130k to `9e723425` (35k `36906f09` unchanged). With `XTX_GDN_CHUNK=0` the hashes of section 32 are valid again.
+Switch: `XTX_GDN_CHUNK=0` gives the exact sequential scan (hashes of section 32); `XTX_GDN_CHUNK_MIN` (default 64) = smallest batch that uses the chunked kernel.

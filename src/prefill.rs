@@ -52,6 +52,8 @@ pub struct PK {
     pub gprep: Kernel,
     pub gpre: Kernel,
     pub gscan: Kernel,
+    /// chunked WMMA gated delta rule (XTX_GDN_CHUNK, default on, 0 = the exact sequential scan; not bit-identical) and the smallest batch it is used for
+    pub gscan_c: Kernel, pub gdn_chunk_min: usize,
     pub gout: Kernel,
     pub copy_row: Kernel,
     pub wmma_test: Kernel,
@@ -165,7 +167,8 @@ impl PK {
             gemm, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
-            gscan: k("gdn_scan_b")?, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
+            gscan: k("gdn_scan_b")?, gscan_c: k("gdn_scan_c")?,
+            gdn_chunk_min: if std::env::var("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) { std::env::var("XTX_GDN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64) } else { usize::MAX }, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
         })
     }
 

@@ -119,6 +119,7 @@ fn main() -> Result<()> {
         Some("prefill-check") => prefill_check(&a, &a[2]),
         Some("prefill-split") => prefill_split(&a, &a[2]),
         Some("wmma-test") => ktest::wmma_test(&a),
+        Some("gdn-chunk-test") => ktest::gdn_chunk_test(&a),
         Some("gemm-test") => ktest::gemm_test(&a, pos[2], pos[3]),
         Some("gemm-bench") => ktest::gemm_bench(&a, pos[2], pos[3]),
         Some("fattn-test") => ktest::fattn_test(&a),

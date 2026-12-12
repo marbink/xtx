@@ -58,6 +58,11 @@ design, measurements, and the options that were tried and rejected.
   single-token path (`XTX_Q4_PLE_BATCH`, on by default).
 - The top-k selection of the sparse-attention indexer uses a 3-pass radix select for large candidate sets
   (`XTX_Q4_SEL3`, on by default). The selected set is bit-identical to the older kernels.
+- The prefill uses a Gated DeltaNet scan in chunks of 32 tokens (`XTX_GDN_CHUNK`, on for batches of 64 tokens or more;
+  `XTX_GDN_CHUNK=0` selects the exact sequential scan of the older builds). The chunked scan uses f16 WMMA products and
+  another order of the sums, so its result is NOT bit-identical to the sequential scan: the relative error of one batch is
+  about 4e-4, and it does not grow along the batch. The text that the model generates can differ from the older builds.
+  Speculative decoding stays identical to plain greedy decoding in the same build.
 - An optional WMMA path for the router, `ple_kv` and `idx_proj` projections (`XTX_Q4_WMMAF`, off by default). It
   changes the numbers a little, so the default path does not use it.
 
@@ -149,6 +154,7 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | Sparse-attention prefill kernel: QK loop with the key tile outside (no accumulator copies for skipped tiles) | +2 % at 4k, +5 % at 35k, +10 % at 130k prefill |
 | ROCm 10.2.0 and the compiler option `-mllvm -amdgpu-use-amdgpu-trackers` for the prefill kernels | About +1 % at 4k, +3 % at 35k and 130k warm prefill. Other kernels: no change |
 | Prefill GEMM of Q6_K weights: the loads and the dequantisation of the next K step overlap the WMMA of the current one (`XTX_GEMM_PF`) | +3 % at 4k, +2.4 % at 35k, +1.8 % at 130k warm prefill (GEMM alone -15 % to -27 %) |
+| Gated DeltaNet prefill scan in chunks of 32 tokens on WMMA (`XTX_GDN_CHUNK`, on by default; not bit-identical) | Kernel -45 % (0.86 to 0.47 ms for 2048 tokens). Warm prefill +4.5 % at 4k, +3.7 % at 35k, +3.3 % at 130k. Cold prefill +0.8 %, +1.8 %, +2.8 %. Replay: pp +4.3 %, TTFT -3 %, tg and tool-call quality unchanged |
 | Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
