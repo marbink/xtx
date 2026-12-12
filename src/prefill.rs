@@ -145,7 +145,14 @@ impl PK {
         let mut fdxs_sel = HashMap::new();
         for tag in ["hh", "qh", "hq", "qq", "hp", "qp"] {
             let sfx = if tag == "hh" { String::new() } else { format!("_{tag}") };
-            fattn_qsa.insert(tag, (k(&format!("fattn_qsa{sfx}"))?, k(&format!("fattn_qsa_t{sfx}"))?));
+            // XTX_Q4_FATTN_PT: hot pass variant of the f16 kernel (0 original, 1 tile-outer QK (default), 2 full-row fragment
+            // loads, 3 both); same results bit for bit
+            let hot = match (tag, std::env::var("XTX_Q4_FATTN_PT").ok().as_deref()) {
+                ("hh", Some("0")) => "fattn_qsa".to_string(), ("hh", Some("2")) => "fattn_qsa_fr".to_string(),
+                ("hh", Some("3")) => "fattn_qsa_ptfr".to_string(), ("hh", _) => "fattn_qsa_pt".to_string(),
+                _ => format!("fattn_qsa{sfx}"),
+            };
+            fattn_qsa.insert(tag, (k(&hot)?, k(&format!("fattn_qsa_t{sfx}"))?));
             fdxs_sel.insert(tag, k(&format!("fdxs_sel_{tag}"))?);
         }
         Ok(Self {

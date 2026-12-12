@@ -146,6 +146,7 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | `attn_output` prefetch | +1.7 to +2.4 % plain, +0.9 to +2.9 % MTP2 |
 | Sparse-attention prefill kernel: no rescale when the maximum does not change, and no work for tiles that the mask removes | +1.3 % to +1.8 % prefill |
 | Batched PLE projection | About +0.5 % |
+| Sparse-attention prefill kernel: QK loop with the key tile outside (no accumulator copies for skipped tiles) | +2 % at 4k, +5 % at 35k, +10 % at 130k prefill |
 | Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
@@ -163,6 +164,8 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   scan over more workgroups: no gain or a loss.
 - A combine that every down workgroup repeats (-16 %), weight prefetch in registers or in L2 inside the mixer, and a
   chunked GDN prefill scan: no gain or a loss.
+- Full-row fragment loads in the sparse-attention prefill kernel (`XTX_Q4_FATTN_PT=2` or `3`): at most +2 % alone and
+  slower than the default at 130k, so they stay off.
 - WMMA for the router, `ple_kv` and `idx_proj` (`XTX_Q4_WMMAF`): it is faster, but the numbers change. The replay
   quality metrics became slightly worse, so it stays off by default.
 - An int8 WMMA path for the prefill MoE GEMM: an ablation shows at most about 4 % of the prefill. `-ub 4096`: the

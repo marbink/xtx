@@ -1673,3 +1673,82 @@ partly serialised. A larger prefill ubatch helps the grouped MoE GEMMs (gemm-ben
 | MTP depth gate: skip draft 2 when the drafter's top-1 margin after draft 1 is low | Bound from the aggregate rates (P(draft 1) 0.97, P(drafts 1 and 2) 0.55, about 0.75 ms per draft): a gate on the verify size only pays when P(draft 2 \| draft 1) < 14 %, oracle at most 2.3 %; a gate before draft 2 needs one more host sync and pays below 26 %, oracle about 4 % before the sync cost. A real margin signal gives about 1 %. | not built; first collect a margin histogram x accept counts |
 | `-ub 4096` | gemm-bench per 2048 rows (BM 128): MoE gate 0.643 -> 0.549, down 0.723 -> 0.671, up 0.629 -> 0.525, ssm_out 0.514 -> 0.416 ms; dense attn_qkv_gate 1.413 -> 1.451, attn_q 0.829 -> 0.867 ms (slower). Prefill buffers 663 -> 1326 MiB. | configuration only; expected prompt rate about +2-4 % at short prompts |
 | chunked (WY) GDN prefill scan | f32 chunked form (C = 64) vs an f64 reference: max error 2.0e-8 (gdn_scan_b 9.9e-9) for outputs of rms 6.8e-3; f16 matrix inputs give 4e-5 (bf16 1.4e-3). First f32 implementation (no WMMA): 5.8 ms vs 0.93 ms per layer at 2048 tokens. The chunk form has the same FLOPs as the token scan (d = 128 >= C); a gain needs WMMA tiles and one workgroup per head to cut the 4x reads of W / q / k; model: 0.35-0.55 ms per layer, 4-6 % of prefill at best. | not built: gain at the threshold for a large rewrite |
+
+## 31. Third pass (optimisation audit): decode attention, indexer, router, PLE, prefill attention
+
+Commit range 09f34f2..HEAD. Every default-on change gives the same tokens as before: the 21-prompt check (`XTX_CHECK=1`, forced
+5-token verify, n-gram always, real MTP2) has hash `e38e0c18`, 129 verify rows compared, 0 differing. The generated tokens of
+`decode-bench` are equal at 4k, 35k and 130k (`9b8cab28`, `36906f09`, `b52fb716`). All A/B runs alternate the builds in
+separate processes on the whole GPU.
+
+### 31.1 Kept, default on (same arithmetic)
+
+| Switch | Change | Measured |
+| --- | --- | --- |
+| `XTX_Q4_SELATT_DEC` | Decode attention and the MTP draft read the layer caches through the selection list | plain +2 %, MTP2 +0.1 to +0.8 % |
+| `XTX_Q4_VSCORE`, `XTX_Q4_VSCORE_SPLIT` | Verify pool scores for all B tokens in one pass; one entry point for each B | MTP2 +0.3 to +1.1 %, about +0.1 % |
+| `XTX_Q4_QSAFUSE` | `attn_prep` and `idx_prep` in one launch (decode, draft, verify) | +0.7 to +0.8 % |
+| `XTX_Q4_INGEST_IDXB` | MTP ingest: indexer projection in one batched launch | about +0.1 % |
+| `XTX_Q4_SEL2` | Top-k select with a 12-bit histogram for up to 8192 pools | -27.5 us for each MTP2 round at 32k |
+| `XTX_Q4_SEL3` | Top-k select with 3 radix passes (11/11/10 bits) above 8192 pools | -1.4 us for each launch at 32768 pools, -7.8 us at 65535. No end-to-end change that we could measure |
+| `XTX_Q4_ARGMAX_MB` | Argmax of a verify row with 64 workgroups | +0.8 % MTP2 |
+| `XTX_Q4_ROUTER_BF16` | The router weights in the GGUF are exactly BF16 (all 526336 values). The engine reads them as BF16 | plain TG +0.7 to +0.8 % |
+| `XTX_Q4_PLE_BATCH` | The PLE `ple_kv` projection of a verify batch in one batched launch | MTP2 +0.5 % at 4k and 35k. The +7 % that we saw at 130k was not a clean effect: plain decode moved +4 % too |
+| (prefill) | The QSA prefill attention starts the workgroups from the last token tile; it loads the pool mask of 4096 keys at once and skips empty words | +0.3 % and +0.5 % at 130k |
+| (prefill) | The QSA prefill attention skips the rescale when no row maximum changed, skips the tiles that no token of the pair keeps, and calls no `expf` when the maximum is unchanged | warm prefill +1.3 % at 35k, +1.8 % at 130k |
+| `XTX_Q4_FATTN_PT` (default 1) | The QK loop of the hot pass runs with the key tile outside: `for tile { for c in 0..15 }`. Each accumulator still sums c = 0..15 in the same order. The old loop made the compiler copy the four accumulators after each conditional WMMA | see 31.2 |
+
+### 31.2 Prefill attention: tile-outer QK loop (`XTX_Q4_FATTN_PT`)
+
+An analysis of the emitted ISA (`hipcc --cuda-device-only -S`) showed that `fattn_qsa` used 256 VGPR with 227 spill
+instructions (524 bytes of scratch) and about 2000 `v_mov`. The attention kernel is 12 % of the prefill at 2k, 31 % at 32k
+and 37 % at 124k. Three variants of the hot pass (the tail pass is unchanged):
+
+| `XTX_Q4_FATTN_PT` | Change | VGPR spills | Instructions |
+| --- | --- | --- | --- |
+| 0 | original | 227 | about 14900 |
+| 1 (default) | tile-outer QK loop | 93 | about 11500 |
+| 2 | full-row fragment loads (two `b128` loads, no `v_permlanex16`) | 223 | about 10700 |
+| 3 | both | 66 | about 7000 |
+
+Warm prefill (`decode-bench --pp-reps 3`, median of 3 alternating runs, tok/s). All generated hashes are equal.
+
+| Prompt | 0 | 1 | 2 | 3 |
+| --- | --- | --- | --- | --- |
+| 4k | 5624 | 5754 (+2.3 %) | 5679 (+1.0 %) | 5734 (+2.0 %) |
+| 35k | 4712 | 4956 (+5.2 %) | 4718 (+0.1 %) | 5018 (+6.5 %) |
+| 130k | 4030 | 4420 (+9.7 %) | 4108 (+1.9 %) | 4319 (+7.2 %) |
+
+Variant 1 is the default: it is the best at 130k, where the prefill costs most, and it is the smallest change. Time for a
+cold prompt, base to variant 1: 4k 0.73 s to 0.71 s, 35k 7.4 s to 7.0 s, 130k 32.3 s to 29.4 s. Decode is not affected.
+Hand-written assembly was judged not worth it: the dense GEMVs are at 90 to 96 % of the read ceiling and the compute-bound
+GEMMs would gain less than 1.5 % of the prefill.
+
+### 31.3 Opt-in, default off
+
+- `XTX_Q4_WMMAF` (1 to 3): the router, `ple_kv` and `idx_proj` prefill projections on a bf16 WMMA GEMM (`gemmw_bf16`,
+  `gemmw_f32`; the weights are exactly BF16, X is one or two bf16 terms). Warm prefill +3.0 to +3.5 % (variant 3) at 4k,
+  35k and 130k. The numbers change a little and the teacher-forced quality metrics became slightly worse, so it stays off.
+- `XTX_Q4_MIXV_VGPR=1`: the router phase of `q4_mixer_vs` streams its F32 weights (60 instead of 138 VGPR). No measurable
+  gain at B <= 5.
+- `-ctk q8_0` and `-ctv q8_0` or `q4_0` (K f16 or q8_0): the QSA kernels over quantised K and V caches. The default f16 is
+  unchanged.
+- `XTX_Q4_FATTN_PT=0`, `2`, `3`: see 31.2.
+
+### 31.4 Rejected or closed
+
+- A different n-gram cost model (replay TG -0.7 %), `XTX_Q4_IC=1` (mix -0.5 %), `ATTPF` and `GDNPF` at 144 instead of 96
+  (replay TG -1.3 %; 96 stays).
+- A chunked WY GDN scan on f16 WMMA and an LDS-staged K/V shared by the 4 attention waves: not done. The first changes the
+  numbers; the second has a ceiling of about +4 % for a rewrite of the most delicate loop.
+
+### 31.5 Whole pass, build 09f34f2 and build of this pass (2 alternating runs, same generated tokens)
+
+| Prompt | Plain TG | MTP2 TG | Warm prefill |
+| --- | --- | --- | --- |
+| 4k | 175.8 to 181.5 | 277.9 to 286.6 | 5627 to 5661 |
+| 35k | 171.6 to 178.3 | 367.4 to 382.4 | 4688 to 4725 |
+| 130k | 164.7 to 172.4 | 249.1 to 260.7 | 3922 to 4015 |
+
+The prefill column is from before 31.2. Agent replay (98 turns, temperature 0, n-gram on, 3 alternating servers): TG 264.7
+to 272.4 tok/s (+2.9 %), PP 3279 to 3341 tok/s (+1.9 %), acceptance 0.613 in both, tool-call metrics identical.

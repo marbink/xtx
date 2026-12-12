@@ -454,6 +454,11 @@ static __device__ __forceinline__ h16x16 frag_mine(uint4 mine, int hi) {
 }
 // 16x16 f16 WMMA A/B fragment whose row (lane & 15) starts at p: each half-wave loads 8 of the 16 halves (one b128)
 static __device__ __forceinline__ h16x16 frag_x16(const _Float16 * p, int hi) { return frag_mine(*(const uint4 *)(p + hi * 8), hi); }
+// the same fragment with a full-row load (two b128 loads per lane, no permlane): lane (col, hi) holds row col = p[0..7], p[8..15]
+static __device__ __forceinline__ h16x16 frag_x16f(const _Float16 * p) {
+    struct U8 { uint4 a, b; } u{*(const uint4 *)p, *(const uint4 *)(p + 8)};
+    return __builtin_bit_cast(h16x16, u);
+}
 // K fragment (rows = 16 keys of key tile kt, columns = dims of dim tile dt) of a q8_0 K cache (head base kc, ctx)
 static __device__ __forceinline__ h16x16 frag_k8(const uint8_t * kc, int ctx, int kt, int dt, int col, int hi) {
     const uint2 q = *(const uint2 *)(kc + ((long long)(kt * 16 + dt) << 8) + col * 16 + hi * 8);
@@ -483,6 +488,17 @@ static __device__ __forceinline__ h16x16 frag_v(const uint8_t * vc, int ctx, int
     if constexpr (VT == 2) return frag_v4(vc, ctx, kt, dt, col, hi);
     else if constexpr (VT == 1) return frag_v8(vc, ctx, kt, dt, col, hi);
     else return frag_x16((const _Float16 *) vc + ((long long)(kt * 16 + dt) << 8) + col * 16, hi);
+}
+// FR: f16 caches read with full-row loads (XTX_Q4_FATTN_PT bit 1)
+template <bool Q8, bool FR>
+static __device__ __forceinline__ h16x16 frag_k2(const uint8_t * kc, int ctx, int kt, int dt, int col, int hi) {
+    if constexpr (FR && !Q8) return frag_x16f((const _Float16 *) kc + ((long long)(kt * 16 + dt) << 8) + col * 16);
+    else return frag_k<Q8>(kc, ctx, kt, dt, col, hi);
+}
+template <int VT, bool FR>
+static __device__ __forceinline__ h16x16 frag_v2(const uint8_t * vc, int ctx, int kt, int dt, int col, int hi) {
+    if constexpr (FR && VT == 0) return frag_x16f((const _Float16 *) vc + ((long long)(kt * 16 + dt) << 8) + col * 16);
+    else return frag_v<VT>(vc, ctx, kt, dt, col, hi);
 }
 // V^T fragment with the keys (columns, 0..15) past r zeroed
 static __device__ __forceinline__ h16x16 vmask(h16x16 a, int r) {
@@ -604,7 +620,7 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
             }
         }
     }
-template <bool KQ, int VQ, bool CH, bool TAIL, bool QM = false>
+template <bool KQ, int VQ, bool CH, bool TAIL, bool QM = false, bool PT = false, bool FR = false>
 static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp, int cw,
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh,
@@ -682,15 +698,29 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
         f32x8 s[4];
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) s[pt] = f32x8{};
-#pragma unroll 8
-        for (int c = 0; c < 16; ++c) {
-            const h16x16 b = frag_x16(qrow + c * 16, hi);
+        // PT: tile-outer QK (a tile skipped by kp costs no accumulator copies); each s[pt] still sums c = 0..15 in the same order
+        if constexpr (PT) {
 #pragma unroll
             for (int pt = 0; pt < 4; ++pt) {
                 if (!((kp >> pt) & 1u)) continue;        // uniform
-                const h16x16 a = frag_k<KQ>(kc, ctx, (jb >> 4) + pt, c, col, hi);
+#pragma unroll 8
+                for (int c = 0; c < 16; ++c) {
+                    const h16x16 b = FR ? frag_x16f(qrow + c * 16) : frag_x16(qrow + c * 16, hi);
+                    const h16x16 a = frag_k2<KQ, FR>(kc, ctx, (jb >> 4) + pt, c, col, hi);
+                    s[pt] = wmma(a, b, s[pt]);
+                }
+            }
+        } else {
+#pragma unroll 8
+        for (int c = 0; c < 16; ++c) {
+            const h16x16 b = FR ? frag_x16f(qrow + c * 16) : frag_x16(qrow + c * 16, hi);
+#pragma unroll
+            for (int pt = 0; pt < 4; ++pt) {
+                if (!((kp >> pt) & 1u)) continue;        // uniform
+                const h16x16 a = frag_k2<KQ, FR>(kc, ctx, (jb >> 4) + pt, c, col, hi);
                 s[pt] = wmma(a, b, s[pt]);
             }
+        }
         }
         // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi)
         float mx = -INFINITY;
@@ -739,7 +769,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
             }
 #pragma unroll
             for (int dt = 0; dt < 16; ++dt) {
-                const h16x16 a = frag_v<VQ>(vc, ctx, (jb >> 4) + pt, dt, col, hi);
+                const h16x16 a = frag_v2<VQ, FR>(vc, ctx, (jb >> 4) + pt, dt, col, hi);
                 o[dt] = wmma(a, b, o[dt]);
             }
         }
@@ -814,6 +844,15 @@ extern "C" __global__ void __launch_bounds__(128) fattn_qsa(const _Float16 * q, 
         int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) {
     fattn_impl<false, false, false, false, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw);
 }
+// XTX_Q4_FATTN_PT variants of the hot pass (f16 caches): tile-outer QK loop, full-row fragment loads, both
+#define FATTN_QSA_HOT(name, PTV, FRV) \
+    extern "C" __global__ void __launch_bounds__(128) fattn_qsa_##name(const _Float16 * q, const uint8_t * kc, const uint8_t * vc, \
+            long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml, \
+            int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) { \
+        fattn_impl<false, false, false, false, true, PTV, FRV>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh, qmask, qnw); }
+FATTN_QSA_HOT(pt, true, false)
+FATTN_QSA_HOT(fr, false, true)
+FATTN_QSA_HOT(ptfr, true, true)
 extern "C" __global__ void __launch_bounds__(128) fattn_qsa_t(const _Float16 * q, const uint8_t * kc, const uint8_t * vc,
         long long hsk, long long hsv, int ctx, int T, const int * posp, int cw, int nsplit, float * po, float * pml,
         int jlo, int jhi, int cont, float * plh, const unsigned * qmask, int qnw) {
