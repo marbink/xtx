@@ -148,6 +148,7 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | Batched PLE projection | About +0.5 % |
 | Sparse-attention prefill kernel: QK loop with the key tile outside (no accumulator copies for skipped tiles) | +2 % at 4k, +5 % at 35k, +10 % at 130k prefill |
 | ROCm 10.2.0 and the compiler option `-mllvm -amdgpu-use-amdgpu-trackers` for the prefill kernels | About +1 % at 4k, +3 % at 35k and 130k warm prefill. Other kernels: no change |
+| Prefill GEMM of Q6_K weights: the loads and the dequantisation of the next K step overlap the WMMA of the current one (`XTX_GEMM_PF`) | +3 % at 4k, +2.4 % at 35k, +1.8 % at 130k warm prefill (GEMM alone -15 % to -27 %) |
 | Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
@@ -165,6 +166,8 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   scan over more workgroups: no gain or a loss.
 - A combine that every down workgroup repeats (-16 %), weight prefetch in registers or in L2 inside the mixer, and a
   chunked GDN prefill scan: no gain or a loss.
+- The same prefetch for the other weight types (`XTX_GEMM_PF=all`): the Q8_0 GEMMs get 9 to 11 % slower and the MoE GEMMs
+  (IQ3_XXS, IQ3_S, IQ4_XS, Q4_K) change by -1 % to +6 %, so it is off for them.
 - Full-row fragment loads in the sparse-attention prefill kernel (`XTX_Q4_FATTN_PT=2` or `3`): at most +2 % alone and
   slower than the default at 130k, so they stay off.
 - WMMA for the router, `ple_kv` and `idx_proj` (`XTX_Q4_WMMAF`): it is faster, but the numbers change. The replay

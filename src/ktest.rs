@@ -151,7 +151,11 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
             best = best.min(h.elapsed(&e0, &e1)? as f64 / 5.0);
         }
         let flops = 2.0 * rows as f64 * k as f64 * n as f64;
-        println!("gemm-bench {name} {:?} K={k} N={n} rows={rows} bm={bm}: {best:.3} ms, {:.1} TFLOP/s", t.qtype, flops / best / 1e9);
+        // checksum of the result (FNV-1a 64 over the f32 bytes of Y): equal between two builds / switches = bit-identical output
+        h.memset(&y, 0)?; run()?; h.sync()?;
+        let mut yb = vec![0u8; rows * n * 4]; h.d2h(&mut yb, &y)?;
+        let mut fnv = 0xcbf29ce484222325u64; for c in yb.chunks_exact(8) { fnv = (fnv ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3); }
+        println!("gemm-bench {name} {:?} K={k} N={n} rows={rows} bm={bm}: {best:.3} ms, {:.1} TFLOP/s, y fnv {fnv:016x}", t.qtype, flops / best / 1e9);
     }
     Ok(())
 }

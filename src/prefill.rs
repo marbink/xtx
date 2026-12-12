@@ -109,8 +109,13 @@ impl PK {
     pub fn load(h: &Hip) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
         let mut gemm = HashMap::new();
+        // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
+        // current one (registers double buffered); same arithmetic, same results
+        // XTX_GEMM_PF = q6 (default: Q6_K only), 0 off, all (the other types gain nothing or lose 1-11 %, see docs/QWEN4.md 33)
+        let pfm = std::env::var("XTX_GEMM_PF").unwrap_or_else(|_| "q6".into());
         for q in GEMM_TYPES {
-            for bm in [64u32, 128] { gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}", q.kname().unwrap()))?); }
+            let pf = if pfm == "all" || (pfm == "q6" && q == QType::Q6K) { "p" } else { "" };
+            for bm in [64u32, 128] { gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}", q.kname().unwrap()))?); }
         }
         let mut gemmf = HashMap::new();
         gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);

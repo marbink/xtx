@@ -77,7 +77,7 @@ extern "C" __global__ void __launch_bounds__(32) wmma_test(const _Float16 * A, c
 // BM/2 x 32 outputs. N must be a multiple of 128, K of 64.
 #define GBK 64
 #define GLDK (GBK + 8)
-template <class T, int BM>
+template <class T, int BM, bool PF = false>
 static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W, long long estride, int K,
         const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
         const int * __restrict__ tiles, const int * __restrict__ ntiles) {
@@ -112,13 +112,17 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
     f32x8 acc[TM][2];
 #pragma unroll
     for (int i = 0; i < TM; ++i) { acc[i][0] = f32x8{}; acc[i][1] = f32x8{}; }
-    for (int k0 = 0; k0 < K; k0 += GBK) {
-        float o[32];
+    // produce: the raw loads and the dequantisation of the weight group (T::deq) and the X loads of the K step at k0.
+    // store: the two barriers around the LDS writes. mma: the WMMA of the K step. PF: the produce of step k0 + GBK is issued
+    // between store and mma of step k0 (registers double buffered), so its global loads and its ALU work overlap the WMMA chain
+    // (the order of the WMMA and of the accumulation is unchanged: same results)
+    auto produce = [&](const int k0, float * o, uint4 * xv) __attribute__((always_inline)) {
         const int kg = k0 / 32 + wg;
         T::deq(wrow + (kg / GPB) * T::BYTES, kg % GPB, o);
-        uint4 xv[XV];
 #pragma unroll
         for (int v = 0; v < XV; ++v) xv[v] = xp[v] ? *(const uint4 *)(xp[v] + k0) : make_uint4(0, 0, 0, 0);
+    };
+    auto store = [&](const float * o, const uint4 * xv) __attribute__((always_inline)) {
         __syncthreads();
         {
             _Float16 * dst = Ws + wr * GLDK + wg * 32;
@@ -133,6 +137,8 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
 #pragma unroll
         for (int v = 0; v < XV; ++v) *(uint4 *)(Xs + xo[v]) = xv[v];
         __syncthreads();
+    };
+    auto mma = [&]() __attribute__((always_inline)) {
         // 16-row sub-tiles past the tile's rows are skipped (wave-uniform), which matters for the MoE tiles
 #pragma unroll
         for (int kk = 0; kk < GBK; kk += 16) {
@@ -146,6 +152,30 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
 #pragma unroll
                 for (int j = 0; j < 2; ++j) acc[i][j] = wmma(a[i], b[j], acc[i][j]);
             }
+        }
+    };
+    if constexpr (PF) {
+        float o[32]; uint4 xv[XV];
+        produce(0, o, xv);
+        for (int k0 = 0; k0 < K; k0 += GBK) {
+            store(o, xv);
+            float on[32]; uint4 xn[XV];
+            const bool more = k0 + GBK < K;
+            if (more) produce(k0 + GBK, on, xn);
+            mma();
+            if (more) {
+#pragma unroll
+                for (int i = 0; i < 32; ++i) o[i] = on[i];
+#pragma unroll
+                for (int v = 0; v < XV; ++v) xv[v] = xn[v];
+            }
+        }
+    } else {
+        for (int k0 = 0; k0 < K; k0 += GBK) {
+            float o[32]; uint4 xv[XV];
+            produce(k0, o, xv);
+            store(o, xv);
+            mma();
         }
     }
 #pragma unroll
@@ -165,7 +195,13 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
         gemm_impl<T, 64>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128(const uint8_t * W, long long es, int K, \
         const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
-        gemm_impl<T, 128>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
+        gemm_impl<T, 128>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64p(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128p(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
 XTX_FOR_TYPES(GEMM_KERNELS)
 // Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
 // weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128

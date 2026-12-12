@@ -1794,3 +1794,33 @@ options give the same assembly or are worse (`max-ilp`, `max-memory-clause`, `it
 function, so their new versions do not matter. The libraries of `rocm-libraries` (Composable Kernel, rocWMMA, rocPRIM) have no
 gfx1100 path that is faster than the xtx kernels; the loading order of the CK weight-only WMMA pipeline is a candidate for the
 prefill GEMM (not done).
+
+## 33. Prefill GEMM: next-step prefetch for Q6_K weights (`XTX_GEMM_PF`)
+
+Idea from the weight-only WMMA pipeline of Composable Kernel (`GridwiseGemmPipeline_v1_WeightOnly`): in `gemm_impl`
+(`kernels/prefill.hip`) the loads and the dequantisation (`T::deq`) of the weight group and the X loads of the next K step
+(GBK = 64) were issued after the WMMA chain of the current step, so nothing was in flight during the WMMA. Variant `p`
+(`gemm_<type>_m64p`, `_m128p`): the registers are double buffered and the produce step of K + GBK sits between the LDS
+store and the WMMA of K. Same operations, same accumulation order, same results (identical output checksum in `gemm-bench`).
+Cost: +55 to +65 VGPR (m64 96 to 150, m128 140 to 205), no spills; the LDS (27.6 / 36.9 KB) still limits the occupancy.
+
+`gemm-bench` (m = 2048, median of 3, ms; bm = 64 / 128):
+
+| Tensor (type) | Base | With prefetch | Change |
+| --- | --- | --- | --- |
+| `attn_qkv_gate` (Q6_K, dense) | 2.473 / 1.734 | 1.805 / 1.468 | -27.0 % / -15.3 % |
+| `attn_q` (Q8_0) | 0.909 / 0.886 | 0.939 / 0.878 | +3.3 % / -0.9 % |
+| `ssm_out`, `attn_output` (Q8_0) | 0.442 / 0.425, 0.444 / 0.418 | 0.486 / 0.465, 0.484 / 0.464 | +9 to +11 % |
+| `attn_k`, `ffn_gate_shexp` (Q8_0, small) | 0.130 / 0.127, 0.128 / 0.118 | 0.142 / 0.128, 0.145 / 0.126 | +1 to +13 % |
+| `ffn_gate_exps` (IQ3_XXS, MoE) | 0.665 / 0.606 | 0.677 / 0.645 | +1.8 % / +6.4 % |
+| `ffn_down_exps` (IQ3_S, MoE) | 0.692 / 0.702 | 0.711 / 0.707 | +2.7 % / +0.7 % |
+| `ffn_gate_exps`, `ffn_down_exps` (IQ4_XS, Q4_K, MoE) | 0.619 to 0.775 | within 1 % | -0.5 % to +0.9 % |
+
+The prefetch pays only where the dequantisation is long next to the WMMA (Q6_K); for Q8_0 and the MoE types the extra
+registers cost more than the overlap hides. Default `XTX_GEMM_PF=q6` (Q6_K only; `0` off, `all` every type).
+
+End to end on the ROCm 10.2.0 build (warm prefill, median of 3 alternating runs, tok/s): 4k 5592 to 5758 (+3.0 %), 35k 5094 to 5217
+(+2.4 %), 130k 4534 to 4617 (+1.8 %). The 21-prompt hash is `328a4b74` with 129 rows compared and 0 differing; the generated
+hashes at 4k / 35k / 130k are equal to the base (`a31c6404`, `36906f09`, `b52fb716`).
+`gemm-bench` prints an FNV checksum of the result for bit-identity checks (the MoE case is not stable between processes
+because the scatter order of the rows is not; use the model gate for the MoE kernels).
