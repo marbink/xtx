@@ -7,9 +7,9 @@
 # Only the model has to be mounted: the default command `serve` already runs the recommended configuration (README
 # "Recommended configuration"). Extra flags: `docker run ... xtx serve -c 65536`; other env: LLAMA_ARG_PORT,
 # LLAMA_ARG_ALIAS, XTX_ARG_DRAFT_VOCAB (0 = full head), XTX_ARG_DRAFT_VOCAB_STATE; `docker run ... xtx --help`.
-# Build args: ROCM_IMAGE (ROCm dev image with hipcc, default 7.2.1), GPU_ARCH (default gfx1100).
+# Build args: ROCM_IMAGE (ROCm dev image with hipcc, default 10.2.0), GPU_ARCH (default gfx1100).
 
-ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.2.1
+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:10.2.0-full
 
 # ---- build: HIP kernels (code objects) + Rust host binary ----
 FROM ${ROCM_IMAGE} AS build
@@ -23,10 +23,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor vendor
 COPY kernels kernels
 RUN set -e; HIPCC="hipcc --offload-arch=${GPU_ARCH} --genco -O3 -Ivendor"; \
-    for k in kernels/*.hip; do $HIPCC -o "${k%.hip}.hsaco" "$k"; done; \
+    for k in kernels/*.hip; do X=""; [ "$k" = kernels/prefill.hip ] && X="-mllvm -amdgpu-use-amdgpu-trackers"; $HIPCC $X -o "${k%.hip}.hsaco" "$k"; done; \
     $HIPCC -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip; \
     $HIPCC -DXTX_IC_NT -o kernels/model_ic.hsaco kernels/model.hip; \
-    $HIPCC -DXTX_IC_NT -o kernels/prefill_ic.hsaco kernels/prefill.hip
+    $HIPCC -mllvm -amdgpu-use-amdgpu-trackers -DXTX_IC_NT -o kernels/prefill_ic.hsaco kernels/prefill.hip
 COPY src src
 RUN cargo build --release --locked
 
@@ -47,5 +47,6 @@ ENV LLAMA_ARG_MODEL=/model.gguf \
     LLAMA_ARG_ALIAS=qwen3.6-35b-a3b \
     XTX_ARG_DRAFT_VOCAB=32768 \
     XTX_ARG_DRAFT_VOCAB_STATE=/state/draft_vocab.counts
+ENV LD_LIBRARY_PATH=/opt/rocm/lib
 ENTRYPOINT ["/app/xtx"]
 CMD ["serve"]

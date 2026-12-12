@@ -1752,3 +1752,45 @@ GEMMs would gain less than 1.5 % of the prefill.
 
 The prefill column is from before 31.2. Agent replay (98 turns, temperature 0, n-gram on, 3 alternating servers): TG 264.7
 to 272.4 tok/s (+2.9 %), PP 3279 to 3341 tok/s (+1.9 %), acceptance 0.613 in both, tool-call metrics identical.
+
+## 32. ROCm 10.2.0 (build and runtime), compiler scheduling option
+
+Move from ROCm 7.2.1 (AMD clang 22) to ROCm 10.2.0 (`rocm/dev-ubuntu-24.04:10.2.0-full`, AMD clang 24, `libamdhip64.so.7`).
+The host binary has no link-time ROCm dependency; the kernels are rebuilt by the new compiler.
+
+**Weight upload.** The 10.2.0 runtime tries to pin the pageable source of a `hipMemcpy` itself. For the memory-mapped model file
+this fails (`DmaBlitManager::getBuffer failed to pin a resource`) once the pinnable memory (the GTT limit, 7.8 GB on the test
+machine) is used up, and the load never ends. Raising `memlock` or `HSA_ENABLE_SDMA=0` do not help. Fix (`src/hip.rs`, `h2d_ptr`):
+host-to-device copies of more than 4 KiB go through a 16 MiB host-pinned staging buffer (`XTX_STAGED_UPLOAD=0` turns it off).
+The loader needs `LD_LIBRARY_PATH=/opt/rocm/lib` in the 10.2.0 image (`run.sh`, `Dockerfile`).
+
+**Numerics.** The 10.2.0 compiler changes the arithmetic of some kernels a little. Inside one build everything stays exact
+(verify rows equal decode rows, MTP and n-gram equal plain greedy: 21 prompts, hash `328a4b74`, 2709 rows compared, 0 differing).
+Against the 7.2.1 build the generated tokens differ: hash `328a4b74` instead of `e38e0c18` (21 prompts), `a31c6404` instead of
+`9b8cab28` at 4k; at 35k and 130k they are equal (`36906f09`, `b52fb716`). New references for the gate: 21 prompts `328a4b74`,
+decode-bench at 4k `a31c6404`.
+Quality against the 7.2.1 build (teacher-forced logits of the last 256 positions): KL 0.0052 at 16k and 0.0054 at 60k (the
+prefill-versus-decode noise floor is 0.0104), top-1 agreement 98.4 % and 94.9 %, NLL -0.0026 (not worse). Agent replay (98 turns,
+2 runs each): each build repeats itself token for token, the two builds differ in 51 turns; calls made 89 to 88 of 92 (one turn
+answers with text), exact arguments 11 of 41 in both, name match equal, argument similarity 0.325 to 0.333.
+
+**Speed (same host binary, alternating runs, median of 3).** Plain decode equal. MTP2 -1 to -2 % at 4k and 35k (replay TG
+271 to 266 tok/s, draft acceptance 0.613 to 0.581 because the text is different). Warm prefill +0.6 % at 4k, +2.5 % at 35k.
+
+**Scheduler option for the prefill kernels.** `-mllvm -amdgpu-use-amdgpu-trackers` (only `prefill.hip`; `build.sh`, `Dockerfile`).
+`rocprofv3` at 35k: `fattn_qsa_pt` 4656 ms to 3561 ms (-23.5 %; with 7.2.1 it was 4482 ms), the GEMM and GDN kernels do not change.
+Warm prefill on 10.2.0: +0.8 % at 4k, +2.9 % at 35k, +3.3 % at 130k; tokens identical. `-amdgpu-sched-strategy=iterative-minreg`:
+-8 to -10 %, rejected. Together with 10.2.0 itself, warm prefill is +1 % at 4k, +5 % at 35k and +5 % at 130k against 7.2.1;
+the replay shows PP 3560 to 3800 tok/s (+7 %).
+
+**Tools.** `tools/isa_dump.sh IMAGE OUTDIR` compiles the kernels to assembly (no GPU); `tools/isa_stats.py A B` compares VGPR, spills,
+scratch and instruction count of each kernel between two dumps. With 10.2.0, `fattn_qsa_pt` spills with 128-bit `scratch`
+accesses (the spill count in the metadata goes 93 to 288 while the number of scratch instructions is the same), and the Q2_K GEMV
+variants use more VGPR (101-109 to 149-237; Qwen4 has no Q2_K tensors).
+
+**Closed.** gfx12-only builtins (`global_load_async_lds`, `s_prefetch_data`, ...) do not compile for gfx1100. The other new backend
+options give the same assembly or are worse (`max-ilp`, `max-memory-clause`, `iterative-ilp`, `-amdgpu-vgpr-threshold-percent=90`).
+`XTX_STREAM_PRIO` does nothing with 10.2.0 (stream priority is disabled in that runtime). xtx calls no hipBLAS, hipBLASLt or rocBLAS
+function, so their new versions do not matter. The libraries of `rocm-libraries` (Composable Kernel, rocWMMA, rocPRIM) have no
+gfx1100 path that is faster than the xtx kernels; the loading order of the CK weight-only WMMA pipeline is a candidate for the
+prefill GEMM (not done).

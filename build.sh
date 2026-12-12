@@ -6,4 +6,7 @@ cd "$(dirname "$0")"
 . tools/env.sh
 mkdir -p rust-home
 RUN="docker run --rm --user $(id -u):$(id -g) -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin:/opt/rocm/bin -v $PWD/rust-home:/rh -v $PWD:/w -w /w"
-$RUN "$XTX_IMAGE" sh -lc 'for k in kernels/*.hip; do hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -o ${k%.hip}.hsaco $k || exit 1; done; hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip || exit 1; hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_IC_NT -o kernels/model_ic.hsaco kernels/model.hip || exit 1; hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor -DXTX_IC_NT -o kernels/prefill_ic.hsaco kernels/prefill.hip || exit 1; cargo build --release "$@"' sh "$@"
+# The 11 kernel compilations are independent: run them in parallel (XTX_JOBS processes, default: the number of cores). A failed
+# compilation stops the build. Then cargo (which also uses all cores).
+JOBS=${XTX_JOBS:-$(nproc)}
+$RUN -e XTX_JOBS="$JOBS" "$XTX_IMAGE" sh -lc 'H="hipcc --offload-arch=gfx1100 --genco -O3 -Ivendor"; T="-mllvm -amdgpu-use-amdgpu-trackers"; { for k in kernels/*.hip; do X=""; [ "$k" = kernels/prefill.hip ] && X="$T"; echo "$H $X -o ${k%.hip}.hsaco $k"; done; echo "$H -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip"; echo "$H -DXTX_IC_NT -o kernels/model_ic.hsaco kernels/model.hip"; echo "$H $T -DXTX_IC_NT -o kernels/prefill_ic.hsaco kernels/prefill.hip"; } | xargs -P "$XTX_JOBS" -I{} sh -c "{}" || exit 1; cargo build --release "$@"' sh "$@"

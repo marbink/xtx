@@ -153,10 +153,32 @@ impl Hip {
     pub fn h2d(&self, dst: &DevBuf, src: &[u8]) -> Result<()> { self.h2d_at(dst, 0, src) }
     pub fn h2d_at(&self, dst: &DevBuf, off: usize, src: &[u8]) -> Result<()> {
         assert!(off + src.len() <= dst.bytes);
-        self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))((dst.ptr as *mut u8).add(off) as _, src.as_ptr() as _, src.len(), 1) }, "memcpy h2d")
+        self.h2d_ptr(unsafe { (dst.ptr as *mut u8).add(off) } as _, src)
     }
     /// synchronous copy of host bytes to a raw device address
+    /// Host-to-device copies of more than 4 KiB go through a 16 MiB host-pinned staging buffer of our own (default; XTX_STAGED_UPLOAD=0
+    /// copies from the pageable source directly). Some ROCm runtimes (10.2.0) try to pin the pageable source of a hipMemcpy
+    /// themselves, and that fails for a memory-mapped model file once the pinnable memory (the GTT limit, 7.8 GB here) is used up
+    fn staged_upload() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("XTX_STAGED_UPLOAD").map(|v| v != "0").unwrap_or(true))
+    }
     pub fn h2d_ptr(&self, dst: *mut c_void, src: &[u8]) -> Result<()> {
+        if Self::staged_upload() && src.len() > 4096 {
+            const CH: usize = 16 << 20;
+            static STAGE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+            let mut g = STAGE.lock().unwrap();
+            if *g == 0 { *g = self.host_pinned(CH)?.ptr as usize; }
+            let st = *g as *mut u8;
+            let mut o = 0;
+            while o < src.len() {
+                let n = (src.len() - o).min(CH);
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(o), st, n); }
+                self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))((dst as *mut u8).add(o) as _, st as _, n, 1) }, "memcpy h2d (staged)")?;
+                o += n;
+            }
+            return Ok(());
+        }
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst, src.as_ptr() as _, src.len(), 1) }, "memcpy h2d")
     }
     pub fn d2h_ptr(&self, dst: &mut [u8], src: *mut c_void) -> Result<()> {

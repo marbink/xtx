@@ -147,6 +147,7 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | Sparse-attention prefill kernel: no rescale when the maximum does not change, and no work for tiles that the mask removes | +1.3 % to +1.8 % prefill |
 | Batched PLE projection | About +0.5 % |
 | Sparse-attention prefill kernel: QK loop with the key tile outside (no accumulator copies for skipped tiles) | +2 % at 4k, +5 % at 35k, +10 % at 130k prefill |
+| ROCm 10.2.0 and the compiler option `-mllvm -amdgpu-use-amdgpu-trackers` for the prefill kernels | About +1 % at 4k, +3 % at 35k and 130k warm prefill. Other kernels: no change |
 | Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
@@ -210,7 +211,8 @@ docker run -d --name xtx --device /dev/kfd --device /dev/dri --group-add video -
 You need:
 - Linux with an RX 7900 XTX (gfx1100) and the amdgpu/KFD driver.
 - Docker.
-- A ROCm development image with `hipcc` for gfx1100 (`XTX_IMAGE`). The test scripts also need rocprofv3, g++, python3
+- A ROCm development image with `hipcc` for gfx1100 (`XTX_IMAGE`). The default Dockerfile image is ROCm 10.2.0
+  (`rocm/dev-ubuntu-24.04:10.2.0-full`). ROCm 7.2.1 also works. The test scripts also need rocprofv3, g++, python3
   with numpy, and curl.
 - A Rust toolchain in `./rust-home`. Install it one time with rustup inside the container. Use `CARGO_HOME=/rh/cargo`
   and `RUSTUP_HOME=/rh/rustup`.

@@ -6,6 +6,6 @@ cd "$(dirname "$0")"
 . tools/env.sh
 GP_VOL=""; [ -d "$GGUF_PY" ] && GP_VOL="-v $GGUF_PY:/gp:ro"
 exec docker run --rm --user $(id -u):$(id -g) $XTX_GPU \
-  -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin:/opt/rocm/bin \
+  -e LD_LIBRARY_PATH=/opt/rocm/lib -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin:/opt/rocm/bin \
   -e PYTHONPATH=/gp:/pyenv -e XTX_MODEL="$XTX_MODEL" -e XTX_EXTRA="${XTX_EXTRA:-}" -e XTX_CHECK="${XTX_CHECK:-}" -v $PWD/rust-home:/rh -v $PWD:/w \
   -v "$XTX_MODELS":/models:ro $GP_VOL $PYENV_VOL -w /w "$XTX_IMAGE" "$@"
