@@ -54,6 +54,12 @@ design, measurements, and the options that were tried and rejected.
 - Hyper-connection mixers (four residual streams) have fused decode kernels and token-major prefill kernels.
 - The PLE table (10.7 GiB) stays on SSD. The host reads the rows for each token with `preadv2` and a reader thread
   pool. The reads overlap with the first GPU kernels of the step.
+- The PLE projection of a verify batch or a prefill batch is one batched launch. The result is bit-identical to the
+  single-token path (`XTX_Q4_PLE_BATCH`, on by default).
+- The top-k selection of the sparse-attention indexer uses a 3-pass radix select for large candidate sets
+  (`XTX_Q4_SEL3`, on by default). The selected set is bit-identical to the older kernels.
+- An optional WMMA path for the router, `ple_kv` and `idx_proj` projections (`XTX_Q4_WMMAF`, off by default). It
+  changes the numbers a little, so the default path does not use it.
 
 **Speculative decoding (exact)**
 - The model MTP head makes the drafts (default: 2 drafts for Qwen4). The verify path gives the same result as
@@ -108,15 +114,20 @@ design, measurements, and the options that were tried and rejected.
 All numbers come from one RX 7900 XTX. Every speculative result is identical to plain greedy decoding.
 
 **Decode speed**
-- Plain decode: 146-162 tok/s. MTP with 2 drafts: 250-256 tok/s (21 short prompts, 128 tokens each, earlier build).
-- Latest build, one prompt of the given depth, 128 generated tokens (`decode-bench`, median of 3 runs):
+- Latest build, one prompt of the given depth, 128 generated tokens (`decode-bench`, mean of 2 alternating runs). The
+  table also shows the build of commit `09f34f2`. The generated tokens are identical in both builds. The MTP result
+  is optimistic: `decode-bench` gives a high acceptance.
 
-| Prompt depth | Plain decode | MTP with 2 drafts |
-| --- | --- | --- |
-| 2k | 177 tok/s | 363 tok/s |
-| 32k | 172 tok/s | 308 tok/s |
-| 127k | 166 tok/s | 351 tok/s (before the `attn_output` prefetch) |
-- An agent replay set (98 recorded tool-calling turns, temperature 0): 228-235 tok/s TG and about 3200-3300 tok/s PP.
+| Prompt depth | Plain decode, before | Plain decode, now | MTP2, before | MTP2, now | Warm prefill, before | Warm prefill, now |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4k | 175.8 | 181.5 | 277.9 | 286.6 | 5627 | 5661 |
+| 35k | 171.6 | 178.3 | 367.4 | 382.4 | 4688 | 4725 |
+| 130k | 164.7 | 172.4 | 249.1 | 260.7 | 3922 | 4015 |
+
+  Speeds are in tok/s. "Warm prefill" uses the prefix cache.
+- An agent replay set (98 recorded tool-calling turns, temperature 0, n-gram drafting on, 3 alternating runs):
+  TG 264.7 tok/s before and 272.4 tok/s now (+2.9 %). PP 3279 before and 3341 tok/s now (+1.9 %). The draft
+  acceptance (0.613) and the tool-call quality are identical.
 
 **Gain of the optimisations of the latest passes** (alternating processes, identical output)
 
@@ -133,6 +144,9 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | Verify attention through the selection lists | About +4 % MTP2 at 32k and more |
 | Faster mixer up-phase and routing, `ssm_beta_alpha` in the GDN launch, `ssm_out` prefetch | About +2 % plain, +3 to +4 % MTP2 (each part gives 1 to 2.4 % MTP2) |
 | `attn_output` prefetch | +1.7 to +2.4 % plain, +0.9 to +2.9 % MTP2 |
+| Sparse-attention prefill kernel: no rescale when the maximum does not change, and no work for tiles that the mask removes | +1.3 % to +1.8 % prefill |
+| Batched PLE projection | About +0.5 % |
+| Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
 - Read ceiling 917 GB/s. WMMA f16 peak 115-122 TFLOP/s. A launch in a hipGraph costs 2.7-3.8 us.
@@ -147,8 +161,10 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   loses 3 to 6 %.
 - An exact two-stage LM head, router pruning, forks of the hipGraph, a host flag for the PLE split, and a split of the GDN
   scan over more workgroups: no gain or a loss.
-- A combine that every down workgroup repeats (-16 %), weight prefetch in registers or in L2 inside the mixer, a
-  three-pass radix select, and a chunked GDN prefill scan: no gain or a loss.
+- A combine that every down workgroup repeats (-16 %), weight prefetch in registers or in L2 inside the mixer, and a
+  chunked GDN prefill scan: no gain or a loss.
+- WMMA for the router, `ple_kv` and `idx_proj` (`XTX_Q4_WMMAF`): it is faster, but the numbers change. The replay
+  quality metrics became slightly worse, so it stays off by default.
 - An int8 WMMA path for the prefill MoE GEMM: an ablation shows at most about 4 % of the prefill. `-ub 4096`: the
   prefill is 4 to 9 % slower at 32k and it needs 660 MiB more VRAM.
 
