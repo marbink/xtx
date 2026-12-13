@@ -1906,3 +1906,12 @@ With P = 0 the 4k run lost 2.2 % (waste only x1.6 there). Quality (teacher-force
 KL 0.0038 (16k), 0.0055 (60k), 0.0051 (100k), 0.0048 (133k); top-1 agreement 98.4 / 95.7 / 97.3 / 95.7 %; NLL difference list - mask -0.0014 / -0.0018 / +0.0037 / -0.0004
 (no systematic degradation). The 120k test on a prompt whose last 256 tokens repeat earlier text is not valid (NLL 0.0002).
 The list path is the arithmetic of the decode, so it also reduces the distance between the prefill and the decode.
+
+### 36.1 Faster indexer score for the prefill (`q4b_idx_score4`, bit-identical to `q4b_idx_score3`)
+
+Same tile and the same sequential-d f32 FMA chain per output as `q4b_idx_score3`, so the score rows are equal bit for bit (`xtx idx-score-test`: 0 differing floats
+at 8192 / 32768 / 32771 pools). Two changes: the LDS reads are vectorised (4 consecutive d of a pool in one 8-byte read, of a token row in one 16-byte read; alone -4 %),
+and the query of the next head is read from global memory into registers while the current head is computed (the main gain). Kernel time for 256 tokens:
+8192 pools 263 -> 228 us (-13 %), 32768 pools 790 -> 620 us (-21.5 %). In the model it replaces `q4b_idx_score3` (the indexer score was 8.5 % of the kernel time of the 130k prefill).
+End to end (`XTX_Q4_PFSEL=8192`, 2 rounds): warm prefill 4k 6010 -> 6007 (unchanged), 35k 5657 / 5437 -> 5691 / 5684, 130k 5201 / 5207 -> 5299 / 5288 (+1.7 %); cold 130k 25.06 -> 24.70 s.
+The 21-prompt identity hash stays 328a4b74 and the generated text of the three depths does not change.

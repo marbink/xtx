@@ -496,7 +496,7 @@ impl<'g> Q4<'g> {
             idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
-            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
+            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score4")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(&format!("{}{}", if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" }, if router_bf16_on() { "_rb" } else { "" }))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };

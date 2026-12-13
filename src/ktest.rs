@@ -1320,3 +1320,44 @@ pub fn gdn_chunk_test(a: &[String]) -> Result<()> {
     println!("o rel error by position: first 32 {:.2e}, middle {:.2e}, last 32 {:.2e}", per(0, 32.min(t)), per(t / 2, (t / 2 + 32).min(t)), per(t.saturating_sub(32), t));
     Ok(())
 }
+
+/// `xtx idx-score-test [--reps R] [--hsaco kernels/q4.hsaco]`: q4b_idx_score3 against q4b_idx_score4 (and q4b_idx_score): bit-for-bit
+/// equality of the score rows and the median kernel time for 256 tokens at 8192 / 32768 pools (the prefill sub-batch)
+pub fn idx_score_test(a: &[String]) -> Result<()> {
+    let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(20);
+    let h = Hip::new()?;
+    let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
+    let k3 = h.kernel(&m, "q4b_idx_score3")?;
+    let k4 = h.kernel(&m, "q4b_idx_score4")?;
+    let (nt, ctx) = (256usize, 262144usize);
+    let lds = ctx / 4;
+    let mut seed = 11u64;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let mut bad = 0usize;
+    for &npool in &[8192usize, 32768, 32771] {
+        let pool: Vec<u8> = (0..npool * 128).flat_map(|_| f32_to_f16(lcg(&mut seed) * 0.5).to_le_bytes()).collect();
+        let q: Vec<u8> = (0..nt * 512).flat_map(|_| (lcg(&mut seed) * 0.5).to_le_bytes()).collect();
+        let (pb, qb) = (h.alloc(pool.len())?, h.alloc(q.len())?);
+        h.h2d(&pb, &pool)?; h.h2d(&qb, &q)?;
+        let (s3, s4) = (h.alloc(nt * lds * 4)?, h.alloc(nt * lds * 4)?);
+        h.memset(&s3, 0)?; h.memset(&s4, 0)?;
+        let mut tt = (vec![], vec![]);
+        for rep in 0..reps + 1 {
+            for (i, (k, s)) in [(&k3, &s3), (&k4, &s4)].into_iter().enumerate() {
+                h.record(&e0)?;
+                h.run(k, (npool.div_ceil(96) as u32, nt.div_ceil(32) as u32, 1), 256, &mut Args::new().buf(&pb).buf(&qb).i32(0).i32(nt as i32).i32(npool as i32).i32(lds as i32).buf(s))?;
+                h.record(&e1)?; h.event_sync(&e1)?;
+                if rep > 0 { let t = h.elapsed(&e0, &e1)? as f64 * 1e3; if i == 0 { tt.0.push(t) } else { tt.1.push(t) } }
+            }
+        }
+        let (mut r3, mut r4) = (vec![0u8; nt * lds * 4], vec![0u8; nt * lds * 4]);
+        h.d2h(&mut r3, &s3)?; h.d2h(&mut r4, &s4)?;
+        let diff = r3.chunks(4).zip(r4.chunks(4)).filter(|(x, y)| x != y).count();
+        if diff > 0 { bad += 1; }
+        tt.0.sort_by(|x, y| x.partial_cmp(y).unwrap()); tt.1.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        println!("npool {npool:>6}: score3 {:8.1} us, score4 {:8.1} us ({:+.1} %), differing floats {diff}", tt.0[tt.0.len() / 2], tt.1[tt.1.len() / 2], (tt.1[tt.1.len() / 2] / tt.0[tt.0.len() / 2] - 1.0) * 100.0);
+    }
+    if bad > 0 { bail!("score4 is not bit-identical to score3"); }
+    println!("idx-score-test: bit-identical");
+    Ok(())
+}

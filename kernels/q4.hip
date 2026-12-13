@@ -1881,6 +1881,75 @@ extern "C" __global__ void __launch_bounds__(256) q4b_idx_score3(const _Float16 
             if (tb + tq + 8 * r < nt) scores[(long long)(tb + tq + 8 * r) * lds + j0 + j2 + 32 * p] = sc[p][r];
     }
 }
+// q4b_idx_score3 with vectorised LDS reads: the same tile and the same sequential-d f32 FMA chain per output (bit for bit), but 4
+// consecutive d of a pool (one 8-byte read) and of a token row (one 16-byte read) per LDS instruction instead of one 2- or 4-byte read
+// per value. ks rows are padded to IDX_D + 4 halves (8-byte aligned)
+extern "C" __global__ void __launch_bounds__(256) q4b_idx_score4(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        int t0, int nt, int npool, int lds, float * __restrict__ scores) {
+    constexpr int NP = 3, NT = 4, TP = 32 * NP, TT = 8 * NT;
+    __shared__ __attribute__((aligned(16))) _Float16 ks[TP][IDX_D + 4];
+    __shared__ __attribute__((aligned(16))) float qs[TT][IDX_D];
+    const int tid = threadIdx.x, j0 = blockIdx.x * TP, tb = blockIdx.y * TT;
+    for (int e = tid; e < TP * IDX_D; e += 256) {
+        const int j = e / IDX_D, d = e % IDX_D;
+        ks[j][d] = j0 + j < npool ? pool[(long long)(j0 + j) * IDX_D + d] : (_Float16) 0.f;
+    }
+    const int j2 = tid & 31, tq = tid >> 5;
+    const float w = 1.f / sqrtf((float) IDX_D);
+    float sc[NP][NT] = {};
+    // the query of the next head is read from global memory into registers while the current head is computed
+    constexpr int NQ = TT * IDX_D / 256;
+    float qn[NQ];
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+        const int e = tid + 256 * i, tt = e / IDX_D, d = e % IDX_D;
+        qn[i] = tb + tt < nt ? q[(long long)(t0 + tb + tt) * 512 + d] : 0.f;
+    }
+    for (int hh = 0; hh < IDX_H; ++hh) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) qs[(tid + 256 * i) / IDX_D][(tid + 256 * i) % IDX_D] = qn[i];
+        __syncthreads();
+        if (hh + 1 < IDX_H) {
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) {
+                const int e = tid + 256 * i, tt = e / IDX_D, d = e % IDX_D;
+                qn[i] = tb + tt < nt ? q[(long long)(t0 + tb + tt) * 512 + (hh + 1) * IDX_D + d] : 0.f;
+            }
+        }
+        float a[NP][NT] = {};
+#pragma unroll 2
+        for (int d = 0; d < IDX_D; d += 4) {
+            float k[NP][4];
+#pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                const uint2 kv = *(const uint2 *) &ks[j2 + 32 * p][d];
+                const _Float16 * kh = (const _Float16 *) &kv;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) k[p][e] = (float) kh[e];
+            }
+#pragma unroll
+            for (int r = 0; r < NT; ++r) {
+                const float4 qv = *(const float4 *) &qs[tq + 8 * r][d];
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+#pragma unroll
+                    for (int p = 0; p < NP; ++p) a[p][r] += (&qv.x)[e] * k[p][e];
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < NP; ++p)
+#pragma unroll
+            for (int r = 0; r < NT; ++r) sc[p][r] += fmaxf(a[p][r], 0.f) * w;
+    }
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        if (j0 + j2 + 32 * p >= npool) continue;
+#pragma unroll
+        for (int r = 0; r < NT; ++r)
+            if (tb + tq + 8 * r < nt) scores[(long long)(tb + tq + 8 * r) * lds + j0 + j2 + 32 * p] = sc[p][r];
+    }
+}
 // per-token top-k pool selection as q4_idx_select, written as a bitmask over the pools: mask[t][w] bit b = pool 32w + b
 // selected (n_vis <= topk: all). grid nt x 1024; token t of the call = batch row t0 + t at position pos0 + t0 + t
 extern "C" __global__ void __launch_bounds__(1024) q4b_idx_select(const float * __restrict__ scores, int lds,
