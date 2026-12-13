@@ -106,7 +106,7 @@ impl VBufs {
         };
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
-            let nsp = QSA_SCR / 256;
+            let nsp = crate::q4model::qsa_nsp();
             let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=5).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?, ks: a(bm * 2 * hsk)?, vs: a(bm * 2 * hsv)?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
@@ -367,7 +367,7 @@ impl<'g> Q4<'g> {
             self.run(h, &va.prep, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
                 .buf(&vb.posv).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
         }
-        let nsp = QSA_SCR / 256;
+        let nsp = crate::q4model::qsa_nsp();
         let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
         let ldg = ly.qkv.nrows;
         if self.qsa_short.get() {
@@ -883,13 +883,15 @@ pub struct Spec {
     pub last_nd: usize,
     /// idea N1: host n-gram (prompt lookup) drafts gated against the MTP drafts (XTX_Q4_NGRAM=1); None: MTP drafts only
     pub ng: Option<crate::ngdraft::NgDraft>,
+    /// idea 7 (XTX_Q4_TCDEPTH=D): (<tool_call> id, </tool_call> id, D): rounds inside an open tool call draft D tokens (D > nd)
+    pub tcd: Option<(i32, i32, usize)>,
 }
 impl Spec {
     pub fn new(m: &Q4, h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0, ng: None })
+        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0, ng: None, tcd: None })
     }
     /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
@@ -907,6 +909,24 @@ impl Spec {
     }
     /// start of a generation: the adaptive policy forgets its acceptance history
     pub fn reset(&mut self) { self.pol.reset(); if let Some(n) = self.ng.as_mut() { n.reset(); } }
+    /// XTX_Q4_TCDEPTH=D: inside a tool call (after <tool_call>, before </tool_call>) the rounds draft D tokens instead of the
+    /// policy's count; the text in a call (names, tags, JSON keys) is more predictable. The verify is exact for every D.
+    pub fn with_tool_depth(mut self, tc: i32, tce: i32) -> Self {
+        if let Some(d) = std::env::var("XTX_Q4_TCDEPTH").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&d| d >= 1 && d < BMAX) {
+            self.nd = self.nd.max(d);
+            self.tcd = Some((tc, tce, d));
+            println!("tool-call draft depth: {d} inside <tool_call> (else {})", self.pol.describe());
+        }
+        self
+    }
+    /// is the position after `pending` inside an open tool call (the last of the two tags in the last 8192 tokens is the open one)
+    fn in_tool_call(&self, hist: &[i32], pending: i32) -> bool {
+        let Some((tc, tce, _)) = self.tcd else { return false };
+        if pending == tc { return true; }
+        if pending == tce { return false; }
+        for &t in hist.iter().rev().take(8192) { if t == tc { return true; } if t == tce { return false; } }
+        false
+    }
     /// XTX_Q4_NGRAM=1 / --ngram (src/ngdraft.rs): n-gram drafts of up to D <= BMAX - 1 tokens, verified like the MTP drafts
     pub fn with_ngram(mut self, a: &[String]) -> Result<Self> {
         self.ng = crate::ngdraft::NgDraft::from_env(a, BMAX - 1)?;
@@ -971,7 +991,7 @@ impl Spec {
         let vb = m.vb();
         let pos = hist.len() + m.pos_shift.get();
         // draft count of this round (test-forced drafts: always nd; n-gram drafts: their length); never past the context end
-        let nd = if ng_round { forced.unwrap().len() } else if forced.is_some() { self.nd } else { self.pol.choose(pos).min(self.nd) }.min(m.ctx.saturating_sub(pos + 1));
+        let nd = if ng_round { forced.unwrap().len() } else if forced.is_some() { self.nd } else if self.tcd.is_some() && self.in_tool_call(hist, pending) { self.tcd.unwrap().2 } else { self.pol.choose(pos).min(self.nd) }.min(m.ctx.saturating_sub(pos + 1));
         let nd_drafted = nd;
         let nb = nd + 1;
         let nv = m.vocab() as i32;

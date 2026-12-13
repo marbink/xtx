@@ -1927,3 +1927,29 @@ Measured and not built (2026-12-13, 130k prefill, rocprofv3): (a) a dedicated ke
 with ONE list for all tokens (perfect cache reuse, debug run) takes 472 us (-12 %): it is bound by compute / latency, not by the bytes read; sharing tiles between a pair of tokens
 could give at most ~3 % of the prefill and makes the result depend on the pair mate. (b) the WMMA split indexer score with an exact re-score of the pools near the threshold: ceiling ~2.5 %,
 three kernels and an error bound to prove. (c) the prefetch trick for `q4b_mix4` / `q4b_hc_pre4w`: they read ~640 GB/s (memory bound).
+
+## 37. Last A/B round (2026-12-13): cache policy, attention split, tool-call draft depth, PLE page cache
+
+All runs: GPU free of other work, alternating variants, 2 rounds (decode-bench: 4k / 35k / 130k) or 3 rounds (replay), text hashes compared.
+
+**Kept: `XTX_Q4_IC` is now ON by default** (`XTX_Q4_IC=0` turns it off). The non-temporal weight loads of the Qwen4 decode / MTP GEMVs.
+Decode-bench plain +0.5..1.0 % at 4k and 35k (181.3 -> 182.2 / 180.9 -> 182.5; 178.4 -> 180.1 / 178.5 -> 180.1), MTP2 +0.4..0.7 %, 130k equal
+within noise (173.4 / 278.6 against 174.6 / 278.4 in the second round); replay TG 277.4 -> 278.2 (+0.3 %), TTFT median -1.4 %, same text, same acceptance (62.1 %).
+The earlier rejection (section 12.8, mix -0.5 %) was measured before the later prefetch changes. Identity gate with it on: hash 328a4b74, 129 compared, 0 differing.
+
+**No effect (defaults stay):** `XTX_IC` groups (default / none / +kv): 4k and 35k equal within 0.3 %, 130k inside the noise. `XTX_Q4_ATTPF`: 96 stays the best
+(0: -0.7..-1.0 % plain, 192: -1.7..-2 % plain, at all three depths).
+
+**Noise note:** at 130k the decode-bench tg falls into two groups (about 173 / 279 and 167 / 263 tok/s) that do not depend on the setting; a difference below 4 % at 130k cannot be assigned
+to a switch. Use 2 or more rounds and compare inside the fast group.
+
+**Rejected: `XTX_Q4_QSASPLIT=18|36`** (splits of the QSA decode / verify attention, default 9 = QSA_SCR / 256; kept as a measurement switch). Plain +0.3..1.1 %,
+but the text changes (the merge order changes), so the MTP2 figure moves with the acceptance (+4.9 % at 4k, +12 % at 130k in decode-bench, text different; 36: -14 % at 4k). Replay: TG
+277.4 -> 274.0 (-1.2 %), acceptance 62.1 -> 59.7 %.
+
+**Rejected: `XTX_Q4_TCDEPTH=3|4`** (idea 7, off by default): inside an open `<tool_call>` the rounds draft 3 or 4 tokens instead of 2. Replay (3 rounds): TG 278.4 -> 273.6 (-1.7 %) / 272.1 (-2.2 %),
+acceptance 62.1 -> 59.9 / 56.7 %, TTFT unchanged. The third and fourth drafts in a call are not accepted often enough to pay the wider verify.
+
+**Idea 8, PLE stalls on real text: none.** 21 real prompts, `generate --mtp 2`, table page cache as is (2..24 % cached), after `cat` of the table (91.5 % cached) and
+with `--ple-evict` (1.9 %): decode 298.5 / 297.7 / 298.2 and 298.4 / 298.1 / 298.0 tok/s. The host gather is hidden behind part A of the step. Note: the system page cache holds 10.9 GiB of the
+weights split (already on the GPU) and only 0.3..3 % of the PLE split in a long-running server; this costs nothing measurable.

@@ -554,7 +554,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let dec = Decoder::new(&m, &h, graphs)?;
     let spec = if nd > 0 {
         let dh = m.draft_head_args(&h, a)?;
-        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?;
+        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
         println!("mtp: {nd} drafts per round ({})", sp.pol.describe());
         Some(sp)
     } else { None };

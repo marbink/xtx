@@ -413,9 +413,9 @@ pub struct Smp {
 /// MTP-only weights: eh_proj Q4_K [4096 -> 2048], enorm [2048], hnorm [8192], the MTP head mixer
 struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
 
-/// XTX_Q4_IC=1: apply the XTX_IC cache policy (non-temporal weight GEMVs) to the Qwen4 decode / MTP paths (default off
-/// until a full-model window shows a gain: on partial models it measured within +-2 %)
-pub(crate) fn q4_ic() -> bool { std::env::var("XTX_Q4_IC").map(|v| v == "1").unwrap_or(false) }
+/// XTX_Q4_IC: apply the XTX_IC cache policy (non-temporal weight GEMVs) to the Qwen4 decode / MTP paths. Default ON since the
+/// 2026-12-13 window (decode-bench plain +0.5..1 % at 4k / 35k, replay TG +0.3 %, TTFT -1.4 %, same text); XTX_Q4_IC=0: off
+pub(crate) fn q4_ic() -> bool { std::env::var("XTX_Q4_IC").map(|v| v != "0").unwrap_or(true) }
 
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
 /// prefill hc mixers (docs/QWEN4.md 21; bit-identical; default on since the 2026-12-06 window, XTX_Q4_HCPF=0: old kernels)
@@ -459,6 +459,12 @@ pub const QSA_SHORT_MAX: usize = 2050;
 
 /// compact K / V scratch of the QSA attention: 512 pools x 4 + 3 tail cells, rounded up to the 256-cell split unit
 const QSA_SCR: usize = 2304;
+/// splits of the QSA decode / verify attention (default QSA_SCR / 256 = 9; XTX_Q4_QSASPLIT=18|36: more, shorter workgroups,
+/// 18 workgroups of one 96-CU GPU is a low fill; the merge order changes, so results differ at rounding level)
+pub(crate) fn qsa_nsp() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_QSASPLIT").ok().and_then(|v| v.parse().ok()).filter(|&v| (1..=64).contains(&v)).unwrap_or(QSA_SCR / 256))
+}
 
 impl<'g> Q4<'g> {
     /// `ple`: Some(true) = require the table, Some(false) = off, None = auto (on if the table is present)
@@ -644,7 +650,7 @@ impl<'g> Q4<'g> {
             lf: a(sz(256))?, gate: a(sz(HD))?, mf: a(sz(D))?, mq: a(D)?, md: a(sz(D / 32))?, proj: a(sz(12288))?, ab: a(sz(64))?,
             of: a(sz(4096))?, oq: a(4096)?, od: a(sz(128))?, y: a(sz(9 * D))?, router: a(sz(257))?, ids: a(4 * 8)?, wts: a(sz(9))?,
             gu: a(sz(8 * 1024))?, gus: a(sz(1024))?, aq: a(9 * 512)?, ad: a(sz(9 * 16))?, af: a(sz(9 * 512))?,
-            q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit.max(QSA_SCR / 256) * 256))?, pml: a(sz(16 * nsplit.max(QSA_SCR / 256) * 2))?,
+            q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit.max(qsa_nsp()) * 256))?, pml: a(sz(16 * nsplit.max(qsa_nsp()) * 2))?,
             logits: a(sz(hp.n_vocab))?,
             tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?, err: a(16)?,
             conv: a(n_gdn.max(1) * sz(RING * 8192))?, state: a(n_gdn.max(1) * sz(gstride))?,
@@ -931,7 +937,7 @@ impl<'g> Q4<'g> {
         // the same split count as the scratch, the token position = the selection's last cell: bit-identical
         let (akc, avc, actx, apos, ansplit) = if self.qsa {
             self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl, mf, pre)?;
-            if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, QSA_SCR / 256) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), QSA_SCR / 256) }
+            if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, qsa_nsp()) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), qsa_nsp()) }
         } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
         let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
         self.launches.set(self.launches.get() + 1);
