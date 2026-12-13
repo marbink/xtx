@@ -1640,9 +1640,9 @@ impl<'g> Q4<'g> {
     }
 }
 
-/// XTX_Q4_PFSEL=P (off by default): a prefill batch whose first position is >= P attends through per-token selection lists (the decode / verify
+/// XTX_Q4_PFSEL=P (default 8192; "off" = the exact mask path everywhere): a prefill batch whose first position is >= P attends through per-token selection lists (the decode / verify
 /// kernels: fdxs_sel over the 512 kept pools + the tail, attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
-pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX)) }
+pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").map(|v| v.parse().unwrap_or(usize::MAX)).unwrap_or(8192)) }
 /// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
 pub fn no_short() -> bool { std::env::var("XTX_Q4_SHORT").map(|v| v == "0").unwrap_or(false) }
 

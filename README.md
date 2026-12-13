@@ -63,6 +63,10 @@ design, measurements, and the options that were tried and rejected.
   another order of the sums, so its result is NOT bit-identical to the sequential scan: the relative error of one batch is
   about 4e-4, and it does not grow along the batch. The text that the model generates can differ from the older builds.
   Speculative decoding stays identical to plain greedy decoding in the same build.
+- For a prefill batch that starts at position 8192 or later, the sparse attention reads the keys through one selection list for each token
+  (`XTX_Q4_PFSEL=P`, P = 8192 by default; `XTX_Q4_PFSEL=off` selects the mask path of the older builds). It uses the decode
+  kernels, so its result is NOT bit-identical to the mask path: the KL divergence is about 0.005 and the NLL does not change.
+  The text that the model generates can differ from the older builds. Batches that start below position 8192 do not change.
 - An optional WMMA path for the router, `ple_kv` and `idx_proj` projections (`XTX_Q4_WMMAF`, off by default). It
   changes the numbers a little, so the default path does not use it.
 
@@ -155,6 +159,7 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | ROCm 10.2.0 and the compiler option `-mllvm -amdgpu-use-amdgpu-trackers` for the prefill kernels | About +1 % at 4k, +3 % at 35k and 130k warm prefill. Other kernels: no change |
 | Prefill GEMM of Q6_K weights: the loads and the dequantisation of the next K step overlap the WMMA of the current one (`XTX_GEMM_PF`) | +3 % at 4k, +2.4 % at 35k, +1.8 % at 130k warm prefill (GEMM alone -15 % to -27 %) |
 | Gated DeltaNet prefill scan in chunks of 32 tokens on WMMA (`XTX_GDN_CHUNK`, on by default; not bit-identical) | Kernel -45 % (0.86 to 0.47 ms for 2048 tokens). Warm prefill +4.5 % at 4k, +3.7 % at 35k, +3.3 % at 130k. Cold prefill +0.8 %, +1.8 %, +2.8 %. Replay: pp +4.3 %, TTFT -3 %, tg and tool-call quality unchanged |
+| Sparse prefill attention through one selection list for each token from position 8192 (`XTX_Q4_PFSEL`, on by default; not bit-identical) | The mask path runs 2.4 to 3.6 times more keys than one token uses (4k: 1.6). Cold prefill +3.5 % at 35k and +9.2 % at 130k (TTFT -2.3 s). 4k does not change. KL about 0.005 |
 | Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
@@ -170,8 +175,10 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   loses 3 to 6 %.
 - An exact two-stage LM head, router pruning, forks of the hipGraph, a host flag for the PLE split, and a split of the GDN
   scan over more workgroups: no gain or a loss.
-- A combine that every down workgroup repeats (-16 %), weight prefetch in registers or in L2 inside the mixer, and a
-  chunked GDN prefill scan: no gain or a loss.
+- A combine that every down workgroup repeats (-16 %), and weight prefetch in registers or in L2 inside the mixer: no gain
+  or a loss.
+- A verify width that follows the top-2 margin of the draft head (`XTX_Q4_MARGIN`, off): the margin predicts the acceptance well,
+  but one verify row costs only 0.8 ms and the host waits for the drafts, so the gain is at most 2 %. MTP3 with it: -0.7 %.
 - The same prefetch for the other weight types (`XTX_GEMM_PF=all`): the Q8_0 GEMMs get 9 to 11 % slower and the MoE GEMMs
   (IQ3_XXS, IQ3_S, IQ4_XS, Q4_K) change by -1 % to +6 %, so it is off for them.
 - Full-row fragment loads in the sparse-attention prefill kernel (`XTX_Q4_FATTN_PT=2` or `3`): at most +2 % alone and
