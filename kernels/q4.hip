@@ -1909,6 +1909,14 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_idx_select(const float * 
     for (int w = t; w < nw; w += 1024) mrow[w] = w < nwv ? gtb[w] : 0u;
 }
 
+// prefill over per-token selection lists (XTX_Q4_PFSEL): the list rows of the decode / verify select (q4_idx_select3: sel[0] = compact key
+// groups, sel[1] = compact position, sel[2..] = pool ids, the incomplete tail pool last) for the nt tokens t0.. of a sub-batch; score row tk
+extern "C" __global__ void __launch_bounds__(1024) q4b_idx_sel_list(const float * __restrict__ scores, int lds, const int * __restrict__ posp,
+        int t0, int topk, int * __restrict__ sel, int sels) {
+    const int tk = blockIdx.x;
+    idx_select_impl3(scores + (long long) tk * lds, posp[0] + t0 + tk, topk, sel + (long long) tk * sels);
+}
+
 // ================================================================ MTP verify / draft kernels (phase 3b, Q6)
 // Verify runs B <= 5 tokens through the trunk with kernels whose per-token arithmetic is that of the batch-1 decode
 // kernels above (same impl functions / same operation order), so every verify row is bit-identical to a decode step.

@@ -304,12 +304,12 @@ impl PK {
             .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).i64(kts as i64).i64(vts as i64).i32(nsplit as i32).ptr(po).ptr(pml)
             .ptr(pf.0).i64(pf.1))
     }
-    /// fdxs_sel_hh over nt (1..=5) tokens: caches kc / vc of the layer (head strides hsk / hsv), token t's compact keys through
+    /// fdxs_sel_hh over nt tokens (the verify: 1..=5; the prefill XTX_Q4_PFSEL: up to a sub-batch): caches kc / vc of the layer (head strides hsk / hsv), token t's compact keys through
     /// the list sel + t sels (positions posp[t pst])
     #[allow(clippy::too_many_arguments)]
     pub fn fdxs_sel(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
                 posp: *mut c_void, pst: usize, sel: *mut c_void, sels: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
-        if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
+        if nt == 0 { bail!("decode attention: no tokens"); }
         h.run(&self.fdxs_sel[kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
             .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).ptr(sel).i32(sels as i32).i32(nsplit as i32).ptr(po).ptr(pml)
             .ptr(pf.0).i64(pf.1))

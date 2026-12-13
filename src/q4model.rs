@@ -251,7 +251,7 @@ struct K {
     idx_prep: Kernel, attn_idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
     // batched prefill (phase 3b)
     b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_mix: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
-    b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel,
+    b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel, b_idx_sel_list: Kernel,
     // prefill hc mixers, combine of a MoE output token-major (docs/QWEN4.md 21; bit-identical to b_hc_pre)
     b_hc_pre4w: Kernel, b_mix4: Kernel,
 }
@@ -496,7 +496,7 @@ impl<'g> Q4<'g> {
             idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
-            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?,
+            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score3")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(&format!("{}{}", if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" }, if router_bf16_on() { "_rb" } else { "" }))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
         };
@@ -1372,6 +1372,7 @@ impl<'g> Q4<'g> {
                     pk.prep(h, self.kv, x.proj, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, posp, self.ctx, u, x.q16,
                             1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
                     let mut masked = false;
+                    let mut sel_att = false;
                     if self.qsa {
                         let (raw, pool) = (p(b.idxr.ptr, kvl * self.ctx * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
                         let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa").tok(u));
@@ -1381,7 +1382,42 @@ impl<'g> Q4<'g> {
                             .ptr(posp).ptr(x.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
                         self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.ikn)).ptr(raw).ptr(pool)
                             .ptr(posp).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
-                        if pos0 + u - 1 > QSA_SHORT_MAX || no_short() {
+                        if (pos0 + u - 1 > QSA_SHORT_MAX || no_short()) && pos0 >= pfsel_min() {
+                            sel_att = true;
+                            const SELS: usize = 520;
+                            let topk = self.hp.idx_top_k / self.hp.kpool;
+                            let lds = self.ctx / 4;
+                            let cap = (u * self.ctx / 32) / (SELS * 4);          // the sel rows live in the (unused) mask buffer
+                            let sbx = x.sb.min(cap).max(1);
+                            let mut t0 = 0;
+                            while t0 < u {
+                                let nt = (u - t0).min(sbx);
+                                let npool = (pos0 + t0 + nt) >> 2;
+                                if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
+                                    let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
+                                    let (ks, gx, gy) = if idxt_on() { (&self.k.b_idx_score3, npool.div_ceil(96), nt.div_ceil(32)) } else { (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)) };
+                                    self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
+                                        .ptr(x.qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(x.scores))?;
+                                }
+                                {
+                                    let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
+                                    self.run(h, &self.k.b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
+                                        .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(SELS as i32))?;
+                                }
+                                let nsp = (u / nt).clamp(1, 8);
+                                let selp = p(x.mask, 4);
+                                {
+                                    let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
+                                    self.launches.set(self.launches.get() + 1);
+                                    pk.fdxs_sel(h, self.kv, p(x.q16, t0 * 16 * 256 * 2), kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, nt, selp, SELS, x.mask, SELS, nsp,
+                                                x.po, x.pml, crate::prefill::PF_NONE)?;
+                                }
+                                let _o = prof::op(|| Op::new("attn_merge").tok(nt));
+                                self.run(h, &pk.merge_bs, (16, nt as u32, 1), 256, &mut Args::new().ptr(x.po).ptr(x.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
+                                    .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32).ptr(null()).ptr(p(x.o16, t0 * 4096 * 2)).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
+                                t0 += nt;
+                            }
+                        } else if pos0 + u - 1 > QSA_SHORT_MAX || no_short() {
                             masked = true;
                             let topk = self.hp.idx_top_k / self.hp.kpool;
                             let nw = self.ctx / 128;
@@ -1399,20 +1435,47 @@ impl<'g> Q4<'g> {
                                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
                                 self.run(h, &self.k.b_idx_select, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
                                     .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(nw as i32))?;
+                                if std::env::var("XTX_Q4_MASKSTAT").is_ok() {
+                                    // debug: kept 16-key tiles per token pair (the work of fattn_qsa) against the keys one token keeps (<= 2048 + tail)
+                                    static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                                    let c = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if c % 40 == 7 {
+                                        h.stream_sync()?;
+                                        let mut buf = vec![0u8; nt * nw * 4];
+                                        h.d2h_ptr(&mut buf, unsafe { (x.mask as *mut u32).add(t0 * nw) } as *mut c_void)?;
+                                        let w = |r: usize, i: usize| u32::from_le_bytes(buf[(r * nw + i) * 4..(r * nw + i) * 4 + 4].try_into().unwrap());
+                                        let (mut tiles, mut pools1, mut npair, mut union_pools) = (0usize, 0usize, 0usize, 0usize);
+                                        let mut r = 0;
+                                        while r + 1 < nt {
+                                            let pos = pos0 + t0 + r; let np = (pos + 1) >> 2;
+                                            let mut kept = vec![false; np + 1];
+                                            for i in 0..nw { let (a, b) = (w(r, i), w(r + 1, i)); pools1 += (a.count_ones() + b.count_ones()) as usize; union_pools += (a | b).count_ones() as usize;
+                                                for bit in 0..32 { if (a | b) >> bit & 1 != 0 && i * 32 + bit <= np { kept[i * 32 + bit] = true; } } }
+                                            for g in np.saturating_sub(4)..=np { if g < kept.len() { kept[g] = true; } }
+                                            tiles += kept.chunks(4).filter(|c| c.iter().any(|&b| b)).count();
+                                            npair += 1; r += 2;
+                                        }
+                                        if npair > 0 { eprintln!("maskstat pos {} pairs {} tiles/pair {:.0} (keys {:.0}) pools/token {:.0} union/pair {:.0} waste x{:.2}", pos0 + t0, npair, tiles as f64 / npair as f64, 16.0 * tiles as f64 / npair as f64,
+                                            pools1 as f64 / (2 * npair) as f64, union_pools as f64 / npair as f64, 16.0 * tiles as f64 / npair as f64 / 2051.0); }
+                                    }
+                                }
                                 t0 += nt;
                             }
                         }
                     }
                     let _o = prof::op(|| Op::new("attn").kv((self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64, u, crate::model::ATT_FPK, posp));
                     self.launches.set(self.launches.get() + 2);
-                    if masked {
+                    if sel_att {
+                    } else if masked {
                         pk.fattn_qsa(h, self.kv, x.q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, u, posp, x.po, x.pml, x.mask, self.ctx / 128)?;
                     } else {
                         pk.fattn(h, self.kv, x.q16, kcl, vcl, self.ctx, u, posp, 1, x.po, x.pml)?;
                     }
+                    if !sel_att {
                     let _o = prof::op(|| Op::new("attn_merge").tok(u));
                     self.run(h, &pk.merge, (16, u as u32, 1), 256, &mut Args::new().ptr(x.po).ptr(x.pml).i32(1).i32(u as i32).ptr(posp)
                         .ptr(x.proj).i32(ly.qkv.nrows as i32).ptr(null()).ptr(x.o16).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
+                    }
                     let _o = prof::op(|| wop("attn_out", &ly.wo).tok(u));
                     gemm(base, &ly.wo, ly.wo.nrows, x.o16, ly.wo.k, x.y, D)?;
                     d(&format!("attn_output-{il}"), x.y, D)?;
@@ -1577,6 +1640,9 @@ impl<'g> Q4<'g> {
     }
 }
 
+/// XTX_Q4_PFSEL=P (off by default): a prefill batch whose first position is >= P attends through per-token selection lists (the decode / verify
+/// kernels: fdxs_sel over the 512 kept pools + the tail, attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
+pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX)) }
 /// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
 pub fn no_short() -> bool { std::env::var("XTX_Q4_SHORT").map(|v| v == "0").unwrap_or(false) }
 

@@ -1882,3 +1882,27 @@ T = 3 + T1 = 1: 263.9 (-1.6 %), acceptance 67.9 %. MTP3 (`--spec-draft-n-max 3`)
 acceptance 66.9 %). pp and TTFT unchanged (233-234 ms median). With the real 0.8 ms per column the ceiling of the idea is about +2 %, and the wait of the host for the drafts
 (the GPU idles for a moment in every round) costs about as much. Not kept on by default; the code stays as an opt-in for another model (a model with a more expensive verify row
 or a lower draft acceptance). To make it pay, the decision would have to be taken on the device (hipGraph has no conditional node on this ROCm).
+
+## 36. Prefill attention through per-token selection lists (`XTX_Q4_PFSEL=P`, opt-in)
+
+The QSA prefill (`fattn_qsa`) runs a pair of tokens over the UNION of their kept 4-key pools, in whole 16-key tiles. Measured on a real prompt
+(`XTX_Q4_MASKSTAT=1`, one layer, 128 pairs per ubatch): the tiles run per pair grow from 209 (3.8k, 3348 keys) to 303 (8k), 377 (16k), 399 (33k),
+418 (59k), 481 (102k) and 456 (127k, 7289 keys), against the 2051 keys one token uses (512 pools + the tail): waste x1.6 at 4k, x2.4 at 8k,
+x3.1 at 33k, x3.6 at 127k. A study of the sparse prefill of the public Maggus407 repository (flat curve: they run a constant 2051 keys per token from a per-token list) led to this.
+
+`XTX_Q4_PFSEL=P`: a prefill batch whose first position is >= P selects the pools of each token into a list (`q4b_idx_sel_list`, the select of the
+decode / verify) and attends through the lists with the decode kernels (`fdxs_sel_hh`, up to 8 splits per token, `attn_merge_bs`), sub-batches of 256 tokens. No mask,
+no pair union, independent of the chunk boundaries; the arithmetic is that of the decode, so the result is NOT bit-identical to the mask path.
+
+A/B (replay of decode-bench, ub 2048, 2 alternating rounds, `XTX_Q4_PFSEL=8192` against off; pp tok/s, tg tok/s):
+
+| depth | pp cold (s) off -> on | pp warm off -> on | tg plain | text |
+|---|---|---|---|---|
+| 4k | 0.73-1.07 -> 0.98-0.99 (noise) | 6041 / 5978 -> 6010 / 6008 | 171 -> 170 | identical |
+| 35k | 6.70 -> 6.48 (+3.5 %) | 5431 / 5433 -> 5657 / 5437 | 173.7 -> 174.4 | identical |
+| 130k | 27.35 -> 25.06 (+9.2 %) | 4783 -> 5204 (+8.8 %) | 161.3 -> 163.0 | changes |
+
+With P = 0 the 4k run lost 2.2 % (waste only x1.6 there). Quality (teacher-forced, last 256 positions, mask against list, same build):
+KL 0.0038 (16k), 0.0055 (60k), 0.0051 (100k), 0.0048 (133k); top-1 agreement 98.4 / 95.7 / 97.3 / 95.7 %; NLL difference list - mask -0.0014 / -0.0018 / +0.0037 / -0.0004
+(no systematic degradation). The 120k test on a prompt whose last 256 tokens repeat earlier text is not valid (NLL 0.0002).
+The list path is the arithmetic of the decode, so it also reduces the distance between the prefill and the decode.
