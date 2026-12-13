@@ -1361,3 +1361,68 @@ pub fn idx_score_test(a: &[String]) -> Result<()> {
     println!("idx-score-test: bit-identical");
     Ok(())
 }
+
+/// `xtx fdx-sel-test [--reps R] [--nt N] [--kernels a,b,..]`: times the prefill list attention kernels (default `fdxs_sel_hh`; the first is the
+/// reference, the others must match it bit for bit):
+/// random f16 caches (ctx 133120), per-token lists of 512 pools + the tail drawn from a slowly moving hot set (as consecutive tokens
+/// of a prompt), nt tokens, 8 splits: bit-identical po / pml, and the median kernel time of both.
+pub fn fdx_sel_test(a: &[String]) -> Result<()> {
+    let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(30);
+    let nt: usize = opt(a, "--nt").map(|v| v.parse()).transpose()?.unwrap_or(256);
+    let h = Hip::new()?;
+    let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/prefill.hsaco"))?)?;
+    let names: Vec<&str> = opt(a, "--kernels").unwrap_or("fdxs_sel_hh").split(',').collect();
+    let ks: Vec<_> = names.iter().map(|n| h.kernel(&m, n)).collect::<Result<_>>()?;
+    let (ctx, nsplit, sels) = (133120usize, 8usize, 520usize);
+    let (hsk, hsv) = (ctx * 512, ctx * 512);
+    let mut seed = 5u64;
+    let kc: Vec<u8> = (0..2 * hsk / 2).flat_map(|_| f32_to_f16(lcg(&mut seed) * 0.3).to_le_bytes()).collect();
+    let vc: Vec<u8> = (0..2 * hsv / 2).flat_map(|_| f32_to_f16(lcg(&mut seed) * 0.3).to_le_bytes()).collect();
+    let q: Vec<u8> = (0..nt * 16 * 256).flat_map(|_| f32_to_f16(lcg(&mut seed) * 0.3).to_le_bytes()).collect();
+    let npool = ctx / 4;
+    let mut sel = vec![0i32; nt * sels];
+    let mut hot: Vec<i32> = (0..700).map(|_| ((lcg(&mut seed) * 0.5 + 0.5) * (npool - 1) as f32) as i32).collect();
+    for t in 0..nt {
+        for _ in 0..8 { let i = ((lcg(&mut seed) * 0.5 + 0.5) * 699.0) as usize; hot[i] = ((lcg(&mut seed) * 0.5 + 0.5) * (npool - 1) as f32) as i32; }
+        let mut pick: Vec<i32> = hot.clone(); pick.sort(); pick.dedup(); pick.truncate(512);
+        let tl = &mut sel[t * sels..(t + 1) * sels];
+        tl[0] = pick.len() as i32 + 1; tl[1] = (pick.len() as i32 + 1) * 4 - 1;
+        for (j, p) in pick.iter().enumerate() { tl[2 + j] = *p; }
+        tl[2 + pick.len()] = (npool - 1) as i32;
+    }
+    let (kb, vb, qb, sb) = (h.alloc(kc.len())?, h.alloc(vc.len())?, h.alloc(q.len())?, h.alloc(sel.len() * 4)?);
+    h.h2d(&kb, &kc)?; h.h2d(&vb, &vc)?; h.h2d(&qb, &q)?;
+    h.h2d(&sb, &sel.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    let nk = names.len();
+    let po: Vec<_> = (0..nk).map(|_| h.alloc(nt * nsplit * 16 * 256 * 4)).collect::<Result<_>>()?;
+    let pml: Vec<_> = (0..nk).map(|_| h.alloc(nt * nsplit * 16 * 2 * 4)).collect::<Result<_>>()?;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let mut tt: Vec<Vec<f64>> = vec![vec![]; nk];
+    for rep in 0..reps + 1 {
+        for i in 0..nk {
+            h.memset(&po[i], 0)?; h.memset(&pml[i], 0)?;
+            h.record(&e0)?;
+            h.run(&ks[i], (nt as u32, 2, nsplit as u32), 128, &mut Args::new().buf(&qb).buf(&kb).buf(&vb).i64(hsk as i64).i64(hsv as i64)
+                .i32(ctx as i32).i32(nt as i32).ptr(unsafe { (sb.ptr as *mut u8).add(4) } as *mut _).i32(sels as i32).buf(&sb).i32(sels as i32).i32(nsplit as i32)
+                .buf(&po[i]).buf(&pml[i]).ptr(std::ptr::null_mut()).i64(0))?;
+            h.record(&e1)?; h.event_sync(&e1)?;
+            if rep > 0 { tt[i].push(h.elapsed(&e0, &e1)? as f64 * 1e3); }
+        }
+    }
+    let mut diff = 0usize;
+    let n0 = nt * nsplit * 16 * 256 * 4; let n1 = nt * nsplit * 16 * 2 * 4;
+    let (mut b0, mut b1) = (vec![0u8; n0], vec![0u8; n1]);
+    h.d2h(&mut b0, &po[0])?; h.d2h(&mut b1, &pml[0])?;
+    for i in 0..nk {
+        let (mut x, mut y) = (vec![0u8; n0], vec![0u8; n1]);
+        h.d2h(&mut x, &po[i])?; h.d2h(&mut y, &pml[i])?;
+        let d = x.chunks(4).zip(b0.chunks(4)).filter(|(p, r)| p != r).count() + y.chunks(4).zip(b1.chunks(4)).filter(|(p, r)| p != r).count();
+        diff += d;
+        tt[i].sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let (m0, mi) = (tt[0][tt[0].len() / 2], tt[i][tt[i].len() / 2]);
+        println!("{:>18} {mi:8.1} us ({:+.1} %), differing floats {d}", names[i], (mi / m0 - 1.0) * 100.0);
+    }
+    if diff > 0 { bail!("a variant is not bit-identical"); }
+    println!("fdx-sel-test: bit-identical");
+    Ok(())
+}

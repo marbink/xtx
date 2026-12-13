@@ -1953,3 +1953,17 @@ acceptance 62.1 -> 59.9 / 56.7 %, TTFT unchanged. The third and fourth drafts in
 **Idea 8, PLE stalls on real text: none.** 21 real prompts, `generate --mtp 2`, table page cache as is (2..24 % cached), after `cat` of the table (91.5 % cached) and
 with `--ple-evict` (1.9 %): decode 298.5 / 297.7 / 298.2 and 298.4 / 298.1 / 298.0 tok/s. The host gather is hidden behind part A of the step. Note: the system page cache holds 10.9 GiB of the
 weights split (already on the GPU) and only 0.3..3 % of the PLE split in a long-running server; this costs nothing measurable.
+
+### 36.3 The two last prefill ideas, built and measured (2026-12-13): both rejected
+
+Test tools: `xtx fdx-sel-test [--kernels a,b]` (the list attention `fdxs_sel_hh` alone: 256 tokens, 8 splits, ctx 133120, lists of 512 pools + tail, bit comparison and
+median time; base kernel 518-534 us, as in the full model: 537 us) and `xtx idx-score-test`.
+
+**Dedicated list-attention kernel.** The base kernel uses 211 VGPRs (7 waves per SIMD, no spill). Prefetching the K fragments of the next 64-key block into registers during the
+softmax / PV phase (bit-identical result): 247 VGPRs, 5 waves per SIMD, kernel +7.7 % slower (558 us). Forcing more waves per SIMD (`amdgpu_waves_per_eu` 8 / 9 / 10): +8.6 / +18.1 / +31.4 %.
+With the earlier same-list test (-12 % at best) the kernel is at its best point; sharing key tiles between two tokens changes the result with the pair mate. Not built.
+
+**WMMA indexer score.** `q4b_idx_score_w`: the f32 query split into hi + lo (two f16 products, f32 accumulation), K tile in LDS, 16 tokens x 128 pools per block: error against the sequential
+f32 chain max 6e-7 on scores of ~0.9. Time at 32768 pools x 256 tokens: 618-655 us against 605 us for `q4b_idx_score4` (the exact kernel). Hi only (error 1.5e-4): 735-853 us; 64-pool tiles: 638 us;
+the same kernel without the query loads: 714 us (so the time is in the main loop, not in the query prologue). The WMMA floor at peak (hi + lo: 140 us; hi only: 70 us) is not reached, and
+the FMA kernel is already within the same range; even a perfect 175 us would give ~4.5 % minus the extra threshold pass and the exact re-score of the pools near the threshold. Not built.

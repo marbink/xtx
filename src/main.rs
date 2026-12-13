@@ -127,6 +127,7 @@ fn main() -> Result<()> {
         Some("prep-test") => ktest::prep_test(&a),
         Some("qsa-select-test") => ktest::qsa_select_test(&a),
         Some("idx-score-test") => ktest::idx_score_test(&a),
+        Some("fdx-sel-test") => ktest::fdx_sel_test(&a),
         Some("hcpf-test") => ktest::hcpf_test(&a, pos[2]),
         Some("argmax-bench") => ktest::argmax_bench(&a),
         Some("route-bench") => ktest::route_bench(&a),
