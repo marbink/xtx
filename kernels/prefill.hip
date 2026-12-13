@@ -304,46 +304,57 @@ extern "C" __global__ void __launch_bounds__(256) q4b_up_mix(const uint8_t * __r
 template <class T>
 static __device__ __forceinline__ void gemmf_impl(const uint8_t * __restrict__ W, int K, int N, const float * __restrict__ X,
         int ldx, float * __restrict__ Y, int ldy, int M) {
-    __shared__ float Xs[32][65];
-    __shared__ float Wsm[32][65];
+    // the next K step (32) is read from global memory into registers while the current one is computed; LDS rows padded to 68 floats so that
+    // the 4 consecutive rows / outputs of a thread are one 16-byte read; every output still sums k = 0..K-1 in ascending order (same bits)
+    __shared__ __attribute__((aligned(16))) float Xs[32][68];
+    __shared__ __attribute__((aligned(16))) float Wsm[32][68];
     const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
     const int r0 = blockIdx.x * 64, n0 = blockIdx.y * 64;
     const long long rowbytes = (long long)(K / T::QK) * T::BYTES;
+    const int lr = tid & 63, kc = (tid >> 6) * 8;                 // X loader: row lr, 8 k values from kc
+    const bool xok = r0 + lr < M, wok = tid < 64 && n0 + tid < N;
+    float xr[8]; float wo[32] = {};
+    auto fetch = [&](int k0) {
+        const float * xp = X + (long long)(r0 + lr) * ldx + k0 + kc;
+        const float4 a = xok ? *(const float4 *) xp : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 b = xok ? *(const float4 *)(xp + 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        xr[0] = a.x; xr[1] = a.y; xr[2] = a.z; xr[3] = a.w; xr[4] = b.x; xr[5] = b.y; xr[6] = b.z; xr[7] = b.w;
+        if (tid < 64) {
+            if (wok) T::deq(W + (long long)(n0 + tid) * rowbytes + (k0 / 32) * T::BYTES, 0, wo);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) wo[i] = wok ? wo[i] : 0.f;
+        }
+    };
     float acc[4][4] = {};
+    fetch(0);
     for (int k0 = 0; k0 < K; k0 += 32) {
         __syncthreads();
-        {   // X: thread -> row tid/4, 8 k values
-            const int r = tid >> 2, kc = (tid & 3) * 8;
-            const bool ok = r0 + r < M;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) Xs[kc + i][r] = ok ? X[(long long)(r0 + r) * ldx + k0 + kc + i] : 0.f;
-        }
+        for (int i = 0; i < 8; ++i) Xs[kc + i][lr] = xr[i];
         if (tid < 64) {
-            float o[32];
-            const bool ok = n0 + tid < N;
-            if (ok) T::deq(W + (long long)(n0 + tid) * rowbytes + (k0 / 32) * T::BYTES, 0, o);
 #pragma unroll
-            for (int i = 0; i < 32; ++i) Wsm[i][tid] = ok ? o[i] : 0.f;
+            for (int i = 0; i < 32; ++i) Wsm[i][tid] = wo[i];
         }
         __syncthreads();
+        if (k0 + 32 < K) fetch(k0 + 32);
 #pragma unroll 8
         for (int k = 0; k < 32; ++k) {
-            float a[4], b[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) { a[i] = Xs[k][ty * 4 + i]; b[i] = Wsm[k][tx + 16 * i]; }
+            const float4 a = *(const float4 *) &Xs[k][ty * 4];
+            const float4 b = *(const float4 *) &Wsm[k][tx * 4];
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
+                for (int j = 0; j < 4; ++j) acc[i][j] += av[i] * bv[j];
         }
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + ty * 4 + i;
+        if (r >= M) continue;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int r = r0 + ty * 4 + i, n = n0 + tx + 16 * j;
-            if (r < M && n < N) Y[(long long) r * ldy + n] = acc[i][j];
-        }
+        for (int j = 0; j < 4; ++j) { const int n = n0 + tx * 4 + j; if (n < N) Y[(long long) r * ldy + n] = acc[i][j]; }
+    }
 }
 // OPT-09: bf16 WMMA GEMM for the f32-activation projections (router, ple_kv, idx_proj). The weights are bf16 (or f32 holding
 // exactly bf16 values: the high half is taken), so W enters v_wmma_f32_16x16x16_bf16 without rounding. The f32 activation is

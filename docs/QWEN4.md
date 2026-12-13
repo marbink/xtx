@@ -1915,3 +1915,15 @@ and the query of the next head is read from global memory into registers while t
 8192 pools 263 -> 228 us (-13 %), 32768 pools 790 -> 620 us (-21.5 %). In the model it replaces `q4b_idx_score3` (the indexer score was 8.5 % of the kernel time of the 130k prefill).
 End to end (`XTX_Q4_PFSEL=8192`, 2 rounds): warm prefill 4k 6010 -> 6007 (unchanged), 35k 5657 / 5437 -> 5691 / 5684, 130k 5201 / 5207 -> 5299 / 5288 (+1.7 %); cold 130k 25.06 -> 24.70 s.
 The 21-prompt identity hash stays 328a4b74 and the generated text of the three depths does not change.
+
+### 36.2 f32 / bf16 GEMM (`gemmf`): next-K-step prefetch, 16-byte LDS reads (bit-identical)
+
+`gemmf_impl` (router, ssm_alpha / beta and other f32 / bf16 weights; 5.4 % of the kernel time of the 130k prefill) reads the next K step (32) of X and of
+the dequantised W into registers while the current one is computed; the LDS rows are padded to 68 floats so that the 4 rows and the 4 outputs of a thread
+are 16-byte reads (outputs n = 4 tx + j). Every output sums k in ascending order as before: `xtx gemm-bench` y checksum unchanged. Router GEMM (2048 x 256 x 2048): 0.185 -> 0.171 ms (-7 %).
+End to end (`XTX_Q4_PFSEL` 8192, 2 rounds): warm prefill 4k 6007 -> 6039 / 6009, 35k 5691 / 5684 -> 5701 / 5707, 130k 5299 / 5288 -> 5313 / 5310; the 21-prompt hash stays 328a4b74 and the texts of the three depths stay the same.
+
+Measured and not built (2026-12-13, 130k prefill, rocprofv3): (a) a dedicated kernel for the list attention: `fdxs_sel_hh` (537 us per 256-token sub-batch call, 10.7 %)
+with ONE list for all tokens (perfect cache reuse, debug run) takes 472 us (-12 %): it is bound by compute / latency, not by the bytes read; sharing tiles between a pair of tokens
+could give at most ~3 % of the prefill and makes the result depend on the pair mate. (b) the WMMA split indexer score with an exact re-score of the pools near the threshold: ceiling ~2.5 %,
+three kernels and an error bound to prove. (c) the prefetch trick for `q4b_mix4` / `q4b_hc_pre4w`: they read ~640 GB/s (memory bound).
