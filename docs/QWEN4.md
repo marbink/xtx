@@ -1967,3 +1967,7 @@ With the earlier same-list test (-12 % at best) the kernel is at its best point;
 f32 chain max 6e-7 on scores of ~0.9. Time at 32768 pools x 256 tokens: 618-655 us against 605 us for `q4b_idx_score4` (the exact kernel). Hi only (error 1.5e-4): 735-853 us; 64-pool tiles: 638 us;
 the same kernel without the query loads: 714 us (so the time is in the main loop, not in the query prologue). The WMMA floor at peak (hi + lo: 140 us; hi only: 70 us) is not reached, and
 the FMA kernel is already within the same range; even a perfect 175 us would give ~4.5 % minus the extra threshold pass and the exact re-score of the pools near the threshold. Not built.
+
+**Second Opus study, measured items (2026-12-13).** Idea "PLE gather limits the cold prefill": no. Cold prefill with the page cache as is / after `--ple-evict`: 4k 1.01 / 0.96 s, 35k 6.31 / 6.42 s,
+130k 24.53 / 24.33 s (2 rounds, `decode-bench`, real token file); warm pp equal. Idea "MTP drafter resident in the Infinity Cache" (`XTX_Q4_MTP_NT=0`): decode-bench within 0.6 % at the three depths, replay TG
+278.1 -> 277.0 (-0.4 %) at equal acceptance (62.1 %); the default (NT = 1) stays.
