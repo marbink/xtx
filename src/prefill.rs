@@ -119,6 +119,28 @@ pub fn deq_fast(q: QType) -> bool {
     }
 }
 
+/// types with the experimental pipelined / probe GEMM kernels (gemm_*_fd_pl*, gemm_*_m128_fd_x*, kernels/prefill.hip gemm_pl_impl)
+pub const PL_TYPES: [QType; 3] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS];
+/// XTX_Q4_GEMM_PIPE (default 1 = software pipelining, 0 = off): the _fd GEMMs of PL_TYPES use gemm_pl_impl; value = bit mask, 1 = software pipelining
+/// (the next K step's global loads overlap the WMMA), 4 = LDS fragment prefetch, 5 = both; "split" = the same kernel without
+/// either (mask 0, baseline of the experiments). Bit-identical outputs. Returns None when off.
+pub fn gemm_pipe() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("XTX_Q4_GEMM_PIPE").unwrap_or_default().trim() {
+        "0" => None,
+        "" => Some(1),
+        "split" => Some(0),
+        v => match v.parse::<u32>() { Ok(m @ (1 | 4 | 5)) => Some(m), _ => { eprintln!("XTX_Q4_GEMM_PIPE={v}: use 0, split, 1, 4 or 5"); Some(1) } },
+    })
+}
+/// XTX_GEMM_PROBE = a..e: timing probes (WRONG outputs) for the BM 128 plain GEMM of PL_TYPES (gemm_*_m128_fd_x*):
+/// a no global loads in the K loop, b no WMMA, c fragments of the first sub-step only, d fragments of two sub-steps read up
+/// front, e no barrier before the LDS store
+pub fn gemm_probe() -> Option<char> {
+    static V: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_GEMM_PROBE").ok().and_then(|v| v.trim().chars().next()).filter(|c| ('a'..='e').contains(c)))
+}
+
 /// f32 bits as a kernel argument
 pub fn fb(v: f32) -> i64 { v.to_bits() as i64 }
 pub fn null() -> *mut c_void { std::ptr::null_mut() }
@@ -127,7 +149,10 @@ impl PK {
     pub fn load(h: &Hip) -> Result<Self> { Self::load_fd(h, None) }
     /// fd: Some(true) / Some(false) = fast / old dequantisation GEMM kernels for every type of FD_TYPES (A/B tests),
     /// None = per type from XTX_Q4_DEQ_FAST (deq_fast)
-    pub fn load_fd(h: &Hip, fd: Option<bool>) -> Result<Self> {
+    pub fn load_fd(h: &Hip, fd: Option<bool>) -> Result<Self> { Self::load_cfg(h, fd, None) }
+    /// as load_fd; pipe: Some(m) = gemm_pl_impl kernels with mask m (m = 0: the split baseline) for PL_TYPES, Some(u32::MAX) =
+    /// none, None = from XTX_Q4_GEMM_PIPE / XTX_GEMM_PROBE
+    pub fn load_cfg(h: &Hip, fd: Option<bool>, pipe: Option<u32>) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
         let (mut gemm, mut gemm_sw) = (HashMap::new(), HashMap::new());
         // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
@@ -137,9 +162,19 @@ impl PK {
         for q in GEMM_TYPES {
             let pf = if pfm == "all" || (pfm == "q6" && q == QType::Q6K) { "p" } else { "" };
             let fds = if FD_TYPES.contains(&q) && fd.unwrap_or_else(|| deq_fast(q)) { "_fd" } else { "" };
+            let pl = if !fds.is_empty() && PL_TYPES.contains(&q) {
+                match pipe { Some(u32::MAX) => None, Some(v) => Some(v), None => gemm_pipe() }
+            } else { None };
+            let probe = if !fds.is_empty() && PL_TYPES.contains(&q) && pipe.is_none() { gemm_probe() } else { None };
             for bm in [64u32, 128] {
-                gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}{fds}", q.kname().unwrap()))?);
-                gemm_sw.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}_sw{fds}", q.kname().unwrap()))?);
+                let kn = q.kname().unwrap();
+                let (g, gs) = match pl {
+                    Some(v) => (format!("gemm_{kn}_m{bm}_fd_pl{v}"), format!("gemm_{kn}_m{bm}_sw_fd_pl{v}")),
+                    None => (format!("gemm_{kn}_m{bm}{pf}{fds}"), format!("gemm_{kn}_m{bm}{pf}_sw{fds}")),
+                };
+                let g = match probe { Some(c) if bm == 128 => format!("gemm_{kn}_m128_fd_x{c}"), _ => g };
+                gemm.insert((q, bm), h.kernel(&m, &g)?);
+                gemm_sw.insert((q, bm), h.kernel(&m, &gs)?);
             }
         }
         let mut gemmf = HashMap::new();

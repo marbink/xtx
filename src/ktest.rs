@@ -3,7 +3,7 @@ use crate::gguf::{Gguf, QType};
 use crate::hip::{Args, Hip};
 use crate::prefill::{null, PK};
 use crate::{flag, opt};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 fn rd(path: &str) -> Result<Vec<u8>> { Ok(std::fs::read(path)?) }
 fn lcg(seed: &mut u64) -> f32 { *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0 }
@@ -98,7 +98,8 @@ pub fn gemm_test(a: &[String], path: &str, name: &str) -> Result<()> {
 
 /// gemm-bench <gguf> <tensor> [--m 2048] [--bm 64|128] [--reps 5] [--ab]: dense (2-D) or MoE (3-D: random top-8 routing of
 /// m tokens over all experts, grouped through moe_count/scan/scatter like the prefill). --ab: the old and the fast
-/// dequantisation kernels (XTX_Q4_DEQ_FAST, gemm_*_fd) on the same weights and inputs, outputs compared bit for bit
+/// dequantisation kernels (XTX_Q4_DEQ_FAST, gemm_*_fd) on the same weights and inputs, outputs compared bit for bit.
+/// --ab-pipe: the _fd kernels without and with XTX_Q4_GEMM_PIPE (gemm_*_fd_pl*), compared bit for bit
 pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let g = Gguf::open(path)?;
     let t = g.tensor(name)?;
@@ -108,8 +109,11 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let reps: usize = opt(a, "--reps").map(|v| v.parse().unwrap()).unwrap_or(5);
     let h = Hip::new()?;
     let ab = flag(a, "--ab");
-    let pks: Vec<(&str, PK)> = if ab { vec![("old", PK::load_fd(&h, Some(false))?), ("fd", PK::load_fd(&h, Some(true))?)] }
-                               else { vec![("", PK::load(&h)?)] };
+    let pks: Vec<(&str, PK)> = if flag(a, "--ab-pipe") {
+        let m = crate::prefill::gemm_pipe().context("--ab-pipe: set XTX_Q4_GEMM_PIPE (split, 1, 4 or 5)")?;
+        vec![("fd", PK::load_cfg(&h, Some(true), Some(u32::MAX))?), ("fd_pipe", PK::load_cfg(&h, Some(true), Some(m))?)]
+    } else if ab { vec![("old", PK::load_fd(&h, Some(false))?), ("fd", PK::load_fd(&h, Some(true))?)] }
+    else { vec![("", PK::load(&h)?)] };
     let w = h.alloc(t.n_bytes() as usize)?; h.h2d(&w, g.bytes(t))?;
     let eb = t.n_bytes() as usize / ne;
     let mut seed = 11u64;

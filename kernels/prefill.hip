@@ -503,6 +503,300 @@ XTX_FOR_FD_TYPES(GEMM_FD_KERNELS)
     extern "C" __global__ void __launch_bounds__(256) deq_check_##name(const uint8_t * B, int ngroups, unsigned * res) { \
         deq_check_impl<T>(B, ngroups, res); }
 XTX_FOR_FD_TYPES(DEQ_CHECK_KERNEL)
+
+// ---------------------------------------------------------------- GEMM pipelining experiments (gemm_*_fd_pl*, gemm_*_fd_x*)
+// FDS<T>: FDQ<T>::deqh split in two: load(b, c) = all global loads of the 32-weight group into registers (R), deqr(R, c, o,
+// tab) = the dequantisation of those registers; deqr(load(b, c), c, o, tab) gives the values of deqh (the same operations on
+// the same bytes), so the kernels below are bit-identical to the _fd kernels.
+template <class T> struct FDS { static constexpr bool ON = false; };
+template <> struct FDS<T_Q8_0> {
+    static constexpr bool ON = true;
+    struct R { u32x4e q0, q1; uint32_t d; };
+    static __device__ __forceinline__ R load(const uint8_t * b, int) { return R{WLD(u32x4e, b + 2), WLD(u32x4e, b + 18), ld32(b)}; }
+    static __device__ __forceinline__ void deqr(const R & r, int, uint32_t * o, const uint4 *) {
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t)(r.d & 0xFFFF));
+        const h2v d2 = {d, d}, c = h2s(1152.f);
+        const uint32_t q[8] = {r.q0.x, r.q0.y, r.q0.z, r.q0.w, r.q1.x, r.q1.y, r.q1.z, r.q1.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t w = q[j] ^ 0x80808080u;
+            o[2 * j] = hu((uh(mag_lo(w)) - c) * d2);
+            o[2 * j + 1] = hu((uh(mag_hi(w)) - c) * d2);
+        }
+    }
+};
+template <> struct FDS<T_Q6_K> {
+    static constexpr bool ON = true;
+    struct R { u32x4e l0, l1, g0, g1; uint32_t sc, d; };   // sc: bytes 0, 1 = the two int8 scales; d: f16 bits in 31..16
+    static __device__ __forceinline__ R load(const uint8_t * b, int c) {
+        const int ip = c / 4, k = c % 4;
+        return R{WLD(u32x4e, b + 64*ip + 32*(k & 1)), WLD(u32x4e, b + 64*ip + 32*(k & 1) + 16), WLD(u32x4e, b + 128 + 32*ip),
+                 WLD(u32x4e, b + 128 + 32*ip + 16), ld32(b + 192 + 8*ip + 2*k), ld32(b + 206)};
+    }
+    static __device__ __forceinline__ void deqr(const R & r, int c, uint32_t * o, const uint4 *) {
+        const int k = c % 4;
+        const float d = h2f(r.d >> 16);
+        const float dl0 = d * (float)(int8_t)(r.sc & 0xFF), dl1 = d * (float)(int8_t)((r.sc >> 8) & 0xFF);
+        const uint32_t L[8] = {r.l0.x, r.l0.y, r.l0.z, r.l0.w, r.l1.x, r.l1.y, r.l1.z, r.l1.w};
+        const uint32_t H[8] = {r.g0.x, r.g0.y, r.g0.z, r.g0.w, r.g1.x, r.g1.y, r.g1.z, r.g1.w};
+        const int ls = (k & 2) ? 4 : 0, hs = 2 * k;
+        const h2v cc = h2s(1056.f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t q = ((L[j] >> ls) & 0x0F0F0F0Fu) | (((H[j] >> hs) & 0x03030303u) << 4);
+            const float dl = j < 4 ? dl0 : dl1;
+            o[2 * j] = mulh2(uh(mag_lo(q)) - cc, dl);
+            o[2 * j + 1] = mulh2(uh(mag_hi(q)) - cc, dl);
+        }
+    }
+};
+template <> struct FDS<T_IQ3_XXS> {
+    static constexpr bool ON = true;
+    struct R { uint2 q; uint32_t aux, d; };
+    static __device__ __forceinline__ R load(const uint8_t * b, int ib) { return R{ld64(b + 2 + 8*ib), ld32(b + 66 + 4*ib), ld32(b)}; }
+    static __device__ __forceinline__ void deqr(const R & r, int, uint32_t * o, const uint4 * tab) {
+        const uint2 * gt = (const uint2 *) tab;
+        const uint4 * st = tab + 128;
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t)(r.d & 0xFFFF));
+        const h2v d2 = {d, d}, f2 = h2s((float)(2 * (r.aux >> 28) + 1) * 0.25f);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = l < 2 ? r.q.x : r.q.y;
+            const uint2 g1 = gt[(qw >> (16*(l & 1))) & 0xFF], g2 = gt[(qw >> (16*(l & 1) + 8)) & 0xFF];
+            const uint4 sm = st[(r.aux >> (7*l)) & 127];
+            o[4*l + 0] = hu(uh(g1.x ^ sm.x) * f2 * d2);
+            o[4*l + 1] = hu(uh(g1.y ^ sm.y) * f2 * d2);
+            o[4*l + 2] = hu(uh(g2.x ^ sm.z) * f2 * d2);
+            o[4*l + 3] = hu(uh(g2.y ^ sm.w) * f2 * d2);
+        }
+    }
+};
+// registers the compiler must treat as unknown (probe a: data loaded once, dequantised again every K step)
+template <class V> static __device__ __forceinline__ void opaque(V & v) {
+    static_assert(sizeof(V) % 4 == 0, "opaque: dword multiple");
+    uint32_t w[sizeof(V) / 4];
+    __builtin_memcpy(w, &v, sizeof(V));
+#pragma unroll
+    for (unsigned i = 0; i < sizeof(V) / 4; ++i) asm volatile("" : "+v"(w[i]));
+    __builtin_memcpy(&v, w, sizeof(V));
+}
+// gemm_pl_impl: the FD GEMM of gemm_impl (same tile, roles, K steps, WMMA order and accumulation: bit-identical outputs) with
+// PL (bit mask, XTX_Q4_GEMM_PIPE):
+//   1: software pipelining: the global loads of step k0 + GBK (FDS<T>::load, raw bytes, and the X tile) are issued after the
+//      LDS store of step k0 and before its WMMA; their dequantisation and store follow the WMMA, so the load latency is
+//      covered by the MMA phase (the wait for them comes after it)
+//   4: fragment prefetch: the A / B fragments of sub-step kk + 16 are read from LDS before the WMMA of kk
+// PR (timing probes, WRONG outputs, XTX_GEMM_PROBE; PL = 0): 1 (a) no global loads in the loop (the first step's bytes are
+// dequantised again every step), 2 (b) no WMMA (fragments read and consumed by an empty asm), 3 (c) the fragments of kk = 0
+// only, reused by all 32 WMMA, 4 (d) all fragments of two sub-steps read before their 16 WMMA, 5 (e) no barrier before
+// the LDS store.
+template <class T, int BM, bool SW, int PR, int PL>
+static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__ W, long long estride, int K,
+        const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
+        const int * __restrict__ tiles, const int * __restrict__ ntiles, _Float16 * __restrict__ Y16 = nullptr) {
+    static_assert(FDS<T>::ON, "gemm_pl_impl: no split dequantisation for this type");
+    constexpr int BN = 128, TM = BM / 32;
+    __shared__ __attribute__((aligned(16))) _Float16 Ws[BN * GLDK];
+    __shared__ __attribute__((aligned(16))) _Float16 Xs[BM * GLDK];
+    constexpr int LT = FDQ<T>::LT;
+    __shared__ uint4 Tl[LT > 0 ? LT : 1];
+    int e = 0, r0, nr;
+    if (tiles) {
+        if ((int) blockIdx.x >= ntiles[0]) return;
+        e = tiles[3 * blockIdx.x]; r0 = tiles[3 * blockIdx.x + 1]; nr = tiles[3 * blockIdx.x + 2];
+    } else {
+        r0 = blockIdx.x * BM; nr = min(BM, M - r0);
+    }
+    const int n0 = blockIdx.y * BN;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    if constexpr (LT > 0) { FDQ<T>::init(Tl, tid); __syncthreads(); }
+    const long long rowbytes = (long long)(K / T::QK) * T::BYTES;
+    constexpr int GPB = T::QK / 32;
+    const int wr = tid >> 1, wg = tid & 1;
+    const uint8_t * wrow = SW
+        ? W + (long long) e * estride + (long long)(((wr >> 4) & 1) * (int)(gridDim.y * 64) + (int) blockIdx.y * 64 + (wr >> 5) * 16 + (wr & 15)) * rowbytes
+        : W + (long long) e * estride + (long long)(n0 + wr) * rowbytes;
+    constexpr int XV = BM * 8 / 256;
+    // rows past the tile load (and store) row 0 of the tile: no select after the load, so its wait can come late. Row t of
+    // the WMMA output depends on row t of the X tile only, and rows t >= nr are not written: the outputs are the same.
+    const _Float16 * xp[XV];
+    int xo[XV];
+    const int r1 = xrows ? xrows[r0] : r0;
+#pragma unroll
+    for (int v = 0; v < XV; ++v) {
+        const int idx = tid * XV + v, r = idx >> 3, c = idx & 7;
+        xo[v] = r * GLDK + c * 8;
+        xp[v] = X + (long long)(r < nr ? (xrows ? xrows[r0 + r] : r0 + r) : r1) * ldx + c * 8;
+    }
+    const int wm = wave >> 2, wn = wave & 3;
+    f32x8 acc[TM][2];
+#pragma unroll
+    for (int i = 0; i < TM; ++i) { acc[i][0] = f32x8{}; acc[i][1] = f32x8{}; }
+    typename FDS<T>::R raw;
+    u32x4e xv[XV];
+    auto load = [&](const int k0) __attribute__((always_inline)) {
+        const int kg = k0 / 32 + wg;
+        raw = FDS<T>::load(wrow + (kg / GPB) * T::BYTES, kg % GPB);
+#pragma unroll
+        for (int v = 0; v < XV; ++v) xv[v] = *(const u32x4e *)(xp[v] + k0);
+    };
+    auto deq_store = [&](const int k0) __attribute__((always_inline)) {
+        uint32_t o[16];
+        FDS<T>::deqr(raw, (k0 / 32 + wg) % GPB, o, Tl);
+        if constexpr (PR != 5) __syncthreads();
+        uint4 * dst = (uint4 *)(Ws + wr * GLDK + wg * 32);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dst[j] = make_uint4(o[4 * j], o[4 * j + 1], o[4 * j + 2], o[4 * j + 3]);
+#pragma unroll
+        for (int v = 0; v < XV; ++v) *(u32x4e *)(Xs + xo[v]) = xv[v];
+        __syncthreads();
+    };
+    auto frag_b = [&](int j, int kk) __attribute__((always_inline)) { return *(const h16x16 *)(Ws + (wn * 32 + j * 16 + (lane & 15)) * GLDK + kk); };
+    auto frag_a = [&](int i, int kk) __attribute__((always_inline)) { return *(const h16x16 *)(Xs + (wm * TM * 16 + i * 16 + (lane & 15)) * GLDK + kk); };
+    auto ok = [&](int i) __attribute__((always_inline)) { return (wm * TM + i) * 16 < nr; };
+    auto mma = [&]() __attribute__((always_inline)) {
+        if constexpr (PR == 3) {             // probe c: fragments of kk = 0 only
+            h16x16 a[TM], b[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) b[j] = frag_b(j, 0);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) a[i] = frag_a(i, 0);
+#pragma unroll
+            for (int kk = 0; kk < GBK; kk += 16)
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    if (!ok(i)) break;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) acc[i][j] = wmma(a[i], b[j], acc[i][j]);
+                }
+        } else if constexpr (PR == 4) {      // probe d: all fragments of two sub-steps, then their WMMA
+#pragma unroll
+            for (int k2 = 0; k2 < GBK; k2 += 32) {
+                h16x16 a[2][TM], b[2][2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) b[h][j] = frag_b(j, k2 + 16 * h);
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) if (ok(i)) a[h][i] = frag_a(i, k2 + 16 * h);
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        if (!ok(i)) break;
+#pragma unroll
+                        for (int j = 0; j < 2; ++j) acc[i][j] = wmma(a[h][i], b[h][j], acc[i][j]);
+                    }
+            }
+        } else if constexpr (PL & 4) {       // fragment prefetch (ping-pong buffers, unrolled): same WMMA order as below
+            h16x16 a[2][TM], b[2][2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) b[0][j] = frag_b(j, 0);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) if (ok(i)) a[0][i] = frag_a(i, 0);
+#pragma unroll
+            for (int kk = 0; kk < GBK; kk += 16) {
+                const int c = (kk / 16) & 1;
+                if (kk + 16 < GBK) {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) b[c ^ 1][j] = frag_b(j, kk + 16);
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) if (ok(i)) a[c ^ 1][i] = frag_a(i, kk + 16);
+                }
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    if (!ok(i)) break;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) acc[i][j] = wmma(a[c][i], b[c][j], acc[i][j]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < GBK; kk += 16) {
+                h16x16 a[TM], b[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) b[j] = frag_b(j, kk);
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    if (!ok(i)) break;
+                    a[i] = frag_a(i, kk);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        if constexpr (PR == 2) asm volatile("" :: "v"(a[i]), "v"(b[j]));   // probe b: no WMMA
+                        else acc[i][j] = wmma(a[i], b[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+    };
+    if constexpr (PR == 1) {                 // probe a: one load, the same bytes dequantised every step
+        load(0);
+        for (int k0 = 0; k0 < K; k0 += GBK) {
+            opaque(raw);
+#pragma unroll
+            for (int v = 0; v < XV; ++v) opaque(xv[v]);
+            deq_store(k0);
+            mma();
+        }
+    } else if constexpr (PL & 1) {
+        load(0);
+        for (int k0 = 0; k0 < K; k0 += GBK) {
+            deq_store(k0);                   // waits for the loads issued before the previous step's WMMA
+            if (k0 + GBK < K) load(k0 + GBK);
+            mma();
+        }
+    } else {
+        for (int k0 = 0; k0 < K; k0 += GBK) {
+            load(k0);
+            deq_store(k0);
+            mma();
+        }
+    }
+    if constexpr (SW) {
+        (void) Y;
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
+                const int d = (int) blockIdx.y * 64 + wn * 16 + (lane & 15);
+                if (t < nr) {
+                    const float g = acc[i][0][v], u = acc[i][1][v];
+                    Y16[(long long)(r0 + t) * ldy + d] = (_Float16)(silu(g) * u);
+                }
+            }
+    } else {
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
+                    const int n = n0 + wn * 32 + j * 16 + (lane & 15);
+                    if (t < nr) Y[(long long)(r0 + t) * ldy + n] = acc[i][j][v];
+                }
+    }
+}
+#define GEMM_PL_ARGS const uint8_t * W, long long es, int K, const _Float16 * X, int ldx, const int * xr
+#define GEMM_PL_KERNELS(name, T, P) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd_pl##P(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 64, false, 0, P>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_fd_pl##P(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 128, false, 0, P>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_sw_fd_pl##P(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 64, true, 0, P>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_sw_fd_pl##P(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 128, true, 0, P>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
+#define GEMM_PROBE_KERNEL(name, T, X_, PRV) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_fd_x##X_(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 128, false, PRV, 0>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
+#define GEMM_PL_ALL(name, T) GEMM_PL_KERNELS(name, T, 0) GEMM_PL_KERNELS(name, T, 1) GEMM_PL_KERNELS(name, T, 4) GEMM_PL_KERNELS(name, T, 5) \
+    GEMM_PROBE_KERNEL(name, T, a, 1) GEMM_PROBE_KERNEL(name, T, b, 2) GEMM_PROBE_KERNEL(name, T, c, 3) GEMM_PROBE_KERNEL(name, T, d, 4) \
+    GEMM_PROBE_KERNEL(name, T, e, 5)
+#define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS)
+XTX_FOR_PL_TYPES(GEMM_PL_ALL)
 // Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
 // weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128
 // consecutive rows, so a tile holds the 4 streams' gates of 32 positions; same per-output WMMA chain over K = 256 (the
