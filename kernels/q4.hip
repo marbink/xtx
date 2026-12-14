@@ -887,19 +887,21 @@ extern "C" __global__ void __launch_bounds__(512) q4v_idx_prep(const float * __r
 // OPT-04 Fusion A: attn_prep (Q / K RMSNorm, RoPE, f16 K / V store; the arithmetic of attn_prep_b without the q8_0 / rotation
 // paths, which QSA does not use) and idx_prep in ONE launch, grid (19, T) x 512: blocks 0..17 (threads 0..255, the other waves exit
 // at once) prepare the q / kv heads of token blockIdx.y, block 18 runs idx_prep for it. The two parts touch disjoint buffers.
-template <bool V>
+// KV (MTP ingest, XTX_Q4_INGEST_TRIM): grid (3, T), blocks 0..1 = the kv heads only (head 16 + blockIdx.x, the same code), block 2 = idx_prep;
+// q16 is not written.
+template <bool V, bool KV = false>
 static __device__ __forceinline__ void attn_idx_prep_impl(const float * __restrict__ qkv, int ld, const float * __restrict__ qnw,
         const float * __restrict__ knw, uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, const int * __restrict__ pposp,
         _Float16 * __restrict__ q16, float qscale, float eps, float theta_scale, int n_rot, long long hsk, long long hsv,
         const float * __restrict__ iproj, const float * __restrict__ ikn, const float * __restrict__ iqn, _Float16 * __restrict__ raw,
         _Float16 * __restrict__ pool, const int * __restrict__ iposp, float * __restrict__ qidx) {
     const int tk = blockIdx.y;
-    if (blockIdx.x < 18) {
+    if (blockIdx.x < (KV ? 2 : 18)) {
         if (threadIdx.x >= 256) return;
         constexpr int D = 256, NH = 16;
         __shared__ float sx[D];
         __shared__ float red[32];
-        const int hb = blockIdx.x, t = threadIdx.x;
+        const int hb = KV ? NH + (int) blockIdx.x : (int) blockIdx.x, t = threadIdx.x;
         const int pos = pposp[0] + tk;
         const float * row = qkv + (long long) tk * ld;
         const bool isq = hb < NH;
@@ -945,6 +947,10 @@ extern "C" __global__ void __launch_bounds__(512) q4_attn_idx_prep(ATTN_IDX_PREP
 }
 extern "C" __global__ void __launch_bounds__(512) q4v_attn_idx_prep(ATTN_IDX_PREP_ARGS) {
     attn_idx_prep_impl<true>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx);
+}
+// MTP ingest (XTX_Q4_INGEST_TRIM): K / V of the 2 kv heads + idx_prep (raw key, pooled keys, query) of the T tokens. grid (3, T) x 512
+extern "C" __global__ void __launch_bounds__(512) q4v_ingest_kv_idx_prep(ATTN_IDX_PREP_ARGS) {
+    attn_idx_prep_impl<true, true>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx);
 }
 // score of every complete pool (one wave per pool, lane = 4 dims): grid ceil(ctx / 4 / 8) x 256
 static __device__ __forceinline__ void idx_score_impl(const _Float16 * __restrict__ pool, const float * __restrict__ q, const int pos,

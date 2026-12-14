@@ -72,11 +72,13 @@ pub fn vatt_on() -> bool { std::env::var("XTX_Q4_VATT").map(|v| v != "0").unwrap
 fn gather16() -> bool { std::env::var("XTX_Q4_VGATHER").map(|v| v != "8").unwrap_or(true) }
 /// selection row stride (ints) of the batched verify: [n, pos, up to topk + 1 groups] (topk <= 512)
 const SELS: usize = 520;
+/// indexer projection rows [k_raw 128 | 4 query heads x 128]: the k_raw rows (the only ones the MTP ingest keeps)
+const IDX_KR: usize = 128;
 
 /// per-token QSA buffers of the batched verify attention: pool scores [B][ctx / 4], selections [B][SELS], compact K / V
 /// scratch caches per token (2 kv heads of QSA_SCR cells each), split partials of B tokens (po / pml, fdq layout)
 pub struct VAtt {
-    prep: Kernel, prep_f: Kernel, score: Kernel, score_b: Kernel, score_bn: Vec<Kernel>, select: Kernel, gather: Kernel, gather16: Kernel,
+    prep: Kernel, prep_f: Kernel, ingest_f: Kernel, score: Kernel, score_b: Kernel, score_bn: Vec<Kernel>, select: Kernel, gather: Kernel, gather16: Kernel,
     scores: DevBuf, sel: DevBuf, ks: DevBuf, vs: DevBuf, po: DevBuf, pml: DevBuf,
     lds: usize, kts: usize, vts: usize,
 }
@@ -107,7 +109,7 @@ impl VBufs {
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
             let nsp = crate::q4model::qsa_nsp();
-            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=5).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=5).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?, ks: a(bm * 2 * hsk)?, vs: a(bm * 2 * hsv)?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
@@ -160,6 +162,11 @@ static VSCORE_G_CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_VSCORE_G").ok().and_then(|v| v.parse().ok()).unwrap_or(384)) }
 pub(crate) fn selatt_enabled() -> bool { selatt_on() }
 /// XTX_Q4_INGEST_IDXB=0: the MTP ingest projects the indexer queries / keys token by token (default: one batched launch, bit-identical)
+/// XTX_Q4_INGEST_TRIM=0: the batched MTP ingest projects every attn_qkv row (Q, gate, K, V) and every indexer row (k_raw + the 4 query
+/// heads) and stores with attn_prep_b + q4b_idx_raw + q4b_idx_pool. Default: only the rows the ingest keeps (K / V: the last 2 * n_head_kv *
+/// head_dim qkv rows; k_raw: the first 128 indexer rows; per row the same GEMV arithmetic) and, with QSA on an f16 cache, one
+/// q4v_ingest_kv_idx_prep launch (the kv-head and idx_prep code of q4v_attn_idx_prep). K / V / indexer caches bit-identical.
+fn ingest_trim_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST_TRIM").map(|v| v != "0").unwrap_or(true)) }
 fn ingest_idxb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST_IDXB").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_VSCORE_SPLIT=0: q4v_idx_score_b (one entry point, switch on B) in place of q4v_idx_score_b1..5 (default; same arithmetic)
 fn vscore_split_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VSCORE_SPLIT").map(|v| v != "0").unwrap_or(true)) }
@@ -599,6 +606,7 @@ impl<'g> Q4<'g> {
         if Self::fusable(&ly.mix_a) && std::env::var("XTX_Q4_INGEST").map(|v| v != "token").unwrap_or(true) {
             let u = nb as u32;
             self.mixer_v(h, mb, &ly.mix_a, nb, vb.li_a.ptr, vb.mrv.ptr, 0, null(), null(), 0, null(), null(), false, None)?;
+            if ingest_trim_on() && self.ingest_trim(h, mb, ly, nb, kcl, vcl, raw, pool, theta_scale)? { return Ok(()); }
             let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(nb));
             self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
@@ -637,6 +645,75 @@ impl<'g> Q4<'g> {
             }
         }
         Ok(())
+    }
+
+    /// XTX_Q4_INGEST_TRIM (default on): the batched ingest after the mixer, only the K / V qkv rows and the k_raw indexer rows (same
+    /// per-row GEMV arithmetic, output rows at their usual offsets of vb.proj / vb.iproj), K / V + indexer keys stored as in the
+    /// full path. The Q / gate rows of vb.proj and the query rows of vb.iproj are not refreshed: only vb.q16 / vb.qidx (scratch of
+    /// the verify, rewritten there before use) depend on them. false: layout not the expected one (nothing launched: the caller runs the full path).
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_trim(&self, h: &Hip, mb: *mut c_void, ly: &Layer, nb: usize, kcl: *mut c_void, vcl: *mut c_void, raw: *mut c_void, pool: *mut c_void,
+                   theta_scale: f32) -> Result<bool> {
+        let (b, vb) = (&self.b, self.vb());
+        let (hd, nh, nkv) = (self.hp.head_dim, self.hp.n_head, self.hp.n_head_kv);
+        // qkv rows: [Q | gate] (n_head * 2 * head_dim), then K, V (n_head_kv * head_dim each), as attn_prep_b reads them
+        let (q0, nkvr) = (nh * 2 * hd, 2 * nkv * hd);
+        let Some(qt) = ly.qkv.q else { return Ok(false) };
+        let (be, bb) = qt.block();
+        if hd != 256 || nh != 16 || nkv != 2 || q0 + nkvr != ly.qkv.nrows || ly.qkv.k % be != 0 { return Ok(false); }
+        if self.qsa && (ly.idx.nrows != 640 || ly.idx.k != D || ly.idx.q.is_none()) { return Ok(false); }
+        // the K / V rows of the weight (row q0 on: the address the full launch reads them at); outputs at row q0 of each token's
+        // ld-float row of vb.proj, where attn_prep reads K / V
+        let kv = Mat { off: ly.qkv.off + q0 * (ly.qkv.k / be * bb), nrows: nkvr, ..ly.qkv };
+        {
+            let _o = prof::op(|| wop("attn_qkv", &kv).tok(nb));
+            let n = self.ks.gemvb_raw(h, qt, p(mb, kv.off), kv.k, kv.nrows, vb.mq.ptr, vb.md.ptr, p(vb.proj.ptr, sz(q0)), nb, D, ly.qkv.nrows)?;
+            self.launches.set(self.launches.get() + n);
+        }
+        let ld = ly.qkv.nrows;
+        let qscale = 1.0 / (hd as f32).sqrt();
+        if !self.qsa {
+            let _o = prof::op(|| Op::new("attn_prep").tok(nb));
+            self.launches.set(self.launches.get() + 1);
+            self.pk.prep(h, self.kv, vb.proj.ptr, ld, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
+                         qscale, self.eps, theta_scale, self.hp.n_rot)?;
+            return Ok(true);
+        }
+        // indexer: k_raw rows only (row stride 640 kept: the layout q4v / q4b idx kernels read)
+        let idx = Mat { nrows: IDX_KR, ..ly.idx };
+        {
+            let _o = prof::op(|| wop("idx_proj", &idx).lt("qsa").tok(nb));
+            if ingest_idxb_on() {
+                let n = self.ks.gemvfb_raw(h, idx.q.unwrap(), p(mb, idx.off), idx.k, idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
+                self.launches.set(self.launches.get() + n);
+            } else {
+                for t in 0..nb { self.gemv_f32(h, mb, &idx, p(vb.mf.ptr, t * sz(D)), p(vb.iproj.ptr, t * sz(640)))?; }
+            }
+        }
+        let u = nb as u32;
+        let fuse = crate::q4model::qsafuse_on() && !self.kv.kq8 && !self.kv.v_quant();
+        if let (true, Some(va)) = (fuse, vb.va.as_ref()) {
+            // K / V of the 2 kv heads + idx_prep in one launch (grid 3 x nb)
+            let _o = prof::op(|| Op::new("attn_prep").tok(nb));
+            self.launches.set(self.launches.get() + 1);
+            self.run(h, &va.ingest_f, (3, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ld as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
+                .buf(&b.pos).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64).buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
+                .buf(&b.pos).buf(&vb.qidx))?;
+            return Ok(true);
+        }
+        {
+            let _o = prof::op(|| Op::new("attn_prep").tok(nb));
+            self.launches.set(self.launches.get() + 1);
+            self.pk.prep(h, self.kv, vb.proj.ptr, ld, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
+                         qscale, self.eps, theta_scale, self.hp.n_rot)?;
+        }
+        let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
+        self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
+            .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+            .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        Ok(true)
     }
 
     /// end of a round after the verify: accept, ingest, GDN replay, finish, round result -> host memory
