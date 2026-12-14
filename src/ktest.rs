@@ -96,8 +96,9 @@ pub fn gemm_test(a: &[String], path: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// gemm-bench <gguf> <tensor> [--m 2048] [--bm 64|128] [--reps 5]: dense (2-D) or MoE (3-D: random top-8 routing of
-/// m tokens over all experts, grouped through moe_count/scan/scatter like the prefill)
+/// gemm-bench <gguf> <tensor> [--m 2048] [--bm 64|128] [--reps 5] [--ab]: dense (2-D) or MoE (3-D: random top-8 routing of
+/// m tokens over all experts, grouped through moe_count/scan/scatter like the prefill). --ab: the old and the fast
+/// dequantisation kernels (XTX_Q4_DEQ_FAST, gemm_*_fd) on the same weights and inputs, outputs compared bit for bit
 pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let g = Gguf::open(path)?;
     let t = g.tensor(name)?;
@@ -106,7 +107,9 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let m: usize = opt(a, "--m").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let reps: usize = opt(a, "--reps").map(|v| v.parse().unwrap()).unwrap_or(5);
     let h = Hip::new()?;
-    let pk = PK::load(&h)?;
+    let ab = flag(a, "--ab");
+    let pks: Vec<(&str, PK)> = if ab { vec![("old", PK::load_fd(&h, Some(false))?), ("fd", PK::load_fd(&h, Some(true))?)] }
+                               else { vec![("", PK::load(&h)?)] };
     let w = h.alloc(t.n_bytes() as usize)?; h.h2d(&w, g.bytes(t))?;
     let eb = t.n_bytes() as usize / ne;
     let mut seed = 11u64;
@@ -119,8 +122,9 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let (e0, e1) = (h.event()?, h.event()?);
     let bms: Vec<u32> = match opt(a, "--bm") { Some(v) => v.split(',').map(|s| s.parse().unwrap()).collect(), None => vec![64, 128] };
     for bm in bms {
-        let mut run: Box<dyn FnMut() -> Result<()>> = if ne > 1 {
-            // random distinct top-8 per token
+        // MoE: random distinct top-8 per token, grouped once per bm (shared by the --ab variants)
+        let moe = if ne > 1 {
+            let pk = &pks[0].1;
             let mut ids = vec![];
             for _ in 0..m { let mut s: Vec<i32> = vec![]; while s.len() < 8 { let e = ((lcg(&mut seed) * 0.5 + 0.5) * ne as f32) as i32 % ne as i32; if !s.contains(&e) { s.push(e); } } ids.extend(s); }
             let dids = h.alloc(ids.len() * 4)?; h.h2d(&dids, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
@@ -135,28 +139,204 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
             h.sync()?;
             let mut nt = [0u8; 4]; h.d2h(&mut nt, &ntb)?;
             println!("  routing: {} tiles of <= {bm} rows over {ne} experts", i32::from_le_bytes(nt));
-            let q = t.qtype; let (wp, xp, yp) = (w.ptr, x.ptr, y.ptr);
-            let pkr = &pk; let hr = &h;
-            let keep = (dids, counts, cursor, pof);
-            Box::new(move || { let _ = &keep; pkr.gemm(hr, q, wp, eb, k, n, xp, k, st.ptr, yp, n, rows, tiles.ptr, ntb.ptr, max_tiles, bm) })
-        } else {
-            let q = t.qtype; let (wp, xp, yp) = (w.ptr, x.ptr, y.ptr); let pkr = &pk; let hr = &h;
-            Box::new(move || if crate::qk::is_float(q) { pkr.gemmf(hr, q, wp, k, n, xp, k, yp, n, m) }
-                             else { pkr.gemm(hr, q, wp, 0, k, n, xp, k, null(), yp, n, m, null(), null(), 0, bm) })
-        };
-        for _ in 0..3 { run()?; }
-        let mut best = f64::MAX;
-        for _ in 0..reps {
-            h.record(&e0)?; for _ in 0..5 { run()?; } h.record(&e1)?;
-            best = best.min(h.elapsed(&e0, &e1)? as f64 / 5.0);
+            Some((max_tiles, tiles, ntb, st, (dids, counts, cursor, pof)))
+        } else { None };
+        let mut first: Option<(Vec<u8>, u64)> = None;
+        for (label, pk) in &pks {
+            let q = t.qtype; let (wp, xp, yp) = (w.ptr, x.ptr, y.ptr); let pkr = pk; let hr = &h;
+            let mut run: Box<dyn FnMut() -> Result<()>> = match &moe {
+                Some((max_tiles, tiles, ntb, st, _)) => {
+                    let (mt, tp, np, sp) = (*max_tiles, tiles.ptr, ntb.ptr, st.ptr);
+                    Box::new(move || pkr.gemm(hr, q, wp, eb, k, n, xp, k, sp, yp, n, rows, tp, np, mt, bm))
+                }
+                None => Box::new(move || if crate::qk::is_float(q) { pkr.gemmf(hr, q, wp, k, n, xp, k, yp, n, m) }
+                                         else { pkr.gemm(hr, q, wp, 0, k, n, xp, k, null(), yp, n, m, null(), null(), 0, bm) }),
+            };
+            for _ in 0..3 { run()?; }
+            let mut best = f64::MAX;
+            for _ in 0..reps {
+                h.record(&e0)?; for _ in 0..5 { run()?; } h.record(&e1)?;
+                best = best.min(h.elapsed(&e0, &e1)? as f64 / 5.0);
+            }
+            let flops = 2.0 * rows as f64 * k as f64 * n as f64;
+            // checksum of the result (FNV-1a 64 over the f32 bytes of Y): equal between two builds / switches = bit-identical output
+            h.memset(&y, 0)?; run()?; h.sync()?;
+            let mut yb = vec![0u8; rows * n * 4]; h.d2h(&mut yb, &y)?;
+            let mut fnv = 0xcbf29ce484222325u64; for c in yb.chunks_exact(8) { fnv = (fnv ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3); }
+            let tag = if label.is_empty() { String::new() } else { format!(" [{label}]") };
+            println!("gemm-bench {name} {:?} K={k} N={n} rows={rows} bm={bm}{tag}: {best:.3} ms, {:.1} TFLOP/s, y fnv {fnv:016x}", t.qtype, flops / best / 1e9);
+            match &first {
+                None => first = Some((yb, fnv)),
+                Some((y0, f0)) => {
+                    let diff = y0.chunks_exact(4).zip(yb.chunks_exact(4)).filter(|(p, q)| p != q).count();
+                    println!("  A/B {} vs {label}: {}", pks[0].0, if diff == 0 && *f0 == fnv { "bit-identical".to_string() } else { format!("{diff} of {} outputs DIFFER", rows * n) });
+                }
+            }
         }
-        let flops = 2.0 * rows as f64 * k as f64 * n as f64;
-        // checksum of the result (FNV-1a 64 over the f32 bytes of Y): equal between two builds / switches = bit-identical output
-        h.memset(&y, 0)?; run()?; h.sync()?;
-        let mut yb = vec![0u8; rows * n * 4]; h.d2h(&mut yb, &y)?;
-        let mut fnv = 0xcbf29ce484222325u64; for c in yb.chunks_exact(8) { fnv = (fnv ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3); }
-        println!("gemm-bench {name} {:?} K={k} N={n} rows={rows} bm={bm}: {best:.3} ms, {:.1} TFLOP/s, y fnv {fnv:016x}", t.qtype, flops / best / 1e9);
     }
+    Ok(())
+}
+
+/// deq-check [--types q8_0,q6_k,iq3_xxs,iq3_s,iq4_xs,q4_k] [--step S] [--q4k-blocks N]: exactness of the fast GEMM
+/// dequantisation (kernels/prefill.hip FDQ<T>::deqh, the gemm_*_fd kernels) against T::deq rounded to f16 (the old
+/// kernels), bit for bit on the GPU, over generated blocks: every non-NaN f16 block scale d (every S-th with --step S)
+/// times every value of the other per-weight fields: Q8_0 all 256 q; Q6_K all 256 sub-scales x 64 q; IQ3_XXS all 16
+/// scales x 256 grid entries x both signs of every weight (all 128 sign patterns at each position); IQ3_S all 16 scales x
+/// 512 grid entries (9-bit index) x both signs (all 256 sign bytes); IQ4_XS all 64 sub-scales x 16 nibbles (low and high). Q4_K
+/// (d, dmin, 6-bit scale / min, nibble): N random blocks (default 4M: random d / dmin bit patterns, scale bytes, nibbles).
+/// --gemm: also the real GEMM kernels on the same blocks (rows of K = 256, X = the 256 x 256 identity, so Y = W^T exactly),
+/// old (gemm_*) against fast (gemm_*_fd) outputs bit for bit, BM 64 and 128.
+pub fn deq_check(a: &[String]) -> Result<()> {
+    let h = Hip::new()?;
+    let m = h.load_module(&std::fs::read("kernels/prefill.hsaco")?)?;
+    let types: Vec<String> = opt(a, "--types").unwrap_or("q8_0,q6_k,iq3_xxs,iq3_s,iq4_xs,q4_k").split(',').map(|s| s.to_string()).collect();
+    let step: usize = opt(a, "--step").map(|v| v.parse().unwrap()).unwrap_or(1);
+    let q4k_blocks: usize = opt(a, "--q4k-blocks").map(|v| v.parse().unwrap()).unwrap_or(4 << 20);
+    // every f16 bit pattern except NaN (finite, subnormal, +-0, +-inf)
+    let ds: Vec<u16> = (0..=0xFFFFu32).map(|v| v as u16).filter(|v| (v >> 10) & 0x1F != 0x1F || v & 0x3FF == 0).step_by(step).collect();
+    let res = h.alloc(64)?;
+    let gemm = flag(a, "--gemm");
+    let pks = if gemm { Some((PK::load_fd(&h, Some(false))?, PK::load_fd(&h, Some(true))?)) } else { None };
+    let xid = h.alloc(256 * 256 * 2)?;
+    if gemm { let mut x = vec![0u8; 256 * 256 * 2]; for i in 0..256 { x[(i * 256 + i) * 2 + 1] = 0x3C; } h.h2d(&xid, &x)?; }
+    let mut ybufs: Option<(crate::hip::DevBuf, crate::hip::DevBuf)> = None;
+    let mut rng = 0x9E3779B97F4A7C15u64;
+    let mut rnd = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+    let mut all_ok = true;
+    for ty in &types {
+        let (bytes, gpb) = match ty.as_str() { "q8_0" => (34, 1), "q6_k" => (210, 8), "iq3_xxs" => (98, 8), "iq3_s" => (110, 8),
+                                               "iq4_xs" => (136, 8), "q4_k" => (144, 8), _ => bail!("deq-check: unknown type {ty}") };
+        let kern = h.kernel(&m, &format!("deq_check_{ty}"))?;
+        // blocks for one d value (Q4_K: one chunk of random blocks)
+        let gen = |d: u16, out: &mut Vec<u8>, rnd: &mut dyn FnMut() -> u64| {
+            let dl = d.to_le_bytes();
+            match ty.as_str() {
+                "q8_0" => for i in 0..8u32 { out.extend_from_slice(&dl); out.extend((0..32u32).map(|j| (32 * i + j) as u8)); },
+                "q6_k" => for t in 0..64usize {
+                    let mut b = [0u8; 210];
+                    for e in 0..256usize {
+                        let (ip, k, l) = (e / 128, (e % 128) / 32, e % 32);
+                        let q = 16 * (t / 16) + l % 16;
+                        b[64 * ip + 32 * (k & 1) + l] |= ((q & 0xF) << (4 * (k >> 1))) as u8;
+                        b[128 + 32 * ip + l] |= ((q >> 4) << (2 * k)) as u8;
+                    }
+                    for sb in 0..16 { b[192 + sb] = (16 * (t % 16) + sb) as u8; }
+                    b[208..210].copy_from_slice(&dl);
+                    out.extend_from_slice(&b);
+                },
+                "iq3_xxs" => {
+                    // sub-block jobs (scale s, grid entries 8 gc .. 8 gc + 7, polarity), 8 per block
+                    let mut b = [0u8; 98]; let mut ib = 0;
+                    for s in 0..16u32 { for gc in 0..32u32 { for pol in 0..2u32 {
+                        if ib == 0 { b = [0u8; 98]; b[0..2].copy_from_slice(&dl); }
+                        let jn = s * 32 + gc;
+                        for j in 0..8 { b[2 + 8 * ib + j as usize] = (8 * gc + j) as u8; }
+                        let mut aux = s << 28;
+                        for l in 0..4u32 { aux |= ((((jn * 4 + l) * 37) % 128) ^ if pol == 1 { 0x7F } else { 0 }) << (7 * l); }
+                        b[66 + 4 * ib..70 + 4 * ib].copy_from_slice(&aux.to_le_bytes());
+                        ib += 1;
+                        if ib == 8 { out.extend_from_slice(&b); ib = 0; }
+                    } } }
+                }
+                "iq3_s" => {
+                    let mut b = [0u8; 110]; let mut ib = 0;
+                    for s in 0..16u32 { for gc in 0..64u32 { for pol in 0..2u32 {
+                        if ib == 0 { b = [0u8; 110]; b[0..2].copy_from_slice(&dl); }
+                        let jn = s * 64 + gc;
+                        for j in 0..8u32 {
+                            let idx = (8 * gc + j + 256 * (j & 1)) % 512;   // high bits of the pairs differ
+                            b[2 + 8 * ib + j as usize] = (idx & 0xFF) as u8;
+                            b[66 + ib] |= ((idx >> 8) << j) as u8;
+                        }
+                        for il in 0..4u32 { b[74 + 4 * ib + il as usize] = ((((jn * 4 + il) * 37) % 256) ^ if pol == 1 { 0xFF } else { 0 }) as u8; }
+                        b[106 + ib / 2] |= (s << (4 * (ib % 2))) as u8;
+                        ib += 1;
+                        if ib == 8 { out.extend_from_slice(&b); ib = 0; }
+                    } } }
+                }
+                "iq4_xs" => {
+                    let mut b = [0u8; 136]; let mut ib = 0;
+                    for ls in 0..64u32 { for var in 0..2u32 {
+                        if ib == 0 { b = [0u8; 136]; b[0..2].copy_from_slice(&dl); }
+                        for j in 0..16u32 { b[8 + 16 * ib + j as usize] = (j | (((j * 5 + 3 * var) & 15) << 4)) as u8; }
+                        b[4 + ib / 2] |= ((ls & 0xF) << (4 * (ib % 2))) as u8;
+                        let sh = u16::from_le_bytes([b[2], b[3]]) | (((ls >> 4) as u16) << (2 * ib));
+                        b[2..4].copy_from_slice(&sh.to_le_bytes());
+                        ib += 1;
+                        if ib == 8 { out.extend_from_slice(&b); ib = 0; }
+                    } }
+                }
+                _ => for _ in 0..4096 {   // q4_k: random blocks with finite d / dmin
+                    let mut b = [0u8; 144];
+                    for c in b.chunks_exact_mut(8) { c.copy_from_slice(&rnd().to_le_bytes()); }
+                    for o in [0usize, 2] { loop { let v = rnd() as u16; if (v >> 10) & 0x1F != 0x1F { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); break; } } }
+                    out.extend_from_slice(&b);
+                },
+            }
+        };
+        let (mut nb, mut bad, mut gbad) = (0usize, 0u64, 0u64);
+        let qt = match ty.as_str() { "q8_0" => QType::Q8_0, "q6_k" => QType::Q6K, "iq3_xxs" => QType::IQ3XXS, "iq3_s" => QType::IQ3S,
+                                     "iq4_xs" => QType::IQ4XS, _ => QType::Q4K };
+        let bpr = 256 / (gpb * 32);   // blocks per weight row of K = 256
+        let mut first: Option<[u32; 6]> = None;
+        let chunk_d = match ty.as_str() { "q8_0" | "iq4_xs" => 16384, "iq3_s" => 1024, _ => 2048 };
+        let units: Vec<Vec<u16>> = if ty == "q4_k" { (0..q4k_blocks.div_ceil(4096)).collect::<Vec<_>>().chunks(64).map(|c| vec![0u16; c.len()]).collect() }
+                                   else { ds.chunks(chunk_d).map(|c| c.to_vec()).collect() };
+        let mut buf = vec![];
+        let mut dbuf: Option<crate::hip::DevBuf> = None;
+        for u in &units {
+            buf.clear();
+            for &d in u { gen(d, &mut buf, &mut rnd); }
+            let nblk = buf.len() / bytes;
+            let ng = nblk * gpb;
+            let nrows = (nblk / bpr).div_ceil(128) * 128;   // GEMM view: zero blocks pad the rows to a multiple of 128
+            let need = nrows * bpr * bytes;
+            if dbuf.as_ref().map_or(true, |b| b.bytes < need) {
+                if let Some(b) = dbuf.take() { h.free(b)?; }
+                dbuf = Some(h.alloc(need)?);
+            }
+            let db = dbuf.as_ref().unwrap();
+            if gemm { h.memset(db, 0)?; }
+            h.h2d_at(db, 0, &buf)?;
+            h.memset(&res, 0)?;
+            h.run(&kern, (ng.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().buf(db).i32(ng as i32).buf(&res))?;
+            h.sync()?;
+            let mut rb = [0u8; 24]; h.d2h(&mut rb, &res)?;
+            let r: Vec<u32> = rb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            bad += r[0] as u64;
+            if r[1] != 0 && first.is_none() {
+                let blk = r[2] as usize / gpb;
+                println!("  first mismatch: block bytes {:02x?}", &buf[blk * bytes..(blk + 1) * bytes]);
+                first = Some([r[0], r[1], r[2], r[3], r[4], r[5]]);
+            }
+            nb += nblk;
+            if let Some((po, pf)) = &pks {
+                if ybufs.as_ref().map_or(true, |(y, _)| y.bytes < 256 * nrows * 4) {
+                    if let Some((y0, y1)) = ybufs.take() { h.free(y0)?; h.free(y1)?; }
+                    ybufs = Some((h.alloc(256 * nrows * 4)?, h.alloc(256 * nrows * 4)?));
+                }
+                let (y0, y1) = ybufs.as_ref().unwrap();
+                for bm in [64u32, 128] {
+                    po.gemm(&h, qt, db.ptr, 0, 256, nrows, xid.ptr, 256, null(), y0.ptr, nrows, 256, null(), null(), 0, bm)?;
+                    pf.gemm(&h, qt, db.ptr, 0, 256, nrows, xid.ptr, 256, null(), y1.ptr, nrows, 256, null(), null(), 0, bm)?;
+                    h.sync()?;
+                    let (mut v0, mut v1) = (vec![0u8; 256 * nrows * 4], vec![0u8; 256 * nrows * 4]);
+                    h.d2h_ptr(&mut v0, y0.ptr)?; h.d2h_ptr(&mut v1, y1.ptr)?;
+                    gbad += v0.chunks_exact(4).zip(v1.chunks_exact(4)).filter(|(p, q)| p != q).count() as u64;
+                }
+            }
+        }
+        if let Some(b) = dbuf.take() { h.free(b)?; }
+        if let Some(f) = first {
+            println!("  group {} (block {}, group {}), f16 pair {}: old {:08x} new {:08x}", f[2], f[2] as usize / gpb, f[2] as usize % gpb, f[3], f[4], f[5]);
+        }
+        all_ok &= bad == 0 && gbad == 0;
+        if gemm { println!("  gemm old vs _fd (identity X, BM 64 + 128): differing outputs {gbad} -> {}", if gbad == 0 { "BIT-IDENTICAL" } else { "MISMATCH" }); }
+        let scales = if ty == "q4_k" { format!("{nb} random (d, dmin)") } else { format!("{} d values", ds.len()) };
+        println!("deq-check {ty}: {nb} blocks, {} weights, {scales}, mismatching f16 values: {bad} -> {}", nb * gpb * 32,
+                 if bad == 0 { "BIT-IDENTICAL" } else { "MISMATCH" });
+    }
+    println!("deq-check: {}", if all_ok { "all types bit-identical" } else { "MISMATCHES FOUND" });
     Ok(())
 }
 

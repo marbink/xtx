@@ -105,12 +105,29 @@ pub fn kv_fmt() -> KvFmt { KV_FMT.get().copied().unwrap_or_default() }
 pub const GEMM_TYPES: [QType; 10] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
                                      QType::IQ3XXS, QType::Q4K, QType::IQ4NL];
 
+/// types with fast-dequantisation GEMM kernels (gemm_*_fd, kernels/prefill.hip FDQ): bit-identical outputs, less VALU work
+pub const FD_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];
+/// XTX_Q4_DEQ_FAST: the quantised-weight GEMMs of the types in FD_TYPES use the _fd kernels. Unset / "1" = all of them,
+/// "0" = the old kernels, or a comma-separated list of type names (e.g. "q6_k,q8_0") = only those
+pub fn deq_fast(q: QType) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| std::env::var("XTX_Q4_DEQ_FAST").unwrap_or_else(|_| "1".into()));
+    FD_TYPES.contains(&q) && match v.trim() {
+        "0" => false,
+        "1" | "" => true,
+        l => l.split(',').any(|t| Some(t.trim()) == q.kname()),
+    }
+}
+
 /// f32 bits as a kernel argument
 pub fn fb(v: f32) -> i64 { v.to_bits() as i64 }
 pub fn null() -> *mut c_void { std::ptr::null_mut() }
 
 impl PK {
-    pub fn load(h: &Hip) -> Result<Self> {
+    pub fn load(h: &Hip) -> Result<Self> { Self::load_fd(h, None) }
+    /// fd: Some(true) / Some(false) = fast / old dequantisation GEMM kernels for every type of FD_TYPES (A/B tests),
+    /// None = per type from XTX_Q4_DEQ_FAST (deq_fast)
+    pub fn load_fd(h: &Hip, fd: Option<bool>) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
         let (mut gemm, mut gemm_sw) = (HashMap::new(), HashMap::new());
         // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
@@ -119,9 +136,10 @@ impl PK {
         let pfm = std::env::var("XTX_GEMM_PF").unwrap_or_else(|_| "q6".into());
         for q in GEMM_TYPES {
             let pf = if pfm == "all" || (pfm == "q6" && q == QType::Q6K) { "p" } else { "" };
+            let fds = if FD_TYPES.contains(&q) && fd.unwrap_or_else(|| deq_fast(q)) { "_fd" } else { "" };
             for bm in [64u32, 128] {
-                gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}", q.kname().unwrap()))?);
-                gemm_sw.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}_sw", q.kname().unwrap()))?);
+                gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}{fds}", q.kname().unwrap()))?);
+                gemm_sw.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}_sw{fds}", q.kname().unwrap()))?);
             }
         }
         let mut gemmf = HashMap::new();

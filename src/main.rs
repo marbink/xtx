@@ -126,6 +126,7 @@ fn main() -> Result<()> {
         Some("gdn-chunk-test") => ktest::gdn_chunk_test(&a),
         Some("gemm-test") => ktest::gemm_test(&a, pos[2], pos[3]),
         Some("gemm-bench") => ktest::gemm_bench(&a, pos[2], pos[3]),
+        Some("deq-check") => ktest::deq_check(&a),
         Some("fattn-test") => ktest::fattn_test(&a),
         Some("fattn-bench") => ktest::fattn_bench(&a),
         Some("prep-test") => ktest::prep_test(&a),

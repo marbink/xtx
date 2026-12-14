@@ -69,6 +69,220 @@ extern "C" __global__ void __launch_bounds__(32) wmma_test(const _Float16 * A, c
     for (int v = 0; v < 8; ++v) D[(2 * v + l / 16) * 16 + (l % 16)] = c[v];
 }
 
+// ---------------------------------------------------------------- fast weight dequantisation for the GEMM (FD kernels)
+// FDQ<T>::deqh(b, c, o, tab) writes the 32 weights of T::deq(b, c, .) as 16 packed f16 pairs, bit-identical to the old
+// path's (_Float16) of T::deq's f32 values for every block (argument per type below; `xtx deq-check` compares both on
+// the GPU). Building blocks:
+//   mag_lo / mag_hi: v_perm puts bytes 0, 1 (2, 3) of w under 0x64: f16 0x64XX = 1024 + XX exactly, and 1024 + XX - C
+//     (C an integer) is exact in f16 (v_pk_add_f16), as is any multiplication of f16 values whose result fits 11 bits.
+//   mulh2(x, s): f16 x (exact) times f32 s, rounded once to f16 (v_fma_mix*_f16, addend -0 = a multiplication, also for the
+//     sign of zero). Where the f32 multiplication is exact (stated per type), this equals the old f32 multiplication -> f16 conversion.
+// IQ tables (grid values as f16, sign masks, kvalues) are built in LDS once per work-group by init(tab, tid) (LT
+// uint4 = LT * 16 bytes; LT = 0: none), instead of dependent global table loads.
+typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+static __device__ __forceinline__ uint32_t hu(h2v v) { return __builtin_bit_cast(uint32_t, v); }
+static __device__ __forceinline__ h2v uh(uint32_t v) { return __builtin_bit_cast(h2v, v); }
+static __device__ __forceinline__ uint32_t mag_lo(uint32_t w) { return __builtin_amdgcn_perm(0x64646464u, w, 0x04010400u); }
+static __device__ __forceinline__ uint32_t mag_hi(uint32_t w) { return __builtin_amdgcn_perm(0x64646464u, w, 0x04030402u); }
+static __device__ __forceinline__ uint32_t mulh2(h2v x, float s) {
+    return hu(h2v{(_Float16)((float) x[0] * s), (_Float16)((float) x[1] * s)});
+}
+static __device__ __forceinline__ h2v h2s(float v) { const _Float16 h = (_Float16) v; return h2v{h, h}; }
+template <class T> struct FDQ { static constexpr bool ON = false; static constexpr int LT = 0; };
+// Q8_0: old = f16(d * q), d f16, q int8: d * q (<= 11 + 8 bits) is exact in f32, so old = d * q rounded once to f16.
+// New: (1024 + (q ^ 0x80)) - 1152 = q exactly in f16, then v_pk_mul_f16 by d: IEEE f16 multiplication = d * q rounded once.
+template <> struct FDQ<T_Q8_0> {
+    static constexpr bool ON = true; static constexpr int LT = 0;
+    static __device__ __forceinline__ void init(uint4 *, int) {}
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int, uint32_t * o, const uint4 *) {
+        const _Float16 d = __builtin_bit_cast(_Float16, *(const uint16_t *) b);
+        const h2v d2 = {d, d}, c = h2s(1152.f);
+        const u32x4e q0 = WLD(u32x4e, b + 2), q1 = WLD(u32x4e, b + 18);
+        const uint32_t q[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t w = q[j] ^ 0x80808080u;
+            o[2 * j] = hu((uh(mag_lo(w)) - c) * d2);
+            o[2 * j + 1] = hu((uh(mag_hi(w)) - c) * d2);
+        }
+    }
+};
+// Q6_K: old = f16(dl * (q - 32)), dl = d * sc (f32, 11 + 7 bits: exact), q - 32 in [-32, 31] (5 bits): the f32 multiplication
+// has <= 23 bits, exact. New: q - 32 exact in f16 (1024 + q - 1056), mulh2 by the same dl: one rounding of the same
+// exact multiplication. Zero: q = 32 gives +0 in both, so the sign of the multiplication is the same.
+template <> struct FDQ<T_Q6_K> {
+    static constexpr bool ON = true; static constexpr int LT = 0;
+    static __device__ __forceinline__ void init(uint4 *, int) {}
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int c, uint32_t * o, const uint4 *) {
+        const int ip = c / 4, k = c % 4;
+        const float d = ldh(b + 208);
+        const float dl0 = d * (float)(int8_t) b[192 + 8*ip + 2*k], dl1 = d * (float)(int8_t) b[193 + 8*ip + 2*k];
+        const u32x4e l0 = WLD(u32x4e, b + 64*ip + 32*(k & 1)), l1 = WLD(u32x4e, b + 64*ip + 32*(k & 1) + 16);
+        const u32x4e g0 = WLD(u32x4e, b + 128 + 32*ip), g1 = WLD(u32x4e, b + 128 + 32*ip + 16);
+        const uint32_t L[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w}, H[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+        const int ls = (k & 2) ? 4 : 0, hs = 2 * k;
+        const h2v cc = h2s(1056.f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t q = ((L[j] >> ls) & 0x0F0F0F0Fu) | (((H[j] >> hs) & 0x03030303u) << 4);
+            const float dl = j < 4 ? dl0 : dl1;
+            o[2 * j] = mulh2(uh(mag_lo(q)) - cc, dl);
+            o[2 * j + 1] = mulh2(uh(mag_hi(q)) - cc, dl);
+        }
+    }
+};
+
+// IQ3_XXS: old = f16(db * g * (+-1)), db = d * (0.5 + s) * 0.5 = d * (2s + 1) / 4 (f32, 11 + 5 bits: exact), g a grid
+// byte in {4, 12, .., 62}: the f32 multiplication is exact, old = d * (2s + 1) / 4 * (+-g) rounded once. New: LDS grid as f16
+// and the 128 sign patterns (ksigns_iq2xs, with the parity bit) as 8 f16 sign masks each; (+-g) * ((2s + 1) / 4) is
+// exact in f16 (odd part <= 31 * 31 < 2048, value in [1, 480.5]), then one v_pk_mul_f16 by d = the same exact multiplication
+// rounded once (also for subnormal / overflowing results; sign of zero: both = sign(d) xor sign).
+template <> struct FDQ<T_IQ3_XXS> {
+    static constexpr bool ON = true; static constexpr int LT = 256;    // [0, 128): grid 256 x 4 f16, [128, 256): signs
+    static __device__ __forceinline__ void init(uint4 * tab, int tid) {
+        const uint32_t g = iq3xxs_grid[tid];
+        ((uint2 *) tab)[tid] = make_uint2(hu(h2v{(_Float16)(g & 0xFF), (_Float16)((g >> 8) & 0xFF)}),
+                                          hu(h2v{(_Float16)((g >> 16) & 0xFF), (_Float16)(g >> 24)}));
+        if (tid < 128) {
+            const uint32_t sg = ksigns_iq2xs[tid];
+            uint32_t m[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) m[i] = (((sg >> (2 * i)) & 1) << 15) | (((sg >> (2 * i + 1)) & 1) << 31);
+            tab[128 + tid] = make_uint4(m[0], m[1], m[2], m[3]);
+        }
+    }
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int ib, uint32_t * o, const uint4 * tab) {
+        const uint2 * gt = (const uint2 *) tab;
+        const uint4 * st = tab + 128;
+        const _Float16 d = __builtin_bit_cast(_Float16, *(const uint16_t *) b);
+        const uint2 q = ld64(b + 2 + 8*ib);
+        const uint32_t aux = ld32(b + 66 + 4*ib);
+        const h2v d2 = {d, d}, f2 = h2s((float)(2 * (aux >> 28) + 1) * 0.25f);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = l < 2 ? q.x : q.y;
+            const uint2 g1 = gt[(qw >> (16*(l & 1))) & 0xFF], g2 = gt[(qw >> (16*(l & 1) + 8)) & 0xFF];
+            const uint4 sm = st[(aux >> (7*l)) & 127];
+            o[4*l + 0] = hu(uh(g1.x ^ sm.x) * f2 * d2);
+            o[4*l + 1] = hu(uh(g1.y ^ sm.y) * f2 * d2);
+            o[4*l + 2] = hu(uh(g2.x ^ sm.z) * f2 * d2);
+            o[4*l + 3] = hu(uh(g2.y ^ sm.w) * f2 * d2);
+        }
+    }
+};
+// IQ3_S: old = f16(+-(d * (1 + 2 sc)) * g), d * (1 + 2 sc) f32 (11 + 5 bits), g in {1, 3, .., 15}: exact multiplication. New: LDS
+// grid (512 x 4 f16) and the 16 sign nibbles as 4 f16 sign masks; (+-g) * (1 + 2 sc) exact in f16 (<= 465), then one
+// v_pk_mul_f16 by d: the same exact multiplication rounded once (sign of zero as IQ3_XXS).
+template <> struct FDQ<T_IQ3_S> {
+    static constexpr bool ON = true; static constexpr int LT = 264;    // [0, 256): grid 512 x 4 f16, [256, 264): sign nibbles
+    static __device__ __forceinline__ void init(uint4 * tab, int tid) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t g = iq3s_grid[tid + 256 * h];
+            ((uint2 *) tab)[tid + 256 * h] = make_uint2(hu(h2v{(_Float16)(g & 0xFF), (_Float16)((g >> 8) & 0xFF)}),
+                                                        hu(h2v{(_Float16)((g >> 16) & 0xFF), (_Float16)(g >> 24)}));
+        }
+        if (tid < 16) ((uint2 *)(tab + 256))[tid] = make_uint2(((tid & 1) << 15) | (((tid >> 1) & 1) << 31),
+                                                               (((tid >> 2) & 1) << 15) | (((tid >> 3) & 1) << 31));
+    }
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int ib, uint32_t * o, const uint4 * tab) {
+        const uint2 * gt = (const uint2 *) tab;
+        const uint2 * sn = (const uint2 *)(tab + 256);
+        const _Float16 d = __builtin_bit_cast(_Float16, *(const uint16_t *) b);
+        const h2v d2 = {d, d}, f2 = h2s((float)(1 + 2*((b[106 + ib/2] >> (4*(ib % 2))) & 0xF)));
+        const uint2 q = ld64(b + 2 + 8*ib);
+        const uint32_t qh = b[66 + ib], sg = ld32(b + 74 + 4*ib);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t qw = il < 2 ? q.x : q.y;
+            const uint32_t i1 = ((qw >> (16*(il & 1))) & 0xFF) | (((qh >> (2*il)) & 1) << 8);
+            const uint32_t i2 = ((qw >> (16*(il & 1) + 8)) & 0xFF) | (((qh >> (2*il + 1)) & 1) << 8);
+            const uint2 g1 = gt[i1], g2 = gt[i2];
+            const uint2 m1 = sn[(sg >> (8*il)) & 0xF], m2 = sn[(sg >> (8*il + 4)) & 0xF];
+            o[4*il + 0] = hu(uh(g1.x ^ m1.x) * f2 * d2);
+            o[4*il + 1] = hu(uh(g1.y ^ m1.y) * f2 * d2);
+            o[4*il + 2] = hu(uh(g2.x ^ m2.x) * f2 * d2);
+            o[4*il + 3] = hu(uh(g2.y ^ m2.y) * f2 * d2);
+        }
+    }
+};
+// IQ4_XS: old = f16(dl * kv), dl = d * ls (f32, 11 + 5 bits), kv = kvalues_iq4nl (|kv| <= 127): exact f32 multiplication (<= 23
+// bits). New: LDS table of the 256 bytes -> (f16 kv[lo nibble], f16 kv[hi nibble]), v_perm of two entries -> the f16
+// pairs of 2 consecutive bytes, mulh2 by the same dl: the exact multiplication rounded once (kv != 0; zero only for dl = +-0,
+// sign = sign(dl) xor sign(kv) in both).
+template <> struct FDQ<T_IQ4_XS> {
+    static constexpr bool ON = true; static constexpr int LT = 64;     // 256 x (2 f16)
+    static __device__ __forceinline__ void init(uint4 * tab, int tid) {
+        ((uint32_t *) tab)[tid] = hu(h2v{(_Float16) kvalues_iq4nl[tid & 0xF], (_Float16) kvalues_iq4nl[tid >> 4]});
+    }
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int ib, uint32_t * o, const uint4 * tab) {
+        const uint32_t * kt = (const uint32_t *) tab;
+        const float dl = ldh(b) * (float) T_IQ4_XS::scale(b, ib);
+        const u32x4e qv = WLD(u32x4e, b + 8 + 16*ib);
+        const uint32_t q[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint32_t e0 = kt[q[t] & 0xFF], e1 = kt[(q[t] >> 8) & 0xFF], e2 = kt[(q[t] >> 16) & 0xFF], e3 = kt[q[t] >> 24];
+            o[2*t]         = mulh2(uh(__builtin_amdgcn_perm(e1, e0, 0x05040100u)), dl);   // weights 4t, 4t + 1
+            o[2*t + 1]     = mulh2(uh(__builtin_amdgcn_perm(e3, e2, 0x05040100u)), dl);   // 4t + 2, 4t + 3
+            o[8 + 2*t]     = mulh2(uh(__builtin_amdgcn_perm(e1, e0, 0x07060302u)), dl);   // 16 + 4t, ..
+            o[8 + 2*t + 1] = mulh2(uh(__builtin_amdgcn_perm(e3, e2, 0x07060302u)), dl);
+        }
+    }
+};
+// Q4_K: old = f16(d1 * q - m1) with d1 = d * sc, m1 = dmin * m (f32, exact), q a nibble; the compiler computes it as one
+// v_fma_mix*_f16 (d1, (float) q, -m1) in the old kernels. New: q exact in f16 (1024 + q - 1024), the same fma with the
+// same operand values (v_fma_mix converts the f16 q to f32 exactly): the same instruction on the same values.
+template <> struct FDQ<T_Q4_K> {
+    static constexpr bool ON = true; static constexpr int LT = 0;
+    static __device__ __forceinline__ void init(uint4 *, int) {}
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int c, uint32_t * o, const uint4 *) {
+        const int j = c / 2, hs = 4 * (c % 2);
+        int sc, m; q4k_scale_min(b + 4, c, sc, m);
+        const float d1 = ldh(b) * (float) sc, m1 = ldh(b + 2) * (float) m;
+        const u32x4e q0 = WLD(u32x4e, b + 16 + 32*j), q1 = WLD(u32x4e, b + 32 + 32*j);
+        const uint32_t qa[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        const h2v cc = h2s(1024.f);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t w = (qa[t] >> hs) & 0x0F0F0F0Fu;
+            const h2v x0 = uh(mag_lo(w)) - cc, x1 = uh(mag_hi(w)) - cc;
+            o[2*t] = hu(h2v{(_Float16) __builtin_fmaf((float) x0[0], d1, -m1), (_Float16) __builtin_fmaf((float) x0[1], d1, -m1)});
+            o[2*t + 1] = hu(h2v{(_Float16) __builtin_fmaf((float) x1[0], d1, -m1), (_Float16) __builtin_fmaf((float) x1[1], d1, -m1)});
+        }
+    }
+};
+// exactness check of FDQ against T::deq on the GPU (`xtx deq-check`): thread = one 32-weight group c of block g / GPB;
+// res[0] += mismatching f16 values (bitwise); the first mismatch: res[1] = 1, res[2] = group, res[3] = pair, res[4] = old
+// pair bits, res[5] = new pair bits.
+template <class T>
+static __device__ __forceinline__ void deq_check_impl(const uint8_t * __restrict__ B, int ngroups, unsigned * __restrict__ res) {
+    __shared__ uint4 Tl[FDQ<T>::LT > 0 ? FDQ<T>::LT : 1];
+    if constexpr (FDQ<T>::LT > 0) { FDQ<T>::init(Tl, threadIdx.x); __syncthreads(); }
+    const int g = blockIdx.x * 256 + threadIdx.x;
+    if (g >= ngroups) return;
+    constexpr int GPB = T::QK / 32;
+    const uint8_t * b = B + (long long)(g / GPB) * T::BYTES;
+    float o[32]; uint32_t h[16];
+    T::deq(b, g % GPB, o);
+    FDQ<T>::deqh(b, g % GPB, h, Tl);
+    int bad = 0, first = -1;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t ov = hu(h2v{(_Float16) o[2 * i], (_Float16) o[2 * i + 1]});
+        const int n = ((ov ^ h[i]) & 0xFFFF ? 1 : 0) + ((ov ^ h[i]) >> 16 ? 1 : 0);
+        if (n && first < 0) first = i;
+        bad += n;
+    }
+    if (bad) {
+        atomicAdd(res, (unsigned) bad);
+        if (atomicCAS(res + 1, 0u, 1u) == 0u) {
+            const uint32_t ov = hu(h2v{(_Float16) o[2 * first], (_Float16) o[2 * first + 1]});
+            res[2] = g; res[3] = first; res[4] = ov; res[5] = h[first];
+        }
+    }
+}
+
 // ---------------------------------------------------------------- quantised-weight GEMM: Y[r][n] = sum_k X[r][k] W[n][k]
 // W: GGML blocks (rows of K), dequantised per 32-element group into LDS as f16 (T::deq, bit-exact vs gguf-py, then
 // rounded to f16). X: f16 activations, row r of the tile = X[xrows ? xrows[r0+i] : r0+i]. Y: f32 rows r0+i.
@@ -83,13 +297,16 @@ extern "C" __global__ void __launch_bounds__(32) wmma_test(const _Float16 * A, c
 // acc[i][0] / acc[i][1]. Only the B columns a WMMA uses change (and c = d % 16, the column inside the 16-wide WMMA, is the
 // same as in the plain tile); X tile, K steps, WMMA order and accumulation are those of the plain GEMM. Epilogue = the
 // expression of swiglu_b: Y16[row][d] = (f16)(silu(g) * u), row stride ldy halves; Y (f32) is not written.
-template <class T, int BM, bool PF = false, bool SW = false>
+template <class T, int BM, bool PF = false, bool SW = false, bool FD = false>
 static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W, long long estride, int K,
         const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
         const int * __restrict__ tiles, const int * __restrict__ ntiles, _Float16 * __restrict__ Y16 = nullptr) {
     constexpr int BN = 128, TM = BM / 32;
     __shared__ __attribute__((aligned(16))) _Float16 Ws[BN * GLDK];
     __shared__ __attribute__((aligned(16))) _Float16 Xs[BM * GLDK];
+    static_assert(!FD || FDQ<T>::ON, "FD: no fast dequantisation for this type");
+    constexpr int LT = FD ? FDQ<T>::LT : 0;
+    __shared__ uint4 Tl[LT > 0 ? LT : 1];                           // FD: the type's LDS tables
     int e = 0, r0, nr;
     if (tiles) {
         if ((int) blockIdx.x >= ntiles[0]) return;
@@ -99,6 +316,7 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
     }
     const int n0 = blockIdx.y * BN;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    if constexpr (LT > 0) { FDQ<T>::init(Tl, tid); __syncthreads(); }
     const long long rowbytes = (long long)(K / T::QK) * T::BYTES;
     constexpr int GPB = T::QK / 32;
     // producer roles
@@ -126,13 +344,24 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
     // (the order of the WMMA and of the accumulation is unchanged: same results)
     auto produce = [&](const int k0, float * o, uint4 * xv) __attribute__((always_inline)) {
         const int kg = k0 / 32 + wg;
-        T::deq(wrow + (kg / GPB) * T::BYTES, kg % GPB, o);
+        if constexpr (FD) {   // o[0..15] = the bits of the 16 packed f16 pairs of FDQ<T>::deqh (bit casts, no conversion)
+            uint32_t oh[16];
+            FDQ<T>::deqh(wrow + (kg / GPB) * T::BYTES, kg % GPB, oh, Tl);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) o[i] = __builtin_bit_cast(float, oh[i]);
+        }
+        else T::deq(wrow + (kg / GPB) * T::BYTES, kg % GPB, o);
 #pragma unroll
         for (int v = 0; v < XV; ++v) xv[v] = xp[v] ? *(const uint4 *)(xp[v] + k0) : make_uint4(0, 0, 0, 0);
     };
     auto store = [&](const float * o, const uint4 * xv) __attribute__((always_inline)) {
         __syncthreads();
-        {
+        if constexpr (FD) {
+            uint4 * dst = (uint4 *)(Ws + wr * GLDK + wg * 32);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) dst[j] = make_uint4(__builtin_bit_cast(uint32_t, o[4 * j]), __builtin_bit_cast(uint32_t, o[4 * j + 1]),
+                                                            __builtin_bit_cast(uint32_t, o[4 * j + 2]), __builtin_bit_cast(uint32_t, o[4 * j + 3]));
+        } else {
             _Float16 * dst = Ws + wr * GLDK + wg * 32;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -173,7 +402,7 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
             mma();
             if (more) {
 #pragma unroll
-                for (int i = 0; i < 32; ++i) o[i] = on[i];
+                for (int i = 0; i < (FD ? 16 : 32); ++i) o[i] = on[i];
 #pragma unroll
                 for (int v = 0; v < XV; ++v) xv[v] = xn[v];
             }
@@ -241,6 +470,39 @@ XTX_FOR_TYPES(GEMM_KERNELS)
         const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_impl<T, 128, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
 XTX_FOR_TYPES(GEMM_SW_KERNELS)
+// the same kernels with the fast dequantisation (FD, FDQ above): gemm_<type>_m{64,128}[p][_sw]_fd, chosen at run time by
+// XTX_Q4_DEQ_FAST (src/prefill.rs); outputs bit-identical to the kernels without _fd
+#define GEMM_FD_KERNELS(name, T) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, false, false, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, false, false, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64p_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, true, false, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128p_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, true, false, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_sw_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, false, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_sw_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, false, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64p_sw_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, true, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128p_sw_fd(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, true, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
+#define XTX_FOR_FD_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
+XTX_FOR_FD_TYPES(GEMM_FD_KERNELS)
+#define DEQ_CHECK_KERNEL(name, T) \
+    extern "C" __global__ void __launch_bounds__(256) deq_check_##name(const uint8_t * B, int ngroups, unsigned * res) { \
+        deq_check_impl<T>(B, ngroups, res); }
+XTX_FOR_FD_TYPES(DEQ_CHECK_KERNEL)
 // Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
 // weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128
 // consecutive rows, so a tile holds the 4 streams' gates of 32 positions; same per-output WMMA chain over K = 256 (the
