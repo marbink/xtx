@@ -13,6 +13,8 @@ pub const PF_NONE: Pf = (std::ptr::null_mut(), 0, 0);
 pub struct PK {
     _m: Module,
     gemm: HashMap<(QType, u32), Kernel>,
+    /// gemm_*_sw: gate/up GEMM + swiglu epilogue (XTX_Q4_SWIGLU_EPI)
+    gemm_sw: HashMap<(QType, u32), Kernel>,
     gemmf: HashMap<QType, Kernel>,
     gemmw: HashMap<QType, Kernel>,
     /// prefill flash attention per KV format (key: KvFmt::tag), decode/verify attention per (format, tokens 1..=5)
@@ -110,14 +112,17 @@ pub fn null() -> *mut c_void { std::ptr::null_mut() }
 impl PK {
     pub fn load(h: &Hip) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
-        let mut gemm = HashMap::new();
+        let (mut gemm, mut gemm_sw) = (HashMap::new(), HashMap::new());
         // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
         // current one (registers double buffered); same arithmetic, same results
         // XTX_GEMM_PF = q6 (default: Q6_K only), 0 off, all (the other types gain nothing or lose 1-11 %, see docs/QWEN4.md 33)
         let pfm = std::env::var("XTX_GEMM_PF").unwrap_or_else(|_| "q6".into());
         for q in GEMM_TYPES {
             let pf = if pfm == "all" || (pfm == "q6" && q == QType::Q6K) { "p" } else { "" };
-            for bm in [64u32, 128] { gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}", q.kname().unwrap()))?); }
+            for bm in [64u32, 128] {
+                gemm.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}", q.kname().unwrap()))?);
+                gemm_sw.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}{pf}_sw", q.kname().unwrap()))?);
+            }
         }
         let mut gemmf = HashMap::new();
         gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
@@ -164,7 +169,7 @@ impl PK {
         }
         Ok(Self {
             fattn_qsa, fdxs_sel,
-            gemm, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
+            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gscan_c: k("gdn_scan_c")?,
@@ -185,6 +190,20 @@ impl PK {
         if gx == 0 { return Ok(()); }
         h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
             .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
+    }
+    /// gate/up GEMM with the swiglu epilogue (gemm_*_sw, XTX_Q4_SWIGLU_EPI): W = [gate H rows | up H rows] (nrows = 2H),
+    /// y16[r][d] = f16(silu(g) * u) (row stride ldy halves), bit for bit the gemm + swiglu_b pair; same tiles and arguments as gemm
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_sw(&self, h: &Hip, q: QType, w: *mut c_void, estride: usize, k: usize, nrows: usize, x: *mut c_void, ldx: usize,
+                   xrows: *mut c_void, y16: *mut c_void, ldy: usize, m: usize, tiles: *mut c_void, ntiles: *mut c_void, max_tiles: usize,
+                   bm: u32) -> Result<()> {
+        if crate::qk::is_float(q) { bail!("gemm_sw: no kernel for {q:?}"); }
+        if nrows % 128 != 0 || k % 64 != 0 || ldy < nrows / 2 { bail!("gemm_sw: nrows {nrows} % 128, K {k} % 64 or ldy {ldy} < nrows / 2"); }
+        let kern = self.gemm_sw.get(&(q, bm)).with_context(|| format!("no gemm_sw kernel for {q:?} bm {bm}"))?;
+        let gx = if tiles.is_null() { m.div_ceil(bm as usize) } else { max_tiles };
+        if gx == 0 { return Ok(()); }
+        h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
+            .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y16).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
     }
     /// OPT-09: bf16 WMMA GEMM for F32 (exactly bf16 values) / BF16 weights, f32 activations; split 2 = two bf16 terms of X, 1 = one
     #[allow(clippy::too_many_arguments)]

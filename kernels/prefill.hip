@@ -77,10 +77,16 @@ extern "C" __global__ void __launch_bounds__(32) wmma_test(const _Float16 * A, c
 // BM/2 x 32 outputs. N must be a multiple of 128, K of 64.
 #define GBK 64
 #define GLDK (GBK + 8)
-template <class T, int BM, bool PF = false>
+// SW (XTX_Q4_SWIGLU_EPI): W = [gate rows 0..H-1 | up rows H..2H-1] (H = gridDim.y * 64); the tile of blockIdx.y holds gate rows
+// d0 .. d0+63 and up rows H+d0 .. H+d0+63 (d0 = blockIdx.y * 64): LDS weight row s = wn*32 + j*16 + c gets weight row
+// j*H + d0 + wn*16 + c, so lane (lane & 15) = c of wave wn holds gate (j = 0) and up (j = 1) of output d0 + wn*16 + c in
+// acc[i][0] / acc[i][1]. Only the B columns a WMMA uses change (and c = d % 16, the column inside the 16-wide WMMA, is the
+// same as in the plain tile); X tile, K steps, WMMA order and accumulation are those of the plain GEMM. Epilogue = the
+// expression of swiglu_b: Y16[row][d] = (f16)(silu(g) * u), row stride ldy halves; Y (f32) is not written.
+template <class T, int BM, bool PF = false, bool SW = false>
 static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W, long long estride, int K,
         const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
-        const int * __restrict__ tiles, const int * __restrict__ ntiles) {
+        const int * __restrict__ tiles, const int * __restrict__ ntiles, _Float16 * __restrict__ Y16 = nullptr) {
     constexpr int BN = 128, TM = BM / 32;
     __shared__ __attribute__((aligned(16))) _Float16 Ws[BN * GLDK];
     __shared__ __attribute__((aligned(16))) _Float16 Xs[BM * GLDK];
@@ -97,7 +103,9 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
     constexpr int GPB = T::QK / 32;
     // producer roles
     const int wr = tid >> 1, wg = tid & 1;                          // weight row of the tile, 32-group within GBK
-    const uint8_t * wrow = W + (long long) e * estride + (long long)(n0 + wr) * rowbytes;
+    const uint8_t * wrow = SW
+        ? W + (long long) e * estride + (long long)(((wr >> 4) & 1) * (int)(gridDim.y * 64) + (int) blockIdx.y * 64 + (wr >> 5) * 16 + (wr & 15)) * rowbytes
+        : W + (long long) e * estride + (long long)(n0 + wr) * rowbytes;
     constexpr int XV = BM * 8 / 256;                                // uint4 (8 halves) per thread
     const _Float16 * xp[XV];
     int xo[XV];
@@ -178,6 +186,20 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
             mma();
         }
     }
+    if constexpr (SW) {
+        (void) Y;
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
+                const int d = (int) blockIdx.y * 64 + wn * 16 + (lane & 15);
+                if (t < nr) {
+                    const float g = acc[i][0][v], u = acc[i][1][v];
+                    Y16[(long long)(r0 + t) * ldy + d] = (_Float16)(silu(g) * u);
+                }
+            }
+    } else {
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
@@ -188,6 +210,7 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
                 const int n = n0 + wn * 32 + j * 16 + (lane & 15);
                 if (t < nr) Y[(long long)(r0 + t) * ldy + n] = acc[i][j][v];
             }
+    }
 }
 #define GEMM_KERNELS(name, T) \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64(const uint8_t * W, long long es, int K, \
@@ -203,6 +226,21 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
         const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_impl<T, 128, true>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
 XTX_FOR_TYPES(GEMM_KERNELS)
+// gate/up GEMM + swiglu epilogue (SW above): same arguments as gemm_*, Y = the f16 output [rows][H] (ldy halves)
+#define GEMM_SW_KERNELS(name, T) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_sw(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, false, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_sw(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, false, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64p_sw(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 64, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128p_sw(const uint8_t * W, long long es, int K, \
+        const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_impl<T, 128, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
+XTX_FOR_TYPES(GEMM_SW_KERNELS)
 // Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
 // weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128
 // consecutive rows, so a tile holds the 4 streams' gates of 32 positions; same per-output WMMA chain over K = 256 (the

@@ -431,6 +431,9 @@ fn moebm(u: usize) -> u32 {
         None => if u >= 2048 { 128 } else { 64 },
     }
 }
+/// XTX_Q4_SWIGLU_EPI (default on, =0: the gate/up GEMMs to f32 + swiglu_b launches): prefill routed + shared gate/up GEMMs
+/// write f16(silu(g) * u) from their epilogue (gemm_*_sw; same WMMA chains and swiglu_b expression: bit-identical)
+fn swiglu_epi_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SWIGLU_EPI").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_PLE_BATCH (default on, =0 off): the verify's ple_kv projection of the B tokens in one batched launch
 pub fn ple_batch_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PLE_BATCH").map(|v| v != "0").unwrap_or(true)) }
 /// OPT-09 XTX_Q4_WMMAF: bf16 WMMA for the prefill f32 projections. 0 (default) scalar GEMM; 1 router + idx_proj with two bf16 terms
@@ -1526,13 +1529,23 @@ impl<'g> Q4<'g> {
                 // profiler: experts with rows from the cursor (x.cursor: 256 ints), routed FLOPs of the u * 8 rows
                 let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").q(qname(&ly.gu)).cursor(ly.gu.estride as u64, x.cursor)
                     .flops(2.0 * (8 * u * ly.gu.nrows * ly.gu.k) as f64).tok(u));
-                pk.gemm(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows, x.m16, D, x.sorted,
-                        x.gu, 1024, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
-                let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
-                gemm(base, &ly.gu_sh, ly.gu_sh.nrows, x.m16, D, x.gsh, 1024)?;
-                let _o = prof::op(|| Op::new("moe_act").lt("moe").tok(u));
-                self.run(h, &pk.swiglu, ((u * 8) as u32, 2, 1), 256, &mut Args::new().ptr(x.gu).ptr(x.a16))?;
-                self.run(h, &pk.swiglu, (u as u32, 2, 1), 256, &mut Args::new().ptr(x.gsh).ptr(x.ash16))?;
+                if swiglu_epi_on() {
+                    // gate/up GEMMs with the swiglu epilogue: a16 / ash16 directly, no f32 gu / gsh, no swiglu_b launches
+                    pk.gemm_sw(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows, x.m16, D, x.sorted,
+                               x.a16, 512, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
+                    let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
+                    self.launches.set(self.launches.get() + 1);
+                    pk.gemm_sw(h, ly.gu_sh.q.unwrap(), p(base, ly.gu_sh.off), 0, ly.gu_sh.k, ly.gu_sh.nrows, x.m16, D, null(),
+                               x.ash16, 512, u, null(), null(), 0, bm)?;
+                } else {
+                    pk.gemm(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows, x.m16, D, x.sorted,
+                            x.gu, 1024, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
+                    let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
+                    gemm(base, &ly.gu_sh, ly.gu_sh.nrows, x.m16, D, x.gsh, 1024)?;
+                    let _o = prof::op(|| Op::new("moe_act").lt("moe").tok(u));
+                    self.run(h, &pk.swiglu, ((u * 8) as u32, 2, 1), 256, &mut Args::new().ptr(x.gu).ptr(x.a16))?;
+                    self.run(h, &pk.swiglu, (u as u32, 2, 1), 256, &mut Args::new().ptr(x.gsh).ptr(x.ash16))?;
+                }
                 let _o = prof::op(|| Op::new("moe_down").lt("moe").q(qname(&ly.down)).cursor(ly.down.estride as u64, x.cursor)
                     .flops(2.0 * (8 * u * ly.down.nrows * ly.down.k) as f64).tok(u));
                 pk.gemm(h, ly.down.q.unwrap(), p(base, ly.down.off), ly.down.estride, ly.down.k, ly.down.nrows, x.a16, 512, null(),
