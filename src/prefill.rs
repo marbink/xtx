@@ -120,9 +120,10 @@ pub fn deq_fast(q: QType) -> bool {
 }
 
 /// types with the experimental pipelined / probe GEMM kernels (gemm_*_fd_pl*, gemm_*_m128_fd_x*, kernels/prefill.hip gemm_pl_impl)
-pub const PL_TYPES: [QType; 3] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS];
+pub const PL_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];
 /// XTX_Q4_GEMM_PIPE (default 1 = software pipelining, 0 = off): the _fd GEMMs of PL_TYPES use gemm_pl_impl; value = bit mask, 1 = software pipelining
-/// (the next K step's global loads overlap the WMMA), 4 = LDS fragment prefetch, 5 = both; "split" = the same kernel without
+/// (the next K step's global loads overlap the WMMA), 2 = conflict-free LDS stores (other thread roles for the tile fill),
+/// 4 = LDS fragment prefetch; kernels for 1, 3, 4, 5, 7; "split" = the same kernel without
 /// either (mask 0, baseline of the experiments). Bit-identical outputs. Returns None when off.
 pub fn gemm_pipe() -> Option<u32> {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -130,7 +131,7 @@ pub fn gemm_pipe() -> Option<u32> {
         "0" => None,
         "" => Some(1),
         "split" => Some(0),
-        v => match v.parse::<u32>() { Ok(m @ (1 | 4 | 5)) => Some(m), _ => { eprintln!("XTX_Q4_GEMM_PIPE={v}: use 0, split, 1, 4 or 5"); Some(1) } },
+        v => match v.parse::<u32>() { Ok(m @ (1 | 3 | 4 | 5 | 11)) => Some(m), _ => { eprintln!("XTX_Q4_GEMM_PIPE={v}: use 0, split, 1, 3, 4, 5 or 11"); Some(1) } },
     })
 }
 /// XTX_GEMM_PROBE = a..e: timing probes (WRONG outputs) for the BM 128 plain GEMM of PL_TYPES (gemm_*_m128_fd_x*):
@@ -139,6 +140,23 @@ pub fn gemm_pipe() -> Option<u32> {
 pub fn gemm_probe() -> Option<char> {
     static V: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("XTX_GEMM_PROBE").ok().and_then(|v| v.trim().chars().next()).filter(|c| ('a'..='e').contains(c)))
+}
+
+/// XTX_Q4_GEMM_PIPE_TYPES: the PL_TYPES that use XTX_Q4_GEMM_PIPE in the engine (default all six _fd types; the measured
+/// ones; "all" = every PL_TYPES entry, else a comma list of kernel type names). The forced modes (PK::load_cfg with Some)
+/// cover all PL_TYPES.
+pub fn gemm_pipe_type(q: QType) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let l = V.get_or_init(|| std::env::var("XTX_Q4_GEMM_PIPE_TYPES").unwrap_or_else(|_| "all".into()));
+    PL_TYPES.contains(&q) && (l.trim() == "all" || l.split(',').any(|t| Some(t.trim()) == q.kname()))
+}
+
+/// XTX_Q4_GEMM_BM256=1 (default off): the dense plain GEMMs that use BM 128 run the BM 256 pipelined kernel (8 waves as
+/// 4 x 2 of 64 x 64 outputs: half the weight dequantisation and fragment reads per WMMA; LDS 55-60 KB = 4 waves / SIMD)
+/// when XTX_Q4_GEMM_PIPE is 1, 3 or 11 for the type. Bit-identical.
+pub fn gemm_bm256() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_GEMM_BM256").map(|v| v == "1").unwrap_or(false))
 }
 
 /// f32 bits as a kernel argument
@@ -163,7 +181,7 @@ impl PK {
             let pf = if pfm == "all" || (pfm == "q6" && q == QType::Q6K) { "p" } else { "" };
             let fds = if FD_TYPES.contains(&q) && fd.unwrap_or_else(|| deq_fast(q)) { "_fd" } else { "" };
             let pl = if !fds.is_empty() && PL_TYPES.contains(&q) {
-                match pipe { Some(u32::MAX) => None, Some(v) => Some(v), None => gemm_pipe() }
+                match pipe { Some(u32::MAX) => None, Some(v) => Some(v), None => if gemm_pipe_type(q) { gemm_pipe() } else { None } }
             } else { None };
             let probe = if !fds.is_empty() && PL_TYPES.contains(&q) && pipe.is_none() { gemm_probe() } else { None };
             for bm in [64u32, 128] {
@@ -176,6 +194,8 @@ impl PK {
                 gemm.insert((q, bm), h.kernel(&m, &g)?);
                 gemm_sw.insert((q, bm), h.kernel(&m, &gs)?);
             }
+            // the 256-row tile with 64 x 64 wave tiles (plain GEMM; masks 1, 3, 11): used by PK::gemm, see gemm_bm256
+            if let Some(v @ (1 | 3 | 11)) = pl { gemm.insert((q, 256), h.kernel(&m, &format!("gemm_{}_m256_fd_pl{v}", q.kname().unwrap()))?); }
         }
         let mut gemmf = HashMap::new();
         gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
@@ -238,6 +258,11 @@ impl PK {
                 bm: u32) -> Result<()> {
         if crate::qk::is_float(q) { bail!("gemm: use gemmf for {q:?}"); }
         if nrows % 128 != 0 || k % 64 != 0 { bail!("gemm: nrows {nrows} % 128 or K {k} % 64 != 0"); }
+        // BM 256 (gemm_*_m256_fd_pl*): dense calls only; bm 128 -> 256 with XTX_Q4_GEMM_BM256; bm 256 without such a kernel -> 128
+        // (auto: only grids of >= 384 BM 256 workgroups = 4 rounds of the 96 resident ones, 2 per WGP: small grids lose to the tail)
+        let big = m.div_ceil(256) * (nrows / 128) >= 384;
+        let bm = if tiles.is_null() && ((bm == 128 && gemm_bm256() && big) || bm == 256) && self.gemm.contains_key(&(q, 256)) { 256 }
+                 else if bm == 256 { 128 } else { bm };
         let kern = self.gemm.get(&(q, bm)).with_context(|| format!("no gemm kernel for {q:?} bm {bm}"))?;
         let gx = if tiles.is_null() { m.div_ceil(bm as usize) } else { max_tiles };
         if gx == 0 { return Ok(()); }

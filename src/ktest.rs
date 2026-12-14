@@ -99,7 +99,8 @@ pub fn gemm_test(a: &[String], path: &str, name: &str) -> Result<()> {
 /// gemm-bench <gguf> <tensor> [--m 2048] [--bm 64|128] [--reps 5] [--ab]: dense (2-D) or MoE (3-D: random top-8 routing of
 /// m tokens over all experts, grouped through moe_count/scan/scatter like the prefill). --ab: the old and the fast
 /// dequantisation kernels (XTX_Q4_DEQ_FAST, gemm_*_fd) on the same weights and inputs, outputs compared bit for bit.
-/// --ab-pipe: the _fd kernels without and with XTX_Q4_GEMM_PIPE (gemm_*_fd_pl*), compared bit for bit
+/// --ab-pipe: the _fd kernels without and with XTX_Q4_GEMM_PIPE (gemm_*_fd_pl*), compared bit for bit. --bm 256 (dense
+/// only): the BM 256 pipelined kernel (XTX_Q4_GEMM_PIPE 1, 3 or 11); kernels without BM 256 (the "fd" side of --ab-pipe) use BM 128
 pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let g = Gguf::open(path)?;
     let t = g.tensor(name)?;
@@ -110,7 +111,7 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let h = Hip::new()?;
     let ab = flag(a, "--ab");
     let pks: Vec<(&str, PK)> = if flag(a, "--ab-pipe") {
-        let m = crate::prefill::gemm_pipe().context("--ab-pipe: set XTX_Q4_GEMM_PIPE (split, 1, 4 or 5)")?;
+        let m = crate::prefill::gemm_pipe().context("--ab-pipe: set XTX_Q4_GEMM_PIPE (split, 1, 3, 4, 5 or 11)")?;
         vec![("fd", PK::load_cfg(&h, Some(true), Some(u32::MAX))?), ("fd_pipe", PK::load_cfg(&h, Some(true), Some(m))?)]
     } else if ab { vec![("old", PK::load_fd(&h, Some(false))?), ("fd", PK::load_fd(&h, Some(true))?)] }
     else { vec![("", PK::load(&h)?)] };
@@ -126,6 +127,7 @@ pub fn gemm_bench(a: &[String], path: &str, name: &str) -> Result<()> {
     let (e0, e1) = (h.event()?, h.event()?);
     let bms: Vec<u32> = match opt(a, "--bm") { Some(v) => v.split(',').map(|s| s.parse().unwrap()).collect(), None => vec![64, 128] };
     for bm in bms {
+        if bm == 256 && ne > 1 { bail!("--bm 256: dense tensors only"); }
         // MoE: random distinct top-8 per token, grouped once per bm (shared by the --ab variants)
         let moe = if ne > 1 {
             let pk = &pks[0].1;
@@ -1610,3 +1612,231 @@ pub fn fdx_sel_test(a: &[String]) -> Result<()> {
     println!("fdx-sel-test: bit-identical");
     Ok(())
 }
+
+// ================================================================ prefill non-GEMM pass 2026-12-14 (`xtx pfx-test`): keep this block together
+/// `xtx pfx-test [--reps R] [--ms 1,2,7,..] [--bench-m 2048] [--hsaco kernels/q4.hsaco] [--hsaco-pf kernels/prefill.hsaco]`: the kernels behind
+/// XTX_Q4_HCDEFER, XTX_Q4_HCPRE_LDS, XTX_Q4_MIX4V, XTX_Q4_IDXS5 and XTX_Q4_GDNPRE8 against the kernels they replace, bit for bit, on synthetic data (no model file):
+/// (1) q4b_idx_score5 vs q4b_idx_score4 (several nt / npool / t0, score rows compared bytewise) and the median kernel times;
+/// (2) the prefill hc sequence of one layer boundary: FFN mixer hc_pre (mode 1) + its mix, then the next attention mixer's hc_pre
+///     (mode 9, with and without xn16) + its mix, in the old kernels (q4b_hc_pre, q4b_mix4, q4b_hc_pre4w) and in every new variant
+///     (defer / o in LDS / 16-byte mix); scs, xn16, mf, m16 after each step and R after the mode-9 step compared bytewise, for every M of --ms;
+/// (3) the median kernel times at --bench-m (R restored before each hc_pre); (4) q4b_gdn_pre8 vs gdn_pre_b (prefill.hsaco), pos0 0 and 1001 (ring
+/// rows), qn / kn / kq / v / eg / beta bytewise, and their times. Device memory ~ 400 KB x bench-m.
+pub fn pfx_test(a: &[String]) -> Result<()> {
+    use std::ffi::c_void;
+    let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(20);
+    let ms: Vec<usize> = opt(a, "--ms").unwrap_or("1,2,7,31,64,65,255,256,257,1000,2048").split(',').map(|s| s.parse().unwrap()).collect();
+    let bench_m: usize = opt(a, "--bench-m").map(|v| v.parse()).transpose()?.unwrap_or(2048);
+    let h = Hip::new()?;
+    let m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let med = |v: &mut Vec<f64>| -> f64 { v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v[v.len() / 2] };
+    let rd = |p: *mut c_void, n: usize| -> Result<Vec<u8>> { let mut v = vec![0u8; n]; h.d2h_ptr(&mut v, p)?; Ok(v) };
+    let mut bad = 0usize;
+    let mut seed = 21u64;
+    // ---- (1) indexer score
+    {
+        let k4 = h.kernel(&m, "q4b_idx_score4")?;
+        let k5 = h.kernel(&m, "q4b_idx_score5")?;
+        for &(nt, npool, t0, lds) in &[(256usize, 8192usize, 0usize, 65536usize), (256, 32768, 0, 65536), (256, 32771, 0, 65536), (255, 32769, 1, 65536),
+                                       (37, 1000, 5, 1003), (1, 97, 3, 100), (33, 96, 0, 96), (256, 512, 7, 515)] {
+            let pool: Vec<u8> = (0..npool * 128).flat_map(|_| f32_to_f16(lcg(&mut seed) * 0.5).to_le_bytes()).collect();
+            let q: Vec<u8> = (0..(t0 + nt) * 512).flat_map(|_| (lcg(&mut seed) * 0.5).to_le_bytes()).collect();
+            let (pb, qb) = (h.alloc(pool.len())?, h.alloc(q.len())?);
+            h.h2d(&pb, &pool)?; h.h2d(&qb, &q)?;
+            let (s4, s5) = (h.alloc(nt * lds * 4)?, h.alloc(nt * lds * 4)?);
+            h.memset(&s4, 0)?; h.memset(&s5, 0)?;
+            let timed = npool >= 8192 && nt == 256;
+            let mut tt = (vec![], vec![]);
+            for rep in 0..if timed { reps + 1 } else { 1 } {
+                for (i, (k, s)) in [(&k4, &s4), (&k5, &s5)].into_iter().enumerate() {
+                    h.record(&e0)?;
+                    h.run(k, (npool.div_ceil(96) as u32, nt.div_ceil(32) as u32, 1), 256, &mut Args::new().buf(&pb).buf(&qb).i32(t0 as i32).i32(nt as i32)
+                        .i32(npool as i32).i32(lds as i32).buf(s))?;
+                    h.record(&e1)?; h.event_sync(&e1)?;
+                    if rep > 0 { let t = h.elapsed(&e0, &e1)? as f64 * 1e3; if i == 0 { tt.0.push(t) } else { tt.1.push(t) } }
+                }
+            }
+            let (r4, r5) = (rd(s4.ptr, nt * lds * 4)?, rd(s5.ptr, nt * lds * 4)?);
+            let diff = r4.chunks(4).zip(r5.chunks(4)).filter(|(x, y)| x != y).count();
+            if diff > 0 { bad += 1; }
+            if timed {
+                let (a4, a5) = (med(&mut tt.0), med(&mut tt.1));
+                println!("idx score nt {nt} npool {npool:>6} t0 {t0}: score4 {a4:8.1} us, score5 {a5:8.1} us ({:+.1} %), differing floats {diff}", (a5 / a4 - 1.0) * 100.0);
+            } else {
+                println!("idx score nt {nt} npool {npool:>6} t0 {t0}: differing floats {diff}");
+            }
+        }
+    }
+    // ---- (2) + (3) hc mixer kernels
+    const D: usize = 2048; const HD: usize = 8192; const LI: usize = 384;
+    let mmax = ms.iter().copied().max().unwrap_or(1).max(bench_m);
+    let k_pre = h.kernel(&m, "q4b_hc_pre")?;
+    let k_pre4w = h.kernel(&m, "q4b_hc_pre4w")?;
+    let k_mix4 = h.kernel(&m, "q4b_mix4")?;
+    let k_pre1n = h.kernel(&m, "q4b_hc_pre1n")?;
+    let k_pre4d = h.kernel(&m, "q4b_hc_pre4d")?;
+    let k_pre4o = h.kernel(&m, "q4b_hc_pre4o")?;
+    let k_mix4v = h.kernel(&m, "q4b_mix4v")?;
+    let fv = |n: usize, s: &mut u64, sc: f32| -> Vec<u8> { (0..n).flat_map(|_| (lcg(s) * sc).to_le_bytes()).collect() };
+    let al = |n: usize| h.alloc(n);
+    let r0 = al(mmax * HD * 4)?; h.h2d(&r0, &fv(mmax * HD, &mut seed, 2.0))?;
+    let rw = al(mmax * HD * 4)?;
+    let ya = al(mmax * D * 4)?; h.h2d(&ya, &fv(mmax * D, &mut seed, 1.0))?;
+    let yd = al(mmax * 8 * D * 4)?; h.h2d(&yd, &fv(mmax * 8 * D, &mut seed, 1.0))?;
+    let ysh = al(mmax * D * 4)?; h.h2d(&ysh, &fv(mmax * D, &mut seed, 1.0))?;
+    let lia = al(mmax * LI * 4)?; h.h2d(&lia, &fv(mmax * LI, &mut seed, 3.0))?;
+    let lif = al(mmax * LI * 4)?; h.h2d(&lif, &fv(mmax * LI, &mut seed, 3.0))?;
+    let nw = al(HD * 4)?; h.h2d(&nw, &(0..HD).flat_map(|_| (1.0 + 0.3 * lcg(&mut seed)).to_le_bytes()).collect::<Vec<u8>>())?;
+    let gate1 = al(mmax * HD * 4)?; h.h2d(&gate1, &fv(mmax * HD, &mut seed, 4.0))?;
+    let gate2 = al(mmax * HD * 4)?; h.h2d(&gate2, &fv(mmax * HD, &mut seed, 4.0))?;
+    let wts = al(mmax * 9 * 4)?;
+    h.h2d(&wts, &(0..mmax * 9).flat_map(|_| ((lcg(&mut seed) + 1.0) * 0.25).to_le_bytes()).collect::<Vec<u8>>())?;
+    let mut po: Vec<i32> = (0..(mmax * 8) as i32).collect();
+    for i in (1..po.len()).rev() { let j = (((lcg(&mut seed) + 1.0) * 0.5 * (i + 1) as f32) as usize).min(i); po.swap(i, j); }
+    let pof = al(po.len() * 4)?; h.h2d(&pof, &po.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+    let scs = al(mmax * 16)?; let xn16 = al(mmax * HD * 2)?; let mf = al(mmax * D * 4)?; let m16 = al(mmax * D * 2)?;
+    let eps = crate::prefill::fb(1e-6);
+    let nul = null();
+    // variant: (defer, olds, mixv); (false, false, false) = the kernels of the model before this pass
+    let pre1 = |v: (bool, bool, bool), u: usize| -> Result<()> {
+        if v.0 { h.run(&k_pre1n, (u as u32, 4, 1), 256, &mut Args::new().buf(&rw).i32(1).buf(&ya).buf(&lia).buf(&nw).buf(&scs).buf(&xn16).i64(eps)) }
+        else { h.run(&k_pre, (u as u32, 4, 1), 256, &mut Args::new().buf(&rw).i32(1).buf(&ya).buf(&yd).buf(&pof).buf(&wts).buf(&ysh).buf(&lia).buf(&nw)
+                    .buf(&scs).buf(&xn16).i64(eps)) }
+    };
+    let pre9 = |v: (bool, bool, bool), u: usize, xn: bool| -> Result<()> {
+        let xp = if xn { xn16.ptr } else { nul };
+        if v.0 || v.1 {
+            let (y1, l1) = if v.0 { (ya.ptr, lia.ptr) } else { (nul, nul) };
+            h.run(if v.1 { &k_pre4o } else { &k_pre4d }, (u as u32, 1, 1), 1024, &mut Args::new().buf(&rw).buf(&yd).buf(&pof).buf(&wts).buf(&ysh)
+                .buf(&lif).buf(&nw).buf(&scs).ptr(xp).i64(eps).ptr(y1).ptr(l1))
+        } else {
+            h.run(&k_pre4w, (u as u32, 1, 1), 1024, &mut Args::new().buf(&rw).i32(9).buf(&ya).buf(&yd).buf(&pof).buf(&wts).buf(&ysh).buf(&lif).buf(&nw)
+                .buf(&scs).ptr(xp).i64(eps))
+        }
+    };
+    let mix = |v: (bool, bool, bool), u: usize, gate: &crate::hip::DevBuf, pending: bool| -> Result<()> {
+        if v.0 || v.2 {
+            let (y1, l1) = if v.0 && pending { (ya.ptr, lia.ptr) } else { (nul, nul) };
+            h.run(&k_mix4v, (u as u32, 1, 1), 256, &mut Args::new().buf(&rw).buf(&scs).buf(&nw).buf(gate).buf(&mf).buf(&m16).ptr(y1).ptr(l1))
+        } else {
+            h.run(&k_mix4, (u as u32, 1, 1), 256, &mut Args::new().buf(&rw).buf(&scs).buf(&nw).buf(gate).buf(&mf).buf(&m16))
+        }
+    };
+    let snap = |u: usize, r: bool| -> Result<Vec<Vec<u8>>> {
+        h.sync()?;
+        let mut v = vec![rd(scs.ptr, u * 16)?, rd(xn16.ptr, u * HD * 2)?, rd(mf.ptr, u * D * 4)?, rd(m16.ptr, u * D * 2)?];
+        if r { v.push(rd(rw.ptr, u * HD * 4)?); }
+        Ok(v)
+    };
+    let seq = |v: (bool, bool, bool), u: usize, xn: bool| -> Result<Vec<Vec<u8>>> {
+        h.d2d(&rw, &r0, u * HD * 4)?;
+        for b in [&scs, &xn16, &mf, &m16] { h.memset(b, 0)?; }
+        pre1(v, u)?; mix(v, u, &gate1, true)?;
+        let mut out = snap(u, false)?;
+        pre9(v, u, xn)?;
+        if xn { mix(v, u, &gate2, false)?; }
+        out.extend(snap(u, true)?);
+        Ok(out)
+    };
+    let names = ["scs1", "xn16_1", "mf1", "m16_1", "scs2", "xn16_2", "mf2", "m16_2", "R2"];
+    let variants = [(false, false, true), (false, true, false), (false, true, true), (true, false, true), (true, true, true)];
+    let mut checked = 0usize;
+    for &u in &ms {
+        for xn in [true, false] {
+            let o = seq((false, false, false), u, xn)?;
+            for &v in &variants {
+                let n = seq(v, u, xn)?;
+                for (i, nm) in names.iter().enumerate() {
+                    checked += 1;
+                    if o[i] != n[i] {
+                        bad += 1;
+                        let nd = o[i].iter().zip(&n[i]).filter(|(x, y)| x != y).count();
+                        println!("MISMATCH M {u} xn16 {xn} defer {} olds {} mix4v {}: {nm} ({nd} differing bytes)", v.0, v.1, v.2);
+                    }
+                }
+            }
+        }
+    }
+    println!("pfx-test hc: {} M values x 2 x {} variants, {checked} buffers compared, {bad} differing", ms.len(), variants.len());
+    // timings at bench_m
+    let u = bench_m;
+    let time = |f: &dyn Fn() -> Result<()>, restore: bool| -> Result<f64> {
+        let mut v = vec![];
+        for _ in 0..reps + 2 {
+            if restore { h.d2d(&rw, &r0, u * HD * 4)?; }
+            h.record(&e0)?; f()?; h.record(&e1)?; h.sync()?;
+            v.push(h.elapsed(&e0, &e1)? as f64 * 1e3);
+        }
+        v.drain(..2);
+        Ok(med(&mut v))
+    };
+    let mb = |b: f64, t: f64| b / t * 1e-3;   // bytes / us -> GB/s
+    let fu = u as f64;
+    let rows: [(&str, Box<dyn Fn() -> Result<()> + '_>, bool, f64); 9] = [
+        ("hc_pre mode 1 (q4b_hc_pre)", Box::new(|| pre1((false, false, false), u)), true, fu * (2.0 * 32768.0 + 8192.0 + 16384.0)),
+        ("hc_pre mode 1, no R store (q4b_hc_pre1n)", Box::new(|| pre1((true, false, false), u)), true, fu * (32768.0 + 8192.0 + 16384.0)),
+        ("mix (q4b_mix4)", Box::new(|| mix((false, false, false), u, &gate1, false)), false, fu * (2.0 * 32768.0 + 8192.0 + 4096.0)),
+        ("mix, 16-byte (q4b_mix4v)", Box::new(|| mix((false, false, true), u, &gate1, false)), false, fu * (2.0 * 32768.0 + 8192.0 + 4096.0)),
+        ("mix, 16-byte + pending add (q4b_mix4v)", Box::new(|| mix((true, false, true), u, &gate1, true)), false, fu * (2.0 * 32768.0 + 3.0 * 4096.0)),
+        ("hc_pre mode 9 (q4b_hc_pre4w)", Box::new(|| pre9((false, false, false), u, true)), true, fu * (2.0 * 32768.0 + 9.0 * 8192.0 + 16384.0)),
+        ("hc_pre mode 9 + pending (q4b_hc_pre4d)", Box::new(|| pre9((true, false, true), u, true)), true, fu * (2.0 * 32768.0 + 10.0 * 8192.0 + 16384.0)),
+        ("hc_pre mode 9, o in LDS (q4b_hc_pre4o)", Box::new(|| pre9((false, true, false), u, true)), true, fu * (2.0 * 32768.0 + 9.0 * 8192.0 + 16384.0)),
+        ("hc_pre mode 9, o in LDS + pending (q4b_hc_pre4o)", Box::new(|| pre9((true, true, true), u, true)), true, fu * (2.0 * 32768.0 + 10.0 * 8192.0 + 16384.0)),
+    ];
+    for (nm, f, restore, bytes) in rows.iter() {
+        let t = time(f.as_ref(), *restore)?;
+        println!("pfx-bench M {u}: {nm:<48} {t:8.1} us  ({:.0} GB/s on {:.0} MB)", mb(*bytes, t), bytes / 1e6);
+    }
+    println!("pfx-bench: old FFN + attn mixer elementwise = pre1 + mix + pre9 + mix; new = pre1n + mix4v(pending) + pre4o(pending) + mix4v");
+    // ---- (4) GDN prefill preparation: gdn_pre_b (prefill.hsaco) vs q4b_gdn_pre8 (q4.hsaco)
+    {
+        let mp = h.load_module(&std::fs::read(opt(a, "--hsaco-pf").unwrap_or("kernels/prefill.hsaco"))?)?;
+        let kold = h.kernel(&mp, "gdn_pre_b")?;
+        let knew = h.kernel(&m, "q4b_gdn_pre8")?;
+        let tmax = ms.iter().copied().max().unwrap_or(1).max(bench_m);
+        let ld = 12288usize;
+        let qkvz = al(tmax * ld * 4)?; h.h2d(&qkvz, &fv(tmax * ld, &mut seed, 1.5))?;
+        let ring = al(8 * 8192 * 4)?; h.h2d(&ring, &fv(8 * 8192, &mut seed, 1.5))?;
+        let convw = al(8192 * 16)?; h.h2d(&convw, &fv(8192 * 4, &mut seed, 0.7))?;
+        let ab = al(tmax * 128 * 4)?; h.h2d(&ab, &fv(tmax * 128, &mut seed, 4.0))?;
+        let dtb = al(32 * 4)?; h.h2d(&dtb, &fv(32, &mut seed, 2.0))?;
+        let ssa = al(32 * 4)?; h.h2d(&ssa, &(0..32).flat_map(|_| (-0.1 - 4.0 * (lcg(&mut seed) + 1.0)).to_le_bytes()).collect::<Vec<u8>>())?;
+        let posb = al(4)?;
+        let outs: Vec<(usize, Vec<crate::hip::DevBuf>)> = [0usize, 1].iter().map(|_| -> Result<(usize, Vec<crate::hip::DevBuf>)> {
+            Ok((0, vec![al(tmax * 2048 * 4)?, al(tmax * 2048 * 4)?, al(tmax * 16 * 4)?, al(tmax * 4096 * 4)?, al(tmax * 32 * 4)?, al(tmax * 32 * 4)?]))
+        }).collect::<Result<_>>()?;
+        let run = |new: bool, t: usize| -> Result<()> {
+            let o = &outs[new as usize].1;
+            let ga = Args::new().buf(&qkvz).i32(ld as i32).buf(&ring).buf(&convw).buf(&posb).buf(&ab).i32(128).buf(&dtb).buf(&ssa)
+                .buf(&o[0]).buf(&o[1]).buf(&o[2]).buf(&o[3]).buf(&o[4]).buf(&o[5]).i64(eps);
+            if new { h.run(&knew, (t.div_ceil(8) as u32, 1, 1), 1024, &mut ga.i32(t as i32)) } else { h.run(&kold, (t as u32, 1, 1), 640, &mut { ga }) }
+        };
+        let gnames = ["qn", "kn", "kq", "v", "eg", "beta"];
+        let gsz = |t: usize| [t * 2048 * 4, t * 2048 * 4, t * 16 * 4, t * 4096 * 4, t * 32 * 4, t * 32 * 4];
+        let mut gchk = 0usize;
+        for &pos0 in &[0i32, 1001] {
+            h.h2d(&posb, &pos0.to_le_bytes())?;
+            for &t in ms.iter().chain([3usize, 5, 9, 15].iter()) {
+                for o in &outs { for b in &o.1 { h.memset(b, 0)?; } }
+                run(false, t)?; run(true, t)?; h.sync()?;
+                for (i, nm) in gnames.iter().enumerate() {
+                    gchk += 1;
+                    let (x, y) = (rd(outs[0].1[i].ptr, gsz(t)[i])?, rd(outs[1].1[i].ptr, gsz(t)[i])?);
+                    if x != y { bad += 1; println!("MISMATCH gdn_pre T {t} pos0 {pos0}: {nm} ({} differing bytes)", x.iter().zip(&y).filter(|(p, q)| p != q).count()); }
+                }
+            }
+        }
+        println!("pfx-test gdn_pre: {gchk} buffers compared");
+        let t = bench_m;
+        for new in [false, true] {
+            let tm = time(&|| run(new, t), false)?;
+            let bytes = (t * (8192 + 2048 + 2048 + 4096) * 4) as f64;
+            println!("pfx-bench T {t}: {:<48} {tm:8.1} us  ({:.0} GB/s on {:.0} MB unique)", if new { "q4b_gdn_pre8" } else { "gdn_pre_b" }, mb(bytes, tm), bytes / 1e6);
+        }
+    }
+    if bad > 0 { bail!("pfx-test: {bad} comparisons differ"); }
+    println!("pfx-test: ALL BIT-IDENTICAL");
+    Ok(())
+}
+// ================================================================ end of the prefill non-GEMM block (2026-12-14)

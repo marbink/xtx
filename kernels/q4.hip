@@ -2178,3 +2178,354 @@ extern "C" __global__ void __launch_bounds__(32) q4v_ab(const uint8_t * __restri
     acc += xshf<16>(acc); acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
     if (lane == 0) ab[tk * 64 + row] = acc;
 }
+
+// ================================================================ prefill non-GEMM kernels, pass 2026-12-14 (XTX_Q4_HCDEFER,
+// XTX_Q4_HCPRE_LDS, XTX_Q4_MIX4V, XTX_Q4_IDXS5, XTX_Q4_GDNPRE8; all bit-identical to the kernels they replace, checked by `xtx pfx-test`)
+//
+// Deferred token-mixer residual add (XTX_Q4_HCDEFER). The FFN mixer's hc_pre (mode 1) computes R1 = R + ya * ws1 per
+// stream, writes R1 (67 MB per ubatch of 2048) and the next hc_pre (mode 9) reads it again. Here the mode-1 hc_pre keeps
+// everything but the R store (q4b_hc_pre1n); the FFN mixer's mix (q4b_mix4v with ya1) and the next mode-9 hc_pre
+// (q4b_hc_pre4d / q4b_hc_pre4o with ya1) rebuild R1 in registers with the same expression `a = R; a += ya * ws1` (same FMA,
+// same rounding), so every value is the same bit for bit. Net DRAM traffic per layer: -67 MB (R store) + 2 x 17 MB (ya
+// re-read) = -34 MB. ws1 = 2 sigm(li1[t][256 + s] / 4) as in q4b_hc_pre (li1 = the attention mixer's li of the layer).
+static __device__ __forceinline__ float q4b_hc_ws(const float * __restrict__ li, int t, int s) {
+    return li ? 2.f * sigm(li[(long long) t * Q4B_LI + 256 + s] * (1.f / HC)) : 1.f;
+}
+// q4b_hc_pre for mode 1 (or 0) without the R store (the rest is q4b_hc_pre's code, the same per-element values, scs and xn16).
+// grid (T, HC) x 256
+extern "C" __global__ void __launch_bounds__(256) q4b_hc_pre1n(const float * __restrict__ R, int mode, const float * __restrict__ ya,
+        const float * __restrict__ li, const float * __restrict__ nw, float * __restrict__ scs, _Float16 * __restrict__ xn16, float eps) {
+    __shared__ float red[32];
+    const int t = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+    const float * Rs = R + (long long) t * HC_D + s * D_EMBD;
+    const float ws = mode != 0 && li ? 2.f * sigm(li[(long long) t * Q4B_LI + 256 + s] * (1.f / HC)) : 1.f;
+    float v[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = tid + 256 * r;
+        float a = Rs[i];
+        if (mode == 1) a += ya[(long long) t * D_EMBD + i] * ws;
+        v[r] = a;
+        ss += a * a;
+    }
+    ss = block_sum<256>(ss, red);
+    const float sc = 1.f / sqrtf(ss / D_EMBD + eps);
+    if (tid == 0) scs[t * HC + s] = sc;
+    if (!xn16) return;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = s * D_EMBD + tid + 256 * r;
+        xn16[(long long) t * HC_D + i] = (_Float16)(v[r] * sc * nw[i]);
+    }
+}
+// Mode-9 hc_pre (MoE output), token-major, 1024 threads (group g = tid / 256 = stream s, as q4b_hc_pre4w), with an optional
+// pending mode-1 add (ya1 != null: a = R; a += ya1 * ws1 first, then q4b_hc_pre's mode-9 step; R stores the result).
+// OLDS = false: every group forms o itself (q4b_hc_pre4w's loads: 4 x 9 rows per token through the caches).
+// OLDS = true (XTX_Q4_HCPRE_LDS, roadmap NEW-4): the 1024 threads form the token's o[2048] once (2 consecutive elements per
+// thread, 8-byte loads; the same expression per element: o = 0; o += wk[k] * yd[..] for k = 0..7; o += wk[8] * ysh[..]) into
+// LDS, and ya1 too; the groups then read o / ya1 from LDS. Per element and per group the arithmetic, the element-to-thread map
+// (i = tid + 256 r) and the sum of squares order (warp_sum, the 8 wave sums of the group in wave order) are q4b_hc_pre4w's.
+// grid T x 1024
+template <bool OLDS>
+static __device__ __forceinline__ void hc_pre9_impl(float * __restrict__ R, const float * __restrict__ yd, const int * __restrict__ pos_of,
+        const float * __restrict__ wts, const float * __restrict__ ysh, const float * __restrict__ li, const float * __restrict__ nw,
+        float * __restrict__ scs, _Float16 * __restrict__ xn16, float eps, const float * __restrict__ ya1, const float * __restrict__ li1) {
+    __shared__ float red[32];
+    __shared__ __attribute__((aligned(16))) float so[OLDS ? D_EMBD : 1];
+    __shared__ __attribute__((aligned(16))) float sy[OLDS ? D_EMBD : 1];
+    const int t = blockIdx.x, s = threadIdx.x >> 8, tid = threadIdx.x & 255;
+    float * Rs = R + (long long) t * HC_D + s * D_EMBD;
+    int po[8]; float wk[9];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { po[k] = pos_of[t * 8 + k]; wk[k] = wts[t * 9 + k]; }
+    wk[8] = wts[t * 9 + 8];
+    if constexpr (OLDS) {
+        const int i2 = 2 * threadIdx.x;
+        float2 o2 = make_float2(0.f, 0.f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float2 y = *(const float2 *)(yd + (long long) po[k] * D_EMBD + i2);
+            o2.x += wk[k] * y.x;
+            o2.y += wk[k] * y.y;
+        }
+        const float2 yh = *(const float2 *)(ysh + (long long) t * D_EMBD + i2);
+        o2.x += wk[8] * yh.x;
+        o2.y += wk[8] * yh.y;
+        *(float2 *) &so[i2] = o2;
+        if (ya1) *(float2 *) &sy[i2] = *(const float2 *)(ya1 + (long long) t * D_EMBD + i2);
+        __syncthreads();
+    }
+    const float ws = q4b_hc_ws(li, t, s);
+    const float ws1 = q4b_hc_ws(li1, t, s);
+    float v[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = tid + 256 * r;
+        float a = Rs[i];
+        if (ya1) {
+            if constexpr (OLDS) a += sy[i] * ws1;
+            else a += ya1[(long long) t * D_EMBD + i] * ws1;
+        }
+        float o;
+        if constexpr (OLDS) o = so[i];
+        else {
+            o = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) o += wk[k] * yd[(long long) po[k] * D_EMBD + i];
+            o += wk[8] * ysh[(long long) t * D_EMBD + i];
+        }
+        a += o * ws;
+        v[r] = a;
+        ss += a * a;
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) Rs[tid + 256 * r] = v[r];
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += red[8 * s + i];
+    const float sc = 1.f / sqrtf(sum / D_EMBD + eps);
+    if (tid == 0) scs[t * HC + s] = sc;
+    if (!xn16) return;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = s * D_EMBD + tid + 256 * r;
+        xn16[(long long) t * HC_D + i] = (_Float16)(v[r] * sc * nw[i]);
+    }
+}
+extern "C" __global__ void __launch_bounds__(1024) q4b_hc_pre4d(float * __restrict__ R, const float * __restrict__ yd,
+        const int * __restrict__ pos_of, const float * __restrict__ wts, const float * __restrict__ ysh, const float * __restrict__ li,
+        const float * __restrict__ nw, float * __restrict__ scs, _Float16 * __restrict__ xn16, float eps, const float * __restrict__ ya1,
+        const float * __restrict__ li1) {
+    hc_pre9_impl<false>(R, yd, pos_of, wts, ysh, li, nw, scs, xn16, eps, ya1, li1);
+}
+extern "C" __global__ void __launch_bounds__(1024) q4b_hc_pre4o(float * __restrict__ R, const float * __restrict__ yd,
+        const int * __restrict__ pos_of, const float * __restrict__ wts, const float * __restrict__ ysh, const float * __restrict__ li,
+        const float * __restrict__ nw, float * __restrict__ scs, _Float16 * __restrict__ xn16, float eps, const float * __restrict__ ya1,
+        const float * __restrict__ li1) {
+    hc_pre9_impl<true>(R, yd, pos_of, wts, ysh, li, nw, scs, xn16, eps, ya1, li1);
+}
+// q4b_mix4 with 16-byte loads / stores (XTX_Q4_MIX4V): thread tid computes d = 4 tid + 1024 j + e (j < 2, e < 4) with q4b_mix's
+// expression per element (every output is independent: bit-identical for any element-to-thread map), and the optional
+// pending mode-1 add (ya1 != null: r = R; r += ya1 * ws1 per stream, the expression of q4b_hc_pre; XTX_Q4_HCDEFER).
+// grid T x 256. Accesses: R / gate [t][0..8192), nw [0..8192), ya1 [t][0..2048), mf / m16 [t][0..2048).
+extern "C" __global__ void __launch_bounds__(256) q4b_mix4v(const float * __restrict__ R, const float * __restrict__ scs,
+        const float * __restrict__ nw, const float * __restrict__ gate, float * __restrict__ mf, _Float16 * __restrict__ m16,
+        const float * __restrict__ ya1, const float * __restrict__ li1) {
+    const int t = blockIdx.x;
+    const float * Rt = R + (long long) t * HC_D;
+    const float * gt = gate + (long long) t * HC_D;
+    float sc[HC], ws1[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) { sc[s] = scs[t * HC + s]; ws1[s] = q4b_hc_ws(li1, t, s); }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int d = 1024 * j + 4 * threadIdx.x;
+        float4 r[HC], g[HC], w[HC];
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            r[s] = *(const float4 *)(Rt + s * D_EMBD + d);
+            g[s] = *(const float4 *)(gt + s * D_EMBD + d);
+            w[s] = *(const float4 *)(nw + s * D_EMBD + d);
+        }
+        if (ya1) {
+            const float4 y = *(const float4 *)(ya1 + (long long) t * D_EMBD + d);
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { float a = (&r[s].x)[e]; a += (&y.x)[e] * ws1[s]; (&r[s].x)[e] = a; }
+            }
+        }
+        float4 mo;
+        _Float16 mh[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float m = (&r[0].x)[e] * sc[0] * (&w[0].x)[e] * sigm((&g[0].x)[e]);
+#pragma unroll
+            for (int s = 1; s < HC; ++s) m += (&r[s].x)[e] * sc[s] * (&w[s].x)[e] * sigm((&g[s].x)[e]);
+            m *= 1.f / HC;
+            (&mo.x)[e] = m;
+            mh[e] = (_Float16) m;
+        }
+        *(float4 *)(mf + (long long) t * D_EMBD + d) = mo;
+        *(uint2 *)(m16 + (long long) t * D_EMBD + d) = *(const uint2 *) mh;
+    }
+}
+
+// q4b_idx_score4 with the query in scalar registers (XTX_Q4_IDXS5). In q4b_idx_score4 the 32 lanes of a wave hold 32 pools and
+// share the same 4 token rows (wave tq = tid / 32), so every query value is wave-uniform; score4 broadcasts it from LDS
+// (8 x 16-byte LDS reads per 8 d next to 3 pool reads: LDS return bandwidth ~1.8 B per FMA, near the 128 B / clk of a CU).
+// Here the query rows are read with scalar loads (uniform addresses: s_load) and enter the FMAs as SGPR operands; LDS holds
+// only the pool tile (25 KB instead of 41 KB: more workgroups per WGP), staged with 16-byte global loads. Same tile (96 pools x
+// 32 tokens), same per-output chain (sequential d f32 FMA per head, head order, relu * w): bit-identical to score3 / score4.
+// Token rows past nt read row nt - 1 (inside the buffer; their scores are not stored, score4 used zeros there).
+extern "C" __global__ void __launch_bounds__(256) q4b_idx_score5(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        int t0, int nt, int npool, int lds, float * __restrict__ scores) {
+    constexpr int NP = 3, NT = 4, TP = 32 * NP, TT = 8 * NT;
+    __shared__ __attribute__((aligned(16))) _Float16 ks[TP][IDX_D + 4];
+    const int tid = threadIdx.x, j0 = blockIdx.x * TP, tb = blockIdx.y * TT;
+    for (int e = tid; e < TP * (IDX_D / 8); e += 256) {
+        const int j = e / (IDX_D / 8), c = e % (IDX_D / 8);
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (j0 + j < npool) v = *(const uint4 *)(pool + (long long)(j0 + j) * IDX_D + 8 * c);
+        *(uint2 *) &ks[j][8 * c] = make_uint2(v.x, v.y);
+        *(uint2 *) &ks[j][8 * c + 4] = make_uint2(v.z, v.w);
+    }
+    const int j2 = tid & 31;
+    const int tq = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const float * qr[NT];
+#pragma unroll
+    for (int r = 0; r < NT; ++r) qr[r] = q + (long long)(t0 + min(tb + tq + 8 * r, nt - 1)) * 512;
+    const float w = 1.f / sqrtf((float) IDX_D);
+    float sc[NP][NT] = {};
+    __syncthreads();
+    // software pipeline over (head, 4 d): the pool values (LDS) and the query values (SMEM) of step i + 1 are issued before the
+    // FMAs of step i (LDS and scalar loads share lgkmcnt and scalar loads return out of order, so the wait for any of them
+    // waits for all: issuing one step ahead lets the wait of step i + 1 cover loads issued one step earlier)
+    // (the pool values stay packed f16 in the pipeline registers and are converted where they are used: a conversion at the
+    // load would force the wait there)
+    constexpr int NS = IDX_H * IDX_D / 4;
+    uint2 kc[NP]; float4 qc[NT];
+    auto ld = [&](int i, uint2 (&kk)[NP], float4 (&qq)[NT]) {
+        const int hh = i / (IDX_D / 4), d = 4 * (i % (IDX_D / 4));
+#pragma unroll
+        for (int p = 0; p < NP; ++p) kk[p] = *(const uint2 *) &ks[j2 + 32 * p][d];
+#pragma unroll
+        for (int r = 0; r < NT; ++r) qq[r] = *(const float4 *)(qr[r] + hh * IDX_D + d);
+    };
+    ld(0, kc, qc);
+    for (int hh = 0; hh < IDX_H; ++hh) {
+        float a[NP][NT] = {};
+#pragma unroll 2
+        for (int i = 0; i < IDX_D / 4; ++i) {
+            uint2 kn[NP]; float4 qn[NT];
+            ld(min(hh * (IDX_D / 4) + i + 1, NS - 1), kn, qn);   // the last step reloads itself (unused)
+            float k[NP][4];
+#pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                const _Float16 * kh = (const _Float16 *) &kc[p];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) k[p][e] = (float) kh[e];
+            }
+#pragma unroll
+            for (int r = 0; r < NT; ++r)
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+#pragma unroll
+                    for (int p = 0; p < NP; ++p) a[p][r] += (&qc[r].x)[e] * k[p][e];
+#pragma unroll
+            for (int p = 0; p < NP; ++p) kc[p] = kn[p];
+#pragma unroll
+            for (int r = 0; r < NT; ++r) qc[r] = qn[r];
+        }
+#pragma unroll
+        for (int p = 0; p < NP; ++p)
+#pragma unroll
+            for (int r = 0; r < NT; ++r) sc[p][r] += fmaxf(a[p][r], 0.f) * w;
+    }
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        if (j0 + j2 + 32 * p >= npool) continue;
+#pragma unroll
+        for (int r = 0; r < NT; ++r)
+            if (tb + tq + 8 * r < nt) scores[(long long)(tb + tq + 8 * r) * lds + j0 + j2 + 32 * p] = sc[p][r];
+    }
+}
+// GDN prefill preparation over Q4B_GPRE_TT tokens per workgroup (XTX_Q4_GDNPRE8): gdn_pre_b (prefill.hip) runs one token per
+// workgroup, so every qkv channel of the causal conv (4 taps: rows t - 3 .. t) is read 4 times (3 of them from L2); here the
+// workgroup keeps the window of each of its channels in registers and reads TT + 3 rows. Per token and channel the arithmetic is
+// gdn_pre_b's (conv4: acc = 0, acc += x[t - 3 + d] * w[d] for d = 0..3, silu; ring rows for t - 3 + d < 0), and so are the q / k
+// L2 norms (warp kh = k head, lane channels lane + 32 i, the same sums in the same order), k.q, eg and beta. The v channels
+// (independent outputs) are spread over 16 waves (gdn_pre_b: 4 waves of 1024 channels): 1024 threads. grid ceil(T / TT) x 1024.
+#define Q4B_GPRE_TT 8
+static __device__ __forceinline__ float q4b_gx(const float * __restrict__ qkvz, int ld, const float * __restrict__ ring, int pos0, int tt, int c) {
+    return tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c];
+}
+static __device__ __forceinline__ float q4b_conv4(const float (&x)[4], const float4 w) {
+    const float wv[4] = {w.x, w.y, w.z, w.w};
+    float acc = 0.f;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) acc += x[d] * wv[d];
+    return silu(acc);
+}
+extern "C" __global__ void __launch_bounds__(1024) q4b_gdn_pre8(const float * __restrict__ qkvz, int ld, const float * __restrict__ ring,
+        const float * __restrict__ convw, const int * __restrict__ posp, const float * __restrict__ ab, int ldab,
+        const float * __restrict__ dt_bias, const float * __restrict__ ssm_a, float * __restrict__ qn, float * __restrict__ kn,
+        float * __restrict__ kq, float * __restrict__ vout, float * __restrict__ eg, float * __restrict__ beta, float eps, int T) {
+    const int tb = blockIdx.x * Q4B_GPRE_TT, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int te = min(tb + Q4B_GPRE_TT, T);
+    const int pos0 = posp[0];
+    if (w < 16) {
+        const int kh = w;
+        float4 wq[4], wk[4];
+        float xq[4][4], xk[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int cq = kh * 128 + lane + 32 * i, ck = 2048 + cq;
+            wq[i] = *(const float4 *)(convw + cq * 4);
+            wk[i] = *(const float4 *)(convw + ck * 4);
+#pragma unroll
+            for (int d = 0; d < 3; ++d) { xq[i][d] = q4b_gx(qkvz, ld, ring, pos0, tb - 3 + d, cq); xk[i][d] = q4b_gx(qkvz, ld, ring, pos0, tb - 3 + d, ck); }
+        }
+        for (int t = tb; t < te; ++t) {
+            float qv[4], kv[4];
+            float qs = 0.f, ks = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int cq = kh * 128 + lane + 32 * i;
+                xq[i][3] = qkvz[(long long) t * ld + cq];
+                xk[i][3] = qkvz[(long long) t * ld + 2048 + cq];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] = q4b_conv4(xq[i], wq[i]);
+                kv[i] = q4b_conv4(xk[i], wk[i]);
+                qs += qv[i] * qv[i]; ks += kv[i] * kv[i];
+            }
+            qs = warp_sum(qs); ks = warp_sum(ks);
+            const float qr = 1.f / sqrtf(qs + eps), kr = 1.f / sqrtf(ks + eps);
+            float dqk = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = lane + 32 * i;
+                const float a = qv[i] * qr, b = kv[i] * kr;
+                qn[((long long) t * 16 + kh) * 128 + d] = a;
+                kn[((long long) t * 16 + kh) * 128 + d] = b;
+                dqk += a * b;
+            }
+            dqk = warp_sum(dqk);
+            if (lane == 0) kq[t * 16 + kh] = dqk;
+            if (lane < 2) {
+                const int h = kh + 16 * lane;
+                const float al = ab[(long long) t * ldab + h] + dt_bias[h];
+                const float sp = al > 20.f ? al : log1pf(expf(al));
+                eg[t * 32 + h] = expf(sp * ssm_a[h]);
+                beta[t * 32 + h] = sigm(ab[(long long) t * ldab + 32 + h]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int d = 0; d < 3; ++d) { xq[i][d] = xq[i][d + 1]; xk[i][d] = xk[i][d + 1]; }
+        }
+    } else {
+        // v: wave w - 16 owns channels 4096 + 256 (w - 16) + lane + 32 j, j < 8
+#pragma unroll 2
+        for (int j = 0; j < 8; ++j) {
+            const int c = 4096 + 256 * (w - 16) + lane + 32 * j;
+            const float4 wv = *(const float4 *)(convw + c * 4);
+            float x[4];
+#pragma unroll
+            for (int d = 0; d < 3; ++d) x[d] = q4b_gx(qkvz, ld, ring, pos0, tb - 3 + d, c);
+            for (int t = tb; t < te; ++t) {
+                x[3] = qkvz[(long long) t * ld + c];
+                vout[(long long) t * 4096 + c - 4096] = q4b_conv4(x, wv);
+                x[0] = x[1]; x[1] = x[2]; x[2] = x[3];
+            }
+        }
+    }
+}
+// ================================================================ end of the 2026-12-14 prefill non-GEMM block

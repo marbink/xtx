@@ -508,10 +508,30 @@ XTX_FOR_FD_TYPES(DEQ_CHECK_KERNEL)
 // FDS<T>: FDQ<T>::deqh split in two: load(b, c) = all global loads of the 32-weight group into registers (R), deqr(R, c, o,
 // tab) = the dequantisation of those registers; deqr(load(b, c), c, o, tab) gives the values of deqh (the same operations on
 // the same bytes), so the kernels below are bit-identical to the _fd kernels.
+// FDS<T>::loadu(a, c) = load(b, c) with an accessor a of the block's bytes at offset o: a.q4(o) 16 bytes, a.q2(o) 8, a.q1(o)
+// 4, a.b1(o) 1 byte. BPtr: pointer b. BBuf (PL & 8): buffer loads, wave-uniform base + offset in SGPRs (resource, soffset)
+// + the lane's 32-bit byte offset (voffset): no per-lane 64-bit address arithmetic. Same bytes, same values.
+struct BPtr {
+    const uint8_t * b;
+    __device__ __forceinline__ u32x4e q4(int o) const { return WLD(u32x4e, b + o); }
+    __device__ __forceinline__ uint2 q2(int o) const { return ld64(b + o); }
+    __device__ __forceinline__ uint32_t q1(int o) const { return ld32(b + o); }
+    __device__ __forceinline__ uint32_t b1(int o) const { return b[o]; }
+};
+struct BBuf {
+    __amdgpu_buffer_rsrc_t r; int so; uint32_t vo;      // so: wave-uniform byte offset of the block, vo: the lane's
+    __device__ __forceinline__ u32x4e q4(int o) const { return __builtin_amdgcn_raw_buffer_load_b128(r, vo, so + o, 0); }
+    __device__ __forceinline__ uint2 q2(int o) const { const u32x2e v = __builtin_amdgcn_raw_buffer_load_b64(r, vo, so + o, 0); return make_uint2(v.x, v.y); }
+    __device__ __forceinline__ uint32_t q1(int o) const { return __builtin_amdgcn_raw_buffer_load_b32(r, vo, so + o, 0); }
+    __device__ __forceinline__ uint32_t b1(int o) const { return __builtin_amdgcn_raw_buffer_load_b8(r, vo, so + o, 0); }
+};
+// raw buffer resource over [p, p + 4 GiB) (gfx11 dword 3: 0x31004000)
+static __device__ __forceinline__ __amdgpu_buffer_rsrc_t brsrc(const void * p) { return __builtin_amdgcn_make_buffer_rsrc((void *) p, (short) 0, -1, 0x31004000); }
 template <class T> struct FDS { static constexpr bool ON = false; };
 template <> struct FDS<T_Q8_0> {
     static constexpr bool ON = true;
     struct R { u32x4e q0, q1; uint32_t d; };
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int) { return R{a.q4(2), a.q4(18), a.q1(0)}; }
     static __device__ __forceinline__ R load(const uint8_t * b, int) { return R{WLD(u32x4e, b + 2), WLD(u32x4e, b + 18), ld32(b)}; }
     static __device__ __forceinline__ void deqr(const R & r, int, uint32_t * o, const uint4 *) {
         const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t)(r.d & 0xFFFF));
@@ -528,6 +548,11 @@ template <> struct FDS<T_Q8_0> {
 template <> struct FDS<T_Q6_K> {
     static constexpr bool ON = true;
     struct R { u32x4e l0, l1, g0, g1; uint32_t sc, d; };   // sc: bytes 0, 1 = the two int8 scales; d: f16 bits in 31..16
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int c) {
+        const int ip = c / 4, k = c % 4;
+        return R{a.q4(64*ip + 32*(k & 1)), a.q4(64*ip + 32*(k & 1) + 16), a.q4(128 + 32*ip),
+                 a.q4(128 + 32*ip + 16), a.q1(192 + 8*ip + 2*k), a.q1(206)};
+    }
     static __device__ __forceinline__ R load(const uint8_t * b, int c) {
         const int ip = c / 4, k = c % 4;
         return R{WLD(u32x4e, b + 64*ip + 32*(k & 1)), WLD(u32x4e, b + 64*ip + 32*(k & 1) + 16), WLD(u32x4e, b + 128 + 32*ip),
@@ -553,6 +578,7 @@ template <> struct FDS<T_Q6_K> {
 template <> struct FDS<T_IQ3_XXS> {
     static constexpr bool ON = true;
     struct R { uint2 q; uint32_t aux, d; };
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int ib) { return R{a.q2(2 + 8*ib), a.q1(66 + 4*ib), a.q1(0)}; }
     static __device__ __forceinline__ R load(const uint8_t * b, int ib) { return R{ld64(b + 2 + 8*ib), ld32(b + 66 + 4*ib), ld32(b)}; }
     static __device__ __forceinline__ void deqr(const R & r, int, uint32_t * o, const uint4 * tab) {
         const uint2 * gt = (const uint2 *) tab;
@@ -568,6 +594,77 @@ template <> struct FDS<T_IQ3_XXS> {
             o[4*l + 1] = hu(uh(g1.y ^ sm.y) * f2 * d2);
             o[4*l + 2] = hu(uh(g2.x ^ sm.z) * f2 * d2);
             o[4*l + 3] = hu(uh(g2.y ^ sm.w) * f2 * d2);
+        }
+    }
+};
+template <> struct FDS<T_IQ3_S> {
+    static constexpr bool ON = true;
+    struct R { uint2 q; uint32_t qh, sg, sc, d; };     // qh, sc: the bytes b[66 + ib], b[106 + ib / 2]
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int ib) {
+        return R{a.q2(2 + 8*ib), a.b1(66 + ib), a.q1(74 + 4*ib), a.b1(106 + ib/2), a.q1(0)};
+    }
+    static __device__ __forceinline__ R load(const uint8_t * b, int c) { return loadu(BPtr{b}, c); }
+    static __device__ __forceinline__ void deqr(const R & r, int ib, uint32_t * o, const uint4 * tab) {
+        const uint2 * gt = (const uint2 *) tab;
+        const uint2 * sn = (const uint2 *)(tab + 256);
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t)(r.d & 0xFFFF));
+        const h2v d2 = {d, d}, f2 = h2s((float)(1 + 2*((r.sc >> (4*(ib % 2))) & 0xF)));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t qw = il < 2 ? r.q.x : r.q.y;
+            const uint32_t i1 = ((qw >> (16*(il & 1))) & 0xFF) | (((r.qh >> (2*il)) & 1) << 8);
+            const uint32_t i2 = ((qw >> (16*(il & 1) + 8)) & 0xFF) | (((r.qh >> (2*il + 1)) & 1) << 8);
+            const uint2 g1 = gt[i1], g2 = gt[i2];
+            const uint2 m1 = sn[(r.sg >> (8*il)) & 0xF], m2 = sn[(r.sg >> (8*il + 4)) & 0xF];
+            o[4*il + 0] = hu(uh(g1.x ^ m1.x) * f2 * d2);
+            o[4*il + 1] = hu(uh(g1.y ^ m1.y) * f2 * d2);
+            o[4*il + 2] = hu(uh(g2.x ^ m2.x) * f2 * d2);
+            o[4*il + 3] = hu(uh(g2.y ^ m2.y) * f2 * d2);
+        }
+    }
+};
+template <> struct FDS<T_IQ4_XS> {
+    static constexpr bool ON = true;
+    struct R { uint2 h; u32x4e q; };                   // h: bytes 0..7 (d, scales_h, scales_l)
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int ib) { return R{a.q2(0), a.q4(8 + 16*ib)}; }
+    static __device__ __forceinline__ R load(const uint8_t * b, int c) { return loadu(BPtr{b}, c); }
+    static __device__ __forceinline__ void deqr(const R & r, int ib, uint32_t * o, const uint4 * tab) {
+        const uint32_t * kt = (const uint32_t *) tab;
+        const uint32_t sh = r.h.x >> 16, sl = (r.h.y >> (8*(ib/2))) & 0xFF;
+        const int sc = (int)(((sl >> (4*(ib & 1))) & 0xF) | (((sh >> (2*ib)) & 3) << 4)) - 32;   // T_IQ4_XS::scale
+        const float dl = h2f(r.h.x & 0xFFFF) * (float) sc;
+        const uint32_t q[4] = {r.q.x, r.q.y, r.q.z, r.q.w};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint32_t e0 = kt[q[t] & 0xFF], e1 = kt[(q[t] >> 8) & 0xFF], e2 = kt[(q[t] >> 16) & 0xFF], e3 = kt[q[t] >> 24];
+            o[2*t]         = mulh2(uh(__builtin_amdgcn_perm(e1, e0, 0x05040100u)), dl);
+            o[2*t + 1]     = mulh2(uh(__builtin_amdgcn_perm(e3, e2, 0x05040100u)), dl);
+            o[8 + 2*t]     = mulh2(uh(__builtin_amdgcn_perm(e1, e0, 0x07060302u)), dl);
+            o[8 + 2*t + 1] = mulh2(uh(__builtin_amdgcn_perm(e3, e2, 0x07060302u)), dl);
+        }
+    }
+};
+template <> struct FDS<T_Q4_K> {
+    static constexpr bool ON = true;
+    struct R { u32x4e h, q0, q1; };                    // h: bytes 0..15 (d, dmin, the 12 scale bytes)
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int c) {
+        const int j = c / 2;
+        return R{a.q4(0), a.q4(16 + 32*j), a.q4(32 + 32*j)};
+    }
+    static __device__ __forceinline__ R load(const uint8_t * b, int c) { return loadu(BPtr{b}, c); }
+    static __device__ __forceinline__ void deqr(const R & r, int c, uint32_t * o, const uint4 *) {
+        const int hs = 4 * (c % 2);
+        const uint32_t scw[3] = {r.h.y, r.h.z, r.h.w};
+        int sc, m; q4k_sm_reg(scw, c, sc, m);          // = q4k_scale_min(b + 4, c)
+        const float d1 = h2f(r.h.x & 0xFFFF) * (float) sc, m1 = h2f(r.h.x >> 16) * (float) m;
+        const uint32_t qa[8] = {r.q0.x, r.q0.y, r.q0.z, r.q0.w, r.q1.x, r.q1.y, r.q1.z, r.q1.w};
+        const h2v cc = h2s(1024.f);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t w = (qa[t] >> hs) & 0x0F0F0F0Fu;
+            const h2v x0 = uh(mag_lo(w)) - cc, x1 = uh(mag_hi(w)) - cc;
+            o[2*t] = hu(h2v{(_Float16) __builtin_fmaf((float) x0[0], d1, -m1), (_Float16) __builtin_fmaf((float) x0[1], d1, -m1)});
+            o[2*t + 1] = hu(h2v{(_Float16) __builtin_fmaf((float) x1[0], d1, -m1), (_Float16) __builtin_fmaf((float) x1[1], d1, -m1)});
         }
     }
 };
@@ -590,12 +687,15 @@ template <class V> static __device__ __forceinline__ void opaque(V & v) {
 // dequantised again every step), 2 (b) no WMMA (fragments read and consumed by an empty asm), 3 (c) the fragments of kk = 0
 // only, reused by all 32 WMMA, 4 (d) all fragments of two sub-steps read before their 16 WMMA, 5 (e) no barrier before
 // the LDS store.
-template <class T, int BM, bool SW, int PR, int PL>
+template <class T, int BM, bool SW, int PR, int PL, int WMV = 2>
 static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__ W, long long estride, int K,
         const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
         const int * __restrict__ tiles, const int * __restrict__ ntiles, _Float16 * __restrict__ Y16 = nullptr) {
     static_assert(FDS<T>::ON, "gemm_pl_impl: no split dequantisation for this type");
-    constexpr int BN = 128, TM = BM / 32;
+    // WMV: waves along M (2: 2 x 4 waves of BM/2 x 32 outputs; 4: 4 x 2 waves of BM/4 x 64, with BM = 256 the 64 x 64 wave
+    // tile: 16 WMMA per 8 fragments instead of 8 per 6). Each output's K accumulation order is the same.
+    constexpr int BN = 128, WNV = 8 / WMV, TM = BM / (16 * WMV), TN = WMV;
+    static_assert(WMV == 2 || (WMV == 4 && !SW && PR == 0 && !(PL & 4)), "gemm_pl_impl: WMV 4 only plain, no probes, no PL 4");
     __shared__ __attribute__((aligned(16))) _Float16 Ws[BN * GLDK];
     __shared__ __attribute__((aligned(16))) _Float16 Xs[BM * GLDK];
     constexpr int LT = FDQ<T>::LT;
@@ -612,33 +712,56 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
     if constexpr (LT > 0) { FDQ<T>::init(Tl, tid); __syncthreads(); }
     const long long rowbytes = (long long)(K / T::QK) * T::BYTES;
     constexpr int GPB = T::QK / 32;
-    const int wr = tid >> 1, wg = tid & 1;
+    // PL & 2: conflict-free LDS stores. W: a 16-lane pass stores 16 consecutive rows at the same column (dword offsets
+    // 36 r + c, r = 0..15: 16 distinct multiples of 4 mod 64); X: lanes 0..7 / 8..15 of a pass store rows q, q + 8
+    // (36 * 8 = 32 mod 64: the two 32-dword rows fill the 64 banks). Same LDS contents, only the thread roles change.
+    // PL & 8 (needs 2): buffer loads (BBuf): wave-uniform base and K offset in SGPRs + a 32-bit per-lane byte offset, no
+    // 64-bit VALU address adds per load. Needs the weight matrix of one expert and X under 4 GiB.
+    constexpr bool CF = (PL & 2) != 0, SA = (PL & 8) != 0;
+    static_assert(!SA || CF, "gemm_pl_impl: PL bit 8 needs bit 2");
+    const int wr = CF ? (tid & 127) : (tid >> 1);
+    const int wg = CF ? __builtin_amdgcn_readfirstlane(tid >> 7) : (tid & 1);   // CF: the same in a wave
     const uint8_t * wrow = SW
         ? W + (long long) e * estride + (long long)(((wr >> 4) & 1) * (int)(gridDim.y * 64) + (int) blockIdx.y * 64 + (wr >> 5) * 16 + (wr & 15)) * rowbytes
         : W + (long long) e * estride + (long long)(n0 + wr) * rowbytes;
+    const uint8_t * wbase = W + (long long) e * estride;                     // SA
+    const uint32_t woff = (uint32_t)(wrow - wbase);
     constexpr int XV = BM * 8 / 256;
     // rows past the tile load (and store) row 0 of the tile: no select after the load, so its wait can come late. Row t of
     // the WMMA output depends on row t of the X tile only, and rows t >= nr are not written: the outputs are the same.
     const _Float16 * xp[XV];
+    uint32_t xb[XV];                      // SA: byte offset of xp[v] from X
     int xo[XV];
     const int r1 = xrows ? xrows[r0] : r0;
 #pragma unroll
     for (int v = 0; v < XV; ++v) {
-        const int idx = tid * XV + v, r = idx >> 3, c = idx & 7;
+        const int q = tid >> 4;
+        const int idx = tid * XV + v;
+        const int r = CF ? (q & 7) + 8 * ((tid >> 3) & 1) + 16 * (q >> 3) + 32 * v : idx >> 3, c = CF ? (tid & 7) : (idx & 7);
         xo[v] = r * GLDK + c * 8;
         xp[v] = X + (long long)(r < nr ? (xrows ? xrows[r0 + r] : r0 + r) : r1) * ldx + c * 8;
+        xb[v] = (uint32_t)((const uint8_t *) xp[v] - (const uint8_t *) X);
     }
-    const int wm = wave >> 2, wn = wave & 3;
-    f32x8 acc[TM][2];
+    const int wm = wave / WNV, wn = wave % WNV;
+    f32x8 acc[TM][TN];
 #pragma unroll
-    for (int i = 0; i < TM; ++i) { acc[i][0] = f32x8{}; acc[i][1] = f32x8{}; }
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = f32x8{};
     typename FDS<T>::R raw;
     u32x4e xv[XV];
     auto load = [&](const int k0) __attribute__((always_inline)) {
         const int kg = k0 / 32 + wg;
-        raw = FDS<T>::load(wrow + (kg / GPB) * T::BYTES, kg % GPB);
+        if constexpr (SA) {
+            raw = FDS<T>::loadu(BBuf{brsrc(wbase), (kg / GPB) * T::BYTES, woff}, kg % GPB);
+            const __amdgpu_buffer_rsrc_t xr = brsrc(X);
 #pragma unroll
-        for (int v = 0; v < XV; ++v) xv[v] = *(const u32x4e *)(xp[v] + k0);
+            for (int v = 0; v < XV; ++v) xv[v] = __builtin_amdgcn_raw_buffer_load_b128(xr, xb[v], 2 * k0, 0);
+        } else {
+            raw = FDS<T>::load(wrow + (kg / GPB) * T::BYTES, kg % GPB);
+#pragma unroll
+            for (int v = 0; v < XV; ++v) xv[v] = *(const u32x4e *)(xp[v] + k0);
+        }
     };
     auto deq_store = [&](const int k0) __attribute__((always_inline)) {
         uint32_t o[16];
@@ -651,7 +774,7 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
         for (int v = 0; v < XV; ++v) *(u32x4e *)(Xs + xo[v]) = xv[v];
         __syncthreads();
     };
-    auto frag_b = [&](int j, int kk) __attribute__((always_inline)) { return *(const h16x16 *)(Ws + (wn * 32 + j * 16 + (lane & 15)) * GLDK + kk); };
+    auto frag_b = [&](int j, int kk) __attribute__((always_inline)) { return *(const h16x16 *)(Ws + (wn * 16 * TN + j * 16 + (lane & 15)) * GLDK + kk); };
     auto frag_a = [&](int i, int kk) __attribute__((always_inline)) { return *(const h16x16 *)(Xs + (wm * TM * 16 + i * 16 + (lane & 15)) * GLDK + kk); };
     auto ok = [&](int i) __attribute__((always_inline)) { return (wm * TM + i) * 16 < nr; };
     auto mma = [&]() __attribute__((always_inline)) {
@@ -714,15 +837,15 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
         } else {
 #pragma unroll
             for (int kk = 0; kk < GBK; kk += 16) {
-                h16x16 a[TM], b[2];
+                h16x16 a[TM], b[TN];
 #pragma unroll
-                for (int j = 0; j < 2; ++j) b[j] = frag_b(j, kk);
+                for (int j = 0; j < TN; ++j) b[j] = frag_b(j, kk);
 #pragma unroll
                 for (int i = 0; i < TM; ++i) {
                     if (!ok(i)) break;
                     a[i] = frag_a(i, kk);
 #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
+                    for (int j = 0; j < TN; ++j) {
                         if constexpr (PR == 2) asm volatile("" :: "v"(a[i]), "v"(b[j]));   // probe b: no WMMA
                         else acc[i][j] = wmma(a[i], b[j], acc[i][j]);
                     }
@@ -770,11 +893,11 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
 #pragma unroll
         for (int i = 0; i < TM; ++i)
 #pragma unroll
-            for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < TN; ++j)
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
-                    const int n = n0 + wn * 32 + j * 16 + (lane & 15);
+                    const int n = n0 + wn * 16 * TN + j * 16 + (lane & 15);
                     if (t < nr) Y[(long long)(r0 + t) * ldy + n] = acc[i][j][v];
                 }
     }
@@ -793,10 +916,16 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_fd_x##X_(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_pl_impl<T, 128, false, PRV, 0>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
 #define GEMM_PL_ALL(name, T) GEMM_PL_KERNELS(name, T, 0) GEMM_PL_KERNELS(name, T, 1) GEMM_PL_KERNELS(name, T, 4) GEMM_PL_KERNELS(name, T, 5) \
+    GEMM_PL_KERNELS(name, T, 3) GEMM_PL_KERNELS(name, T, 11) \
     GEMM_PROBE_KERNEL(name, T, a, 1) GEMM_PROBE_KERNEL(name, T, b, 2) GEMM_PROBE_KERNEL(name, T, c, 3) GEMM_PROBE_KERNEL(name, T, d, 4) \
     GEMM_PROBE_KERNEL(name, T, e, 5)
-#define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS)
+#define GEMM_PL_W4(name, T, P) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m256_fd_pl##P(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 256, false, 0, P, 4>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
+#define GEMM_PL_W4_ALL(name, T) GEMM_PL_W4(name, T, 1) GEMM_PL_W4(name, T, 3) GEMM_PL_W4(name, T, 11)
+#define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
 XTX_FOR_PL_TYPES(GEMM_PL_ALL)
+XTX_FOR_PL_TYPES(GEMM_PL_W4_ALL)
 // Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
 // weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128
 // consecutive rows, so a tile holds the 4 streams' gates of 32 positions; same per-output WMMA chain over K = 256 (the
