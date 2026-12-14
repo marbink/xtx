@@ -38,6 +38,9 @@ const USAGE: &str = "usage:
   xtx ple-rows <gguf> --tokens a,b,.. [--out E.f32] (Qwen4 PLE n-gram hash rows per token; --out: gathered f32 embedding)
   xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--no-mmap]   (PLE row gather latency: O_DIRECT reads, mmap)
   xtx q4-sample-test <gguf> [--samples N] [--mtp N] [--temp T --top-k K ...] [model opts]   (Qwen4 sampled-serving distribution check)
+  xtx spec-tf <gguf> --tokens-file F (--depths D1,D2,.. | --prompt-len P) [--n 256] [--mtp 2[,a3,..]] [--runs 3] [--no-plain] [--make-text OUT]
+                  [--json OUT] [--ctx C] [--ub 2048] [--budget-mb MB] [DRAFT] [--ngram]   (Qwen4: teacher-forced speculative decoding on
+                  the fixed text of F: plain and MTP rounds over the N tokens after each depth; cost per round + accept histogram)
   xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
                   (Qwen4: prefill / decode with the logits of every position and llama.cpp-named per-token dumps)
   Qwen4 (qwen4exp) models: decode-bench and generate take --ple on|off|auto (default auto = on if the PLE table split is
@@ -99,6 +102,7 @@ fn main() -> Result<()> {
         Some("ple-bench") => qwen4::bench_cmd(&a, pos[2]),
         Some("q4-forward") => q4cmd::forward(&a, pos[2]),
         Some("q4-sample-test") => q4cmd::sample_test(&a, pos[2]),
+        Some("spec-tf") => q4cmd::spec_tf(&a, &a[2]),
         Some("dequant") => dequant(pos[2], pos[3], pos[4], pos.get(5).copied().unwrap_or("all"), pos.get(6).map(|s| s.parse().unwrap()).unwrap_or(0)),
         Some("gemv") => gemv(&a, pos[2], pos[3], pos[4], pos[5]),
         Some("bench-gemv") => bench_gemv(&a, pos[2], pos[3]),

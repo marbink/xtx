@@ -962,13 +962,21 @@ pub struct Spec {
     pub ng: Option<crate::ngdraft::NgDraft>,
     /// idea 7 (XTX_Q4_TCDEPTH=D): (<tool_call> id, </tool_call> id, D): rounds inside an open tool call draft D tokens (D > nd)
     pub tcd: Option<(i32, i32, usize)>,
+    /// teacher-forced benchmark (spec-tf, with_teacher): address of a host-mapped buffer [truth: BMAX ints | model argmax:
+    /// BMAX ints at byte 32]; every verify copies its targets to the second half, then the truth over them (accept / finish
+    /// then follow the given text). None (every other use): no extra launch, the graphs are unchanged
+    tf: Option<usize>,
+    /// the last round's drafts came from the n-gram drafter (not the MTP block)
+    pub last_ng: bool,
 }
 impl Spec {
+    /// most tokens of a round (pending + drafts); set_truth takes this many
+    pub const BMAX: usize = BMAX;
     pub fn new(m: &Q4, h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0, ng: None, tcd: None })
+        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
     }
     /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
@@ -1016,7 +1024,37 @@ impl Spec {
         self.dh = dh;
         Ok(self)
     }
-    fn part(m: &Q4, h: &Hip, nd: usize, part: u32, dh: Option<&DHead>) -> Result<()> {
+    /// teacher-forced mode (benchmark only, before the first round): `buf` = a host-mapped buffer of at least 64 bytes
+    /// (Hip::host_alloc) owned by the caller. Each round, before it starts, set_truth gives the B text tokens that follow the
+    /// pending one; after the verify the model's targets st[0..B) are saved (tf_argmax) and replaced by them, so the accept
+    /// length = leading drafts equal to the text and the next pending token / position follow the text
+    pub fn with_teacher(mut self, buf: &crate::hip::DevBuf) -> Result<Self> {
+        if !self.g.is_empty() { bail!("with_teacher after round graphs were captured"); }
+        if buf.bytes < 64 { bail!("with_teacher: buffer of {} bytes (64 needed)", buf.bytes); }
+        self.tf = Some(buf.ptr as usize);
+        Ok(self)
+    }
+    /// teacher-forced mode: the text tokens at positions pos + 1 .. pos + 1 + BMAX (pos = the pending token's position)
+    pub fn set_truth(&self, t: &[i32]) -> Result<()> {
+        let Some(b) = self.tf else { bail!("set_truth without with_teacher") };
+        if t.len() < BMAX { bail!("set_truth: {} tokens ({BMAX} needed)", t.len()); }
+        for (i, &x) in t[..BMAX].iter().enumerate() { unsafe { std::ptr::write_volatile((b as *mut i32).add(i), x); } }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    /// teacher-forced mode: the model's own greedy targets of rows 0..n of the last verify (read after the round)
+    pub fn tf_argmax(&self, n: usize) -> Vec<i32> {
+        let Some(b) = self.tf else { return vec![] };
+        (0..n.min(BMAX)).map(|i| unsafe { std::ptr::read_volatile((b as *const i32).add(8 + i)) }).collect()
+    }
+    /// teacher-forced mode: targets -> tf[8..8 + nb], truth tf[0..nb] -> targets (two copy_n launches after the verify)
+    fn tf_force(m: &Q4, h: &Hip, nb: usize, tf: Option<usize>) -> Result<()> {
+        let Some(b) = tf else { return Ok(()) };
+        let vb = m.vb();
+        m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.st).ptr(p(b as *mut c_void, 32)).i32(nb as i32))?;
+        m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().ptr(b as *mut c_void).buf(&vb.st).i32(nb as i32))
+    }
+    fn part(m: &Q4, h: &Hip, nd: usize, part: u32, dh: Option<&DHead>, tf: Option<usize>) -> Result<()> {
         let nb = nd + 1;
         let vb = m.vb();
         // IC policy as the decode step (XTX_Q4_IC=1 + XTX_IC): trunk and MTP weights non-temporal, the LM heads (full / compact draft
@@ -1028,16 +1066,16 @@ impl Spec {
             0 => { for i in 0..nd { m.draft_step(h, i, dh)?; } m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.hvt).i32(nb as i32)) }
             // A: verify embedding + layers before the PLE layer; B: the rest + the round tail; 3: all of the verify + tail
             1 => m.verify_part(h, nb, 1),
-            2 => { m.verify_part(h, nb, 2)?; m.round_tail(h, nb, false) }
-            _ => { m.verify_part(h, nb, 0)?; m.round_tail(h, nb, false) }
+            2 => { m.verify_part(h, nb, 2)?; Self::tf_force(m, h, nb, tf)?; m.round_tail(h, nb, false) }
+            _ => { m.verify_part(h, nb, 0)?; Self::tf_force(m, h, nb, tf)?; m.round_tail(h, nb, false) }
         }
     }
     fn launch(&mut self, m: &Q4, h: &Hip, nd: usize, short: bool, part: u32) -> Result<()> {
-        if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref()); }
+        if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref(), self.tf); }
         let key = (nd, short, part, m.smp_on.get());
         if !self.g.contains_key(&key) {
             h.begin_capture()?;
-            let r = Self::part(m, h, nd, part, self.dh.as_ref());
+            let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
             let g = h.end_capture()?;
             r?;
             self.g.insert(key, g);
@@ -1052,6 +1090,7 @@ impl Spec {
         // drafts, the same exact verify). Test-forced drafts keep their path (and their fixed count).
         let prop: Option<Vec<i32>> = if forced.is_none() { self.ng.as_mut().and_then(|n| n.propose(hist, pending, m.vocab() as i32)) } else { None };
         let ng_round = prop.is_some();
+        self.last_ng = ng_round;
         let forced = prop.as_deref().or(forced);
         let (out, nx) = self.round_inner(m, h, hist, pending, forced, ng_round)?;
         if let Some(n) = self.ng.as_mut() {

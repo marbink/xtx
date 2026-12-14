@@ -808,3 +808,233 @@ pub fn sample_test(a: &[String], path: &str) -> Result<()> {
     if fails > 0 { bail!("q4-sample-test: {fails} checks failed"); }
     Ok(())
 }
+
+/// 64-bit FNV-1a over i32 values (spec-tf: compact fingerprints of accept / argmax sequences for A/B identity checks)
+fn fnv(v: impl IntoIterator<Item = i32>) -> u64 {
+    let mut x = 0xcbf2_9ce4_8422_2325u64;
+    for t in v { for b in t.to_le_bytes() { x ^= b as u64; x = x.wrapping_mul(0x100_0000_01b3); } }
+    x
+}
+
+/// spec-tf: teacher-forced speculative-decoding benchmark on a FIXED text (docs: `xtx` usage). Per depth D of --depths
+/// (or --prompt-len): prefill the first D tokens of --tokens-file, then over the next --n tokens of the same file
+///  (1) plain decode, teacher-forced: each step decodes the file token (the model's own argmax is only recorded);
+///  (2) per --mtp configuration, speculative rounds teacher-forced: the drafter (MTP block, n-gram drafts if configured)
+///      drafts as usual and the verify runs for real on the B = nd + 1 tokens, but the verify targets are replaced by the
+///      file's tokens on the device (Spec::with_teacher) before accept / finish: accept length = leading drafts equal to
+///      the text, the next pending token and position follow the text.
+/// The text is the same for every binary / env switch, so A/B runs compare speed (ms per round, ms per plain step) and
+/// drafter quality (accept histogram) on identical text. Runs: the first is a warmup (graph capture) when --runs > 1;
+/// the state after the prefill is snapshotted once per depth and restored before every run.
+pub fn spec_tf(a: &[String], path: &str) -> Result<()> {
+    use crate::q4model::Spec;
+    use serde_json::json;
+    let bm = Spec::BMAX;
+    let g = open(a, path)?;
+    let f = opt(a, "--tokens-file").context("spec-tf: --tokens-file F (whitespace-separated token ids) is required")?;
+    let file: Vec<i32> = std::fs::read_to_string(f).with_context(|| format!("read {f}"))?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?;
+    let depths: Vec<usize> = opt(a, "--depths").or(opt(a, "--prompt-len")).context("spec-tf: --depths D1,D2,.. or --prompt-len P")?
+        .split(',').filter(|x| !x.is_empty()).map(|x| x.parse::<usize>().with_context(|| format!("depth {x}"))).collect::<Result<_>>()?;
+    if depths.is_empty() || depths.contains(&0) { bail!("spec-tf: depths must be >= 1"); }
+    let n: usize = opt(a, "--n").map(|v| v.parse()).transpose()?.unwrap_or(256);
+    if n == 0 { bail!("spec-tf: --n >= 1"); }
+    let nruns: usize = opt(a, "--runs").map(|v| v.parse()).transpose()?.unwrap_or(3).max(1);
+    let warm = usize::from(nruns > 1);
+    let mut mtps = mtp_list(a)?;
+    if mtps.is_empty() { mtps.push((2, false)); }
+    let no_plain = flag(a, "--no-plain");
+    let maxd = *depths.iter().max().unwrap();
+    if file.len() < maxd { bail!("spec-tf: the file has {} tokens, depth {maxd} needed", file.len()); }
+    if opt(a, "--make-text").is_none() && file.len() < maxd + n + bm + 1 { bail!("spec-tf: the file has {} tokens, depth {maxd} + n {n} + {} needed", file.len(), bm + 1); }
+    let (layers, _, budget) = crate::model_opts(a);
+    let ctx: usize = match opt(a, "--ctx") { Some(v) => v.parse()?, None => (maxd + n + 64).div_ceil(4096) * 4096 };
+    if maxd + n + 2 * bm > ctx { bail!("spec-tf: ctx {ctx} too small for depth {maxd} + n {n}"); }
+    let ub: usize = opt(a, "--ub").map(|v| v.parse()).transpose()?.unwrap_or(2048).min(maxd);
+    let use_graph = !flag(a, "--no-graph") && !flag(a, "--stream");
+    let h = Hip::new()?;
+    let m = Q4::new(&h, &g, path, layers.clone(), ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, true)?;
+    let tag = if layers.is_some() { "  [PARTIAL MODEL]" } else { "" };
+    let envs: Vec<String> = { let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("XTX_")).map(|(k, v)| format!("{k}={v}")).collect(); v.sort(); v };
+    println!("spec-tf: {} tokens in the file, depths {depths:?}, n {n}, runs {nruns} ({warm} warmup), mtp {:?}, ctx {ctx}, ub {ub}, PLE {}, {}; env: {}{tag}",
+             file.len(), mtps, if m.ple_on() { "on" } else { "off" }, if use_graph { "hipGraph" } else { "eager" },
+             if envs.is_empty() { "(none)".into() } else { envs.join(" ") });
+    let tfbuf = h.host_alloc(64)?;
+    // <tool_call> / </tool_call> ids for XTX_Q4_TCDEPTH (as the server)
+    let tcids = Tokenizer::from_gguf(&g).ok().and_then(|tk| crate::grammar4::Toks4::from_tokenizer(&tk).ok()).map(|k| (k.tc as i32, k.tce as i32));
+    let regions = m.state_regions();
+    let mut dec = crate::q4model::Decoder::new(&m, &h, use_graph)?;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let mut jres = vec![];
+    let med = |v: &[f64]| -> f64 { pct(v, 0.5) };
+    for &d in &depths {
+        m.reset(&h)?;
+        h.sync()?;
+        let t0 = Instant::now();
+        m.prefill(&h, &[], &file[..d], None, None)?;
+        h.sync()?;
+        let pf_s = t0.elapsed().as_secs_f64();
+        println!("\n== depth {d}: prefill {d} tokens in {pf_s:.2} s ({:.0} tok/s, cold, includes first-use costs)", d as f64 / pf_s);
+        // --make-text OUT (one depth): the first D file tokens + this build's own greedy continuation of n + BMAX + 1
+        // tokens -> OUT (the format of --tokens-file); a fixed text that the reference build itself generated
+        if let Some(out) = opt(a, "--make-text") {
+            if depths.len() != 1 { bail!("spec-tf --make-text: one depth only"); }
+            let mut seq = file[..d].to_vec();
+            seq.push(m.read_i32(&h, "tok")?);
+            for _ in 0..n + bm {
+                dec.step(&m, &h, &seq)?;
+                h.stream_sync()?;
+                seq.push(m.host_tok());
+            }
+            std::fs::write(out, seq.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ") + "\n")?;
+            println!("wrote {out}: {d} file tokens + {} greedy tokens; use it as --tokens-file with --prompt-len {d} --n {n}", seq.len() - d);
+            dec.destroy(&h)?;
+            return Ok(());
+        }
+        let snap = h.alloc(regions.iter().map(|r| r.1).sum())?;
+        let copy = |save: bool| -> Result<()> {
+            let mut off = 0;
+            for &(ptr, len) in &regions {
+                let sp_ = unsafe { (snap.ptr as *mut u8).add(off) } as *mut std::ffi::c_void;
+                if save { h.d2d_raw(sp_, ptr, len)?; } else { h.d2d_raw(ptr, sp_, len)?; }
+                off += len;
+            }
+            h.sync()
+        };
+        copy(true)?;
+        // the state after the prefill with the file token at position d pending
+        let restore = || -> Result<()> { copy(false)?; m.set_pos(&h, d)?; m.set_token(&h, file[d]) };
+        let truth = &file[d + 1..];
+        // (1) plain decode, teacher-forced
+        let mut plain_am: Vec<i32> = vec![];
+        let mut plain_ms = (f64::NAN, f64::NAN);
+        if !no_plain {
+            let (mut walls, mut gpus) = (vec![], vec![]);
+            let mut ams: Vec<Vec<i32>> = vec![];
+            for r in 0..nruns {
+                restore()?;
+                dec.clear();
+                let mut seq = file[..d + 1].to_vec();
+                let mut am = Vec::with_capacity(n);
+                let (mut wall, mut gpu) = (0.0f64, 0.0f64);
+                for i in 0..n {
+                    let ts = Instant::now();
+                    h.record(&e0)?;
+                    dec.step(&m, &h, &seq)?;
+                    h.record(&e1)?;
+                    h.stream_sync()?;
+                    wall += ts.elapsed().as_secs_f64() * 1e3;
+                    gpu += h.elapsed(&e0, &e1)? as f64;
+                    am.push(m.host_tok());
+                    seq.push(truth[i]);
+                    m.set_token(&h, truth[i])?;
+                }
+                if r >= warm { walls.push(wall / n as f64); gpus.push(gpu / n as f64); }
+                ams.push(am);
+            }
+            let same = ams.iter().all(|x| *x == ams[0]);
+            plain_am = ams.swap_remove(0);
+            let agree = plain_am.iter().zip(truth).filter(|(x, y)| x == y).count();
+            plain_ms = (med(&walls), med(&gpus));
+            println!("plain-tf d={d}: {n} steps, median of {} runs {:.3} ms/token wall (launch -> readback) -> {:.1} tok/s, {:.3} ms/token GPU-event; \
+                      argmax == text {agree}/{n} = {:.1} %; argmax hash {:016x}; runs identical: {}{tag}",
+                     walls.len(), plain_ms.0, 1e3 / plain_ms.0, plain_ms.1, 100.0 * agree as f64 / n as f64, fnv(plain_am.iter().copied()), if same { "yes" } else { "NO" });
+            jres.push(json!({"depth": d, "mode": "plain", "n": n, "ms_tok_wall": plain_ms.0, "ms_tok_gpu": plain_ms.1, "argmax_agree": agree,
+                             "argmax_hash": format!("{:016x}", fnv(plain_am.iter().copied())), "runs_identical": same, "prefill_s": pf_s}));
+        }
+        // (2) speculative rounds, teacher-forced
+        for &(nd, adaptive) in &mtps {
+            let mut dh = m.draft_head_args(&h, a)?;
+            m.draft_head_prompt(&h, dh.as_mut(), &file[..d])?;
+            let dlab = match &dh { Some(x) => format!("draft head {} @{}", x.label, x.full_steps), None => "full draft head".into() };
+            let mut sp = Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?.with_policy(a, if adaptive { "on" } else { "off" })?.with_ngram(a)?.with_teacher(&tfbuf)?;
+            if let Some((tc, tce)) = tcids { sp = sp.with_tool_depth(tc, tce); }
+            let lab = if adaptive { format!("MTPa{nd}") } else { format!("MTP{nd}") };
+            // per run: wall ms, emitted tokens, per round (verified drafts, accepted, n-gram round, ms), verify argmax rows, device (drafted, accepted)
+            type Run = (f64, usize, Vec<(usize, usize, bool, f64)>, Vec<i32>, (u64, u64));
+            let mut runs: Vec<Run> = vec![];
+            for _ in 0..nruns {
+                restore()?;
+                m.spec_start(&h)?;
+                sp.reset();
+                sp.pol.reset_stats();
+                sp.gather_us.clear();
+                let mut pos = d;
+                let mut recs = vec![];
+                let mut am = vec![];
+                let t0 = Instant::now();
+                while pos - d < n {
+                    sp.set_truth(&file[pos + 1..pos + 1 + bm])?;
+                    let tr = Instant::now();
+                    let (em, nx) = sp.round(&m, &h, &file[..pos], file[pos], None)?;
+                    let ms = tr.elapsed().as_secs_f64() * 1e3;
+                    let k = em.len() - 1;
+                    if em[..] != file[pos..pos + k + 1] || nx != file[pos + k + 1] {
+                        bail!("spec-tf: teacher forcing failed at position {pos}: emitted {em:?} next {nx}, text {:?}", &file[pos..pos + k + 2]);
+                    }
+                    am.extend(sp.tf_argmax(k + 1));
+                    recs.push((sp.last_nd, k, sp.last_ng, ms));
+                    pos += k + 1;
+                }
+                let wall = t0.elapsed().as_secs_f64() * 1e3;
+                let st = m.spec_stats(&h)?;
+                m.spec_end(&h)?;
+                runs.push((wall, pos - d, recs, am, st));
+            }
+            let key = |r: &Run| r.2.iter().map(|x| (x.0, x.1, x.2)).collect::<Vec<_>>();
+            let same = runs.iter().all(|r| key(r) == key(&runs[0]) && r.3 == runs[0].3);
+            let timed = &runs[warm..];
+            // median run by wall time; its rounds give the per-round costs
+            let mut order: Vec<usize> = (0..timed.len()).collect();
+            order.sort_by(|&x, &y| timed[x].0.partial_cmp(&timed[y].0).unwrap());
+            let r = &timed[order[order.len() / 2]];
+            let (wall, emitted, recs, am, (ddr, dac)) = (r.0, r.1, &r.2, &r.3, r.4);
+            let rounds = recs.len();
+            let drafted: usize = recs.iter().map(|x| x.0).sum();
+            let accepted: usize = recs.iter().map(|x| x.1).sum();
+            let rms: Vec<f64> = recs.iter().map(|x| x.3).collect();
+            let mut hist = vec![0usize; bm];
+            for x in recs { hist[x.1] += 1; }
+            let agree = am.iter().zip(truth).filter(|(x, y)| x == y).count();
+            let k = am.len().min(plain_am.len());
+            let same_pl = am[..k].iter().zip(&plain_am[..k]).filter(|(x, y)| x == y).count();
+            let ahash = fnv(recs.iter().flat_map(|x| [x.0 as i32, x.1 as i32, x.2 as i32]));
+            let tps = 1e3 * emitted as f64 / wall;
+            println!("spec-tf d={d} {lab} [{dlab}]: {emitted} tokens in {rounds} rounds, median of {} runs {:.1} ms wall -> {tps:.1} tok/s ({:.3} ms/token); \
+                      round {:.3} ms mean (p50 {:.3}, p90 {:.3}); {:.3} accepted drafts per round, {:.3} tokens per round; acceptance {accepted}/{drafted} = {:.1} % \
+                      (device counters {dac}/{ddr}); accept histogram n=0..{}: {:?}; runs identical: {}{tag}",
+                     timed.len(), wall, wall / emitted as f64, rms.iter().sum::<f64>() / rounds as f64, pct(&rms, 0.5), pct(&rms, 0.9),
+                     accepted as f64 / rounds as f64, emitted as f64 / rounds as f64, 100.0 * accepted as f64 / drafted.max(1) as f64, bm - 1, hist,
+                     if same { "yes" } else { "NO" });
+            // per verified draft count (adaptive policy, n-gram rounds, margin mode, context end): rounds, cost, acceptance
+            let mut per: BTreeMap<(bool, usize), (usize, usize, f64, Vec<usize>)> = BTreeMap::new();
+            for x in recs {
+                let e = per.entry((x.2, x.0)).or_insert((0, 0, 0.0, vec![0; bm]));
+                e.0 += 1; e.1 += x.1; e.2 += x.3; e.3[x.1] += 1;
+            }
+            for ((ng, k2), (c, acc, ms, hh)) in &per {
+                println!("  {} nd={k2}: {c} rounds, {:.3} ms/round mean, {:.3} accepted per round, histogram {:?}", if *ng { "n-gram" } else { "mtp   " }, ms / *c as f64, *acc as f64 / *c as f64, hh);
+            }
+            println!("  verify argmax == text {agree}/{} = {:.1} %; == plain-tf argmax {}; accept-seq hash {ahash:016x}, argmax hash {:016x}",
+                     am.len(), 100.0 * agree as f64 / am.len().max(1) as f64,
+                     if plain_am.is_empty() { "n/a".to_string() } else { format!("{same_pl}/{k}") }, fnv(am.iter().copied()));
+            if !plain_ms.0.is_nan() {
+                println!("  vs plain-tf: {:.3} ms/token -> speedup x{:.3} (wall per token)", plain_ms.0, plain_ms.0 / (wall / emitted as f64));
+            }
+            if !sp.gather_us.is_empty() { let gu = &sp.gather_us; println!("  PLE host gather per round: mean {:.1} us (all runs)", gu.iter().sum::<f64>() / gu.len() as f64); }
+            jres.push(json!({"depth": d, "mode": lab, "n": n, "emitted": emitted, "rounds": rounds, "wall_ms": wall, "tok_s": tps, "ms_round_mean": rms.iter().sum::<f64>() / rounds as f64,
+                             "ms_round_p50": pct(&rms, 0.5), "ms_round_p90": pct(&rms, 0.9), "drafted": drafted, "accepted": accepted, "accept_hist": hist,
+                             "per_nd": per.iter().map(|((ng, k2), (c, acc, ms, hh))| json!({"ngram": ng, "nd": k2, "rounds": c, "accepted": acc, "ms_round_mean": ms / *c as f64, "hist": hh})).collect::<Vec<_>>(),
+                             "argmax_agree": agree, "argmax_same_as_plain": same_pl, "accept_hash": format!("{ahash:016x}"), "argmax_hash": format!("{:016x}", fnv(am.iter().copied())),
+                             "runs_identical": same, "draft_head": dlab}));
+            sp.destroy(&h)?;
+        }
+        h.sync()?;
+        h.free(snap)?;
+    }
+    if let Some(jf) = opt(a, "--json") {
+        std::fs::write(jf, serde_json::to_string_pretty(&json!({"tokens_file_len": file.len(), "n": n, "runs": nruns, "ctx": ctx, "ub": ub, "env": envs, "results": jres}))?)?;
+        println!("wrote {jf}");
+    }
+    dec.destroy(&h)?;
+    Ok(())
+}

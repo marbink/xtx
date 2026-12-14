@@ -436,11 +436,15 @@ fn moebm(u: usize) -> u32 {
 fn swiglu_epi_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SWIGLU_EPI").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_PLE_BATCH (default on, =0 off): the verify's ple_kv projection of the B tokens in one batched launch
 pub fn ple_batch_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PLE_BATCH").map(|v| v != "0").unwrap_or(true)) }
-/// OPT-09 XTX_Q4_WMMAF: bf16 WMMA for the prefill f32 projections. 0 (default) scalar GEMM; 1 router + idx_proj with two bf16 terms
-/// of X, ple_kv with one; 2 all two terms; 3 all one term. Returns the number of X terms for projection `kind` (0 router, 1 ple_kv, 2 idx_proj)
+/// OPT-09 XTX_Q4_WMMAF: bf16 WMMA for the prefill f32 projections. 0 scalar GEMM; 1 router + idx_proj with two bf16 terms
+/// of X, ple_kv with one; 2 (default since 2026-12-14) all two terms; 3 all one term. Window 2026-12-14: warm pp +2.4..5.0 %, decode speed and draft
+/// acceptance unchanged on fixed text (xtx spec-tf), KL 0.005..0.0075, NLL never worse. Returns the number of X terms for projection `kind` (0 router, 1 ple_kv, 2 idx_proj)
 fn wmmaf_split(kind: usize) -> Option<i32> {
     static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    match *M.get_or_init(|| std::env::var("XTX_Q4_WMMAF").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) {
+    // XTX_Q4_WMMAF_MASK (default 7): bit 0 router, bit 1 ple_kv, bit 2 idx_proj; a cleared bit keeps the scalar f32 GEMM for that projection
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if *MASK.get_or_init(|| std::env::var("XTX_Q4_WMMAF_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7)) >> kind & 1 == 0 { return None; }
+    match *M.get_or_init(|| std::env::var("XTX_Q4_WMMAF").ok().and_then(|v| v.parse().ok()).unwrap_or(2)) {
         1 => Some(if kind == 1 { 1 } else { 2 }), 2 => Some(2), 3 => Some(1), _ => None,
     }
 }
