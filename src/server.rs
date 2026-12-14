@@ -37,7 +37,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 enum Out { Chunk(String), Done(u16, String) }
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Chat, Native, OaiText, DvReload, DvReset, Prof }
-struct Job { kind: Kind, body: Value, tx: Sender<Out>, cancel: Arc<AtomicBool> }
+/// t_in: when the HTTP thread queued it (queue wait of /stats)
+struct Job { kind: Kind, body: Value, tx: Sender<Out>, cancel: Arc<AtomicBool>, t_in: Instant }
 
 const LOADING: u8 = 0; const READY: u8 = 1; const FATAL: u8 = 2;
 struct Shared {
@@ -47,7 +48,12 @@ struct Shared {
     dv: Mutex<Value>,
     /// profiler status (GET /profile), updated by the engine thread
     prof: Mutex<Value>,
+    /// GET /stats, /stats.json: per-request ring and engine numbers (src/stats.rs)
+    stats: stats::Stats,
 }
+
+#[path = "stats.rs"]
+mod stats;
 
 /// SIGTERM / SIGINT: the engine thread saves the draft-vocabulary state (if any) and exits between requests
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -108,6 +114,12 @@ fn respond(st: &mut TcpStream, code: u16, body: &str) -> Result<()> {
     st.flush()?;
     Ok(())
 }
+/// a non-JSON body (the /stats page)
+fn respond_ct(st: &mut TcpStream, ct: &str, body: &str) -> Result<()> {
+    write!(st, "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    st.flush()?;
+    Ok(())
+}
 fn err_json(code: u16, msg: &str, ty: &str) -> String { json!({"error": {"code": code, "message": msg, "type": ty}}).to_string() }
 fn err_of(code: u16, msg: &str) -> String {
     err_json(code, msg, match code { 400 => "invalid_request_error", 404 => "not_found_error", 501 => "not_supported_error", 503 => "unavailable_error", _ => "server_error" })
@@ -149,13 +161,16 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
             "n_queued": sh.queued.load(Ordering::SeqCst), "prompt_cache": sh.info.lock().unwrap().get("prompt_cache").cloned().unwrap_or(json!({}))}]).to_string()),
         ("GET", "/draft-vocab") => respond(&mut st, 200, &sh.dv.lock().unwrap().to_string()),
         ("GET", "/profile") => respond(&mut st, 200, &sh.prof.lock().unwrap().to_string()),
+        // statistics page and its data (aggregates only, read-only; answered by this HTTP thread)
+        ("GET", "/stats") | ("GET", "/stats/") => respond_ct(&mut st, "text/html; charset=utf-8", stats::PAGE),
+        ("GET", "/stats.json") => respond(&mut st, 200, &sh.stats.json(&sh).to_string()),
         ("POST", "/profile") => {
             // {"action": "start", "file": NAME, "requests": N, "seconds": S} | {"action": "stop"} (writes the JSON) | {"action": "status"}
             if state != READY { return respond(&mut st, 503, &err_json(503, "Loading model", "unavailable_error")); }
             let b = match parse() { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             sh.queued.fetch_add(1, Ordering::SeqCst);
-            if tx.send(Job { kind: Kind::Prof, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)) }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            if tx.send(Job { kind: Kind::Prof, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
             loop {
                 match orx.recv() { Ok(Out::Done(code, body)) => return respond(&mut st, code, &body), Ok(_) => continue, Err(_) => return Ok(()) }
             }
@@ -166,7 +181,7 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             sh.queued.fetch_add(1, Ordering::SeqCst);
             let kind = if path.ends_with("reload") { Kind::DvReload } else { Kind::DvReset };
-            if tx.send(Job { kind, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)) }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            if tx.send(Job { kind, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
             loop {
                 match orx.recv() { Ok(Out::Done(code, body)) => return respond(&mut st, code, &body), Ok(_) => continue, Err(_) => return Ok(()) }
             }
@@ -200,7 +215,7 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
             sh.queued.fetch_add(1, Ordering::SeqCst);
-            if tx.send(Job { kind, body: b, tx: otx, cancel: cancel.clone() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            if tx.send(Job { kind, body: b, tx: otx, cancel: cancel.clone(), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
             let mut started = false;
             loop {
                 match orx.recv_timeout(Duration::from_millis(250)) {
@@ -250,7 +265,18 @@ struct CacheStats {
     hit_end: u64, hit_anchor: u64, hit_host: u64, miss: u64, anchor_tokens: u64,
     taken: [u64; 4], host_saves: u64, host_restores: u64, evicted_live: u64,
     snap_ms: f64, save_ms: f64, restore_ms: f64,
+    /// host-RAM entries dropped to make room (LRU)
+    host_evicted: u64,
 }
+impl CacheStats {
+    /// where the last prepare resumed from (/stats): the hit counter that moved between two readings
+    fn src_since(&self, b: [u64; 4]) -> &'static str {
+        let a = [self.hit_end, self.hit_anchor, self.hit_host, self.miss];
+        ["end", "anchor", "host", "miss"].into_iter().zip(a.iter().zip(b)).find(|(_, (x, y))| **x > *y).map(|(n, _)| n).unwrap_or("")
+    }
+    fn hits(&self) -> [u64; 4] { [self.hit_end, self.hit_anchor, self.hit_host, self.miss] }
+}
+fn kind_name(k: Kind) -> &'static str { match k { Kind::Chat => "chat", Kind::Native => "completion", Kind::OaiText => "oai_text", _ => "admin" } }
 struct HostEntry { toks: Vec<i32>, conv: Vec<u8>, state: Vec<u8>, pend: Vec<u8>, kv: Vec<u8>, used: u64 }
 impl HostEntry { fn bytes(&self) -> usize { self.conv.len() + self.state.len() + self.pend.len() + self.kv.len() } }
 
@@ -288,6 +314,8 @@ struct Engine<'a, 'g> {
     dv: Option<crate::adapt::Adapt>,
     /// profiler session: (file, stop after N requests, stop at this time, requests so far, started), directory for /profile files
     prof: Option<(String, usize, Option<Instant>, usize, Instant)>, prof_dir: String, cmd: Vec<String>,
+    /// this request's numbers for /stats (host integers, set by generate)
+    rec: stats::GenRec,
 }
 
 /// q4text: the text keeps the Qwen4 special-token delimiters as the parser's notation (toolparse::q4_push; chat only)
@@ -411,6 +439,7 @@ impl<'a, 'g> Engine<'a, 'g> {
         while self.host_bytes() + need > self.host_budget {
             let i = (0..self.host.len()).min_by_key(|&i| self.host[i].used).unwrap();
             self.host.remove(i);
+            self.cs.host_evicted += 1;
         }
         let t0 = Instant::now();
         self.h.sync()?;
@@ -607,6 +636,7 @@ impl<'a, 'g> Engine<'a, 'g> {
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
         let t0 = Instant::now();
+        self.rec = stats::GenRec::default();
         let (reused, l0) = self.prepare(&r.prompt)?;
         self.cs.requests += 1; self.cs.prompt_tokens += p as u64; self.cs.cache_tokens += reused as u64; self.cs.prefill_tokens += (p - reused) as u64;
         // prefill up to the last prompt token in pieces (cancellable), snapshot there (prefix reuse), then the last token;
@@ -685,6 +715,7 @@ impl<'a, 'g> Engine<'a, 'g> {
             if crate::prof::on() { if let Some(t) = t_round_end { crate::prof::host_ms("serve: host between rounds (stop / text / grammar / probs)", t.elapsed().as_secs_f64() * 1e3); } }
             let (na, mut em) = self.spec.round(m, h, nd)?;
             self.spec.pol.observe(nd, na);
+            if nd > 0 { self.rec.sp.round(false, nd, na); }
             let rows: Vec<Vec<f32>> = if r.n_probs > 0 { (0..=na).map(|k| m.read_row(h, Some(k))).collect::<Result<_>>()? } else { vec![] };
             let mut keep = na;
             if let Some(g) = grammar.as_mut() {
@@ -732,8 +763,9 @@ impl<'a, 'g> Engine<'a, 'g> {
         }
         if self.log { println!("request: prompt {p} tokens (reused {reused}), generated {} tokens, finish {finish}, drafted {dr} accepted {ac}{}, grammar {}",
                                out.len(), if self.spec.pol.on() { format!(", rounds per nd {}", self.spec.pol.hist_str()) } else { String::new() }, match &grammar { None => "off", Some(g) if g.awaiting => "not triggered", _ => "active" }); }
-        Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs,
-            t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac } })
+        let t = Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac };
+        self.rec.fin(p, &t, finish);
+        Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs, t })
     }
     /// profiler control (engine thread): start a session (file under prof_dir, stop after `requests` requests or `seconds`)
     fn prof_start(&mut self, file: &str, requests: usize, seconds: f64) -> Result<String> {
@@ -828,8 +860,9 @@ impl<'a, 'g> Engine<'a, 'g> {
         // the prompt was only partly prefilled: `cur` holds the completed segments (the KV of [0, cur.len()) is intact and
         // every request restores a snapshot before it runs, so the half-run live state is never used)
         if !self.ac.on { self.invalidate(); self.cur.clear(); }
-        GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![],
-                 t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 } }
+        let t = Timing { prompt_n: p - reused, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 };
+        self.rec.fin(p, &t, "cancelled");
+        GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![], t }
     }
 }
 
@@ -1203,7 +1236,8 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned());
     let defaults = sampling_defaults(a, &g);
     let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
-        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})) });
+        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})),
+        stats: stats::Stats::new() });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
     // listen first: /health answers 503 "Loading model" while the weights upload
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
@@ -1303,7 +1337,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         ac, im_start, cs: CacheStats::default(), snap_mb, stage: if cache_ram > 0 { Some((h.host_pinned(32 << 20)?, [h.event()?, h.event()?])) } else { None },
         vram_base: total - free0, vram_peak: used_load, total, sh: sh.clone(), log, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0, dv,
         prof: None, prof_dir: argv(a, &["--profile-dir"]).unwrap_or_else(|| crate::prof::path_from(a).and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned())).filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into())),
-        cmd: a.to_vec() };
+        cmd: a.to_vec(), rec: stats::GenRec::default() };
     // --profile F (or XTX_PROFILE): profile from now on; --profile-requests N / --profile-seconds S end the session (else
     // POST /profile {"action": "stop"} or the shutdown writes it)
     if let Some(pp) = crate::prof::path_from(a) {
@@ -1314,6 +1348,9 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         println!("profiler: session started ({f}; requests {nreq}, seconds {secs})");
     }
     unsafe { signal(15, on_signal); signal(2, on_signal); }
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": "qwen35moe", "ctx": ctx, "ub": ub, "mtp": nd, "mtp_policy": e.spec.pol.describe(), "cache_ram_mb": cache_ram,
+        "snapshots": nsnap, "anchors": e.ac.on, "kv": m.kv.describe(), "ngram": false});
+    sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);
     println!("xtx serve: ready (ctx {ctx}, ub {ub}, mtp {nd}, KV {}, prompt cache: {nsnap} device snapshots + {cache_ram} MB host RAM)", m.kv.describe());
     let shutdown = |e: &mut Engine| -> ! {
@@ -1336,9 +1373,16 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
             job.tx.send(Out::Done(code, body)).ok();
             continue;
         }
-        if job.cancel.load(Ordering::SeqCst) { e.n_cancel += 1; continue; }
+        let queue_ms = job.t_in.elapsed().as_secs_f64() * 1e3;
+        if job.cancel.load(Ordering::SeqCst) {
+            e.n_cancel += 1;
+            sh.stats.push(stats::Rec::new(kind_name(job.kind), 200, true, queue_ms, queue_ms, "", stats::GenRec::default()));
+            continue;
+        }
         sh.busy.store(true, Ordering::SeqCst);
         e.n_req += 1;
+        e.rec = stats::GenRec::default();
+        let (hits0, mut status) = (e.cs.hits(), 200u16);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.kind {
             Kind::Chat => chat_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel),
             Kind::Native => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, false),
@@ -1351,6 +1395,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
                 Some(re) => { let mut v = json!({"error": {"code": re.code, "message": re.msg, "type": re.ty}}); if let Value::Object(x) = &re.extra { for (k, val) in x { v["error"][k] = val.clone(); } } (re.code, v.to_string()) }
                 None => (500, err_of(500, &format!("{err:#}"))),
             };
+            status = code;
             if code == 500 {
                 e.n_err += 1;
                 println!("request error: {err:#}");
@@ -1365,6 +1410,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
             }
             job.tx.send(Out::Done(code, body)).ok();
         }
+        sh.stats.push(stats::Rec::new(kind_name(job.kind), status, false, queue_ms, job.t_in.elapsed().as_secs_f64() * 1e3, e.cs.src_since(hits0), e.rec));
         e.dv_maintain();
         e.prof_tick(true);
         sh.busy.store(false, Ordering::SeqCst);
@@ -1378,6 +1424,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
         info["host_cache_mb"] = json!(e.host_bytes() >> 20);
         info["prompt_cache"] = e.cache_info();
         info["requests"] = json!(e.n_req); info["cancelled"] = json!(e.n_cancel); info["errors"] = json!(e.n_err); info["grammar_fixups"] = json!(e.n_fixups); info["grammar_rollbacks"] = json!(e.n_rollbacks);
+        *sh.stats.eng.lock().unwrap() = json!({"ctx_used": e.cur.len(), "host_entries": e.host.len(), "host_evicted": e.cs.host_evicted});
     }
     Ok(())
 }

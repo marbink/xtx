@@ -46,6 +46,8 @@ pub(super) struct Engine4<'a, 'g> {
     host: Vec<HostE4>, host_budget: usize, hpages: Vec<DevBuf>, hfree: Vec<usize>, host_pages_max: usize,
     /// Opt 10 anchors (as Qwen3.6): policy, <|im_start|> id, counters, device MB per snapshot
     ac: AnchorCfg, im_start: Option<i32>, cs: CacheStats, snap_mb: f64, rss_base: u64, test_max_new: usize,
+    /// this request's numbers for /stats (host integers, set by generate)
+    rec: stats::GenRec,
 }
 
 /// argmax over the tokens whose bit is set (lowest id on ties, as the device argmax)
@@ -160,6 +162,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             let i = (0..self.host.len()).min_by_key(|&i| self.host[i].used).context("host prompt cache: no entry to evict")?;
             let e = self.host.remove(i);
             self.hfree.extend(e.pages);
+            self.cs.host_evicted += 1;
         }
         Ok(self.hfree.split_off(self.hfree.len() - n))
     }
@@ -294,6 +297,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
         let t0 = Instant::now();
+        self.rec = stats::GenRec::default();
         let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
         let (reused, l0) = self.prepare(&r.prompt)?;
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -307,8 +311,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 while at < c {
                     if cancel.load(Ordering::SeqCst) {
                         self.cur.truncate(at.min(self.cur.len()));
-                        return Ok(GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![],
-                            t: Timing { prompt_n: 0, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 } });
+                        let t = Timing { prompt_n: 0, cache_n: reused, prompt_ms: 0.0, gen_n: 0, gen_ms: 0.0, draft_n: 0, draft_acc: 0 };
+                        self.rec.fin(p, &t, "cancelled");
+                        return Ok(GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![], t });
                     }
                     let end = (at + 4 * self.ub.max(1)).min(c);
                     m.prefill(h, &r.prompt[..at], &r.prompt[at..end], None, None)?;
@@ -380,6 +385,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             if let Some(sp) = self.spec.as_mut() {
                 let (em, mut nx) = sp.round(m, h, &seq, pending, None)?;
                 let (nd, n) = (sp.last_nd, em.len() - 1);
+                self.rec.sp.round(sp.last_ng, nd, n);
                 let mut new_emit: Vec<i32> = vec![];
                 let mut committed = em.len();
                 let mut rows: Vec<Vec<f32>> = vec![];
@@ -476,8 +482,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                 prompt {prompt_ms:.1} ms (prepare {prep_ms:.1}: host save {:.1}, host restore {:.1}; snapshots {:.1})",
                                out.len(), if grammar.is_some() { "on" } else { "off" }, if samp { "sampled" } else { "greedy" },
                                self.cs.save_ms - save0, self.cs.restore_ms - rest0, self.cs.snap_ms - snap0); }
-        Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs,
-            t: Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac } })
+        let t = Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac };
+        self.rec.fin(p, &t, finish);
+        Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs, t })
     }
 }
 
@@ -531,7 +538,8 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
     let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
-        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})) });
+        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})),
+        stats: stats::Stats::new() });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
     let listener = TcpListener::bind((host.as_str(), port)).with_context(|| format!("bind {host}:{port}"))?;
@@ -586,10 +594,14 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false, protect,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
         host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,
-        test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) };
+        test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX), rec: stats::GenRec::default() };
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": "qwen4exp", "ctx": ctx, "ub": ub, "mtp": nd, "mtp_policy": e.spec.as_ref().map(|s| s.pol.describe()),
+        "cache_ram_mb": cache_ram, "snapshots": nsnap, "anchors": e.ac.on, "ngram": e.spec.as_ref().map(|s| s.ng.is_some()).unwrap_or(false),
+        "ngram_desc": e.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| n.describe()), "host_page_mb": HPAGE >> 20});
+    sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);
     println!("xtx serve (Qwen4): ready (ctx {ctx}, ub {ub}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
     loop {
@@ -600,9 +612,16 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             job.tx.send(Out::Done(501, err_of(501, "not supported for Qwen4"))).ok();
             continue;
         }
-        if job.cancel.load(Ordering::SeqCst) { e.n_cancel += 1; continue; }
+        let queue_ms = job.t_in.elapsed().as_secs_f64() * 1e3;
+        if job.cancel.load(Ordering::SeqCst) {
+            e.n_cancel += 1;
+            sh.stats.push(stats::Rec::new(kind_name(job.kind), 200, true, queue_ms, queue_ms, "", stats::GenRec::default()));
+            continue;
+        }
         sh.busy.store(true, Ordering::SeqCst);
         e.n_req += 1;
+        e.rec = stats::GenRec::default();
+        let (hits0, mut status) = (e.cs.hits(), 200u16);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.kind {
             Kind::Chat => chat_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel),
             Kind::Native => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, false),
@@ -615,6 +634,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
                 Some(re) => { let mut v = json!({"error": {"code": re.code, "message": re.msg, "type": re.ty}}); if let Value::Object(x) = &re.extra { for (k, val) in x { v["error"][k] = val.clone(); } } (re.code, v.to_string()) }
                 None => (500, err_of(500, &format!("{err:#}"))),
             };
+            status = code;
             if code == 500 {
                 e.n_err += 1;
                 println!("request error: {err:#}");
@@ -629,6 +649,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             }
             job.tx.send(Out::Done(code, body)).ok();
         }
+        sh.stats.push(stats::Rec::new(kind_name(job.kind), status, false, queue_ms, job.t_in.elapsed().as_secs_f64() * 1e3, e.cs.src_since(hits0), e.rec));
         sh.busy.store(false, Ordering::SeqCst);
         let now = total - h.mem_info().map(|x| x.0).unwrap_or(0);
         e.vram_peak = e.vram_peak.max(now);
@@ -647,6 +668,9 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         if let Some(n) = e.spec.as_ref().and_then(|s| s.ng.as_ref()) {
             info["ngram"] = json!({"ng_rounds": n.tot[0], "mtp_rounds": n.tot[1], "ng_tokens": n.tot[2], "mtp_tokens": n.tot[3]});
         }
+        drop(info);
+        *sh.stats.eng.lock().unwrap() = json!({"ctx_used": e.cur.len(), "host_entries": e.host.len(), "host_evicted": e.cs.host_evicted,
+            "host_pages_used": e.hpages.len() - e.hfree.len(), "host_pages_free": e.hfree.len(), "host_pages_max": e.host_pages_max});
     }
     Ok(())
 }

@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xtx stats</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4; --surface: #ffffff; --line: #e2e2de; --grid: #ececea;
+  --text: #191919; --text2: #666666; --text3: #8a8a8a;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #6a4ce2;
+  --good: #008a17; --warn: #b77900; --bad: #d03b3b;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #111111; --surface: #191919; --line: #2c2c2c; --grid: #262626;
+    --text: #efefef; --text2: #9c9c9c; --text3: #777777;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #9887ef;
+    --good: #0aac23; --warn: #d28e05; --bad: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; padding: 10px 18px;
+  background: var(--surface); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 16px; margin: 0; }
+header .meta { color: var(--text2); }
+main { padding: 12px 18px 40px; max-width: 1500px; margin: 0 auto; }
+section { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
+section h2 { font-size: 14px; margin: 0 0 10px; }
+section h3 { font-size: 12px; margin: 12px 0 6px; color: var(--text2); font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.tile { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.tile .k { color: var(--text2); font-size: 11px; }
+.tile .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .s { color: var(--text3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 10px 16px; }
+.grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px 16px; }
+.chart { position: relative; }
+.chart .title { font-size: 12px; color: var(--text2); margin: 6px 0 2px; display: flex; gap: 12px; flex-wrap: wrap; }
+.chart svg { width: 100%; height: 150px; display: block; }
+.legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px;
+  font-size: 11px; white-space: nowrap; display: none; z-index: 3; box-shadow: 0 2px 6px rgba(0,0,0,.2); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--text2); font-weight: 600; font-size: 11px; }
+td:first-child, th:first-child, td.l, th.l { text-align: left; }
+.scroll { overflow-x: auto; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; }
+.kv div:nth-child(odd) { color: var(--text2); }
+.kv div:nth-child(even) { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.bad { color: var(--bad); } .warn { color: var(--warn); } .good { color: var(--good); } .dim { color: var(--text3); }
+.meter { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; margin: 4px 0 2px; }
+.meter > div { height: 100%; background: var(--s1); border-radius: 4px; }
+button { font: inherit; padding: 4px 10px; border-radius: 4px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
+button:hover { border-color: var(--s1); }
+.note { color: var(--text3); font-size: 11px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>xtx stats</h1>
+  <span class="meta" id="h-model"></span>
+  <span class="meta" id="h-state"></span>
+  <span class="meta" id="h-up"></span>
+  <span class="meta" id="h-upd"></span>
+  <label class="meta"><input type="checkbox" id="pause"> pause</label>
+</header>
+<main>
+<section id="perf">
+  <h2>1. Performance per request <span class="dim" id="perf-win"></span></h2>
+  <div class="tiles" id="perf-tiles"></div>
+  <div class="grid2">
+    <div class="chart" id="c-pp"></div>
+    <div class="chart" id="c-tg"></div>
+    <div class="chart" id="c-ttft"></div>
+    <div class="chart" id="c-tok"></div>
+  </div>
+  <h3>Last 20 requests</h3>
+  <div class="scroll"><table id="t-last"></table></div>
+  <div class="note">pp = prefill of the new (not reused) prompt tokens; TTFT = queue wait + prompt time (cache restore, prefill, first token). Only counts are kept: no prompt or response text.</div>
+</section>
+
+<section id="spec">
+  <h2>2. Speculative decoding</h2>
+  <div class="tiles" id="spec-tiles"></div>
+  <div class="grid3">
+    <div class="chart" id="h-mtp"></div>
+    <div class="chart" id="h-ng"></div>
+    <div class="chart" id="h-nd"></div>
+  </div>
+  <div class="grid2">
+    <div class="chart" id="c-acc"></div>
+    <div class="chart" id="c-round"></div>
+  </div>
+  <div class="note">Rounds counted on the host per verify round (MTP and n-gram drafts separately). Round cost = generation time / rounds of a request (per-request mean; per-round timings are not measured).</div>
+</section>
+
+<section id="cache">
+  <h2>3. Cache and memory</h2>
+  <div class="tiles" id="cache-tiles"></div>
+  <div class="grid2">
+    <div><h3>Prompt cache</h3><div class="kv" id="cache-kv"></div></div>
+    <div><h3>Memory</h3><div id="mem-meters"></div><div class="kv" id="mem-kv"></div></div>
+  </div>
+  <h3>Device snapshot pool</h3>
+  <div class="scroll"><table id="t-pool"></table></div>
+</section>
+
+<section id="engine">
+  <h2>4. Engine state</h2>
+  <div class="grid3">
+    <div><h3>Server</h3><div class="kv" id="eng-kv"></div></div>
+    <div><h3>Build</h3><div class="kv" id="build-kv"></div></div>
+    <div><h3>Effective switches</h3><table id="t-sw"></table><h3>XTX_* set in the environment</h3><div class="kv" id="env-kv"></div></div>
+  </div>
+</section>
+
+<section id="diag">
+  <h2>5. Diagnostics</h2>
+  <div class="tiles" id="gpu-tiles"></div>
+  <h3>Profiler</h3>
+  <div id="prof-st"></div>
+  <div style="margin:6px 0">
+    <button id="prof-start">Profile next 20 requests</button>
+    <button id="prof-stop">Stop and write</button>
+    <span id="prof-msg" class="dim"></span>
+  </div>
+  <div id="prof-tab"></div>
+</section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const nf = (x, d = 1) => x == null || !isFinite(x) ? "–" : Number(x).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: 0 });
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const ago = (s) => s == null ? "–" : s < 120 ? nf(s, 0) + " s" : s < 7200 ? nf(s / 60, 1) + " min" : s < 172800 ? nf(s / 3600, 1) + " h" : nf(s / 86400, 1) + " d";
+const tile = (k, v, s, cls) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v ${cls || ""}">${v}</div><div class="s">${s || "&nbsp;"}</div></div>`;
+const kv = (rows) => rows.map(([k, v]) => `<div>${esc(k)}</div><div>${v == null || v === "" ? "–" : esc(typeof v === "object" ? JSON.stringify(v) : v)}</div>`).join("");
+const ps = (d, u, dig = 1) => d && d.n ? `p50 ${nf(d.p50, dig)}${u} · p95 ${nf(d.p95, dig)}${u}` : "no data";
+
+// ---- charts: inline SVG, one unit per chart, crosshair + tooltip
+function lineChart(el, title, xs, series, unit, dig = 1) {
+  const W = 600, H = 150, L = 46, R = 8, T = 8, B = 18;
+  let max = 0;
+  for (const s of series) for (const v of s.v) if (v != null && isFinite(v)) max = Math.max(max, v);
+  max = max > 0 ? niceMax(max) : 1;
+  const n = xs.length;
+  const X = (i) => L + (n <= 1 ? (W - L - R) / 2 : i * (W - L - R) / (n - 1));
+  const Y = (v) => T + (H - T - B) * (1 - v / max);
+  let g = "";
+  for (let k = 0; k <= 4; k++) {
+    const v = max * k / 4, y = Y(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="${css("--grid")}" stroke-width="1"/>`;
+    g += `<text x="${L - 4}" y="${y + 3}" text-anchor="end" font-size="10" fill="${css("--text3")}">${nf(v, max < 10 ? 1 : 0)}</text>`;
+  }
+  if (n > 1) {
+    g += `<text x="${L}" y="${H - 4}" font-size="10" fill="${css("--text3")}">#${xs[0]}</text>`;
+    g += `<text x="${W - R}" y="${H - 4}" text-anchor="end" font-size="10" fill="${css("--text3")}">#${xs[n - 1]}</text>`;
+  }
+  for (const s of series) {
+    let d = "", pen = false, pts = "";
+    s.v.forEach((v, i) => {
+      if (v == null || !isFinite(v)) { pen = false; return; }
+      d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1);
+      pen = true;
+      if (n <= 60) pts += `<circle cx="${X(i).toFixed(1)}" cy="${Y(v).toFixed(1)}" r="2.5" fill="${s.c}"/>`;
+    });
+    g += `<path d="${d}" fill="none" stroke="${s.c}" stroke-width="${n > 300 ? 1.2 : 2}" stroke-linejoin="round" stroke-linecap="round"/>` + pts;
+  }
+  const leg = series.length > 1 ? `<span class="legend">${series.map((s) => `<span><i style="background:${s.c}"></i>${esc(s.name)}</span>`).join(" ")}</span>` : "";
+  el.innerHTML = `<div class="title"><span>${esc(title)} (${esc(unit)})</span>${leg}</div><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${g}<line class="xh" y1="${T}" y2="${H - B}" stroke="${css("--text3")}" stroke-width="1" visibility="hidden"/></svg><div class="tip"></div>`;
+  if (!n) { el.querySelector("svg").insertAdjacentHTML("beforeend", `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" font-size="12" fill="${css("--text3")}">no requests yet</text>`); return; }
+  const svg = el.querySelector("svg"), tip = el.querySelector(".tip"), xh = svg.querySelector(".xh");
+  svg.onmousemove = (ev) => {
+    const r = svg.getBoundingClientRect();
+    const px = (ev.clientX - r.left) / r.width * W;
+    const i = Math.max(0, Math.min(n - 1, Math.round(n <= 1 ? 0 : (px - L) / (W - L - R) * (n - 1))));
+    xh.setAttribute("x1", X(i)); xh.setAttribute("x2", X(i)); xh.setAttribute("visibility", "visible");
+    tip.innerHTML = `request #${xs[i]}<br>` + series.map((s) => `<span class="legend"><i style="background:${s.c}"></i></span>${esc(s.name)}: <b>${nf(s.v[i], dig)}</b> ${esc(unit)}`).join("<br>");
+    tip.style.display = "block";
+    const x = ev.clientX - el.getBoundingClientRect().left;
+    tip.style.left = Math.min(x + 12, el.clientWidth - tip.offsetWidth - 2) + "px";
+    tip.style.top = "24px";
+  };
+  svg.onmouseleave = () => { tip.style.display = "none"; xh.setAttribute("visibility", "hidden"); };
+}
+function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p; return 10 * p; }
+function barChart(el, title, labels, vals, color, unit) {
+  const W = 360, H = 130, L = 34, R = 6, T = 8, B = 18, n = labels.length;
+  const max = niceMax(Math.max(1, ...vals));
+  const bw = (W - L - R) / n, Y = (v) => T + (H - T - B) * (1 - v / max);
+  let g = "";
+  for (let k = 0; k <= 2; k++) { const y = Y(max * k / 2); g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="${css("--grid")}"/><text x="${L - 4}" y="${y + 3}" text-anchor="end" font-size="10" fill="${css("--text3")}">${nf(max * k / 2, 0)}</text>`; }
+  vals.forEach((v, i) => {
+    const x = L + i * bw + 2, w = Math.max(1, bw - 4), y = Y(v), h = H - B - y;
+    if (h > 0) g += `<path d="M${x} ${H - B}V${y + Math.min(4, h)}q0 -4 4 -4H${x + w - 4}q4 0 4 4V${H - B}Z" fill="${color}"><title>${esc(labels[i])}: ${v} ${esc(unit)}</title></path>`;
+    g += `<text x="${x + w / 2}" y="${H - 5}" text-anchor="middle" font-size="10" fill="${css("--text3")}">${esc(labels[i])}</text>`;
+  });
+  el.innerHTML = `<div class="title"><span>${esc(title)}</span></div><svg viewBox="0 0 ${W} ${H}" style="height:130px">${g}</svg>`;
+}
+
+// ---- render
+function render(d) {
+  const s = d.summary, sv = d.series, srv = d.server, tot = d.totals;
+  $("h-model").textContent = `${srv.model} · ${d.config.arch || ""}`;
+  $("h-state").innerHTML = `state <b class="${srv.state === "ready" ? "good" : srv.state === "loading" ? "warn" : "bad"}">${esc(srv.state)}</b>` +
+    ` · ${srv.busy ? "running 1" : "idle"} · queued ${srv.queued}`;
+  $("h-up").textContent = `uptime ${ago(srv.uptime_s)}`;
+  $("h-upd").textContent = `updated ${new Date(d.now * 1000).toLocaleTimeString()}`;
+
+  // 1. performance
+  $("perf-win").textContent = `(last ${s.window} of ${tot.requests} requests, ${s.ok} ok)`;
+  const fin = Object.entries(s.finish || {}).map(([k, v]) => `${k} ${v}`).join(" · ");
+  $("perf-tiles").innerHTML =
+    tile("pp tok/s (median)", nf(s.pp_tps.p50, 0), ps(s.pp_tps, "", 0)) +
+    tile("tg tok/s (median)", nf(s.tg_tps.p50, 1), ps(s.tg_tps, "", 1)) +
+    tile("TTFT ms (median)", nf(s.ttft_ms.p50, 0), ps(s.ttft_ms, "", 0)) +
+    tile("queue wait ms", nf(s.queue_ms.p50, 0), ps(s.queue_ms, "", 0)) +
+    tile("prompt time ms", nf(s.prompt_ms.p50, 0), ps(s.prompt_ms, "", 0)) +
+    tile("prompt tokens", nf(s.prompt_n.p50, 0), `new p50 ${nf(s.new_n.p50, 0)} · reused p50 ${nf(s.cache_n.p50, 0)}`) +
+    tile("prompt reuse", nf(s.reuse_pct, 1) + " %", `since start ${nf(tot.reuse_pct, 1)} %`) +
+    tile("generated tokens", nf(s.gen_n.p50, 0), `p95 ${nf(s.gen_n.p95, 0)} · total ${nf(tot.gen_tokens, 0)}`) +
+    tile("errors", `<span class="${tot.errors ? "bad" : ""}">${tot.errors}</span>`, `4xx ${tot.client_errors} · cancelled ${tot.cancelled}`) +
+    tile("finish (window)", "", fin);
+  const c = [css("--s1"), css("--s2"), css("--s3"), css("--s4")];
+  lineChart($("c-pp"), "prefill speed", sv.id, [{ name: "pp", v: sv.pp_tps, c: c[0] }], "tok/s", 0);
+  lineChart($("c-tg"), "generation speed", sv.id, [{ name: "tg", v: sv.tg_tps, c: c[0] }], "tok/s", 1);
+  lineChart($("c-ttft"), "time to first token", sv.id, [{ name: "TTFT", v: sv.ttft_ms, c: c[0] }, { name: "queue wait", v: sv.queue_ms, c: c[1] }], "ms", 0);
+  lineChart($("c-tok"), "tokens per request", sv.id, [{ name: "prompt new", v: sv.new_n, c: c[0] }, { name: "prompt reused", v: sv.cache_n, c: c[1] }, { name: "generated", v: sv.gen_n, c: c[2] }], "tokens", 0);
+  const st = (r) => r.cancelled ? `<span class="warn">cancelled</span>` : r.status === 200 ? `<span class="good">200</span>` : `<span class="bad">${r.status}</span>`;
+  $("t-last").innerHTML = `<tr><th>#</th><th class="l">time</th><th class="l">kind</th><th>status</th><th class="l">finish</th><th>prompt</th><th>new</th><th>reused</th><th>reuse %</th><th class="l">cache</th>` +
+    `<th>gen</th><th>queue ms</th><th>prompt ms</th><th>TTFT ms</th><th>pp tok/s</th><th>tg tok/s</th><th>drafts acc/n</th><th>rounds</th><th>ms/round</th></tr>` +
+    d.last.map((r) => `<tr><td>${r.id}</td><td class="l">${new Date(r.t * 1000).toLocaleTimeString()}</td><td class="l">${esc(r.kind)}</td><td>${st(r)}</td><td class="l">${esc(r.finish || "–")}</td>` +
+      `<td>${nf(r.prompt_n, 0)}</td><td>${nf(r.new_n, 0)}</td><td>${nf(r.cache_n, 0)}</td><td>${nf(r.reuse_pct, 1)}</td><td class="l">${esc(r.cache_src || "–")}</td><td>${nf(r.gen_n, 0)}</td>` +
+      `<td>${nf(r.queue_ms, 0)}</td><td>${nf(r.prompt_ms, 0)}</td><td>${nf(r.ttft_ms, 0)}</td><td>${nf(r.pp_tps, 0)}</td><td>${nf(r.tg_tps, 1)}</td>` +
+      `<td>${r.draft_n ? `${r.draft_acc}/${r.draft_n}` : "–"}</td><td>${r.rounds || "–"}</td><td>${nf(r.round_ms, 2)}</td></tr>`).join("");
+
+  // 2. speculative decoding
+  const sp = d.spec, m = sp.mtp, g = sp.ngram;
+  $("spec-tiles").innerHTML =
+    tile("MTP acceptance", nf(m.accept_pct, 1) + " %", `${nf(m.accepted, 0)} of ${nf(m.drafted, 0)} drafts · ${nf(m.rounds, 0)} rounds`) +
+    tile("n-gram acceptance", g.rounds ? nf(g.accept_pct, 1) + " %" : "–", g.rounds ? `${nf(g.accepted, 0)} of ${nf(g.drafted, 0)} drafts · ${nf(g.rounds, 0)} rounds` : "no n-gram rounds") +
+    tile("tokens per round", nf(sp.tokens_per_round, 2), `MTP ${nf(m.tokens_per_round, 2)} · n-gram ${nf(g.tokens_per_round, 2)}`) +
+    tile("n-gram share of rounds", nf(sp.ngram_round_pct, 1) + " %", "gate picked n-gram drafts") +
+    tile("round cost ms", nf(sp.round_ms.p50, 2), sp.round_ms.n ? `p90 ${nf(sp.round_ms.p90, 2)} · mean ${nf(sp.round_ms.mean, 2)}` : "no rounds") +
+    tile("device counters", nf(sp.device_counters.accept_pct, 1) + " %", `${nf(sp.device_counters.draft_acc, 0)} / ${nf(sp.device_counters.draft_n, 0)} (timings draft_n)`) +
+    tile("since start", nf(sp.since_start.mtp.accept_pct, 1) + " %", `MTP accept · tokens/round ${nf(sp.since_start.tokens_per_round, 2)}`);
+  const lab = (h) => h.map((_, i) => String(i));
+  const trim = (h) => { let k = h.length; while (k > 1 && !h[k - 1]) k--; return h.slice(0, Math.max(k, 2)); };
+  const hm = trim(m.acc_hist), hg = trim(g.acc_hist), hn = trim(sp.nd_hist);
+  barChart($("h-mtp"), "MTP rounds by accepted drafts", lab(hm), hm, c[0], "rounds");
+  barChart($("h-ng"), "n-gram rounds by accepted drafts", lab(hg), hg, c[1], "rounds");
+  barChart($("h-nd"), "MTP rounds by draft count (policy)", lab(hn), hn, c[2], "rounds");
+  lineChart($("c-acc"), "MTP acceptance per request", sv.id, [{ name: "accept", v: sv.mtp_accept_pct, c: c[0] }], "%", 1);
+  lineChart($("c-round"), "round cost per request", sv.id, [{ name: "ms/round", v: sv.round_ms, c: c[0] }], "ms", 2);
+
+  // 3. cache and memory
+  const ca = d.cache, mem = d.memory, hits = ca.hits || {};
+  const nh = (hits.end || 0) + (hits.anchor || 0) + (hits.host || 0), nall = nh + (hits.miss || 0);
+  $("cache-tiles").innerHTML =
+    tile("cache hit rate", nall ? nf(100 * nh / nall, 1) + " %" : "–", `end ${hits.end ?? 0} · anchor ${hits.anchor ?? 0} · host ${hits.host ?? 0} · miss ${hits.miss ?? 0}`) +
+    tile("reused prefix (mean)", nf(s.reused_prefix_mean, 0), "tokens, requests with a hit (window)") +
+    tile("token reuse", nf(ca.reuse_rate != null ? 100 * ca.reuse_rate : null, 1) + " %", `${nf(ca.cache_tokens, 0)} of ${nf(ca.prompt_tokens, 0)} prompt tokens`) +
+    tile("host RAM entries", nf(ca.host_entries, 0), `${nf(ca.host_mb, 0)} MB · evicted ${nf(ca.host_evicted, 0)}`) +
+    tile("host pages", ca.host_pages_max != null ? `${ca.host_pages_used}/${ca.host_pages_max}` : "–", ca.host_pages_max != null ? `free ${ca.host_pages_free} (${d.config.host_page_mb || 16} MB each)` : "not paged (Qwen3.6)") +
+    tile("device snapshots", `${(ca.pool || []).length}/${ca.snapshots ?? "–"}`, `${nf(ca.snapshot_mb, 1)} MB each · live evictions ${ca.evicted_live ?? 0}`);
+  $("cache-kv").innerHTML = kv([["host saves / restores", `${ca.host_saves ?? "–"} / ${ca.host_restores ?? "–"}`], ["host save / restore ms (total)", `${ca.host_save_ms ?? "–"} / ${ca.host_restore_ms ?? "–"}`],
+    ["snapshot ms (total)", ca.snapshot_ms], ["anchors", ca.anchors ? `on (head ≥ ${ca.anchor_head_min}, branch ≥ ${ca.anchor_branch_min}, interval ${ca.anchor_interval})` : "off"],
+    ["anchors taken", ca.anchors_taken], ["anchor hit tokens", ca.anchor_hit_tokens], ["host budget / pinned MB", `${ca.host_budget_mb ?? d.config.cache_ram_mb ?? "–"} / ${ca.host_pinned_mb ?? "–"}`],
+    ["resume source (window)", Object.entries(s.cache_src || {}).map(([k, v]) => `${k} ${v}`).join(" · ")]]);
+  const gpu = (d.gpu || [])[0] || {};
+  const meter = (label, used, total, unit) => total ? `<div>${esc(label)}: <b>${nf(used, 0)}</b> / ${nf(total, 0)} ${unit} (${nf(100 * used / total, 1)} %)</div><div class="meter"><div style="width:${Math.min(100, 100 * used / total)}%"></div></div>` : "";
+  $("mem-meters").innerHTML = meter("VRAM (device, all processes)", gpu.vram_used_mb, gpu.vram_total_mb, "MB") + meter("context in use", mem.ctx_used, mem.ctx, "tokens");
+  $("mem-kv").innerHTML = kv([["process RSS MB", mem.rss_mb], ["RSS anon MB", mem.rss_anon_mb], ["RSS peak (VmHWM) MB", mem.vm_hwm_mb], ["xtx VRAM now / peak MB", `${mem.xtx_vram_now_mb ?? "–"} / ${mem.xtx_vram_peak_mb ?? "–"}`],
+    ["VRAM after load (device / xtx) MB", `${mem.vram_after_load_mb ?? "–"} / ${mem.xtx_vram_after_load_mb ?? "–"}`], ["host prompt cache MB", mem.host_cache_mb], ["--cache-ram MB", mem.cache_ram_mb]]);
+  $("t-pool").innerHTML = `<tr><th class="l">slot</th><th>position</th><th class="l">kind</th><th class="l">live</th></tr>` +
+    (ca.pool || []).map((p, i) => `<tr><td class="l">${i}</td><td>${nf(p.pos, 0)}</td><td class="l">${esc(p.kind)}</td><td class="l">${p.live ? "yes" : "no"}</td></tr>`).join("");
+
+  // 4. engine state
+  const cf = d.config, en = d.engine, b = d.build;
+  $("eng-kv").innerHTML = kv([["model", srv.model], ["arch", cf.arch], ["ctx / ub", `${cf.ctx ?? srv.ctx} / ${cf.ub ?? "–"}`], ["MTP drafts", cf.mtp], ["MTP policy", cf.mtp_policy],
+    ["n-gram drafts", cf.ngram ? (cf.ngram_desc || "on") : "off"], ["--cache-ram MB", cf.cache_ram_mb], ["snapshots", cf.snapshots], ["KV", cf.kv || (en.kv_type_k ? `${en.kv_type_k}/${en.kv_type_v}` : null)],
+    ["uptime", ago(srv.uptime_s)], ["load time", srv.load_s != null ? nf(srv.load_s, 1) + " s" : "loading"], ["requests (engine)", en.requests], ["served ok", tot.ok],
+    ["errors (5xx) / rejected (4xx)", `${tot.errors} / ${tot.client_errors}`], ["cancelled", en.cancelled], ["running / queued", `${srv.busy ? 1 : 0} / ${srv.queued}`],
+    ["grammar fixups / rollbacks", `${en.grammar_fixups ?? "–"} / ${en.grammar_rollbacks ?? "–"}`]]);
+  $("build-kv").innerHTML = kv([["version", b.version], ["git (working dir)", b.git || "not available"], ["binary built", b.binary_mtime ? new Date(b.binary_mtime * 1000).toLocaleString() : null],
+    ["binary fnv", b.binary_fnv], ["XTX_BUILD_ID", b.build_id_env]]);
+  $("t-sw").innerHTML = `<tr><th class="l">switch</th><th class="l">effective</th><th class="l">default</th></tr>` +
+    d.switches.effective.map((x) => `<tr><td class="l">${esc(x.name)}</td><td class="l ${x.value !== x.default ? "warn" : ""}">${esc(x.value)}${x.set ? "" : ' <span class="dim">(default)</span>'}</td><td class="l dim">${esc(x.default)}</td></tr>`).join("");
+  $("env-kv").innerHTML = d.switches.set.length ? kv(d.switches.set.map((x) => [x.name, x.value])) : `<div class="dim">none</div><div></div>`;
+
+  // 5. diagnostics
+  $("gpu-tiles").innerHTML = (d.gpu || []).map((g) => {
+    const t = g.temp_c || {};
+    return tile(`${g.card} temperature`, Object.keys(t).length ? nf(t.edge ?? Object.values(t)[0], 0) + " °C" : "–", Object.entries(t).map(([k, v]) => `${k} ${nf(v, 0)}`).join(" · ")) +
+      tile(`${g.card} power`, g.power_w != null ? nf(g.power_w, 0) + " W" : "–", g.power_cap_w != null ? `cap ${nf(g.power_cap_w, 0)} W` : "") +
+      tile(`${g.card} clocks`, g.sclk_mhz != null ? nf(g.sclk_mhz, 0) + " MHz" : "–", g.mclk_mhz != null ? `memory ${nf(g.mclk_mhz, 0)} MHz` : "") +
+      tile(`${g.card} fan / busy`, g.fan_rpm != null ? nf(g.fan_rpm, 0) + " rpm" : "–", g.busy_pct != null ? `busy ${g.busy_pct} %` : "");
+  }).join("") || `<div class="dim">no DRM card with VRAM counters visible</div>`;
+  const pr = d.profile, pst = pr.status || {};
+  $("prof-st").innerHTML = pst.running ? `<span class="warn">running</span>: ${esc(pst.file)} · ${pst.requests_done ?? 0}/${pst.requests_limit || "∞"} requests · ${nf(pst.elapsed_s, 0)} s`
+    : `not running${pst.last_file ? " · last file " + esc(pst.last_file) : ""}`;
+  $("prof-tab").innerHTML = pr.kernels && pr.kernels.segments ? pr.kernels.segments.map((sg) => `<h3>${esc(sg.seg)} <span class="dim">(${esc(pr.kernels.file)})</span></h3><div class="scroll"><table>` +
+    `<tr><th class="l">kernel</th><th>µs per call</th><th>share</th><th>launches</th><th>GB/s</th></tr>` +
+    sg.kernels.map((k) => `<tr><td class="l">${esc(k.name)}</td><td>${nf(k.us, 1)}</td><td>${nf(100 * (k.share || 0), 1)} %</td><td>${nf(k.launches, 1)}</td><td>${nf(k.gbs, 0)}</td></tr>`).join("") + `</table></div>`).join("")
+    : `<div class="dim">no profile written in this session</div>`;
+}
+
+async function profile(action) {
+  const body = action === "start" ? { action: "start", file: "stats_page.json", requests: 20 } : { action: "stop" };
+  $("prof-msg").textContent = "…";
+  try {
+    const r = await fetch("/profile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    $("prof-msg").textContent = r.ok ? JSON.stringify(j) : (j.error && j.error.message) || r.status;
+  } catch (e) { $("prof-msg").textContent = String(e); }
+  tick();
+}
+$("prof-start").onclick = () => profile("start");
+$("prof-stop").onclick = () => profile("stop");
+
+let busy = false;
+async function tick() {
+  if (busy || $("pause").checked) return;
+  busy = true;
+  try {
+    const r = await fetch("/stats.json", { cache: "no-store" });
+    render(await r.json());
+  } catch (e) {
+    $("h-upd").innerHTML = `<span class="bad">server unreachable</span>`;
+  } finally { busy = false; }
+}
+tick();
+setInterval(tick, 2000);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", tick);
+</script>
+</body>
+</html>
