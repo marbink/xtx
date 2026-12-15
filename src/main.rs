@@ -26,6 +26,7 @@ mod q4model;
 mod q4ple;
 mod q4cmd;
 mod dtest;
+mod big4;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
 use hip::{DevBuf, Hip};

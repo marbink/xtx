@@ -322,6 +322,8 @@ pub fn switches() -> Value {
     eff.push(("XTX_Q4_PFSEL", (match env("XTX_Q4_PFSEL") { None => "8192".to_string(), Some(v) => v.parse::<usize>().map(|x| x.to_string()).unwrap_or_else(|_| "off".into()) }, "8192")));
     eff.push(("XTX_Q4_INGEST_TRIM", onoff("XTX_Q4_INGEST_TRIM")));
     eff.push(("XTX_Q4_SWIGLU_EPI", onoff("XTX_Q4_SWIGLU_EPI")));
+    eff.push(("XTX_Q4_HC_F16", onoff("XTX_Q4_HC_F16")));
+    eff.push(("XTX_Q4_MOE_PERSIST", onoff("XTX_Q4_MOE_PERSIST")));
     eff.push(("XTX_Q4_IC", onoff("XTX_Q4_IC")));
     // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
     eff.push(("XTX_Q4_NGRAM", (if env("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true) { "on" } else { "off" }.to_string(), "on")));
