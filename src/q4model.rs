@@ -915,10 +915,12 @@ impl<'g> Q4<'g> {
             let is_rp = |m: &Mat| m.repacked || m.rp_off != usize::MAX;
             let n_rp = layers.iter().take(nl).map(|l| is_rp(&l.qkv) as usize + is_rp(&l.wo) as usize + is_rp(&l.qkvz) as usize + is_rp(&l.ssm_out) as usize + is_rp(&l.gu) as usize + is_rp(&l.down) as usize + is_rp(&l.gu_sh) as usize + is_rp(&l.down_sh) as usize).sum::<usize>();
             let n_mg = mega.as_ref().map(|m| m.slot.iter().filter(|s| s.is_some()).count()).unwrap_or(0);
-            println!("q4-big4: hc_f16={} repack=0x{:x} ({n_rp} mats, pf_only={}) moe_persist={} mega={} ({n_mg} gdn layers, wgs={}) idx_wmma={} suffix={}",
+            println!("q4-big4: hc_f16={} repack=0x{:x} ({n_rp} mats, pf_only={}) moe_persist={} moe_lpt={} mega={} ({n_mg} gdn layers, wgs={}) idx_wmma={} fdxfuse={} pfsel={} gdn_pre8h={} suffix={}",
                      crate::big4::hc_f16_on() as u8, crate::big4::repack_mask(), crate::big4::repack_prefill_only() as u8,
-                     crate::big4::moe_persist_on() as u8, crate::big4::mega_mode(), crate::big4::mega_wgs(),
-                     crate::big4::idx_wmma_mode(), crate::ngdraft::suffix_on() as u8);
+                     crate::big4::moe_persist_on() as u8, crate::big4::moe_lpt_on() as u8,
+                     crate::big4::mega_mode(), crate::big4::mega_wgs(),
+                     crate::big4::idx_wmma_mode(), crate::big4::fdxfuse_on() as u8, pfsel_min(),
+                     crate::big4::gdn_pre8h_on() as u8, crate::ngdraft::suffix_on() as u8);
         }
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
@@ -1806,17 +1808,27 @@ impl<'g> Q4<'g> {
                                     self.run(h, &self.k.b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
                                         .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(SELS as i32))?;
                                 }
-                                let nsp = (u / nt).clamp(1, 8);
                                 let selp = p(x.mask, 4);
-                                {
+                                if crate::big4::fdxfuse_on() && !self.kv.kq8 && !self.kv.vq8 && !self.kv.vq4 && !self.kv.vrot {
                                     let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
-                                    self.launches.set(self.launches.get() + 1);
-                                    pk.fdxs_sel(h, self.kv, p(x.q16, t0 * 16 * 256 * 2), kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, nt, selp, SELS, x.mask, SELS, nsp,
-                                                x.po, x.pml, crate::prefill::PF_NONE)?;
+                                    self.run(h, &self.b4.b_fdxs_sel1_fused_hh, (nt as u32, 2, 1), 128, &mut Args::new()
+                                        .ptr(p(x.q16, t0 * 16 * 256 * 2)).ptr(kcl).ptr(vcl)
+                                        .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64)
+                                        .i32(nt as i32).ptr(x.mask).i32(SELS as i32)
+                                        .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32)
+                                        .ptr(p(x.o16, t0 * 4096 * 2)))?;
+                                } else {
+                                    let nsp = (u / nt).clamp(1, 8);
+                                    {
+                                        let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
+                                        self.launches.set(self.launches.get() + 1);
+                                        pk.fdxs_sel(h, self.kv, p(x.q16, t0 * 16 * 256 * 2), kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, nt, selp, SELS, x.mask, SELS, nsp,
+                                                    x.po, x.pml, crate::prefill::PF_NONE)?;
+                                    }
+                                    let _o = prof::op(|| Op::new("attn_merge").tok(nt));
+                                    self.run(h, &pk.merge_bs, (16, nt as u32, 1), 256, &mut Args::new().ptr(x.po).ptr(x.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
+                                        .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32).ptr(null()).ptr(p(x.o16, t0 * 4096 * 2)).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
                                 }
-                                let _o = prof::op(|| Op::new("attn_merge").tok(nt));
-                                self.run(h, &pk.merge_bs, (16, nt as u32, 1), 256, &mut Args::new().ptr(x.po).ptr(x.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
-                                    .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32).ptr(null()).ptr(p(x.o16, t0 * 4096 * 2)).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
                                 t0 += nt;
                             }
                         } else if pos0 + u - 1 > QSA_SHORT_MAX || no_short() {
@@ -1905,12 +1917,15 @@ impl<'g> Q4<'g> {
                     let gi = ly.gdn_idx;
                     let ring = p(b.conv.ptr, gi * sz(RING * 8192));
                     let _o = prof::op(|| Op::new("gdn_pre").tok(u));
-                    // XTX_Q4_GDNPRE8: q4b_gdn_pre8 (8 tokens per workgroup, the conv window in registers; bit-identical to gdn_pre_b)
-                    let (kg, gx, nth) = if gdnpre8_on() { (&self.k.b_gdn_pre8, u.div_ceil(8) as u32, 1024) } else { (if f16p { &pk.gpre_h } else { &pk.gpre }, u as u32, 640) };
+                    // XTX_Q4_GDNPRE8: q4b_gdn_pre8 (f32); XTX_Q4_GDN_PRE8H: q4b_gdn_pre8_rh (balanced 8-tok/WG on f16 qkvz)
+                    let use_pre8h = f16p && crate::big4::gdn_pre8h_on();
+                    let (kg, gx, nth) = if use_pre8h { (&self.b4.b_gdn_pre8_rh, u.div_ceil(8) as u32, 1024) }
+                        else if gdnpre8_on() { (&self.k.b_gdn_pre8, u.div_ceil(8) as u32, 1024) }
+                        else { (if f16p { &pk.gpre_h } else { &pk.gpre }, u as u32, 640) };
                     let ga = Args::new().ptr(x.proj).i32(12288).ptr(ring).ptr(p(base, ly.convw))
                         .ptr(posp).ptr(x.ab).i32(128).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(x.qn).ptr(x.kn).ptr(x.kq)
                         .ptr(x.v).ptr(x.eg).ptr(x.beta).i64(fb(self.eps));
-                    self.run(h, kg, (gx, 1, 1), nth, &mut if gdnpre8_on() { ga.i32(u as i32) } else { ga })?;
+                    self.run(h, kg, (gx, 1, 1), nth, &mut if use_pre8h || gdnpre8_on() { ga.i32(u as i32) } else { ga })?;
                     let _o = prof::op(|| Op::new("gdn_ring").tok(u));
                     self.run(h, if f16p { &pk.ring_h } else { &pk.ring }, (32, 1, 1), 256, &mut Args::new().ptr(x.proj).i32(12288).ptr(ring).ptr(posp).i32(u as i32))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES).tok(u));
@@ -1938,7 +1953,11 @@ impl<'g> Q4<'g> {
                 let moe_pers = crate::big4::moe_persist_on() && swiglu_epi_on();
                 self.run(h, &pk.count, ((u * 8).div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x.ids).i32(np).ptr(x.counts))?;
                 if moe_pers {
-                    self.run(h, &self.b4.moe_scan_adapt, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles))?;
+                    if crate::big4::moe_lpt_on() {
+                        self.run(h, &self.b4.moe_scan_lpt, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles).i32(crate::big4::moe_split_th()))?;
+                    } else {
+                        self.run(h, &self.b4.moe_scan_adapt, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles))?;
+                    }
                 } else {
                     self.run(h, &pk.scan, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles).i32(moebm(u) as i32))?;
                 }
@@ -2138,9 +2157,9 @@ impl<'g> Q4<'g> {
     }
 }
 
-/// XTX_Q4_PFSEL=P (default 8192; "off" = the exact mask path everywhere): a prefill batch whose first position is >= P attends through per-token selection lists (the decode / verify
-/// kernels: fdxs_sel over the 512 kept pools + the tail, attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
-pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").map(|v| v.parse().unwrap_or(usize::MAX)).unwrap_or(8192)) }
+/// XTX_Q4_PFSEL=P (default 2048; "off" = the exact mask path everywhere): a prefill batch whose first position is >= P attends through per-token selection lists (single-pass fused
+/// q4b_fdxs_sel1_fused_hh with XTX_Q4_FDXFUSE=1, or fdxs_sel + attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
+pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").map(|v| v.parse().unwrap_or(usize::MAX)).unwrap_or(2048)) }
 /// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
 pub fn no_short() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SHORT").map(|v| v == "0").unwrap_or(false)) }
 

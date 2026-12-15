@@ -1809,3 +1809,348 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4b_idx_score_wmma2(
         int t0, int nt, int npool, int lds, float * __restrict__ scores) {
     q4b_idx_score_wmma_impl<2>(pool, q, t0, nt, npool, lds, scores);
 }
+
+// ============================================================================
+// OPT-A: Fused Sparse Prefill Attention (XTX_Q4_FDXFUSE=1, default on)
+// Single-pass 1-token/WG (nsp=1), eliminates po/pml DRAM traffic (2.7 GB)
+// and attn_merge_bs (2080 launches, 76 ms). Grid: (nt, 2, 1) x 128 threads.
+// ============================================================================
+
+static __device__ __forceinline__ h16x16 b4_frag_mine(uint4 mine, int hi) {
+    uint4 oth;
+    oth.x = __builtin_amdgcn_permlanex16(0u, mine.x, 0x76543210u, 0xfedcba98u, false, false);
+    oth.y = __builtin_amdgcn_permlanex16(0u, mine.y, 0x76543210u, 0xfedcba98u, false, false);
+    oth.z = __builtin_amdgcn_permlanex16(0u, mine.z, 0x76543210u, 0xfedcba98u, false, false);
+    oth.w = __builtin_amdgcn_permlanex16(0u, mine.w, 0x76543210u, 0xfedcba98u, false, false);
+    const uint4 lo = hi ? oth : mine, hh = hi ? mine : oth;
+    struct U8 { uint4 a, b; } u{lo, hh};
+    return __builtin_bit_cast(h16x16, u);
+}
+
+static __device__ __forceinline__ uint4 b4_kld4(const void * p) { return *(const uint4 *) p; }
+static __device__ __forceinline__ uint2 b4_kld2(const void * p) { return *(const uint2 *) p; }
+
+// Mode 1: 1-token/WG fused sparse attention -> direct o16 write. Grid: (nt, 2, 1) x 128 threads.
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
+        const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+        long long hsk, long long hsv, int nt, const int * __restrict__ sel, int sels,
+        const float * __restrict__ gate, int ldg, _Float16 * __restrict__ o16) {
+    __shared__ float ssh[4][8][32];
+    __shared__ uint4 qsh[8][16][2];
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int tok = blockIdx.x, kv = blockIdx.y;
+    if (tok >= nt) return;
+    const int * selt = sel + (long long) tok * sels;
+    const int ng = selt[0], pos = selt[1];
+    kc += kv * hsk; vc += kv * hsv;
+    const int col = lane & 15, hi = lane >> 4;
+    const int hcol = kv * 8 + (col & 7);
+    const bool real = col < 8;
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int u = threadIdx.x * 2 + k, hd = u >> 5, c = (u >> 1) & 15, h = u & 1;
+        qsh[hd][c][h] = *(const uint4 *)(q + ((long long) tok * 16 + kv * 8 + hd) * 256 + c * 16 + h * 8);
+    }
+
+    f32x8 o[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] = f32x8{};
+    float m = -INFINITY, l = 0.f;
+    bool qready = false;
+
+    for (int jb = 0; jb <= pos; jb += 64) {
+        const int kt0 = jb >> 4;
+        uint4 vr[4][4];
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt) {
+            if (jb + pt * 16 > pos) continue;
+            const int gA = 4 * (kt0 + pt) + 2 * hi;
+            const int vcA = 4 * (gA < ng ? selt[2 + gA] : 0);
+            const int vcB = 4 * (gA + 1 < ng ? selt[3 + gA] : 0);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int dt = 4 * w + e;
+                const uint2 pa = b4_kld2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
+                const uint2 pb = b4_kld2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                vr[pt][e] = make_uint4(pa.x, pa.y, pb.x, pb.y);
+            }
+        }
+        if (!qready) { __syncthreads(); qready = true; }
+        f32x8 s = f32x8{};
+        const int jt = jb + w * 16;
+        if (jt <= pos) {
+            uint4 kr[16];
+            const int gk = 4 * (kt0 + w) + (col >> 2);
+            const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
+#pragma unroll
+            for (int c = 0; c < 16; ++c)
+                kr[c] = b4_kld4((const _Float16 *) kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const h16x16 b = b4_frag_mine(qsh[col & 7][c][hi], hi);
+                const h16x16 a = b4_frag_mine(kr[c], hi);
+                s = wmma(a, b, s);
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int j = jt + 2 * v + hi;
+            if (j > pos || !real) s[v] = -INFINITY;
+            ssh[w][v][lane] = s[v];
+        }
+        __syncthreads();
+        float S[4][8];
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) S[pt][v] = ssh[pt][v][lane];
+        __syncthreads();
+        float mx = -INFINITY;
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) mx = fmaxf(mx, S[pt][v]);
+        mx = fmaxf(mx, xshf<16>(mx));
+        const float mn = fmaxf(m, mx);
+        const float corr = mn == -INFINITY ? 1.f : expf(m - mn);
+        float ls = 0.f;
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const float pv = mn == -INFINITY ? 0.f : expf(S[pt][v] - mn);
+                S[pt][v] = pv;
+                ls += pv;
+            }
+        l = l * corr + ls;
+        m = mn;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[i] *= corr;
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt) {
+            if (jb + pt * 16 > pos) continue;
+            h16x16 b;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const float other = xshf<16>(S[pt][v]);
+                b[2 * v] = (_Float16)(hi ? other : S[pt][v]);
+                b[2 * v + 1] = (_Float16)(hi ? S[pt][v] : other);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const h16x16 a = b4_frag_mine(vr[pt][e], hi);
+                o[e] = wmma(a, b, o[e]);
+            }
+        }
+    }
+    l += xshf<16>(l);
+    if (!real) return;
+    const float inv_l = l > 0.f ? 1.f / l : 0.f;
+    const float * gt = gate + (long long) tok * ldg + hcol * 512 + 256;
+    _Float16 * dst = o16 + (long long) tok * 4096 + hcol * 256;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int d0 = (4 * w + e) * 16;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int d = d0 + 2 * v + hi;
+            dst[d] = (_Float16)((o[e][v] * inv_l) * sigm(gt[d]));
+        }
+    }
+}
+
+// ============================================================================
+// OPT-B: Balanced 8-Token/WG FP16 GDN Pre-Conv + L2-Norm (XTX_Q4_GDN_PRE8H=1, default on)
+// Grid: (ceil(T / 8), 1, 1) x 1024 threads (16 waves q/k + 16 waves v = 1:1 balance!)
+// Sliding 4-elem register window across 8 tokens: 2.9x fewer qkvz loads, 8x fewer convw loads.
+// 100% bit-identical to gdn_pre_b_h.
+// ============================================================================
+
+extern "C" __global__ void __launch_bounds__(1024) q4b_gdn_pre8_rh(
+        const _Float16 * __restrict__ qkvz, int ld, const float * __restrict__ ring,
+        const float * __restrict__ convw, const int * __restrict__ posp,
+        const float * __restrict__ ab, int ldab,
+        const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+        float * __restrict__ qn, float * __restrict__ kn, float * __restrict__ kq,
+        float * __restrict__ vout, float * __restrict__ eg, float * __restrict__ beta,
+        float eps, int T) {
+    const int t0 = blockIdx.x * 8;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos0 = posp[0];
+    const int nt = min(8, T - t0);
+    if (nt <= 0) return;
+
+    auto ld_in = [&](int tt, int c) __attribute__((always_inline)) -> float {
+        return tt >= 0 ? (float) qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c];
+    };
+
+    if (w < 16) {
+        const int kh = w;
+        float4 qcw[4], kcw[4];
+        float qx0[4], qx1[4], qx2[4], kx0[4], kx1[4], kx2[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + 32 * i;
+            const int cq = kh * 128 + d;
+            const int ck = 2048 + cq;
+            qcw[i] = *(const float4 *)(convw + cq * 4);
+            kcw[i] = *(const float4 *)(convw + ck * 4);
+            qx0[i] = ld_in(t0 - 3, cq); qx1[i] = ld_in(t0 - 2, cq); qx2[i] = ld_in(t0 - 1, cq);
+            kx0[i] = ld_in(t0 - 3, ck); kx1[i] = ld_in(t0 - 2, ck); kx2[i] = ld_in(t0 - 1, ck);
+        }
+        float dtb = 0.f, sa = 0.f;
+        const int h_ab = kh + 16 * lane;
+        if (lane < 2) { dtb = dt_bias[h_ab]; sa = ssm_a[h_ab]; }
+        for (int s = 0; s < nt; ++s) {
+            const int t = t0 + s;
+            float qv[4], kv[4];
+            float qs = 0.f, ks = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = lane + 32 * i;
+                const int cq = kh * 128 + d;
+                const int ck = 2048 + cq;
+                const float qx3 = (float) qkvz[(long long) t * ld + cq];
+                const float kx3 = (float) qkvz[(long long) t * ld + ck];
+                qv[i] = silu(qx0[i] * qcw[i].x + qx1[i] * qcw[i].y + qx2[i] * qcw[i].z + qx3 * qcw[i].w);
+                kv[i] = silu(kx0[i] * kcw[i].x + kx1[i] * kcw[i].y + kx2[i] * kcw[i].z + kx3 * kcw[i].w);
+                qx0[i] = qx1[i]; qx1[i] = qx2[i]; qx2[i] = qx3;
+                kx0[i] = kx1[i]; kx1[i] = kx2[i]; kx2[i] = kx3;
+                qs += qv[i] * qv[i]; ks += kv[i] * kv[i];
+            }
+            qs = warp_sum(qs); ks = warp_sum(ks);
+            const float qr = 1.f / sqrtf(qs + eps), kr = 1.f / sqrtf(ks + eps);
+            float dqk = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = lane + 32 * i;
+                const float a = qv[i] * qr, b = kv[i] * kr;
+                qn[((long long) t * 16 + kh) * 128 + d] = a;
+                kn[((long long) t * 16 + kh) * 128 + d] = b;
+                dqk += a * b;
+            }
+            dqk = warp_sum(dqk);
+            if (lane == 0) kq[t * 16 + kh] = dqk;
+            if (lane < 2) {
+                const float al = ab[(long long) t * ldab + h_ab] + dtb;
+                const float sp = al > 20.f ? al : log1pf(expf(al));
+                eg[t * 32 + h_ab] = expf(sp * sa);
+                beta[t * 32 + h_ab] = sigm(ab[(long long) t * ldab + 32 + h_ab]);
+            }
+        }
+    } else {
+        // 16 waves cover 4096 v channels = 256 channels/wave = 8 channels/lane (1:1 balance with q/k waves!)
+        const int c0 = (w - 16) * 256;
+        for (int i = 0; i < 8; ++i) {
+            const int vc = c0 + lane + 32 * i;
+            const int c = 4096 + vc;
+            const float4 cw = *(const float4 *)(convw + c * 4);
+            float x0 = ld_in(t0 - 3, c), x1 = ld_in(t0 - 2, c), x2 = ld_in(t0 - 1, c);
+            for (int s = 0; s < nt; ++s) {
+                const int t = t0 + s;
+                const float x3 = (float) qkvz[(long long) t * ld + c];
+                vout[(long long) t * 4096 + vc] = silu(x0 * cw.x + x1 * cw.y + x2 * cw.z + x3 * cw.w);
+                x0 = x1; x1 = x2; x2 = x3;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// OPT-D: LPT Descending-Size Persistent MoE Tile Scan (XTX_Q4_MOE_LPT=1, default on)
+// Orders BM=128 tiles (full 128 -> 97..127 -> 65..96) and BM=64 tiles
+// (64 -> 41..63 -> 21..40 -> 1..20) largest-first to eliminate tail-drain,
+// with configurable split_th (default 64, testable 72/80/96 via XTX_Q4_MOE_SPLIT).
+// ============================================================================
+
+extern "C" __global__ void __launch_bounds__(256) moe_scan_lpt(
+        int * __restrict__ counts, int * __restrict__ cursor,
+        int * __restrict__ tiles, int * __restrict__ ntiles, int split_th) {
+    __shared__ int sc[256];
+    __shared__ int bin[7][256];
+    const int e = threadIdx.x;
+    const int c = counts[e];
+    counts[e] = 0;
+
+    const int n128_full = c / 128;
+    const int rem = c - n128_full * 128;
+    int b0 = n128_full, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    int r128 = 0, r64a = 0, r64b = 0;
+
+    if (rem > split_th) {
+        r128 = rem;
+        if (rem >= 97) b1 = 1; else b2 = 1;
+    } else if (rem > 64) {
+        r64a = 64; r64b = rem - 64;
+        b3 = 1;
+        if (r64b >= 41) b4 = 1; else if (r64b >= 21) b5 = 1; else b6 = 1;
+    } else if (rem > 0) {
+        r64a = rem;
+        if (rem == 64) b3 = 1; else if (rem >= 41) b4 = 1; else if (rem >= 21) b5 = 1; else b6 = 1;
+    }
+
+    sc[e] = c;
+    bin[0][e] = b0; bin[1][e] = b1; bin[2][e] = b2;
+    bin[3][e] = b3; bin[4][e] = b4; bin[5][e] = b5; bin[6][e] = b6;
+    __syncthreads();
+    for (int o = 1; o < 256; o <<= 1) {
+        const int ac = e >= o ? sc[e - o] : 0;
+        int ab[7];
+#pragma unroll
+        for (int k = 0; k < 7; ++k) ab[k] = e >= o ? bin[k][e - o] : 0;
+        __syncthreads();
+        sc[e] += ac;
+#pragma unroll
+        for (int k = 0; k < 7; ++k) bin[k][e] += ab[k];
+        __syncthreads();
+    }
+
+    const int tot0 = bin[0][255], tot1 = bin[1][255], tot2 = bin[2][255];
+    const int tot3 = bin[3][255], tot4 = bin[4][255], tot5 = bin[5][255], tot6 = bin[6][255];
+    const int tot128 = tot0 + tot1 + tot2;
+    const int tot64  = tot3 + tot4 + tot5 + tot6;
+    const int off[7] = {
+        0, tot0, tot0 + tot1,
+        tot128, tot128 + tot3, tot128 + tot3 + tot4, tot128 + tot3 + tot4 + tot5
+    };
+
+    const int row0 = sc[e] - c;
+    cursor[e] = row0;
+    int r = row0;
+
+    if (n128_full > 0) {
+        const int p0 = off[0] + bin[0][e] - b0;
+        for (int i = 0; i < n128_full; ++i) {
+            tiles[3 * (p0 + i) + 0] = e;
+            tiles[3 * (p0 + i) + 1] = r;
+            tiles[3 * (p0 + i) + 2] = 128;
+            r += 128;
+        }
+    }
+    if (r128 > 0) {
+        const int bk = r128 >= 97 ? 1 : 2;
+        const int p = off[bk] + bin[bk][e] - 1;
+        tiles[3 * p + 0] = e; tiles[3 * p + 1] = r; tiles[3 * p + 2] = r128;
+        r += r128;
+    }
+    if (r64a > 0) {
+        const int bk = r64a == 64 ? 3 : (r64a >= 41 ? 4 : (r64a >= 21 ? 5 : 6));
+        const int p = off[bk] + bin[bk][e] - 1;
+        tiles[3 * p + 0] = e; tiles[3 * p + 1] = r; tiles[3 * p + 2] = r64a;
+        r += r64a;
+    }
+    if (r64b > 0) {
+        const int bk = r64b >= 41 ? 4 : (r64b >= 21 ? 5 : 6);
+        const int p = off[bk] + bin[bk][e] - 1;
+        tiles[3 * p + 0] = e; tiles[3 * p + 1] = r; tiles[3 * p + 2] = r64b;
+    }
+    if (e == 255) {
+        ntiles[0] = tot128;
+        ntiles[1] = tot64;
+        ntiles[2] = 0;
+        ntiles[3] = tot128 + tot64;
+        for (int k = 4; k < 16; ++k) ntiles[k] = 0;
+    }
+}

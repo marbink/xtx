@@ -107,6 +107,30 @@ pub fn idx_wmma_mode() -> u32 {
     *V.get_or_init(|| std::env::var("XTX_Q4_IDX_WMMA").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).min(2))
 }
 
+/// Fused sparse prefill attention (`XTX_Q4_FDXFUSE`, default 1 = on): single-pass 1-token/WG (no po/pml, no attn_merge_bs; `0` = legacy).
+pub fn fdxfuse_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_FDXFUSE").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Balanced 8-token/WG FP16 GDN pre-conv + L2-norm (`XTX_Q4_GDN_PRE8H`, default 1 = on; `0` = legacy `gdn_pre_b_h`).
+pub fn gdn_pre8h_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_GDN_PRE8H").map(|v| v != "0").unwrap_or(true))
+}
+
+/// LPT descending-size tile ordering in persistent MoE scan (`XTX_Q4_MOE_LPT`, default 1 = on; `0` = `moe_scan_adapt`).
+pub fn moe_lpt_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_MOE_LPT").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Persistent MoE split threshold (`XTX_Q4_MOE_SPLIT`, default 64): remainder > split_th goes to BM=128, else BM=64.
+pub fn moe_split_th() -> i32 {
+    static V: OnceLock<i32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_MOE_SPLIT").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(64).clamp(64, 127))
+}
+
 // ============================================================================
 // Block 2: Multi-threaded Host Weight Repacker -> (32 rows x QK) SoA micro-tiles
 // ============================================================================
@@ -395,6 +419,12 @@ pub struct Big4K {
     // WMMA FP16 Split-Score Prefill Indexer (1-pass & 2-pass)
     pub b_idx_score_wmma1: Kernel,
     pub b_idx_score_wmma2: Kernel,
+    // Fused 1-token sparse prefill attention (no po/pml, no attn_merge_bs)
+    pub b_fdxs_sel1_fused_hh: Kernel,
+    // Balanced 8-token/WG FP16 GDN pre-conv + L2-norm
+    pub b_gdn_pre8_rh: Kernel,
+    // LPT descending-size persistent MoE scan
+    pub moe_scan_lpt: Kernel,
 }
 
 impl Big4K {
@@ -451,6 +481,9 @@ impl Big4K {
             mega_gdn_b1_nt: kk_nt("q4_mega_gdn_b1")?,
             b_idx_score_wmma1: kk("q4b_idx_score_wmma1")?,
             b_idx_score_wmma2: kk("q4b_idx_score_wmma2")?,
+            b_fdxs_sel1_fused_hh: kk("q4b_fdxs_sel1_fused_hh")?,
+            b_gdn_pre8_rh: kk("q4b_gdn_pre8_rh")?,
+            moe_scan_lpt: kk("moe_scan_lpt")?,
             _m: m,
             _m_nt: m_nt,
         })

@@ -15,9 +15,9 @@ Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV
 | Depth / Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | Draft acc |
 | --- | ---: | ---: | ---: | ---: |
 | Short — 4 fresh prompts (`prose` / `code` / `reason` / `json`, 256 tok × 3) | — | **192.7** | **324.7** *(285–379)* | **67.7%** |
-| 4k (`4096`, `ctx 8192`) | **7714** | — | — | — |
-| 32k (`32768`, unique prefix + fresh question, 128 tok × 2) | **7316** | **166.7** | **280.2** | **64.3%** |
-| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **6998** | **160.7** | **249.5** | **56.6%** |
+| 4k (`4096`, `ctx 8192`) | **7590–7714** | — | — | — |
+| 32k (`32768`, unique prefix + fresh question, 128 tok × 2) | **7474** | **166.7** | **280.2** | **64.3%** |
+| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7210** | **160.7** | **249.5** | **56.6%** |
 | Multi-turn live coding (`xtx serve`, 6 sequential turns × 256 tok, SuffixDecoding + prompt cache) | — | — | **393.6** *(319–516)* | **85.2%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
@@ -32,9 +32,9 @@ Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/
   - Overlapped SSD PLE `preadv2` reader pool (`10.7 GiB` table) running concurrently with early GPU kernels.
 - **Prefill (`prefill.hip`, `big4.hip`, `q4.hip`)**
   - RDNA3 FP16 WMMA GEMMs with software-pipelined K-loops (`XTX_Q4_GEMM_PIPE=1`), fast packed-f16 dequant (`XTX_Q4_DEQ_FAST`), fused SwiGLU epilogues (`XTX_Q4_SWIGLU_EPI`), and FP16 outputs for DRAM-bound consumers (`XTX_Q4_F16EPI=all`).
-  - Adaptive 2-bucket (`BM=128/64`) persistent work-stealing MoE WMMA (`XTX_Q4_MOE_PERSIST`).
+  - Adaptive 2-bucket (`BM=128/64`) LPT-sorted persistent work-stealing MoE WMMA (`XTX_Q4_MOE_PERSIST`, `XTX_Q4_MOE_LPT`).
   - FP16 hyper-connection residual stream `R` with 16-byte vectorised loads/stores (`XTX_Q4_HC_F16`).
-  - Chunked 32-token WMMA GDN scan (`XTX_GDN_CHUNK`), BF16 WMMA router/`ple_kv`/`idx_proj` (`XTX_Q4_WMMAF=2`), direct selection-list sparse attention (`XTX_Q4_PFSEL=8192`), 3-pass radix top-k (`XTX_Q4_SEL3`), and XOR-swizzled FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
+  - Balanced 8-token/WG FP16 GDN pre-conv (`XTX_Q4_GDN_PRE8H`), chunked 32-token WMMA GDN scan (`XTX_GDN_CHUNK`), BF16 WMMA router/`ple_kv`/`idx_proj` (`XTX_Q4_WMMAF=2`), single-pass fused selection-list sparse attention (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and XOR-swizzled FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
 - **Server (`xtx serve`)**
   - Endpoints: `/v1/chat/completions` (SSE + non-streaming, reasoning, tool calls, logprobs), `/v1/completions`, `/completion`, `/tokenize`, `/detokenize`, `/apply-template`, `/health`, `/stats`, `/stats.json`, `/v1/models`, `/props`, `/slots`.
   - VRAM anchor snapshots + pinned host-RAM prompt cache (`--cache-ram`), llama.cpp-compatible sampler, BPE tokenizer, GBNF tool-call grammar, and tool-text control-token protection.
@@ -80,12 +80,15 @@ All active optimisations are enabled by default and can be toggled individually:
 | --- | --- | --- |
 | `XTX_Q4_HC_F16` | `1` | FP16 prefill hyper-connection residual stream `R` (`0` = f32) |
 | `XTX_Q4_MOE_PERSIST` | `1` | 2-bucket (`128/64`) persistent work-stealing MoE WMMA (`0` = grid tiles) |
+| `XTX_Q4_MOE_LPT` | `1` | LPT descending-size tile ordering in persistent MoE (`0` = expert order) |
+| `XTX_Q4_FDXFUSE` | `1` | Single-pass fused sparse prefill attention, no `po`/`attn_merge_bs` (`0` = legacy) |
+| `XTX_Q4_PFSEL` | `2048` | Selection-list sparse prefill attention threshold (`8192` / `off` = mask path) |
+| `XTX_Q4_GDN_PRE8H` | `1` | Balanced 8-token/WG FP16 GDN pre-conv + L2-norm (`0` = legacy 1-tok) |
 | `XTX_Q4_IDX_WMMA` | `1` | FP16 WMMA prefill indexer (`0` = VALU `idx_score5`, `2` = 2-pass `hi+lo`) |
 | `XTX_Q4_SUFFIX` | `1` | SuffixDecoding 32-token chain + cross-turn response ring (`0` = basic n-gram) |
 | `XTX_Q4_NGRAM` | `1` | Prompt-lookup speculative drafting (`0` = MTP only) |
 | `XTX_Q4_F16EPI` | `all` | FP16 GEMM outputs for `qkvz`, HC gate, and MoE down (`0` = f32) |
 | `XTX_GDN_CHUNK` | `on` | 32-token WMMA chunked GDN prefill scan (`0` = exact sequential) |
-| `XTX_Q4_PFSEL` | `8192` | Selection-list sparse prefill attention threshold (`off` = mask path) |
 | `XTX_Q4_WMMAF` | `2` | BF16 WMMA for router, `ple_kv`, `idx_proj` (`0` = scalar f32) |
 
 ## Limitations
