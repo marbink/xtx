@@ -680,8 +680,10 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             if dvn > 0 { *sh.dv.lock().unwrap() = json!({"enabled": true, "adaptive": false, "n": dvn, "prompt_mix": dv_prompt, "ranked_file": argv(a, &["--draft-vocab-file"])}); }
             dh
         };
-        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, MTP_ADAPTIVE_DEFAULT)?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
-        println!("mtp: {nd} drafts per round ({})", sp.pol.describe());
+        let mut sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, MTP_ADAPTIVE_DEFAULT)?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
+        let tw = Instant::now();
+        let ngr = sp.warmup(&m, &h)?;
+        println!("mtp: {nd} drafts per round ({}), pre-captured {ngr} hipGraphs in {:.0} ms", sp.pol.describe(), tw.elapsed().as_secs_f64() * 1e3);
         Some(sp)
     } else { None };
     let snap_bytes: usize = m.state_regions().iter().map(|r| r.1).sum();

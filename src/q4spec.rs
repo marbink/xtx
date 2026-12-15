@@ -279,7 +279,7 @@ impl<'g> Q4<'g> {
                 let kvl = ly.kv_idx;
                 let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
                 let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";
-                let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.kq8 && !self.kv.v_quant();
+                let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.vq4;
                 if !fuse {
                     let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                     self.launches.set(self.launches.get() + 1);
@@ -385,7 +385,8 @@ impl<'g> Q4<'g> {
             self.run(h, &va.prep_f, (19, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
                 .buf(&self.b.pos).buf(&vb.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
                 .i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-                .buf(&vb.posv).buf(&vb.qidx))?;
+                .buf(&vb.posv).buf(&vb.qidx)
+                .i32(ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
         } else {
             let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(nb));
             self.run(h, &va.prep, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
@@ -752,7 +753,7 @@ impl<'g> Q4<'g> {
             }
         }
         let u = nb as u32;
-        let fuse = crate::q4model::qsafuse_on() && !self.kv.kq8 && !self.kv.v_quant();
+        let fuse = crate::q4model::qsafuse_on() && !self.kv.vq4;
         if let (true, Some(va)) = (fuse, vb.va.as_ref()) {
             // K / V of the 2 kv heads + idx_prep in one launch (grid 3 x nb)
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
@@ -760,7 +761,8 @@ impl<'g> Q4<'g> {
             self.run(h, &va.ingest_f, (3, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ld as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
                 .buf(&b.pos).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
                 .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64).buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
-                .buf(&b.pos).buf(&vb.qidx))?;
+                .buf(&b.pos).buf(&vb.qidx)
+                .i32(self.ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
             return Ok(true);
         }
         {
@@ -1076,9 +1078,13 @@ impl Spec {
     /// start of a generation: the adaptive policy forgets its acceptance history
     pub fn reset(&mut self) { self.pol.reset(); if let Some(n) = self.ng.as_mut() { n.reset(); } }
     /// XTX_Q4_TCDEPTH=D: inside a tool call (after <tool_call>, before </tool_call>) the rounds draft D tokens instead of the
-    /// policy's count; the text in a call (names, tags, JSON keys) is more predictable. The verify is exact for every D.
+    /// policy's count; the text in a call (names, tags, JSON keys) is more predictable. Default: 3 when nd >= 3 (0 = off).
     pub fn with_tool_depth(mut self, tc: i32, tce: i32) -> Self {
-        if let Some(d) = std::env::var("XTX_Q4_TCDEPTH").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&d| d >= 1 && d < BMAX) {
+        let d = match std::env::var("XTX_Q4_TCDEPTH").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(v) => v,
+            None => if self.nd >= 3 { 3 } else { 0 },
+        };
+        if (1..BMAX).contains(&d) {
             self.nd = self.nd.max(d);
             self.tcd = Some((tc, tce, d));
             println!("tool-call draft depth: {d} inside <tool_call> (else {})", self.pol.describe());
@@ -1151,6 +1157,58 @@ impl Spec {
             _ => { m.verify_part(h, nb, 0)?; Self::tf_force(m, h, nb, tf)?; m.round_tail(h, nb, false) }
         }
     }
+    /// Pre-capture hipGraphs for all active draft counts (and SuffixDecoding forced verify) without executing them,
+    /// eliminating lazy capture stalls on the first turn of each mode.
+    pub fn warmup(&mut self, m: &Q4, h: &Hip) -> Result<usize> {
+        if !self.graphs { return Ok(0); }
+        let prev_smp = m.smp_on.get();
+        let prev_short = m.qsa_short.get();
+        let mut nds: Vec<usize> = if self.pol.on() { (self.pol.min..=self.nd).collect() } else { vec![self.nd] };
+        if let Some((_, _, d)) = self.tcd { if !nds.contains(&d) { nds.push(d); } }
+        let ng_d = self.ng.as_ref().map(|n| n.d).unwrap_or(0);
+        let parts: &[u32] = if m.ple_on() { &[0, 1, 2] } else { &[0, 3] };
+        let vparts: &[u32] = if m.ple_on() { &[1, 2] } else { &[3] };
+        let shorts: &[bool] = if m.qsa { &[true, false] } else { &[false] };
+        let mut captured = 0usize;
+        for &smp in &[false, true] {
+            m.smp_on.set(smp);
+            for &short in shorts {
+                m.qsa_short.set(short);
+                for &nd in &nds {
+                    for &part in parts {
+                        let key = (nd, short, part, smp);
+                        if !self.g.contains_key(&key) {
+                            h.begin_capture()?;
+                            let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
+                            let g = h.end_capture()?;
+                            r?;
+                            self.g.insert(key, g);
+                            captured += 1;
+                        }
+                    }
+                }
+                if ng_d > 0 {
+                    for nd in 1..=ng_d {
+                        for &part in vparts {
+                            let key = (nd, short, part, smp);
+                            if !self.g.contains_key(&key) {
+                                h.begin_capture()?;
+                                let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
+                                let g = h.end_capture()?;
+                                r?;
+                                self.g.insert(key, g);
+                                captured += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m.smp_on.set(prev_smp);
+        m.qsa_short.set(prev_short);
+        Ok(captured)
+    }
+
     fn launch(&mut self, m: &Q4, h: &Hip, nd: usize, short: bool, part: u32) -> Result<()> {
         if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref(), self.tf); }
         let key = (nd, short, part, m.smp_on.get());

@@ -1115,7 +1115,7 @@ impl<'g> Q4<'g> {
             let kvl = ly.kv_idx;
             let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
             let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-            let fused = self.qsa && qsafuse_on() && !self.kv.kq8 && !self.kv.v_quant();
+            let fused = self.qsa && qsafuse_on() && !self.kv.vq4;
             if fused {
                 // indexer projection, then attn_prep + idx_prep in one launch (independent buffers: bit-identical)
                 {
@@ -1128,7 +1128,8 @@ impl<'g> Q4<'g> {
                 self.run(h, &self.k.attn_idx_prep, (19, 1, 1), 512, &mut Args::new().buf(&b.proj).i32(9216).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
                     .ptr(pos).buf(&b.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
                     .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64).buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-                    .ptr(pos).buf(&b.qidx))?;
+                    .ptr(pos).buf(&b.qidx)
+                    .i32(self.ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
             } else {
                 let _o = prof::op(|| Op::new("attn_prep"));
                 self.launches.set(self.launches.get() + 1);

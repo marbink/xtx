@@ -5,10 +5,10 @@
 //! the speed does.
 use std::collections::HashMap;
 
-/// cost model (ms) of the gate: a plain 1-row step, each extra verify row, one MTP round (defaults: post-B1 full GPU)
+/// cost model (ms) of the gate: a plain 1-row step, each extra verify row, one MTP round (fitted to current Qwen4 7900 XTX)
 #[derive(Clone, Copy, Debug)]
 pub struct NgCost { pub plain: f64, pub row: f64, pub mtp_round: f64 }
-impl Default for NgCost { fn default() -> Self { NgCost { plain: 6.65, row: 0.61, mtp_round: 8.9 } } }
+impl Default for NgCost { fn default() -> Self { NgCost { plain: 5.65, row: 0.55, mtp_round: 7.50 } } }
 
 /// SuffixDecoding switch (`XTX_Q4_SUFFIX`, default on; `0` = off): occurrence chains (up to 32-token
 /// backward suffix extension) + persistent cross-turn assistant response ring (preserved across `reset()`).

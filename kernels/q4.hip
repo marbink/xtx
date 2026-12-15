@@ -1012,17 +1012,43 @@ extern "C" __global__ void __launch_bounds__(512) q4v_idx_prep(const float * __r
     idx_prep_impl<true>(proj + (long long) tk * 640, kn, qn, raw, pool, pos0 + tk, qout + (long long) tk * 512, eps, theta_scale, n_rot,
                         proj, pos0);
 }
-// OPT-04 Fusion A: attn_prep (Q / K RMSNorm, RoPE, f16 K / V store; the arithmetic of attn_prep_b without the q8_0 / rotation
-// paths, which QSA does not use) and idx_prep in ONE launch, grid (19, T) x 512: blocks 0..17 (threads 0..255, the other waves exit
-// at once) prepare the q / kv heads of token blockIdx.y, block 18 runs idx_prep for it. The two parts touch disjoint buffers.
-// KV (MTP ingest, XTX_Q4_INGEST_TRIM): grid (3, T), blocks 0..1 = the kv heads only (head 16 + blockIdx.x, the same code), block 2 = idx_prep;
-// q16 is not written.
+// Orthonormal Walsh-Hadamard transform over groups of N consecutive threads of a 256-thread block (matches prefill.hip fwht)
+template <int N>
+static __device__ __forceinline__ float q4_fwht(float v, float * sh) {
+    const int t = threadIdx.x;
+    { float o;
+      if constexpr (N > 1)  { o = xshf<1>(v);  v = (t & 1)  ? o - v : v + o; }
+      if constexpr (N > 2)  { o = xshf<2>(v);  v = (t & 2)  ? o - v : v + o; }
+      if constexpr (N > 4)  { o = xshf<4>(v);  v = (t & 4)  ? o - v : v + o; }
+      if constexpr (N > 8)  { o = xshf<8>(v);  v = (t & 8)  ? o - v : v + o; }
+      if constexpr (N > 16) { o = xshf<16>(v); v = (t & 16) ? o - v : v + o; } }
+#pragma unroll
+    for (int s = 32; s < N; s <<= 1) {
+        __syncthreads(); sh[t] = v; __syncthreads();
+        const float o = sh[t ^ s];
+        v = (t & s) ? o - v : v + o;
+    }
+    return v * (N == 256 ? 0.0625f : N == 64 ? 0.125f : 1.f / sqrtf((float) N));
+}
+static __device__ __forceinline__ void q4_q8_store(float x, int8_t * dst, _Float16 * sdst) {
+    const float amax = warp_max(fabsf(x));
+    const float d = amax / 127.f;
+    const float id = d != 0.f ? 1.f / d : 0.f;
+    *dst = (int8_t) roundf(x * id);
+    if ((threadIdx.x & 31) == 0) *sdst = (_Float16) d;
+}
+
+// OPT-04 Fusion A: attn_prep (Q / K RMSNorm, RoPE, f16 or q8_0+Hadamard K / V store; matches attn_prep_b bit-for-bit)
+// and idx_prep in ONE launch, grid (19, T) x 512: blocks 0..17 (threads 0..255, the other waves exit at once) prepare
+// the q / kv heads of token blockIdx.y, block 18 runs idx_prep for it. The two parts touch disjoint buffers.
+// KV (MTP ingest, XTX_Q4_INGEST_TRIM): grid (3, T), blocks 0..1 = the kv heads only (head 16 + blockIdx.x), block 2 = idx_prep.
 template <bool V, bool KV = false>
 static __device__ __forceinline__ void attn_idx_prep_impl(const float * __restrict__ qkv, int ld, const float * __restrict__ qnw,
         const float * __restrict__ knw, uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, const int * __restrict__ pposp,
         _Float16 * __restrict__ q16, float qscale, float eps, float theta_scale, int n_rot, long long hsk, long long hsv,
         const float * __restrict__ iproj, const float * __restrict__ ikn, const float * __restrict__ iqn, _Float16 * __restrict__ raw,
-        _Float16 * __restrict__ pool, const int * __restrict__ iposp, float * __restrict__ qidx) {
+        _Float16 * __restrict__ pool, const int * __restrict__ iposp, float * __restrict__ qidx,
+        int ctx, int kq8, int vq8, int krot, int vrot) {
     const int tk = blockIdx.y;
     if (blockIdx.x < (KV ? 2 : 18)) {
         if (threadIdx.x >= 256) return;
@@ -1047,15 +1073,19 @@ static __device__ __forceinline__ void attn_idx_prep_impl(const float * __restri
             const float c = cosf(theta), s = sinf(theta);
             r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;
         }
+        if (krot) r = q4_fwht<256>(r, sx);
         if (isq) {
             q16[((long long) tk * NH + hb) * D + t] = (_Float16)(r * qscale);
         } else {
             const int kv = hb - NH;
-            _Float16 * kh = (_Float16 *)(kc + kv * hsk);
-            kh[q4_k_off(pos, t)] = (_Float16) r;
-            const float v = row[NH * 2 * D + 2 * D + kv * D + t];
-            _Float16 * vh = (_Float16 *)(vc + kv * hsv);
-            vh[q4_v_off(pos, t)] = (_Float16) v;
+            uint8_t * kh = kc + kv * hsk;
+            if (kq8) q4_q8_store(r, (int8_t *) kh + q4_k_off(pos, t), (_Float16 *)(kh + (long long) ctx * 256) + (long long) pos * 8 + (t >> 5));
+            else ((_Float16 *) kh)[q4_k_off(pos, t)] = (_Float16) r;
+            float v = row[NH * 2 * D + 2 * D + kv * D + t];
+            if (vrot) v = q4_fwht<64>(v, sx);
+            uint8_t * vh = vc + kv * hsv;
+            if (vq8) q4_q8_store(v, (int8_t *) vh + q4_v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + (long long)(t >> 5) * ctx + pos);
+            else ((_Float16 *) vh)[q4_v_off(pos, t)] = (_Float16) v;
         }
         return;
     }
@@ -1069,16 +1099,17 @@ static __device__ __forceinline__ void attn_idx_prep_impl(const float * __restri
 #define ATTN_IDX_PREP_ARGS const float * __restrict__ qkv, int ld, const float * __restrict__ qnw, const float * __restrict__ knw, \
     uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, const int * __restrict__ pposp, _Float16 * __restrict__ q16, float qscale, \
     float eps, float theta_scale, int n_rot, long long hsk, long long hsv, const float * __restrict__ iproj, const float * __restrict__ ikn, \
-    const float * __restrict__ iqn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ iposp, float * __restrict__ qidx
+    const float * __restrict__ iqn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ iposp, float * __restrict__ qidx, \
+    int ctx, int kq8, int vq8, int krot, int vrot
 extern "C" __global__ void __launch_bounds__(512) q4_attn_idx_prep(ATTN_IDX_PREP_ARGS) {
-    attn_idx_prep_impl<false>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx);
+    attn_idx_prep_impl<false>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx, ctx, kq8, vq8, krot, vrot);
 }
 extern "C" __global__ void __launch_bounds__(512) q4v_attn_idx_prep(ATTN_IDX_PREP_ARGS) {
-    attn_idx_prep_impl<true>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx);
+    attn_idx_prep_impl<true>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx, ctx, kq8, vq8, krot, vrot);
 }
 // MTP ingest (XTX_Q4_INGEST_TRIM): K / V of the 2 kv heads + idx_prep (raw key, pooled keys, query) of the T tokens. grid (3, T) x 512
 extern "C" __global__ void __launch_bounds__(512) q4v_ingest_kv_idx_prep(ATTN_IDX_PREP_ARGS) {
-    attn_idx_prep_impl<true, true>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx);
+    attn_idx_prep_impl<true, true>(qkv, ld, qnw, knw, kc, vc, pposp, q16, qscale, eps, theta_scale, n_rot, hsk, hsv, iproj, ikn, iqn, raw, pool, iposp, qidx, ctx, kq8, vq8, krot, vrot);
 }
 // score of every complete pool (one wave per pool, lane = 4 dims): grid ceil(ctx / 4 / 8) x 256
 static __device__ __forceinline__ void idx_score_impl(const _Float16 * __restrict__ pool, const float * __restrict__ q, const int pos,

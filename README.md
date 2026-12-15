@@ -17,7 +17,7 @@ Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV
 | 4k (`4096`, `ctx 8192`) | **7590–7714** | — | — | — |
 | 32k (`32768`, unique prefix + fresh question, 128 tok × 2) | **7474** | **166.7** | **280.2** | **64.3%** |
 | 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7210** | **160.7** | **249.5** | **56.6%** |
-| Multi-turn live coding (`xtx serve`, 6 sequential turns × 256 tok, adaptive draft vocab + SuffixDecoding) | — | — | **403.6** *(328–526)* | **88.2%** |
+| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV + `MTPa3` + adaptive draft vocab + SuffixDecoding) | — | — | **408.8** *(343–523)* | **87.5%** |
 
 ### KV Cache Formats (`ctx 131072`, all fused `q4b_fdxs_sel1_fused_{hh,hq,qq}`)
 
@@ -26,8 +26,8 @@ Measured at 32k / 96k (`ctx 131072`, `--ple on --ub 2048 --mtp 2`, `--pp-reps 3`
 | KV Mode | Flags | 131k KV VRAM | 32k / 96k Warm PP | 32k / 96k MTP2 TG | 32k PPL (`ΔPPL`) | Mean KL | Top-1 Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **FP16** | `-ctk f16 -ctv f16` | 2816 MB | 7296 / 6963 tok/s | 293.0 / 240.6 tok/s | 7.5855 *(ref)* | — | 100.0% |
-| **Hybrid K f16 + V q8_0 (default)** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7007** tok/s | **296.1** / **252.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
-| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 245.7 / 244.5 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
+| **Hybrid K f16 + V q8_0 (default)** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7007** tok/s | **299.6** / **252.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
+| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 259.8 / 244.5 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
 
@@ -36,7 +36,7 @@ Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/
 - **Decode (`gemv.hip`, `q4.hip`)**
   - Wave32 `v_dot4_i32_iu8` GEMVs (batch-1 and fused batch 2–5 verify), reading 690–890 GB/s on large matrices.
   - Fused single-launch hyper-connection mixer + router (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`), fused routed + shared MoE (`XTX_Q4_MOEFUSE`), register-resident GDN + `ssm_beta_alpha` with Infinity Cache weight prefetch (`XTX_Q4_GDNPF`, `XTX_Q4_ATTPF`, `XTX_Q4_ABFUSE`).
-  - Whole speculative round (draft, verify, sample, accept, GDN rollback replay) captured in one `hipGraph`.
+  - Whole speculative round (draft, verify, sample, accept, GDN rollback replay) pre-captured at startup into `hipGraph`s (zero first-turn capture stall); fused `q4_attn_idx_prep` / `q4v_attn_idx_prep` / `q4v_ingest_kv_idx_prep` across `f16`, hybrid `K f16 + V q8_0`, and `q8_0/q8_0`.
   - Exact **MTP2 / calibrated adaptive MTPa3 + SuffixDecoding** (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`) + **adaptive prompt-mixed draft vocabulary** (`src/adapt.rs`, persisted in `/state/draft_vocab.counts`, on-GPU `gather_rows` rebuild in `0.39 ms`).
   - Overlapped SSD PLE `preadv2` reader pool (`10.7 GiB` table) running concurrently with early GPU kernels.
 - **Prefill (`prefill.hip`, `big4.hip`, `q4.hip`)**
