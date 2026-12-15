@@ -962,10 +962,14 @@ static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int
     }
     return r;
 }
+// raw indexer key ring: 8 slots per attention layer (3 prior tail cells + up to BMAX=5 verify tokens are disjoint mod 8,
+// so verify/rollback never overwrite live tail cells; saves ~352 MB VRAM at ctx 131072 vs full-context raw cache).
+#define IDXR_RING 8
+#define IDXR_MASK (IDXR_RING - 1)
 // proj = [k_raw 128 | q 4 x 128] (f32), grid 1 x 512: group h of 128 threads = query head h; group 0 also stores the raw
 // key (f16) and, at pool completion, the pooled key. V (MTP verify, q4v_idx_prep): the batch's tokens run in parallel;
 // cells c >= pos0 of the pool come from the batch's projection rows (c - pos0) as (_Float16) proj, the value the raw
-// cache holds for them (written by this launch, so not read back); cells < pos0 from the raw cache (earlier rounds).
+// cache holds for them (written by this launch, so not read back); cells < pos0 from the raw ring (earlier rounds).
 template <bool V>
 static __device__ __forceinline__ void idx_prep_impl(const float * __restrict__ proj, const float * __restrict__ kn,
         const float * __restrict__ qn, _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int pos,
@@ -974,7 +978,7 @@ static __device__ __forceinline__ void idx_prep_impl(const float * __restrict__ 
     __shared__ float sx[IDX_H][IDX_D];
     const int t = threadIdx.x, h = t >> 7, d = t & 127;
     const _Float16 kr = (_Float16) proj[d];
-    if (h == 0) raw[(long long) pos * IDX_D + d] = kr;
+    if (h == 0) raw[(long long)(pos & IDXR_MASK) * IDX_D + d] = kr;
     const float x = proj[IDX_D + t];
     const float ss = group128_sum(x * x, red[h]);
     const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
@@ -982,10 +986,10 @@ static __device__ __forceinline__ void idx_prep_impl(const float * __restrict__ 
     if ((pos & 3) != 3) return;                          // block-uniform
     __syncthreads();
     // pooled key (computed by every group, stored by group 0): ((k0 + k1) + k2) + k3, / 4, as llama.cpp's slice sum
-    const _Float16 * r0 = raw + (long long)(pos - 3) * IDX_D;
     auto cell = [&](int i) -> float {                    // raw key of cell pos - 3 + i (i < 3)
-        if constexpr (V) { const int c = pos - 3 + i; if (c >= pos0) return (float)(_Float16) proj0[(long long)(c - pos0) * 640 + d]; }
-        return (float) r0[i * IDX_D + d];
+        const int c = pos - 3 + i;
+        if constexpr (V) { if (c >= pos0) return (float)(_Float16) proj0[(long long)(c - pos0) * 640 + d]; }
+        return (float) raw[(long long)(c & IDXR_MASK) * IDX_D + d];
     };
     float m = cell(0);
     m += cell(1);
@@ -2095,32 +2099,38 @@ extern "C" __global__ void __launch_bounds__(256) q4b_gdn_out(const float * __re
 }
 
 // ---------------------------------------------------------------- QSA, batched
-// raw indexer key of token t (f16 cache row at pos0 + t) and its roped indexer query qout[t][512]. grid T x 512
+// roped indexer query qout[t][512] of token t, plus trailing raw indexer keys (final incomplete pool pos >= (end & ~3))
+// into the 8-slot raw ring. Must run AFTER q4b_idx_pool so prior tail slots (< pos0) are read before overwrite. grid T x 512
 extern "C" __global__ void __launch_bounds__(512) q4b_idx_raw(const float * __restrict__ proj, int ld, const float * __restrict__ qn,
         _Float16 * __restrict__ raw, const int * __restrict__ posp, float * __restrict__ qout, float eps, float theta_scale, int n_rot) {
     __shared__ float red[IDX_H][4];
     __shared__ float sx[IDX_H][IDX_D];
     const int t = blockIdx.x, tid = threadIdx.x, h = tid >> 7, d = tid & 127;
-    const int pos = posp[0] + t;
+    const int pos0 = posp[0], pos = pos0 + t, tail0 = (pos0 + (int) gridDim.x) & ~3;
     const float * pr = proj + (long long) t * ld;
-    if (h == 0) raw[(long long) pos * IDX_D + d] = (_Float16) pr[d];
+    if (h == 0 && pos >= tail0) raw[(long long)(pos & IDXR_MASK) * IDX_D + d] = (_Float16) pr[d];
     const float x = pr[IDX_D + tid];
     const float ss = group128_sum(x * x, red[h]);
     const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
     qout[(long long) t * 512 + tid] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot);
 }
-// pooled keys of the pools completed by the batch (token t with (pos0 + t) % 4 == 3), as q4_idx_prep. grid T x 128
-extern "C" __global__ void __launch_bounds__(128) q4b_idx_pool(const float * __restrict__ kn, const _Float16 * __restrict__ raw,
-        _Float16 * __restrict__ pool, const int * __restrict__ posp, float eps, float theta_scale, int n_rot) {
+// pooled keys of the pools completed by the batch (token t with (pos0 + t) % 4 == 3), as q4_idx_prep: cells >= pos0 come
+// directly from proj (as _Float16, bit-identical), cells < pos0 from the 8-slot raw ring. Must run BEFORE q4b_idx_raw. grid T x 128
+extern "C" __global__ void __launch_bounds__(128) q4b_idx_pool(const float * __restrict__ proj, int ld, const float * __restrict__ kn,
+        const _Float16 * __restrict__ raw, _Float16 * __restrict__ pool, const int * __restrict__ posp, float eps, float theta_scale, int n_rot) {
     __shared__ float red[4];
     __shared__ float sx[IDX_D];
-    const int pos = posp[0] + blockIdx.x, d = threadIdx.x;
+    const int pos0 = posp[0], pos = pos0 + blockIdx.x, d = threadIdx.x;
     if ((pos & 3) != 3) return;
-    const _Float16 * r0 = raw + (long long)(pos - 3) * IDX_D;
-    float m = (float) r0[d];
-    m += (float) r0[IDX_D + d];
-    m += (float) r0[2 * IDX_D + d];
-    m += (float) r0[3 * IDX_D + d];
+    auto cell = [&](int i) -> float {
+        const int c = pos - 3 + i;
+        if (c >= pos0) return (float)(_Float16) proj[(long long)(c - pos0) * ld + d];
+        return (float) raw[(long long)(c & IDXR_MASK) * IDX_D + d];
+    };
+    float m = cell(0);
+    m += cell(1);
+    m += cell(2);
+    m += cell(3);
     m *= 0.25f;
     const float ps = group128_sum(m * m, red);
     const float py = m / sqrtf(ps / IDX_D + eps) * kn[d];

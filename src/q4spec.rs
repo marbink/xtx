@@ -377,7 +377,7 @@ impl<'g> Q4<'g> {
             let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(base, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
             self.launches.set(self.launches.get() + n);
         }
-        let (raw, pool) = (p(self.b.idxr.ptr, kvl * ctx * 256), p(self.b.idxp.ptr, kvl * ctx / 4 * 256));
+        let (raw, pool) = (p(self.b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(self.b.idxp.ptr, kvl * ctx / 4 * 256));
         if fuse {
             // attn_prep + idx_prep in one launch (q4v_attn_idx_prep, bit-identical)
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
@@ -661,7 +661,7 @@ impl<'g> Q4<'g> {
         let kvl = ly.kv_idx;
         let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-        let (raw, pool) = (p(b.idxr.ptr, kvl * self.ctx * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
+        let (raw, pool) = (p(b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
         // batched (Q8_0 MTP mixers, the default): the fused mixer, the qkv GEMV and the K / V store over the nb tokens at
         // once (the verify kernels: per token the decode step's arithmetic), the indexer projections per token, then the
         // raw indexer keys and the pools completed by the batch with the batched prefill kernels. K / V + indexer keys only.
@@ -685,10 +685,10 @@ impl<'g> Q4<'g> {
                     for t in 0..nb { self.gemv_f32(h, mb, &ly.idx, p(vb.mf.ptr, t * sz(D)), p(vb.iproj.ptr, t * sz(640)))?; }
                 }
                 let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
+                self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                    .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
                 self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
                     .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
-                self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
-                    .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
             }
             return Ok(());
         }
@@ -772,10 +772,10 @@ impl<'g> Q4<'g> {
                          qscale, self.eps, theta_scale, self.hp.n_rot)?;
         }
         let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
+        self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+            .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
         self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
             .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
-        self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
-            .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
         Ok(true)
     }
 
@@ -807,7 +807,7 @@ impl<'g> Q4<'g> {
     /// MTP prompt ingest of a batched prefill chunk (u tokens pb.tok at pb.pos, trunk residual rows pb.r complete):
     /// MTP K / V + indexer keys with h = pend (token 0) / the previous rows; pend <- the last row
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn ingest_prefill(&self, h: &Hip, u: usize, x16: *mut c_void, rr: *mut c_void, mixer: &dyn Fn(*mut c_void, *mut c_void, &Mixer) -> Result<()>,
+    pub(super) fn ingest_prefill(&self, h: &Hip, u: usize, r_buf: &DevBuf, x16: *mut c_void, rr: *mut c_void, mixer: &dyn Fn(*mut c_void, *mut c_void, &Mixer) -> Result<()>,
                       mf: *mut c_void, m16: *mut c_void, proj: *mut c_void, q16: *mut c_void, iproj: *mut c_void, qidx: *mut c_void, hc_f16: bool) -> Result<()> {
         let (b, vb, mw) = (&self.b, self.vb(), self.mtp.as_ref().unwrap());
         let pb = self.pb.as_ref().unwrap();
@@ -817,12 +817,12 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         let _l = prof::layer(nl as i32, "mtp");
         let km = if hc_f16 { &self.b4.b_mtp_in_rh } else { &vb.k.b_mtp_in };
-        self.run(h, km, (u as u32, 1, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).buf(&pb.tok).buf(&vb.pend).buf(&pb.r)
+        self.run(h, km, (u as u32, 1, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).buf(&pb.tok).buf(&vb.pend).buf(r_buf)
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).ptr(x16).i32(self.hp.n_vocab as i32).buf(&b.err))?;
         if hc_f16 {
-            self.run(h, &self.b4.b_h2f, ((HD / 2048) as u32, 1, 1), 256, &mut Args::new().ptr(p(pb.r.ptr, (u - 1) * HD * 2)).buf(&vb.pend).i32(HD as i32))?;
+            self.run(h, &self.b4.b_h2f, ((HD / 2048) as u32, 1, 1), 256, &mut Args::new().ptr(p(r_buf.ptr, (u - 1) * HD * 2)).buf(&vb.pend).i32(HD as i32))?;
         } else {
-            h.d2d_async(vb.pend.ptr, p(pb.r.ptr, (u - 1) * sz(HD)), sz(HD))?;
+            h.d2d_async(vb.pend.ptr, p(r_buf.ptr, (u - 1) * sz(HD)), sz(HD))?;
         }
         let bm = if u >= 512 { 128 } else { 64 };
         self.launches.set(self.launches.get() + 2);
@@ -836,13 +836,13 @@ impl<'g> Q4<'g> {
         self.pk.prep(h, self.kv, proj, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, pb.pos.ptr, self.ctx, u, q16,
                      1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
         if self.qsa {
-            let (raw, pool) = (p(b.idxr.ptr, kvl * self.ctx * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
+            let (raw, pool) = (p(b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
             self.launches.set(self.launches.get() + 1);
             self.pk.gemmf(h, ly.idx.q.unwrap(), p(mb, ly.idx.off), ly.idx.k, ly.idx.nrows, mf, D, iproj, 640, u)?;
+            self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                .buf(&pb.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
             self.run(h, &self.k.b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
                 .buf(&pb.pos).ptr(qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
-            self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
-                .buf(&pb.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
         }
         Ok(())
     }
