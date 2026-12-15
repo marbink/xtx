@@ -26,7 +26,10 @@ design, measurements, and the options that were tried and rejected.
   `v_dot4_i32_iu8`. Large GEMVs read at 690-890 GB/s. The measured read ceiling is 917 GB/s.
 - Batched GEMV for verification of 2-5 tokens. Each weight unit is loaded one time. The result for each token is
   bit-identical to the batch-1 kernel.
-- Prefill GEMM on RDNA3 WMMA (`v_wmma_f32_16x16x16_f16`), with grouped MoE GEMMs.
+- Prefill GEMM on RDNA3 WMMA (`v_wmma_f32_16x16x16_f16`) with cheaper bit-exact weight dequantisation
+  (`XTX_Q4_DEQ_FAST`, on by default), software-pipelined K loops (`XTX_Q4_GEMM_PIPE=1`, on by default), fused
+  gate/up SwiGLU epilogues (`XTX_Q4_SWIGLU_EPI`, on by default), and 2-bucket (`BM=128/64`) persistent work-stealing
+  grouped MoE GEMMs (`XTX_Q4_MOE_PERSIST`, on by default).
 - One launch can do the routed experts and the shared expert together (`XTX_Q4_MOEFUSE`, on by default).
 - One launch does the whole hyper-connection mixer: combine, down GEMV, up-mix and, in the FFN mixer, the router and the
   routing. The workgroups wait for each other at bounded grid barriers. A barrier that times out sets an error bit. It
@@ -67,8 +70,15 @@ design, measurements, and the options that were tried and rejected.
   (`XTX_Q4_PFSEL=P`, P = 8192 by default; `XTX_Q4_PFSEL=off` selects the mask path of the older builds). It uses the decode
   kernels, so its result is NOT bit-identical to the mask path: the KL divergence is about 0.005 and the NLL does not change.
   The text that the model generates can differ from the older builds. Batches that start below position 8192 do not change.
-- An optional WMMA path for the router, `ple_kv` and `idx_proj` projections (`XTX_Q4_WMMAF`, off by default). It
-  changes the numbers a little, so the default path does not use it.
+- BF16 WMMA for the prefill router, `ple_kv` and `idx_proj` projections (`XTX_Q4_WMMAF=2`, on by default; `0`
+  restores scalar f32). KL divergence is about 0.005-0.0075; decode speed and draft acceptance do not change.
+- FP16 prefill GEMM outputs for DRAM-bound consumers (`XTX_Q4_F16EPI=all`, on by default: GDN `qkvz`, HC gate and
+  MoE down) and an FP16 prefill hyper-connection residual stream `R` (`XTX_Q4_HC_F16`, on by default: 33.55 MB instead
+  of 67.1 MB with 16-byte vectorised loads and stores, 0 MB extra VRAM). Both are not bit-identical to f32 storage
+  (`=0` restores f32); speculative decoding stays identical to plain greedy decoding in the same build.
+- Prefill indexer score with the query in scalar registers (`XTX_Q4_IDXS5`, on by default), trimmed MTP `ingest`
+  (`XTX_Q4_INGEST_TRIM`, on by default), and host/copy-fold decode cleanups (`XTX_Q4_HOST_FAST`, `XTX_Q4_COPYFOLD`, on
+  by default). All three are bit-identical.
 
 **Speculative decoding (exact)**
 - The model MTP head makes the drafts (default: 2 drafts for Qwen4). The verify path gives the same result as
@@ -92,7 +102,8 @@ design, measurements, and the options that were tried and rejected.
 
 **OpenAI-compatible server (`xtx serve`)**
 - Endpoints: `/v1/chat/completions` (SSE and non-streaming, tool calls, reasoning_content, logprobs), `/completion`,
-  `/v1/completions`, `/tokenize`, `/detokenize`, `/apply-template`, `/health`, `/v1/models`, `/props`, `/slots`.
+  `/v1/completions`, `/tokenize`, `/detokenize`, `/apply-template`, `/health`, `/stats`, `/stats.json`, `/v1/models`,
+  `/props`, `/slots`.
 - Prompt cache with anchor snapshots in VRAM and a pinned host-RAM cache (`--cache-ram`). A request that shares a
   prefix resumes from the longest snapshot. The result is bit-identical to a full prefill.
 - The server stops generation when the client disconnects. It supports stop strings, seeds, `max_tokens` and
@@ -122,21 +133,23 @@ design, measurements, and the options that were tried and rejected.
 
 All numbers come from one RX 7900 XTX. Every speculative result is identical to plain greedy decoding.
 
-**Decode speed**
-- Latest build, one prompt of the given depth, 128 generated tokens (`decode-bench`, mean of 2 alternating runs). The
-  table also shows the build of commit `09f34f2`. The generated tokens are identical in both builds. The MTP result
-  is optimistic: `decode-bench` gives a high acceptance.
+**Decode and prefill speed**
+- Current `main` (`117dbdd`, ROCm 10.2.0, `decode-bench --ple on --ub 2048 --mtp 2`, 32 generated tokens, median of 3
+  decode runs; 99.8k prompt uses `ctx 131072`). The "before" columns show the earlier `09f34f2` baseline (128 generated
+  tokens, 4k/35k/130k). Every MTP2 run is 100 % identical to plain greedy decoding (33/33 tokens). MTP2 speeds depend
+  on prompt acceptance (`decode-bench` is optimistic at 35k and lower at 99.8k).
 
-| Prompt depth | Plain decode, before | Plain decode, now | MTP2, before | MTP2, now | Warm prefill, before | Warm prefill, now |
-| --- | --- | --- | --- | --- | --- | --- |
-| 4k | 175.8 | 181.5 | 277.9 | 286.6 | 5627 | 5661 |
-| 35k | 171.6 | 178.3 | 367.4 | 382.4 | 4688 | 4725 |
-| 130k | 164.7 | 172.4 | 249.1 | 260.7 | 3922 | 4015 |
+| Prompt depth | Plain decode, before (`09f34f2`) | Plain decode, now (`117dbdd`) | MTP2, now (`117dbdd`) | Warm prefill, before (`09f34f2`) | Warm prefill, `0d59189` | Warm prefill, now (`117dbdd`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4k (4096) | 175.8 | **182.5** | 316.4 *(71.4 % acc)* | 5627 | 7279 | **7590-7600** |
+| 35k (34816) | 171.6 | **179.4** | 381.1-381.7 *(100 % acc)* | 4688 | 6724 | **7073-7098** |
+| ~100k (99840, ctx 131072) | 164.7 *(130k)* | **174.8** | 209.4 *(35.0 % acc)* | 3922 *(130k)* | 6404 *(no MTP)* | **6760** *(MTP2)* / **6840** *(no MTP)* |
 
-  Speeds are in tok/s. "Warm prefill" uses the prefix cache.
-- An agent replay set (98 recorded tool-calling turns, temperature 0, n-gram drafting on, 3 alternating runs):
-  TG 264.7 tok/s before and 272.4 tok/s now (+2.9 %). PP 3279 before and 3341 tok/s now (+1.9 %). The draft
-  acceptance (0.613) and the tool-call quality are identical.
+  Speeds are in tok/s. "Warm prefill" re-runs prefill with hot weights/caches (`--pp-reps`). With `--draft-vocab 16384`
+  (27.6 MB Q6_K), 35k MTP2 reached 384.7 tok/s (+0.94 %, 100 % acceptance on that prompt).
+- Earlier agent replay set (98 recorded tool-calling turns, temperature 0, n-gram drafting on, 3 alternating runs,
+  pre-`117dbdd`): TG 264.7 tok/s before and 272.4 tok/s (+2.9 %); PP 3279 before and 3341 tok/s (+1.9 %). Draft
+  acceptance (0.613) and tool-call quality stayed identical.
 
 **Gain of the optimisations of the latest passes** (alternating processes, identical output)
 
@@ -161,6 +174,14 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | Gated DeltaNet prefill scan in chunks of 32 tokens on WMMA (`XTX_GDN_CHUNK`, on by default; not bit-identical) | Kernel -45 % (0.86 to 0.47 ms for 2048 tokens). Warm prefill +4.5 % at 4k, +3.7 % at 35k, +3.3 % at 130k. Cold prefill +0.8 %, +1.8 %, +2.8 %. Replay: pp +4.3 %, TTFT -3 %, tg and tool-call quality unchanged |
 | Sparse prefill attention through one selection list for each token from position 8192 (`XTX_Q4_PFSEL`, on by default; not bit-identical) | The mask path runs 2.4 to 3.6 times more keys than one token uses (4k: 1.6). Cold prefill +3.5 % at 35k and +9.2 % at 130k (TTFT -2.3 s). 4k does not change. KL about 0.005 |
 | Radix select with 3 passes | Faster kernel, no change in the end-to-end speed that we could measure |
+| Trimmed MTP `ingest` (`XTX_Q4_INGEST_TRIM`, bit-identical) | K/V-only `qkv` rows, 128 `k_raw` idx rows, one fused KV+idx prep launch; replay TG +0.4 % |
+| SwiGLU fused in the prefill gate/up GEMM epilogue (`XTX_Q4_SWIGLU_EPI`, bit-identical) | Warm prefill +1.7 % to +1.9 % at 4k / 35k / 130k |
+| BF16 WMMA for prefill router, `ple_kv` and `idx_proj` (`XTX_Q4_WMMAF=2`, default on) | Warm prefill +2.4 % to +5.0 %, KL 0.005-0.0075, decode and acceptance unchanged |
+| Cheaper bit-exact weight dequantisation (`XTX_Q4_DEQ_FAST`, default on) | Warm prefill +1.0 % at 4k, +1.3 % at 35k, +1.9 % at 130k |
+| Software-pipelined K loop for prefill GEMMs (`XTX_Q4_GEMM_PIPE=1`, bit-identical) | Warm prefill +5.1 % at 4k, +4.2 % at 35k, +4.9 % at 130k |
+| Prefill indexer score with query in scalar registers (`XTX_Q4_IDXS5`, bit-identical) | Faster indexer score at long context |
+| FP16 GEMM outputs for `qkvz`, HC gate and MoE down (`XTX_Q4_F16EPI=all`, default on) | Warm prefill +3.4 % to +5.8 % (4k / 35k / 130k), KL 0.0104 at 100k, MTP acceptance unchanged |
+| FP16 prefill HC residual stream `R` (`XTX_Q4_HC_F16`) + 2-bucket persistent work-stealing MoE WMMA (`XTX_Q4_MOE_PERSIST`), both default on | Warm prefill +4.75 % at 4k (`7279 -> 7625` B1), +5.20 % at 35k (`6724 -> 7073` B1+B3), +6.81 % at 99.8k (`6404 -> 6840` B1+B3); 0 MB extra VRAM; decode unchanged; 35k and 99.8k tokens 100 % bit-identical |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
 - Read ceiling 917 GB/s. WMMA f16 peak 115-122 TFLOP/s. A launch in a hipGraph costs 2.7-3.8 us.
@@ -183,10 +204,20 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   (IQ3_XXS, IQ3_S, IQ4_XS, Q4_K) change by -1 % to +6 %, so it is off for them.
 - Full-row fragment loads in the sparse-attention prefill kernel (`XTX_Q4_FATTN_PT=2` or `3`): at most +2 % alone and
   slower than the default at 130k, so they stay off.
-- WMMA for the router, `ple_kv` and `idx_proj` (`XTX_Q4_WMMAF`): it is faster, but the numbers change. The replay
-  quality metrics became slightly worse, so it stays off by default.
-- An int8 WMMA path for the prefill MoE GEMM: an ablation shows at most about 4 % of the prefill. `-ub 4096`: the
-  prefill is 4 to 9 % slower at 32k and it needs 660 MiB more VRAM.
+- An int8 WMMA path for prefill GEMMs (`XTX_Q4_Q8I8`, off): 9 to 32 % slower and 17x less accurate on gfx1100
+  (`iu8` WMMA rate is only 1.1x f16). `-ub 4096`: prefill is 4 to 9 % slower at 32k and needs 660 MiB more VRAM.
+- Fused decode score+select (`XTX_Q4_SCSEL`, off) and `ssm_out` fused into the GDN launch (`XTX_Q4_GDNOUT_FUSE`, off):
+  no measurable end-to-end gain.
+- Load-time Wave32/WMMA micro-tile weight repacking (`XTX_Q4_REPACK`, opt-in/off): no gain over the tuned raw
+  `prefill.hip` / `gemv.hip` kernels on gfx1100 (`-0.3 %` to `-1.5 %` PP, `-7.9 %` TG in `all` mode; `prefill` mode
+  also adds ~1.25 GB VRAM).
+- Persistent multi-layer GDN decode megakernel (`XTX_Q4_MEGA`, opt-in/off): cuts decode launches from 348 to 156
+  (`-55 %`, zero timeouts at 192 WGs), but runs at 192 VGPRs (8 waves/SIMD) and 51 KB code versus 28-83 VGPRs
+  (16 waves/SIMD) in standalone `gemv.hsaco`, losing ~10 % plain TG (163.5 vs 182.5 tok/s).
+- Requantising the compact draft LM head from Q6_K to Q4_K (55.2 -> 37.9 MB): saved only ~25-40 us/round (Q6_K head
+  stays hot in Infinity Cache) while 4-bit noise dropped 4k acceptance from 71.4 % to 63.3 % (-6.5 % MTP2).
+- Dynamic `1x8` wave split inside `BM=64` persistent MoE for `<= 32`-row tiles: raised `m64_sw` VGPRs from 116 to 191,
+  costing -0.3 % warm PP.
 
 ### Qwen3.6-35B-A3B (release 3, earlier build)
 
@@ -276,7 +307,7 @@ Main flags:
 - `-ctk`, `-ctv`: KV cache type, `f16` or `q8_0`.
 - `--cache-ram`: host prompt-cache size in MB. Set it to the free host RAM that you can use.
 - `--budget-mb`, `--vram-limit-mb`: VRAM guards.
-- `XTX_Q4_NGRAM=0`, `XTX_Q4_MOEFUSE=0`, `XTX_Q4_VATT=0`, `XTX_Q4_HCPF=0`: turn off the matching optimisation.
+- `XTX_Q4_NGRAM=0`, `XTX_Q4_MOEFUSE=0`, `XTX_Q4_VATT=0`, `XTX_Q4_HCPF=0`, `XTX_Q4_HC_F16=0`, `XTX_Q4_MOE_PERSIST=0`, `XTX_Q4_F16EPI=0`: turn off the matching optimisation.
 
 For Qwen3.6, use `--spec-draft-n-max 3 --draft-vocab 32768 --draft-adaptive on --draft-vocab-state /state/draft_vocab.counts`.
 Leave `XTX_IC` unset (default `w,router,ab,state,replay`).
@@ -300,10 +331,11 @@ src/hip.rs         HIP runtime binding (modules, streams, events, hipGraph)
 src/qk.rs          quantised GEMV selection and launch
 src/model.rs       Qwen3.6 weights, state, decode step, prefill, snapshots
 src/qwen4.rs, q4*.rs   Qwen4 model, speculative rounds, PLE gather, server, n-gram drafting
-src/server.rs, server4.rs   OpenAI-compatible server (Qwen3.6, Qwen4)
+src/big4.rs        prefill fp16 HC stream, persistent 2-bucket MoE WMMA, opt-in repack and GDN megakernel
+src/server.rs, server4.rs, stats.rs, stats.html   OpenAI-compatible server and /stats dashboard
 src/tokenizer.rs, chat*.rs, grammar*.rs, toolparse.rs   tokenizer, templates, tool calls
 src/prof.rs        integrated profiler
-kernels/           HIP kernels
+kernels/           HIP kernels (gemv, prefill, q4, model, big4)
 vendor/            ggml-common.h (MIT) and its license
 tools/             checks, benchmark scripts, A/B window scripts
 DESIGN.md          engineering notes (Qwen3.6)
