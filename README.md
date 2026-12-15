@@ -17,7 +17,17 @@ Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV
 | 4k (`4096`, `ctx 8192`) | **7590–7714** | — | — | — |
 | 32k (`32768`, unique prefix + fresh question, 128 tok × 2) | **7474** | **166.7** | **280.2** | **64.3%** |
 | 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7210** | **160.7** | **249.5** | **56.6%** |
-| Multi-turn live coding (`xtx serve`, 6 sequential turns × 256 tok, SuffixDecoding + prompt cache) | — | — | **393.6** *(319–516)* | **85.2%** |
+| Multi-turn live coding (`xtx serve`, 6 sequential turns × 256 tok, adaptive draft vocab + SuffixDecoding) | — | — | **403.6** *(328–526)* | **88.2%** |
+
+### KV Cache Formats (`ctx 131072`)
+
+Measured at 32k / 96k (`ctx 131072`, `--ple on --ub 2048 --mtp 2`) with 32k quality evaluated over 256 tokens (`q4-forward`):
+
+| KV Mode | Flags | 131k KV VRAM | 32k / 96k Warm PP | 96k MTP2 TG | 32k PPL (`ΔPPL`) | Mean KL | Top-1 Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **FP16 (default)** | `-ctk f16 -ctv f16` | 2816 MB | 7097 / 7061 tok/s | 236.3 tok/s | 7.5855 *(ref)* | — | 100.0% |
+| **Hybrid K f16 + V q8_0** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | **7177** / 6978 tok/s | **255.2 tok/s** *(+8.0%)* | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
+| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7107 / 6920 tok/s | **244.4 tok/s** *(+3.4%)* | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
 
@@ -27,7 +37,7 @@ Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/
   - Wave32 `v_dot4_i32_iu8` GEMVs (batch-1 and fused batch 2–5 verify), reading 690–890 GB/s on large matrices.
   - Fused single-launch hyper-connection mixer + router (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`), fused routed + shared MoE (`XTX_Q4_MOEFUSE`), register-resident GDN + `ssm_beta_alpha` with Infinity Cache weight prefetch (`XTX_Q4_GDNPF`, `XTX_Q4_ATTPF`, `XTX_Q4_ABFUSE`).
   - Whole speculative round (draft, verify, sample, accept, GDN rollback replay) captured in one `hipGraph`.
-  - Exact **MTP2 + SuffixDecoding** (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`): walks up to 32 occurrences per k-gram (up to 32-token suffix disambiguation) + persistent 65k-token cross-turn assistant response ring, gated by an EMA cost model.
+  - Exact **MTP2 / calibrated adaptive MTPa3 + SuffixDecoding** (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`) + **adaptive prompt-mixed draft vocabulary** (`src/adapt.rs`, persisted in `/state/draft_vocab.counts`, on-GPU `gather_rows` rebuild in `0.39 ms`).
   - Overlapped SSD PLE `preadv2` reader pool (`10.7 GiB` table) running concurrently with early GPU kernels.
 - **Prefill (`prefill.hip`, `big4.hip`, `q4.hip`)**
   - RDNA3 FP16 WMMA GEMMs with software-pipelined K-loops (`XTX_Q4_GEMM_PIPE=1`), fast packed-f16 dequant (`XTX_Q4_DEQ_FAST`), fused SwiGLU epilogues (`XTX_Q4_SWIGLU_EPI`), and FP16 outputs for DRAM-bound consumers (`XTX_Q4_F16EPI=all`).

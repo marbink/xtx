@@ -504,12 +504,32 @@ impl<'g> Q4<'g> {
         }
         // bounds: every map entry is a row of the full head (< vocab), the compact matrix has exactly n rows
         if sel.len() != n || sel.iter().any(|&i| i < 0 || i as usize >= v) { bail!("draft head: id selection invalid"); }
-        let buf = self.head_rows(&sel)?;
-        let w = h.alloc(buf.len())?;
-        h.h2d(&w, &buf)?;
+        let (be, bb) = self.head.q.context("head type")?.block();
+        let rb = self.head.k / be * bb;
+        let w = h.alloc(n * rb)?;
         let map = h.alloc(n * 4)?;
-        h.h2d(&map, &i32s(&sel))?;
-        Ok(Some(DHead { w: Some(w), map: Some(map), mat: mat0, n, full_steps, bytes: buf.len() + 4 * n, label: format!("top {n} ranked"), base: None, sel }))
+        self.upload_draft_head(h, &w, &map, &sel)?;
+        Ok(Some(DHead { w: Some(w), map: Some(map), mat: mat0, n, full_steps, bytes: n * rb + 4 * n, label: format!("top {n} ranked"), base: None, sel }))
+    }
+    /// Populate compact draft head rows + map: uses on-GPU `gather_rows` from the resident LM head (~0.07 ms for 32k rows)
+    /// when resident and 4-byte aligned, falling back to host gather + PCIe H2D in streamed mode.
+    fn upload_draft_head(&self, h: &Hip, w: &DevBuf, map: &DevBuf, sel: &[i32]) -> Result<()> {
+        let n = sel.len();
+        let (be, bb) = self.head.q.context("head type")?.block();
+        let rb = self.head.k / be * bb;
+        if n * rb != w.bytes || 4 * n != map.bytes { bail!("draft head: buffer sizes changed"); }
+        h.sync()?;
+        h.h2d(map, &i32s(sel))?;
+        let nl = self.hp.n_layer();
+        if rb % 4 == 0 {
+            if let Some(hb) = &self.blocks[nl] {
+                h.run(&self.k.gather_rows, (n as u32, 1, 1), 128,
+                      &mut Args::new().ptr(p(hb.ptr, self.head.off)).buf(w).buf(map).i32((rb / 4) as i32))?;
+                return h.sync();
+            }
+        }
+        let buf = self.head_rows(sel)?;
+        h.h2d(w, &buf)
     }
     /// the LM-head rows of `sel` (every id < vocab, checked by the callers), concatenated (host bytes)
     fn head_rows(&self, sel: &[i32]) -> Result<Vec<u8>> {
@@ -553,18 +573,33 @@ impl<'g> Q4<'g> {
         // bounds: exactly n rows, every map entry a row of the full head
         if sel.len() != n || sel.iter().any(|&i| i < 0 || i as usize >= v) { bail!("draft head: prompt selection invalid"); }
         if sel == d.sel { return Ok(()); }
-        let buf = self.head_rows(&sel)?;
         let (w, map) = (d.w.as_ref().context("draft head rows")?, d.map.as_ref().context("draft head map")?);
-        if buf.len() != w.bytes || 4 * n != map.bytes { bail!("draft head: buffer sizes changed"); }
-        h.sync()?;
-        h.h2d(w, &buf)?;
-        h.h2d(map, &i32s(&sel))?;
+        self.upload_draft_head(h, w, map, &sel)?;
         d.sel = sel;
         Ok(())
     }
+    /// Replace the active selection of a gathered draft head in place (same buffers: captured round graphs stay valid).
+    pub fn draft_head_set(&self, h: &Hip, d: Option<&mut DHead>, ids: &[i32]) -> Result<()> {
+        let Some(d) = d else { return Ok(()) };
+        let (v, n) = (self.vocab(), d.n);
+        if ids.len() != n || ids.iter().any(|&i| i < 0 || i as usize >= v) { bail!("draft head: selection invalid"); }
+        if ids == d.sel.as_slice() { return Ok(()); }
+        let (w, map) = (d.w.as_ref().context("draft head rows")?, d.map.as_ref().context("draft head map")?);
+        self.upload_draft_head(h, w, map, ids)?;
+        d.sel = ids.to_vec();
+        Ok(())
+    }
+    /// Update the base ranking used by `draft_head_prompt` (e.g. from `Adapt::rank_order()`).
+    pub fn draft_head_set_base(&self, d: Option<&mut DHead>, base: Vec<u32>) {
+        if let Some(d) = d { d.base = Some(base); }
+    }
     /// --draft-vocab N [--draft-vocab-file F] [--draft-full-steps K]
     pub fn draft_head_args(&self, h: &Hip, a: &[String]) -> Result<Option<DHead>> {
-        let n: usize = crate::opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(DRAFT_VOCAB_DEF);
+        let n: usize = match crate::opt(a, "--draft-vocab").map(String::from)
+            .or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB").ok().filter(|s| !s.is_empty())) {
+            Some(v) => v.parse()?,
+            None => DRAFT_VOCAB_DEF,
+        };
         let k: usize = crate::opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0);
         let ids = crate::opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
         if draft_prompt(a)? { self.draft_head_mixed(h, n, ids.as_deref(), k) } else { self.draft_head(h, n, ids.as_deref(), k) }
@@ -1025,9 +1060,16 @@ impl Spec {
         let mut p = crate::ndpol::NdPolicy::from_args(a, self.nd, def, compact)?;
         let given = |f: &str, e: &str| crate::opt(a, f).is_some() || std::env::var(e).is_ok();
         let custom = if compact { given("--mtp-cost-compact", "XTX_MTP_COST_COMPACT") || given("--mtp-cost", "XTX_MTP_COST") } else { given("--mtp-cost", "XTX_MTP_COST") };
-        // fitted to the full-GPU window of 2026-12-05 (decode-bench, MTP1/2/3 round times at 2k / 32k / 128k): plain step
-        // 6.8 ms + 0.006 ms per 1k cells, per draft 1.7 ms (32k head) / 2.15 ms (full head)
-        if !custom { (p.c0, p.c1, p.cpos) = (6.8, if compact { 1.7 } else { 2.15 }, 0.006); }
+        // Fitted to RX 7900 XTX Qwen4 round timings (MTP2 7.27/7.84 ms vs MTP3 9.06/9.76 ms at short/32k):
+        // T(nd) = 3.85 + 1.75 * nd + 0.020 * pos/1k (compact) or c1 = 2.20 (full).
+        // Minimum nd = 2 (when max >= 2) so EMA never drops to 1; prior = 0.78 starts at nd=2 and promotes to 3 only
+        // when conditional acceptance exceeds ~88-90%.
+        if !custom { (p.c0, p.c1, p.cpos) = (3.85, if compact { 1.75 } else { 2.20 }, 0.020); }
+        if p.kind == crate::ndpol::Kind::Ema {
+            if crate::opt(a, "--mtp-prior").is_none() { p.prior = 0.78; }
+            if crate::opt(a, "--mtp-min").is_none() && self.nd >= 2 { p.min = 2; }
+            p.reset();
+        }
         self.pol = p;
         Ok(self)
     }

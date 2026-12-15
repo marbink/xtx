@@ -303,6 +303,7 @@ struct K {
     // prefill non-GEMM pass 2026-12-14 (bit-identical): mode-1 hc_pre without the R store, mode-9 hc_pre with a pending mode-1 add
     // (o per group / o once in LDS), 16-byte mix with the pending add, indexer score with the query in SGPRs
     b_hc_pre1n: Kernel, b_hc_pre4d: Kernel, b_hc_pre4o: Kernel, b_mix4v: Kernel, b_idx_score5: Kernel, b_gdn_pre8: Kernel,
+    gather_rows: Kernel,
 }
 
 struct Bufs {
@@ -592,6 +593,7 @@ impl<'g> Q4<'g> {
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             b_hc_pre1n: kk("q4b_hc_pre1n")?, b_hc_pre4d: kk("q4b_hc_pre4d")?, b_hc_pre4o: kk("q4b_hc_pre4o")?, b_mix4v: kk("q4b_mix4v")?, b_idx_score5: kk("q4b_idx_score5")?, b_gdn_pre8: kk("q4b_gdn_pre8")?,
             hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(&format!("{}{}", if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" }, if router_bf16_on() { "_rb" } else { "" }))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
+            gather_rows: kk("gather_rows")?,
         };
         if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
         let mixer = |pl: &mut Plan, norm: &str, down: &[String], up: &str| -> Result<Mixer> {

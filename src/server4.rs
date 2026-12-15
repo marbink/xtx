@@ -48,6 +48,9 @@ pub(super) struct Engine4<'a, 'g> {
     ac: AnchorCfg, im_start: Option<i32>, cs: CacheStats, snap_mb: f64, rss_base: u64, test_max_new: usize,
     /// this request's numbers for /stats (host integers, set by generate)
     rec: stats::GenRec,
+    /// Opt 6: adaptive draft vocabulary (persisted to --draft-vocab-state / XTX_ARG_DRAFT_VOCAB_STATE)
+    dv: Option<crate::adapt::Adapt>,
+    dv_prompt: bool,
 }
 
 /// argmax over the tokens whose bit is set (lowest id on ties, as the device argmax)
@@ -346,6 +349,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
             g.accept(&self.gv, first)?;
         }
         if r.n_probs > 0 { probs.push(row_probs(row0.as_ref().unwrap(), first, r.n_probs)); }
+        if self.dv_prompt {
+            if let Some(sp) = self.spec.as_mut() { m.draft_head_prompt(h, sp.dh.as_mut(), &r.prompt)?; }
+        }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let stops: Vec<i32> = if r.ignore_eos { vec![] } else { self.eog.clone() };
@@ -360,7 +366,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let (mut finish, mut stop_word, mut stop_cut) = ("length", String::new(), None::<usize>);
         let mut dec = Utf8Inc::default();
         let mut n_probs_sent = 0usize;
-        if let Some(sp) = self.spec.as_mut() { m.spec_start(h)?; sp.reset(); sp.pol.reset_stats(); sp.gather_us.clear(); }
+        if let Some(sp) = self.spec.as_mut() {
+            m.spec_start(h)?; sp.reset(); sp.pol.reset_stats(); sp.gather_us.clear();
+        }
         // W9 (roadmap section 17): the per-step / per-round timing records (read by decode-bench only) would grow without bound in a server
         self.dec.clear();
         'outer: loop {
@@ -472,6 +480,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         let (dr, ac) = if self.spec.is_some() { let s = m.spec_stats(h)?; m.spec_end(h)?; s } else { (0, 0) };
         if let Some(ng) = self.spec.as_mut().and_then(|s| s.ng.as_mut()) { ng.record_response(&out); }
+        if let Some(dv) = self.dv.as_mut() {
+            dv.observe_prompt(&r.prompt[reused..], r.learn);
+            dv.observe_gen(&out, r.learn);
+        }
         let ngs = self.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| format!(", {}", n.stats())).unwrap_or_default();
         h.sync()?;
         let gen_ms = t1.elapsed().as_secs_f64() * 1e3;
@@ -488,6 +500,62 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let t = Timing { prompt_n: p - reused, cache_n: reused, prompt_ms, gen_n: out.len(), gen_ms, draft_n: dr, draft_acc: ac };
         self.rec.fin(p, &t, finish);
         Ok(GenOut { toks: out.clone(), text, finish, stop_word, probs, t })
+    }
+
+    fn dv_rebuild(&mut self, reason: &str) -> Result<()> {
+        let Some(dv) = self.dv.as_mut() else { return Ok(()) };
+        let t0 = Instant::now();
+        let order = dv.rank_order();
+        let rank_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut set: Vec<i32> = order.iter().map(|&x| x as i32).collect();
+        set.sort_unstable();
+        let t1 = Instant::now();
+        if let Some(sp) = self.spec.as_mut() {
+            if self.dv_prompt { self.m.draft_head_set_base(sp.dh.as_mut(), order); }
+            self.m.draft_head_set(self.h, sp.dh.as_mut(), &set)?;
+        }
+        let ms = t1.elapsed().as_secs_f64() * 1e3;
+        dv.install(set, ms, rank_ms);
+        dv.rebuilds += 1;
+        if self.log || reason != "periodic" {
+            println!("draft vocab: rebuild #{}, {reason} (rank {rank_ms:.1} ms, upload {ms:.1} ms, fnv {:016x})",
+                     dv.rebuilds, crate::adapt::set_hash(&dv.set));
+        }
+        Ok(())
+    }
+
+    fn dv_maintain(&mut self) {
+        if self.dv.as_ref().map(|d| d.want_rebuild()).unwrap_or(false) {
+            if let Err(e) = self.dv_rebuild("periodic") { println!("draft vocab: rebuild failed: {e:#}"); }
+        }
+        if let Some(dv) = self.dv.as_mut() {
+            if dv.want_save() {
+                if let Err(e) = dv.save() { println!("draft vocab: state not saved: {e:#}"); }
+            }
+            *self.sh.dv.lock().unwrap() = dv.info();
+        }
+    }
+
+    fn dv_admin(&mut self, kind: Kind, b: &Value) -> (u16, String) {
+        if self.dv.is_none() { return (400, err_of(400, "the adaptive draft vocabulary is off (--draft-vocab N with --draft-adaptive on)")); }
+        let r = (|| -> Result<()> {
+            if kind == Kind::DvReload {
+                let f = b.get("file").and_then(|v| v.as_str()).ok_or_else(|| bad("\"file\" (ranked u32 id list) is required"))?;
+                let ids = crate::dvocab::load_ids(f).map_err(|e| bad(format!("{e:#}")))?;
+                self.dv.as_mut().unwrap().set_seed(Some((&ids, f.to_string())));
+                self.dv_rebuild("reload")?;
+            } else {
+                self.dv.as_mut().unwrap().reset_counts();
+                self.dv_rebuild("reset")?;
+            }
+            Ok(())
+        })();
+        let info = self.dv.as_ref().unwrap().info();
+        *self.sh.dv.lock().unwrap() = info.clone();
+        match r {
+            Ok(()) => (200, info.to_string()),
+            Err(e) => match e.downcast_ref::<ReqError>() { Some(re) => (re.code, err_of(re.code, &re.msg)), None => (500, err_of(500, &format!("{e:#}"))) },
+        }
     }
 }
 
@@ -563,8 +631,55 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0)?;
     let graphs = !m.stream && !flag(a, "--no-graph");
     let dec = Decoder::new(&m, &h, graphs)?;
+    let dv_prompt = crate::q4model::draft_prompt(a)?;
+    let dvn: usize = match argv(a, &["--draft-vocab"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB").ok().filter(|s| !s.is_empty())) {
+        Some(v) => v.parse().context("--draft-vocab / XTX_ARG_DRAFT_VOCAB")?,
+        None => crate::q4model::DRAFT_VOCAB_DEF,
+    };
+    let adaptive = match argv(a, &["--draft-adaptive"]).as_deref() { None | Some("on") => true, Some("off") => false, Some(x) => bail!("--draft-adaptive {x}: on|off") };
+    let mut dv: Option<crate::adapt::Adapt> = None;
     let spec = if nd > 0 {
-        let dh = m.draft_head_args(&h, a)?;
+        let dh = if dvn > 0 && dvn < m.vocab() && adaptive {
+            let fnum = |n: &str, d: f64| -> Result<f64> { Ok(argv(a, &[n]).map(|v| v.parse::<f64>()).transpose().with_context(|| n.to_string())?.unwrap_or(d)) };
+            let d = crate::adapt::Cfg::default();
+            let cfg = crate::adapt::Cfg {
+                n: dvn, adaptive: true,
+                halflife: fnum("--draft-halflife", d.halflife)?.max(1.0),
+                rebuild_every: fnum("--draft-rebuild-every", d.rebuild_every)?.max(1.0),
+                prompt_w: fnum("--draft-prompt-weight", d.prompt_w)?,
+                prior: fnum("--draft-prior", d.prior)?,
+                cov_drop: fnum("--draft-cov-drop", d.cov_drop)?,
+                save_every: fnum("--draft-state-every", d.save_every)?.max(1.0),
+                state: argv(a, &["--draft-vocab-state"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB_STATE").ok().filter(|s| !s.is_empty())),
+            };
+            let seed = argv(a, &["--draft-vocab-file"]).map(|f| crate::dvocab::load_ids(&f).map(|v| (v, f))).transpose()?;
+            let mut ad = crate::adapt::Adapt::new(cfg, m.vocab(), crate::adapt::builtin_prio(&tk, m.vocab()), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
+            if let Some(sp_path) = ad.cfg.state.clone() {
+                match ad.load(&sp_path) {
+                    Ok(true) => println!("draft vocab: state loaded from {sp_path} ({} distinct ids, {:.0} counted tokens)", ad.distinct(), ad.clock),
+                    Ok(false) => println!("draft vocab: no state at {sp_path} yet (cold start)"),
+                    Err(e) => println!("draft vocab: state {sp_path} ignored: {e:#}"),
+                }
+            }
+            let t0 = Instant::now();
+            let order = ad.rank_order();
+            let rank_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let mut set: Vec<i32> = order.iter().map(|&x| x as i32).collect();
+            set.sort_unstable();
+            let fs: usize = argv(a, &["--draft-full-steps"]).map(|v| v.parse()).transpose()?.unwrap_or(0);
+            let dh = if dv_prompt { m.draft_head_mixed(&h, dvn, Some(&order), fs)? } else { m.draft_head(&h, dvn, Some(&order), fs)? };
+            let bytes = dh.as_ref().map(|x| x.bytes).unwrap_or(0);
+            ad.install(set, 0.0, rank_ms);
+            println!("draft vocabulary: adaptive top {dvn} (prompt_mix={}, seed {}, {} priority ids), compact head {:.1} MB, half-life {} tokens, re-rank every {} gen tokens; load set fnv {:016x}",
+                     dv_prompt as u8, ad.seed_name, ad.info()["priority_ids"], bytes as f64 / 1e6, ad.cfg.halflife, ad.cfg.rebuild_every, crate::adapt::set_hash(&ad.set));
+            *sh.dv.lock().unwrap() = ad.info();
+            dv = Some(ad);
+            dh
+        } else {
+            let dh = m.draft_head_args(&h, a)?;
+            if dvn > 0 { *sh.dv.lock().unwrap() = json!({"enabled": true, "adaptive": false, "n": dvn, "prompt_mix": dv_prompt, "ranked_file": argv(a, &["--draft-vocab-file"])}); }
+            dh
+        };
         let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
         println!("mtp: {nd} drafts per round ({})", sp.pol.describe());
         Some(sp)
@@ -592,12 +707,16 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let gv = GVocab::new(tk.pieces(), &eog);
     *sh.info.lock().unwrap() = json!({"model": "qwen4", "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap,
-        "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0, "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
+        "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
+        "draft_vocab": spec.as_ref().and_then(|s| s.dh.as_ref()).map(|d| d.n).unwrap_or(0), "draft_vocab_adaptive": dv.is_some(),
+        "draft_vocab_prompt": dv_prompt, "mtp_adaptive": spec.as_ref().map(|s| s.pol.describe()),
+        "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let protect = crate::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false, protect,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
         host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,
-        test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX), rec: stats::GenRec::default() };
+        test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX), rec: stats::GenRec::default(),
+        dv, dv_prompt };
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
@@ -608,11 +727,24 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     sh.state.store(READY, Ordering::SeqCst);
     println!("xtx serve (Qwen4): ready (ctx {ctx}, ub {ub}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
     loop {
-        if STOP.load(Ordering::SeqCst) { println!("xtx serve: stopping (signal)"); std::process::exit(0); }
+        if STOP.load(Ordering::SeqCst) {
+            if let Some(dv) = e.dv.as_mut() {
+                if dv.cfg.state.is_some() {
+                    match dv.save() { Ok(()) => println!("draft vocab: state saved"), Err(x) => println!("draft vocab: state not saved: {x:#}") }
+                }
+            }
+            println!("xtx serve: stopping (signal)");
+            std::process::exit(0);
+        }
         let job = match jrx.recv_timeout(Duration::from_millis(250)) { Ok(j) => j, Err(RecvTimeoutError::Timeout) => continue, Err(RecvTimeoutError::Disconnected) => break };
         sh.queued.fetch_sub(1, Ordering::SeqCst);
-        if matches!(job.kind, Kind::Prof | Kind::DvReload | Kind::DvReset) {
-            job.tx.send(Out::Done(501, err_of(501, "not supported for Qwen4"))).ok();
+        if job.kind == Kind::Prof {
+            job.tx.send(Out::Done(501, err_of(501, "live /profile is not supported for Qwen4"))).ok();
+            continue;
+        }
+        if matches!(job.kind, Kind::DvReload | Kind::DvReset) {
+            let (code, body) = e.dv_admin(job.kind, &job.body);
+            job.tx.send(Out::Done(code, body)).ok();
             continue;
         }
         let queue_ms = job.t_in.elapsed().as_secs_f64() * 1e3;
@@ -653,6 +785,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             job.tx.send(Out::Done(code, body)).ok();
         }
         sh.stats.push(stats::Rec::new(kind_name(job.kind), status, false, queue_ms, job.t_in.elapsed().as_secs_f64() * 1e3, e.cs.src_since(hits0), e.rec));
+        e.dv_maintain();
         sh.busy.store(false, Ordering::SeqCst);
         let now = total - h.mem_info().map(|x| x.0).unwrap_or(0);
         e.vram_peak = e.vram_peak.max(now);

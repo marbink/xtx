@@ -171,14 +171,12 @@ impl Adapt {
             && (self.hits_since as f64 / self.toks_since as f64) < self.ref_cov - self.cfg.cov_drop
     }
     pub fn want_save(&self) -> bool { self.cfg.state.is_some() && self.since_save >= self.cfg.save_every }
-    /// the top-N ids (sorted by id): priority ids, then by score (count + prior), ties lower id
-    pub fn rank_top(&self) -> Vec<i32> {
+    /// the top-N ids in descending score order: priority ids first, then highest (count + prior), ties lower id
+    pub fn rank_order(&self) -> Vec<u32> {
         let n = self.cfg.n.min(self.vocab);
-        let mut sel: Vec<i32> = self.prio.iter().take(n).map(|&i| i as i32).collect();
+        let mut sel: Vec<u32> = self.prio.iter().take(n).copied().collect();
         let k = n - sel.len();
         if k > 0 {
-            // candidates: every counted id + the first n non-priority ids of the seed order (uncounted ids rank by prior,
-            // which is monotone in the seed order)
             let mut cand: Vec<(f32, u32)> = Vec::with_capacity(n + 4096);
             let mut taken = 0usize;
             for &i in &self.seed {
@@ -190,8 +188,14 @@ impl Adapt {
             for i in 0..self.vocab { if self.cnt[i] > 0.0 && !self.is_prio[i] { cand.push(((self.cnt[i] / self.g) as f32 + self.prior[i], i as u32)); } }
             let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1));
             if cand.len() > k { cand.select_nth_unstable_by(k - 1, cmp); cand.truncate(k); }
-            sel.extend(cand.iter().map(|x| x.1 as i32));
+            cand.sort_unstable_by(cmp);
+            sel.extend(cand.iter().map(|x| x.1));
         }
+        sel
+    }
+    /// the top-N ids (sorted by id): priority ids, then by score (count + prior), ties lower id
+    pub fn rank_top(&self) -> Vec<i32> {
+        let mut sel: Vec<i32> = self.rank_order().into_iter().map(|i| i as i32).collect();
         sel.sort_unstable();
         sel
     }
