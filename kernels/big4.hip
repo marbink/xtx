@@ -941,11 +941,44 @@ static __device__ __forceinline__ h16x16 b4_frag_mine(uint4 mine, int hi) {
 static __device__ __forceinline__ uint4 b4_kld4(const void * p) { return *(const uint4 *) p; }
 static __device__ __forceinline__ uint2 b4_kld2(const void * p) { return *(const uint2 *) p; }
 
-// Mode 1: 1-token/WG fused sparse attention -> direct o16 write. Grid: (nt, 2, 1) x 128 threads.
-extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
+static __device__ __forceinline__ void b4_i8x4_to_h(uint32_t x, h2v & a, h2v & b) {
+    const uint32_t y = x ^ 0x80808080u;
+    const uint32_t lo = __builtin_amdgcn_perm(0x64646464u, y, 0x04010400u);
+    const uint32_t hi = __builtin_amdgcn_perm(0x64646464u, y, 0x04030402u);
+    const h2v off = {(_Float16) 1152.f, (_Float16) 1152.f};
+    a = __builtin_bit_cast(h2v, lo) - off;
+    b = __builtin_bit_cast(h2v, hi) - off;
+}
+static __device__ __forceinline__ uint4 b4_deq8(uint2 q, uint4 sc) {
+    h2v a, b, c, d;
+    b4_i8x4_to_h(q.x, a, b); b4_i8x4_to_h(q.y, c, d);
+    uint4 r;
+    r.x = __builtin_bit_cast(uint32_t, a * __builtin_bit_cast(h2v, sc.x));
+    r.y = __builtin_bit_cast(uint32_t, b * __builtin_bit_cast(h2v, sc.y));
+    r.z = __builtin_bit_cast(uint32_t, c * __builtin_bit_cast(h2v, sc.z));
+    r.w = __builtin_bit_cast(uint32_t, d * __builtin_bit_cast(h2v, sc.w));
+    return r;
+}
+static __device__ __forceinline__ uint4 b4_deq8s(uint2 q, _Float16 s) {
+    const uint32_t s2 = __builtin_bit_cast(uint32_t, h2v{s, s});
+    return b4_deq8(q, make_uint4(s2, s2, s2, s2));
+}
+static __device__ __forceinline__ h16x16 b4_vmask(h16x16 a, int r) {
+    struct U8 { uint4 x, y; } u = __builtin_bit_cast(U8, a);
+    uint32_t * d = (uint32_t *) &u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[i] = 2 * i > r ? 0u : (2 * i + 1 > r ? d[i] & 0xFFFFu : d[i]);
+    return __builtin_bit_cast(h16x16, u);
+}
+
+// Single-pass 1-token/WG fused sparse prefill attention supporting K/V in (f16/f16, f16/q8_0, q8_0/q8_0).
+// When vrot != 0, applies exact orthonormal H_64 Walsh-Hadamard inverse rotation 100% in-register (zero LDS!).
+// Grid: (nt, 2, 1) x 128 threads.
+template <bool KQ, bool VQ>
+static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
-        long long hsk, long long hsv, int nt, const int * __restrict__ sel, int sels,
-        const float * __restrict__ gate, int ldg, _Float16 * __restrict__ o16) {
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
     __shared__ float ssh[4][8][32];
     __shared__ uint4 qsh[8][16][2];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -972,7 +1005,7 @@ extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
 
     for (int jb = 0; jb <= pos; jb += 64) {
         const int kt0 = jb >> 4;
-        uint4 vr[4][4];
+        uint4 vr[4][4]; uint2 vq[4][4]; uint4 vs[4][2];
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
             if (jb + pt * 16 > pos) continue;
@@ -982,26 +1015,53 @@ extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
-                const uint2 pa = b4_kld2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
-                const uint2 pb = b4_kld2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
-                vr[pt][e] = make_uint4(pa.x, pa.y, pb.x, pb.y);
+                if constexpr (VQ) {
+                    const uint32_t pa = *(const uint32_t *)(vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
+                    const uint32_t pb = *(const uint32_t *)(vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                    vq[pt][e] = make_uint2(pa, pb);
+                } else {
+                    const uint2 pa = b4_kld2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
+                    const uint2 pb = b4_kld2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                    vr[pt][e] = make_uint4(pa.x, pa.y, pb.x, pb.y);
+                }
+            }
+            if constexpr (VQ) {
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx;
+                    const uint2 sa = *(const uint2 *)(sb + vcA), sbv = *(const uint2 *)(sb + vcB);
+                    vs[pt][e2] = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
+                }
             }
         }
         if (!qready) { __syncthreads(); qready = true; }
         f32x8 s = f32x8{};
         const int jt = jb + w * 16;
         if (jt <= pos) {
-            uint4 kr[16];
+            uint4 kr[16]; uint2 kq[16]; uint4 ks;
             const int gk = 4 * (kt0 + w) + (col >> 2);
             const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
+            if constexpr (KQ) {
+                ks = b4_kld4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) cellk * 8);
 #pragma unroll
-            for (int c = 0; c < 16; ++c)
-                kr[c] = b4_kld4((const _Float16 *) kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+                for (int c = 0; c < 16; ++c)
+                    kq[c] = b4_kld2(kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+            } else {
+#pragma unroll
+                for (int c = 0; c < 16; ++c)
+                    kr[c] = b4_kld4((const _Float16 *) kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+            }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
                 const h16x16 b = b4_frag_mine(qsh[col & 7][c][hi], hi);
-                const h16x16 a = b4_frag_mine(kr[c], hi);
+                h16x16 a;
+                if constexpr (KQ) {
+                    const uint32_t kw = (&ks.x)[c >> 2];
+                    a = b4_frag_mine(b4_deq8s(kq[c], __builtin_bit_cast(h2v, kw)[(c >> 1) & 1]), hi);
+                } else {
+                    a = b4_frag_mine(kr[c], hi);
+                }
                 s = wmma(a, b, s);
             }
         }
@@ -1041,7 +1101,8 @@ extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
         for (int i = 0; i < 4; ++i) o[i] *= corr;
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
-            if (jb + pt * 16 > pos) continue;
+            const int r = min(pos - (jb + pt * 16), 15);
+            if (r < 0) continue;
             h16x16 b;
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
@@ -1051,14 +1112,45 @@ extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
             }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const h16x16 a = b4_frag_mine(vr[pt][e], hi);
-                o[e] = wmma(a, b, o[e]);
+                h16x16 a;
+                if constexpr (VQ) a = b4_frag_mine(b4_deq8(vq[pt][e], vs[pt][e >> 1]), hi);
+                else a = b4_frag_mine(vr[pt][e], hi);
+                o[e] = wmma(b4_vmask(a, r), b, o[e]);
             }
         }
     }
     l += xshf<16>(l);
     if (!real) return;
     const float inv_l = l > 0.f ? 1.f / l : 0.f;
+    float a[32];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) a[e * 8 + v] = o[e][v] * inv_l;
+    if constexpr (VQ) {
+        if (vrot) {
+            // Exact orthonormal H_64 Walsh-Hadamard transform over the wave's 64 dims [64*w .. 64*w+64):
+            // bit 0 is `hi` (exchanged across lane^16), bits 1..5 are bits 0..4 of index k = 0..31 in registers.
+#pragma unroll
+            for (int k = 0; k < 32; ++k) {
+                const float oth = xshf<16>(a[k]);
+                a[k] = hi ? (oth - a[k]) : (a[k] + oth);
+            }
+            for (int s = 1; s < 32; s <<= 1) {
+#pragma unroll
+                for (int base = 0; base < 32; base += 2 * s) {
+#pragma unroll
+                    for (int i = 0; i < s; ++i) {
+                        const float u0 = a[base + i], u1 = a[base + i + s];
+                        a[base + i] = u0 + u1;
+                        a[base + i + s] = u0 - u1;
+                    }
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 32; ++k) a[k] *= 0.125f;
+        }
+    }
     const float * gt = gate + (long long) tok * ldg + hcol * 512 + 256;
     _Float16 * dst = o16 + (long long) tok * 4096 + hcol * 256;
 #pragma unroll
@@ -1067,9 +1159,28 @@ extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int d = d0 + 2 * v + hi;
-            dst[d] = (_Float16)((o[e][v] * inv_l) * sigm(gt[d]));
+            dst[d] = (_Float16)(a[e * 8 + v] * sigm(gt[d]));
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
+        const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
+    q4b_fdxs_sel1_fused_impl<false, false>(q, kc, vc, hsk, hsv, ctx, nt, sel, sels, gate, ldg, vrot, o16);
+}
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hq(
+        const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
+    q4b_fdxs_sel1_fused_impl<false, true>(q, kc, vc, hsk, hsv, ctx, nt, sel, sels, gate, ldg, vrot, o16);
+}
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_qq(
+        const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
+    q4b_fdxs_sel1_fused_impl<true, true>(q, kc, vc, hsk, hsv, ctx, nt, sel, sels, gate, ldg, vrot, o16);
 }
 
 // ============================================================================

@@ -93,8 +93,10 @@ pub struct Big4K {
     // WMMA FP16 Split-Score Prefill Indexer (1-pass & 2-pass)
     pub b_idx_score_wmma1: Kernel,
     pub b_idx_score_wmma2: Kernel,
-    // Fused 1-token sparse prefill attention (no po/pml, no attn_merge_bs)
+    // Fused 1-token sparse prefill attention (no po/pml, no attn_merge_bs) for hh / hq / qq
     pub b_fdxs_sel1_fused_hh: Kernel,
+    pub b_fdxs_sel1_fused_hq: Kernel,
+    pub b_fdxs_sel1_fused_qq: Kernel,
     // Balanced 8-token/WG FP16 GDN pre-conv + L2-norm
     pub b_gdn_pre8_rh: Kernel,
     // LPT descending-size persistent MoE scan
@@ -132,6 +134,8 @@ impl Big4K {
             b_idx_score_wmma1: kk("q4b_idx_score_wmma1")?,
             b_idx_score_wmma2: kk("q4b_idx_score_wmma2")?,
             b_fdxs_sel1_fused_hh: kk("q4b_fdxs_sel1_fused_hh")?,
+            b_fdxs_sel1_fused_hq: kk("q4b_fdxs_sel1_fused_hq")?,
+            b_fdxs_sel1_fused_qq: kk("q4b_fdxs_sel1_fused_qq")?,
             b_gdn_pre8_rh: kk("q4b_gdn_pre8_rh")?,
             moe_scan_lpt: kk("moe_scan_lpt")?,
             _m: m,

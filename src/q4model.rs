@@ -1602,14 +1602,22 @@ impl<'g> Q4<'g> {
                                         .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(SELS as i32))?;
                                 }
                                 let selp = p(x.mask, 4);
-                                if crate::big4::fdxfuse_on() && !self.kv.kq8 && !self.kv.vq8 && !self.kv.vq4 && !self.kv.vrot {
+                                let fused_k = if crate::big4::fdxfuse_on() && !self.kv.vq4 {
+                                    match (self.kv.kq8, self.kv.vq8) {
+                                        (false, false) => Some(&self.b4.b_fdxs_sel1_fused_hh),
+                                        (false, true) => Some(&self.b4.b_fdxs_sel1_fused_hq),
+                                        (true, true) => Some(&self.b4.b_fdxs_sel1_fused_qq),
+                                        _ => None,
+                                    }
+                                } else { None };
+                                if let Some(fk) = fused_k {
                                     let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
-                                    self.run(h, &self.b4.b_fdxs_sel1_fused_hh, (nt as u32, 2, 1), 128, &mut Args::new()
+                                    self.run(h, fk, (nt as u32, 2, 1), 128, &mut Args::new()
                                         .ptr(p(x.q16, t0 * 16 * 256 * 2)).ptr(kcl).ptr(vcl)
                                         .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64)
-                                        .i32(nt as i32).ptr(x.mask).i32(SELS as i32)
+                                        .i32(self.ctx as i32).i32(nt as i32).ptr(x.mask).i32(SELS as i32)
                                         .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32)
-                                        .ptr(p(x.o16, t0 * 4096 * 2)))?;
+                                        .i32(self.kv.vrot as i32).ptr(p(x.o16, t0 * 4096 * 2)))?;
                                 } else {
                                     let nsp = (u / nt).clamp(1, 8);
                                     {

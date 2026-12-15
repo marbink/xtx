@@ -19,15 +19,15 @@ Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV
 | 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7210** | **160.7** | **249.5** | **56.6%** |
 | Multi-turn live coding (`xtx serve`, 6 sequential turns × 256 tok, adaptive draft vocab + SuffixDecoding) | — | — | **403.6** *(328–526)* | **88.2%** |
 
-### KV Cache Formats (`ctx 131072`)
+### KV Cache Formats (`ctx 131072`, all fused `q4b_fdxs_sel1_fused_{hh,hq,qq}`)
 
-Measured at 32k / 96k (`ctx 131072`, `--ple on --ub 2048 --mtp 2`) with 32k quality evaluated over 256 tokens (`q4-forward`):
+Measured at 32k / 96k (`ctx 131072`, `--ple on --ub 2048 --mtp 2`, `--pp-reps 3`, `--runs 2 --n 128`) with 32k quality evaluated over 256 tokens (`q4-forward`):
 
-| KV Mode | Flags | 131k KV VRAM | 32k / 96k Warm PP | 96k MTP2 TG | 32k PPL (`ΔPPL`) | Mean KL | Top-1 Match |
+| KV Mode | Flags | 131k KV VRAM | 32k / 96k Warm PP | 32k / 96k MTP2 TG | 32k PPL (`ΔPPL`) | Mean KL | Top-1 Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **FP16 (default)** | `-ctk f16 -ctv f16` | 2816 MB | 7097 / 7061 tok/s | 236.3 tok/s | 7.5855 *(ref)* | — | 100.0% |
-| **Hybrid K f16 + V q8_0** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | **7177** / 6978 tok/s | **255.2 tok/s** *(+8.0%)* | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
-| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7107 / 6920 tok/s | **244.4 tok/s** *(+3.4%)* | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
+| **FP16 (default)** | `-ctk f16 -ctv f16` | 2816 MB | 7296 / 6963 tok/s | 293.0 / 240.6 tok/s | 7.5855 *(ref)* | — | 100.0% |
+| **Hybrid K f16 + V q8_0** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7007** tok/s | **296.1** / **252.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
+| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 245.7 / 244.5 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
 
