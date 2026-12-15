@@ -314,19 +314,29 @@ pub fn switches() -> Value {
     set.sort();
     let env = |k: &str| std::env::var(k).ok();
     let onoff = |k: &str| -> (String, &'static str) { (if env(k).map(|v| v != "0").unwrap_or(true) { "on" } else { "off" }.to_string(), "on") };
+    let flag_s = |b: bool| -> (String, &'static str) { (if b { "on" } else { "off" }.to_string(), "on") };
     let mut eff = vec![];
     // q4model.rs wmmaf: XTX_Q4_WMMAF (parse, default 2), XTX_Q4_WMMAF_MASK (default 7)
     eff.push(("XTX_Q4_WMMAF", (env("XTX_Q4_WMMAF").and_then(|v| v.parse::<i64>().ok()).unwrap_or(2).to_string(), "2")));
     eff.push(("XTX_Q4_WMMAF_MASK", (env("XTX_Q4_WMMAF_MASK").and_then(|v| v.parse::<i64>().ok()).unwrap_or(7).to_string(), "7")));
-    // q4model.rs pfsel_min: unparsable = off (exact mask path everywhere), default 8192
-    eff.push(("XTX_Q4_PFSEL", (match env("XTX_Q4_PFSEL") { None => "8192".to_string(), Some(v) => v.parse::<usize>().map(|x| x.to_string()).unwrap_or_else(|_| "off".into()) }, "8192")));
-    eff.push(("XTX_Q4_INGEST_TRIM", onoff("XTX_Q4_INGEST_TRIM")));
+    // q4model.rs pfsel_min: unparsable = off (exact mask path everywhere), default 2048
+    let pfsel = crate::q4model::pfsel_min();
+    eff.push(("XTX_Q4_PFSEL", (if pfsel == usize::MAX { "off".into() } else { pfsel.to_string() }, "2048")));
+    eff.push(("XTX_Q4_FDXFUSE", flag_s(crate::big4::fdxfuse_on())));
+    eff.push(("XTX_Q4_IDX_WMMA", (crate::big4::idx_wmma_mode().to_string(), "1")));
+    eff.push(("XTX_Q4_GDN_PRE8H", flag_s(crate::big4::gdn_pre8h_on())));
+    eff.push(("XTX_Q4_HC_F16", flag_s(crate::big4::hc_f16_on())));
+    eff.push(("XTX_Q4_MOE_PERSIST", flag_s(crate::big4::moe_persist_on())));
+    eff.push(("XTX_Q4_MOE_LPT", flag_s(crate::big4::moe_lpt_on())));
+    let f16epi = crate::prefill::f16epi_mask();
+    eff.push(("XTX_Q4_F16EPI", (match f16epi { 0 => "off".into(), 7 => "all".into(), m => m.to_string() }, "all")));
     eff.push(("XTX_Q4_SWIGLU_EPI", onoff("XTX_Q4_SWIGLU_EPI")));
-    eff.push(("XTX_Q4_HC_F16", onoff("XTX_Q4_HC_F16")));
-    eff.push(("XTX_Q4_MOE_PERSIST", onoff("XTX_Q4_MOE_PERSIST")));
+    eff.push(("XTX_Q4_QSAFUSE", flag_s(crate::q4model::qsafuse_on())));
+    eff.push(("XTX_Q4_INGEST_TRIM", onoff("XTX_Q4_INGEST_TRIM")));
     eff.push(("XTX_Q4_IC", onoff("XTX_Q4_IC")));
     // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
     eff.push(("XTX_Q4_NGRAM", (if env("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true) { "on" } else { "off" }.to_string(), "on")));
+    eff.push(("XTX_Q4_SUFFIX", flag_s(crate::ngdraft::suffix_on())));
     // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
     eff.push(("XTX_GDN_CHUNK", (if env("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) {
         format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
@@ -396,5 +406,17 @@ mod tests {
         assert_eq!(t["file"], json!("p.json"));
         assert_eq!(t["segments"][0]["kernels"].as_array().unwrap().len(), TOP_KERNELS);
         assert!(t["segments"][0]["kernels"][0].get("bytes").is_none());
+    }
+    #[test]
+    fn switches_report_current_defaults() {
+        let s = switches();
+        let eff = s["effective"].as_array().unwrap();
+        let find = |k: &str| eff.iter().find(|e| e["name"] == k).unwrap_or_else(|| panic!("missing switch {k}"));
+        assert_eq!(find("XTX_Q4_PFSEL")["default"], json!("2048"));
+        assert_eq!(find("XTX_Q4_F16EPI")["default"], json!("all"));
+        assert_eq!(find("XTX_Q4_IDX_WMMA")["default"], json!("1"));
+        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_SUFFIX"] {
+            assert_eq!(find(k)["default"], json!("on"));
+        }
     }
 }
