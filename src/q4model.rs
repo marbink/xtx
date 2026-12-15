@@ -910,13 +910,15 @@ impl<'g> Q4<'g> {
                 Some(MegaState { descs, bufs, ctr, slot })
             }
         } else { None };
-        if crate::big4::hc_f16_on() || crate::big4::repack_mask() != 0 || crate::big4::moe_persist_on() || crate::big4::mega_mode() != 0 {
+        if crate::big4::hc_f16_on() || crate::big4::repack_mask() != 0 || crate::big4::moe_persist_on() || crate::big4::mega_mode() != 0
+            || crate::big4::idx_wmma_mode() != 0 {
             let is_rp = |m: &Mat| m.repacked || m.rp_off != usize::MAX;
             let n_rp = layers.iter().take(nl).map(|l| is_rp(&l.qkv) as usize + is_rp(&l.wo) as usize + is_rp(&l.qkvz) as usize + is_rp(&l.ssm_out) as usize + is_rp(&l.gu) as usize + is_rp(&l.down) as usize + is_rp(&l.gu_sh) as usize + is_rp(&l.down_sh) as usize).sum::<usize>();
             let n_mg = mega.as_ref().map(|m| m.slot.iter().filter(|s| s.is_some()).count()).unwrap_or(0);
-            println!("q4-big4: hc_f16={} repack=0x{:x} ({n_rp} mats, pf_only={}) moe_persist={} mega={} ({n_mg} gdn layers, wgs={})",
+            println!("q4-big4: hc_f16={} repack=0x{:x} ({n_rp} mats, pf_only={}) moe_persist={} mega={} ({n_mg} gdn layers, wgs={}) idx_wmma={} suffix={}",
                      crate::big4::hc_f16_on() as u8, crate::big4::repack_mask(), crate::big4::repack_prefill_only() as u8,
-                     crate::big4::moe_persist_on() as u8, crate::big4::mega_mode(), crate::big4::mega_wgs());
+                     crate::big4::moe_persist_on() as u8, crate::big4::mega_mode(), crate::big4::mega_wgs(),
+                     crate::big4::idx_wmma_mode(), crate::ngdraft::suffix_on() as u8);
         }
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
@@ -1790,7 +1792,12 @@ impl<'g> Q4<'g> {
                                 let npool = (pos0 + t0 + nt) >> 2;
                                 if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
                                     let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
-                                    let (ks, gx, gy) = if idxt_on() { (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)) } else { (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)) };
+                                    let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
+                                        1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
+                                        2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
+                                        _ if idxt_on() => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
+                                        _ => (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)),
+                                    };
                                     self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
                                         .ptr(x.qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(x.scores))?;
                                 }
@@ -1823,7 +1830,12 @@ impl<'g> Q4<'g> {
                                 let npool = (pos0 + t0 + nt) >> 2;
                                 if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
                                     let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
-                                    let (ks, gx, gy) = if idxt_on() { (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)) } else { (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)) };
+                                    let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
+                                        1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
+                                        2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
+                                        _ if idxt_on() => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
+                                        _ => (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)),
+                                    };
                                     self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
                                         .ptr(x.qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(x.scores))?;
                                 }

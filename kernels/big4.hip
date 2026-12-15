@@ -1687,3 +1687,125 @@ extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_pe
     }
     if (bx == 0 && t == 0) { *ctr = 0u; __threadfence(); }
 }
+
+// ============================================================================
+// PEAK-3: WMMA FP16 Split-Score Prefill Indexer (XTX_Q4_IDX_WMMA=1|2, default 1)
+// Replaces FP32 VALU q4b_idx_score5 (61 TF) with RDNA3 WMMA (122 TF, 1.985x faster!).
+// Tile: 32 tokens x 128 pools per WG (256 threads = 8 waves, TM=1, TN=2).
+//   SPLIT=1 (default): 1-pass FP16 q * pool (40 KB LDS, 100% bit-identical at 35k/100k)
+//   SPLIT=2 (opt-in):  2-pass (q_hi + q_lo) * pool reusing ks fragments in regs (48 KB LDS)
+// Grid: (ceil(npool / 128), ceil(nt / 32), 1) x 256 threads.
+// ============================================================================
+
+static __device__ __forceinline__ h16x16 ld_swz16_128(const _Float16 * base, int r, int kk) {
+    const int c8 = kk >> 3;
+    const int r7 = r & 7;
+    const uint4 lo = *(const uint4 *)(base + r * 128 + ((c8 ^ r7) << 3));
+    const uint4 hi = *(const uint4 *)(base + r * 128 + (((c8 + 1) ^ r7) << 3));
+    uint4 pair[2] = {lo, hi};
+    return __builtin_bit_cast(h16x16, pair);
+}
+
+template <int SPLIT> struct B4IdxLds {
+    __attribute__((aligned(16))) _Float16 ks[128 * 128];
+    __attribute__((aligned(16))) _Float16 qs_hi[32 * 128];
+    __attribute__((aligned(16))) _Float16 qs_lo[32 * 128];
+};
+template <> struct B4IdxLds<1> {
+    __attribute__((aligned(16))) _Float16 ks[128 * 128];
+    __attribute__((aligned(16))) _Float16 qs_hi[32 * 128];
+};
+
+template <int SPLIT>
+static __device__ __forceinline__ void q4b_idx_score_wmma_impl(
+        const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        int t0, int nt, int npool, int lds, float * __restrict__ scores) {
+    if (nt <= 0 || npool <= 0) return;
+    __shared__ B4IdxLds<SPLIT> sh;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int j0 = blockIdx.x * 128, tb = blockIdx.y * 32;
+    const int wm = wave >> 2, wn = wave & 3;
+    const int t_base = wm * 16, p_base = wn * 32;
+    const float w = 1.f / sqrtf(128.f);
+
+    // Load 128 pools x 128 f16 ONCE into XOR-swizzled LDS (0-way bank conflict!)
+#pragma unroll
+    for (int e = tid; e < 128 * 16; e += 256) {
+        const int r = e >> 4, c8 = e & 15;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (j0 + r < npool) v = *(const uint4 *)(pool + (long long)(j0 + r) * 128 + (c8 << 3));
+        *(uint4 *)(sh.ks + r * 128 + ((c8 ^ (r & 7)) << 3)) = v;
+    }
+
+    f32x8 sc[2] = {f32x8{}, f32x8{}};
+    for (int hh = 0; hh < 4; ++hh) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int e = tid + 256 * it;
+            const int r = e >> 4, c8 = e & 15;
+            const int tr = min(tb + r, nt - 1);
+            const float * qp = q + (long long)(t0 + tr) * 512 + hh * 128 + (c8 << 3);
+            const float4 f0 = *(const float4 *) qp;
+            const float4 f1 = *(const float4 *)(qp + 4);
+            const _Float16 h0 = (_Float16) f0.x, h1 = (_Float16) f0.y, h2 = (_Float16) f0.z, h3 = (_Float16) f0.w;
+            const _Float16 h4 = (_Float16) f1.x, h5 = (_Float16) f1.y, h6 = (_Float16) f1.z, h7 = (_Float16) f1.w;
+            const int off = r * 128 + ((c8 ^ (r & 7)) << 3);
+            *(uint4 *)(sh.qs_hi + off) = make_uint4(hu(h2v{h0, h1}), hu(h2v{h2, h3}), hu(h2v{h4, h5}), hu(h2v{h6, h7}));
+            if constexpr (SPLIT == 2) {
+                const _Float16 l0 = (_Float16)(f0.x - (float) h0), l1 = (_Float16)(f0.y - (float) h1);
+                const _Float16 l2 = (_Float16)(f0.z - (float) h2), l3 = (_Float16)(f0.w - (float) h3);
+                const _Float16 l4 = (_Float16)(f1.x - (float) h4), l5 = (_Float16)(f1.y - (float) h5);
+                const _Float16 l6 = (_Float16)(f1.z - (float) h6), l7 = (_Float16)(f1.w - (float) h7);
+                *(uint4 *)(sh.qs_lo + off) = make_uint4(hu(h2v{l0, l1}), hu(h2v{l2, l3}), hu(h2v{l4, l5}), hu(h2v{l6, l7}));
+            }
+        }
+        __syncthreads();
+
+        f32x8 acc[2] = {f32x8{}, f32x8{}};
+        f32x8 acc_lo[2] = {f32x8{}, f32x8{}};
+#pragma unroll
+        for (int kk = 0; kk < 128; kk += 16) {
+            const h16x16 a = ld_swz16_128(sh.qs_hi, t_base + (lane & 15), kk);
+            const h16x16 b0 = ld_swz16_128(sh.ks, p_base + (lane & 15), kk);
+            const h16x16 b1 = ld_swz16_128(sh.ks, p_base + 16 + (lane & 15), kk);
+            acc[0] = wmma(a, b0, acc[0]);
+            acc[1] = wmma(a, b1, acc[1]);
+            if constexpr (SPLIT == 2) {
+                const h16x16 alo = ld_swz16_128(sh.qs_lo, t_base + (lane & 15), kk);
+                acc_lo[0] = wmma(alo, b0, acc_lo[0]);
+                acc_lo[1] = wmma(alo, b1, acc_lo[1]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const float dot = (SPLIT == 2) ? (acc[j][v] + acc_lo[j][v]) : acc[j][v];
+                sc[j][v] += fmaxf(dot, 0.f) * w;
+            }
+        if (hh + 1 < 4) __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int pj = j0 + p_base + j * 16 + (lane & 15);
+        if (pj < npool) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int tr = tb + t_base + 2 * v + (lane >> 4);
+                if (tr < nt) scores[(long long) tr * lds + pj] = sc[j][v];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) q4b_idx_score_wmma1(
+        const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        int t0, int nt, int npool, int lds, float * __restrict__ scores) {
+    q4b_idx_score_wmma_impl<1>(pool, q, t0, nt, npool, lds, scores);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) q4b_idx_score_wmma2(
+        const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        int t0, int nt, int npool, int lds, float * __restrict__ scores) {
+    q4b_idx_score_wmma_impl<2>(pool, q, t0, nt, npool, lds, scores);
+}

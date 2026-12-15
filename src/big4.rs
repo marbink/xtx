@@ -100,6 +100,13 @@ pub fn mega_wgs() -> u32 {
     *V.get_or_init(|| std::env::var("XTX_Q4_MEGA_WGS").ok().and_then(|v| v.parse().ok()).unwrap_or(192).clamp(96, 384))
 }
 
+/// WMMA FP16 prefill indexer score (`XTX_Q4_IDX_WMMA`, default 1 = on):
+///   0 = off (legacy VALU q4b_idx_score5), 1 = 1-pass FP16 WMMA (default, 1.985x faster, bit-identical), 2 = 2-pass (q_hi + q_lo) WMMA.
+pub fn idx_wmma_mode() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_IDX_WMMA").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).min(2))
+}
+
 // ============================================================================
 // Block 2: Multi-threaded Host Weight Repacker -> (32 rows x QK) SoA micro-tiles
 // ============================================================================
@@ -385,6 +392,9 @@ pub struct Big4K {
     // Block 4: 96-CU Persistent Decode Megakernel (cached + NT variants)
     pub mega_gdn_b1: Kernel,
     pub mega_gdn_b1_nt: Kernel,
+    // WMMA FP16 Split-Score Prefill Indexer (1-pass & 2-pass)
+    pub b_idx_score_wmma1: Kernel,
+    pub b_idx_score_wmma2: Kernel,
 }
 
 impl Big4K {
@@ -439,6 +449,8 @@ impl Big4K {
             moe_persist,
             mega_gdn_b1: kk("q4_mega_gdn_b1")?,
             mega_gdn_b1_nt: kk_nt("q4_mega_gdn_b1")?,
+            b_idx_score_wmma1: kk("q4b_idx_score_wmma1")?,
+            b_idx_score_wmma2: kk("q4b_idx_score_wmma2")?,
             _m: m,
             _m_nt: m_nt,
         })

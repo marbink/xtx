@@ -471,6 +471,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             }
         }
         let (dr, ac) = if self.spec.is_some() { let s = m.spec_stats(h)?; m.spec_end(h)?; s } else { (0, 0) };
+        if let Some(ng) = self.spec.as_mut().and_then(|s| s.ng.as_mut()) { ng.record_response(&out); }
         let ngs = self.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| format!(", {}", n.stats())).unwrap_or_default();
         h.sync()?;
         let gen_ms = t1.elapsed().as_secs_f64() * 1e3;

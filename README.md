@@ -76,16 +76,18 @@ design, measurements, and the options that were tried and rejected.
   MoE down) and an FP16 prefill hyper-connection residual stream `R` (`XTX_Q4_HC_F16`, on by default: 33.55 MB instead
   of 67.1 MB with 16-byte vectorised loads and stores, 0 MB extra VRAM). Both are not bit-identical to f32 storage
   (`=0` restores f32); speculative decoding stays identical to plain greedy decoding in the same build.
-- Prefill indexer score with the query in scalar registers (`XTX_Q4_IDXS5`, on by default), trimmed MTP `ingest`
-  (`XTX_Q4_INGEST_TRIM`, on by default), and host/copy-fold decode cleanups (`XTX_Q4_HOST_FAST`, `XTX_Q4_COPYFOLD`, on
-  by default). All three are bit-identical.
+- Prefill indexer score on RDNA3 FP16 WMMA (`XTX_Q4_IDX_WMMA=1`, on by default; `0` restores scalar-register VALU
+  `XTX_Q4_IDXS5`, `2` enables 2-pass `q_hi + q_lo` split), trimmed MTP `ingest` (`XTX_Q4_INGEST_TRIM`, on by default),
+  and host/copy-fold decode cleanups (`XTX_Q4_HOST_FAST`, `XTX_Q4_COPYFOLD`, on by default).
 
 **Speculative decoding (exact)**
 - The model MTP head makes the drafts (default: 2 drafts for Qwen4). The verify path gives the same result as
   1-token decode, bit for bit.
-- **N-gram drafting** (`XTX_Q4_NGRAM`, on by default). A host index of the prompt and the output proposes draft tokens
-  (prompt lookup). A cost model compares the proposal with the MTP round. The engine uses the proposal only when
-  it expects a gain. `XTX_Q4_NGRAM=0` turns it off.
+- **N-gram / SuffixDecoding drafting** (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`, both on by default). A host index of the
+  prompt and output walks up to 32 earlier occurrences of each k-gram to pick the longest suffix match (up to 32
+  tokens), plus a persistent 65k-token cross-turn assistant response ring across requests. A cost model compares the
+  proposal with the MTP round and uses it only when it expects a gain (`XTX_Q4_SUFFIX=0` restores single-occurrence
+  n-grams, `XTX_Q4_NGRAM=0` turns it off).
 - A whole round (drafts, verify, sample, accept, GDN replay) is one hipGraph. The host does one graph launch for each
   round and reads a small result from pinned memory.
 - A reduced draft vocabulary is available for Qwen3.6 (`--draft-vocab`, `--draft-adaptive`).
@@ -139,11 +141,11 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   tokens, 4k/35k/130k). Every MTP2 run is 100 % identical to plain greedy decoding (33/33 tokens). MTP2 speeds depend
   on prompt acceptance (`decode-bench` is optimistic at 35k and lower at 99.8k).
 
-| Prompt depth | Plain decode, before (`09f34f2`) | Plain decode, now (`117dbdd`) | MTP2, now (`117dbdd`) | Warm prefill, before (`09f34f2`) | Warm prefill, `0d59189` | Warm prefill, now (`117dbdd`) |
+| Prompt depth | Plain decode, before (`09f34f2`) | Plain decode, now | MTP2, now | Warm prefill, before (`09f34f2`) | Warm prefill, `0d59189` | Warm prefill, now |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4k (4096) | 175.8 | **182.5** | 316.4 *(71.4 % acc)* | 5627 | 7279 | **7590-7600** |
-| 35k (34816) | 171.6 | **179.4** | 381.1-381.7 *(100 % acc)* | 4688 | 6724 | **7073-7098** |
-| ~100k (99840, ctx 131072) | 164.7 *(130k)* | **174.8** | 209.4 *(35.0 % acc)* | 3922 *(130k)* | 6404 *(no MTP)* | **6760** *(MTP2)* / **6840** *(no MTP)* |
+| 4k (4096) | 175.8 | **182.5** | 316.4 *(71.4 % acc)* | 5627 | 7279 | **7590-7685** |
+| 35k (34816) | 171.6 | **179.4** | 381.1-381.7 *(100 % acc)* | 4688 | 6724 | **7221** |
+| ~100k (99840, ctx 131072) | 164.7 *(130k)* | **174.8** | 209.4 *(35.0 % acc)* | 3922 *(130k)* | 6404 *(no MTP)* | **6962** *(no MTP)* / **6760+** *(MTP2)* |
 
   Speeds are in tok/s. "Warm prefill" re-runs prefill with hot weights/caches (`--pp-reps`). With `--draft-vocab 16384`
   (27.6 MB Q6_K), 35k MTP2 reached 384.7 tok/s (+0.94 %, 100 % acceptance on that prompt).
@@ -182,6 +184,8 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
 | Prefill indexer score with query in scalar registers (`XTX_Q4_IDXS5`, bit-identical) | Faster indexer score at long context |
 | FP16 GEMM outputs for `qkvz`, HC gate and MoE down (`XTX_Q4_F16EPI=all`, default on) | Warm prefill +3.4 % to +5.8 % (4k / 35k / 130k), KL 0.0104 at 100k, MTP acceptance unchanged |
 | FP16 prefill HC residual stream `R` (`XTX_Q4_HC_F16`) + 2-bucket persistent work-stealing MoE WMMA (`XTX_Q4_MOE_PERSIST`), both default on | Warm prefill +4.75 % at 4k (`7279 -> 7625` B1), +5.20 % at 35k (`6724 -> 7073` B1+B3), +6.81 % at 99.8k (`6404 -> 6840` B1+B3); 0 MB extra VRAM; decode unchanged; 35k and 99.8k tokens 100 % bit-identical |
+| WMMA FP16 prefill indexer score (`XTX_Q4_IDX_WMMA=1`, default on; XOR-swizzled `32x128` tile) | `q4b_idx_score_wmma1` is 1.985x faster than `q4b_idx_score5` (`147.0 -> 74.1 ms` at 35k in `rocprofv3`). Warm prefill +0.67 % at 35k (`7173 -> 7221`) and +3.13 % at 99.8k (`6750 -> 6962`), 100 % bit-identical generated tokens at both depths |
+| SuffixDecoding occurrence chains + persistent 65k cross-turn response ring (`XTX_Q4_SUFFIX=1`, default on) | Exact lossless upgrade to `NgDraft`: disambiguates repeated k-grams up to 32 tokens and retains assistant patterns across turns with zero added round latency (EMA gate skips non-repetitive turns) |
 
 **Distance to the hardware limit** (`tools/roofline_kernels.py`)
 - Read ceiling 917 GB/s. WMMA f16 peak 115-122 TFLOP/s. A launch in a hipGraph costs 2.7-3.8 us.
@@ -218,6 +222,10 @@ All numbers come from one RX 7900 XTX. Every speculative result is identical to 
   stays hot in Infinity Cache) while 4-bit noise dropped 4k acceptance from 71.4 % to 63.3 % (-6.5 % MTP2).
 - Dynamic `1x8` wave split inside `BM=64` persistent MoE for `<= 32`-row tiles: raised `m64_sw` VGPRs from 116 to 191,
   costing -0.3 % warm PP.
+- Double-buffered XOR-swizzled LDS WMMA GEMM (`64 KB` LDS for `BM=128`, `48-53 KB` for `BM=64`): bit-identical, but
+  drops gfx1100 WGP occupancy from 3 to 2 WGs/WGP on `m128` (and 4 to 2 on `m64`), costing -1.9 % to -5.8 % warm PP.
+- Fused HC `up` GEMM + `mix4` on FP16 `R` (`BM=64`, 32 KB union LDS): -1.4 % warm PP at 4k due to strided 32-column `R`
+  reads vs contiguous `gemm_q8_0_m128_h` + `q4b_mix4_rh_h`.
 
 ### Qwen3.6-35B-A3B (release 3, earlier build)
 

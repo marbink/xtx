@@ -10,16 +10,45 @@ use std::collections::HashMap;
 pub struct NgCost { pub plain: f64, pub row: f64, pub mtp_round: f64 }
 impl Default for NgCost { fn default() -> Self { NgCost { plain: 6.65, row: 0.61, mtp_round: 8.9 } } }
 
+/// SuffixDecoding switch (`XTX_Q4_SUFFIX`, default on; `0` = off): occurrence chains (up to 32-token
+/// backward suffix extension) + persistent cross-turn assistant response ring (preserved across `reset()`).
+pub fn suffix_on() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("XTX_Q4_SUFFIX").map(|v| v != "0").unwrap_or(true))
+}
+
+const SUFFIX_MAX_CHAIN: usize = 32;
+const SUFFIX_MAX_EXT: usize = 32;
+const RESP_RING_CAP: usize = 65_536;
+
 /// the most recent earlier occurrence of every k-gram (k <= 4, packed in a u128): continuation index = position after it
-struct Idx { k: usize, map: HashMap<u128, u32>, upto: usize }
+struct Idx { k: usize, map: HashMap<u128, u32>, prev: Vec<u32>, upto: usize, chain: bool }
 fn key(g: &[i32]) -> u128 { g.iter().fold(0u128, |a, &t| (a << 32) | t as u32 as u128) }
 impl Idx {
-    fn new(k: usize) -> Self { Idx { k, map: HashMap::new(), upto: 0 } }
+    fn new(k: usize, chain: bool) -> Self { Idx { k, map: HashMap::new(), prev: Vec::new(), upto: 0, chain } }
     /// index every k-gram that ends at a position <= len - 2 of ctx (the query gram ending at len - 1 is not its own match)
     fn advance(&mut self, ctx: &[i32]) {
         let len = ctx.len();
         while self.upto + self.k + 1 <= len {
-            self.map.insert(key(&ctx[self.upto..self.upto + self.k]), (self.upto + self.k) as u32);
+            let j = (self.upto + self.k) as u32;
+            let old = self.map.insert(key(&ctx[self.upto..self.upto + self.k]), j).unwrap_or(0);
+            if self.chain { self.prev.push(old); }
+            self.upto += 1;
+        }
+    }
+    /// index every valid k-gram in a cross-turn response buffer (skipping sentinel < 0 boundaries)
+    fn advance_resp(&mut self, buf: &[i32]) {
+        let len = buf.len();
+        while self.upto + self.k < len {
+            let g = &buf[self.upto..self.upto + self.k];
+            let next_tok = buf[self.upto + self.k];
+            if next_tok >= 0 && g.iter().all(|&t| t >= 0) {
+                let j = (self.upto + self.k) as u32;
+                let old = self.map.insert(key(g), j).unwrap_or(0);
+                if self.chain { self.prev.push(old); }
+            } else if self.chain {
+                self.prev.push(0);
+            }
             self.upto += 1;
         }
     }
@@ -28,6 +57,42 @@ impl Idx {
         if len < self.k + 1 { return None; }
         self.map.get(&key(&ctx[len - self.k..])).map(|&j| j as usize)
     }
+    /// Walk up to SUFFIX_MAX_CHAIN occurrences of the k-gram ending at `query` and pick the longest backward suffix match.
+    /// Ties go to the most recent occurrence (chain walks newest -> oldest).
+    fn query_best(&self, corpus: &[i32], query: &[i32]) -> Option<(usize, usize)> {
+        let qlen = query.len();
+        if qlen < self.k { return None; }
+        let g = &query[qlen - self.k..];
+        if g.iter().any(|&t| t < 0) { return None; }
+        let mut cur = *self.map.get(&key(g))? as usize;
+        if !self.chain {
+            return (cur < corpus.len() && corpus[cur] >= 0).then_some((self.k, cur));
+        }
+        let mut best_len = 0usize;
+        let mut best_j = 0usize;
+        for _ in 0..SUFFIX_MAX_CHAIN {
+            if cur == 0 || cur >= corpus.len() { break; }
+            if corpus[cur] >= 0 {
+                let mut m = self.k;
+                while m < SUFFIX_MAX_EXT && m < cur && m < qlen {
+                    let c = corpus[cur - 1 - m];
+                    if c < 0 || c != query[qlen - 1 - m] { break; }
+                    m += 1;
+                }
+                if m > best_len {
+                    best_len = m;
+                    best_j = cur;
+                    if best_len == SUFFIX_MAX_EXT { break; }
+                }
+            }
+            let p_idx = cur - self.k;
+            if p_idx >= self.prev.len() { break; }
+            let nxt = self.prev[p_idx] as usize;
+            if nxt == 0 || nxt >= cur { break; }
+            cur = nxt;
+        }
+        (best_len > 0).then_some((best_len, best_j))
+    }
 }
 
 pub struct NgDraft {
@@ -35,6 +100,10 @@ pub struct NgDraft {
     idx: Vec<Idx>,
     /// the context the index was built on (committed tokens + the pending one)
     ctx: Vec<i32>,
+    /// PEAK-4: persistent cross-turn assistant response ring & index (preserved across `reset()`)
+    pub suffix: bool,
+    resp_buf: Vec<i32>,
+    resp_idx: Vec<Idx>,
     /// maximum proposal length
     pub d: usize,
     pub cost: NgCost,
@@ -62,8 +131,16 @@ impl NgDraft {
     pub fn with_kmin(d: usize, kmax: usize, kmin: usize, cost: NgCost) -> Self {
         let kmax = kmax.clamp(1, 4);
         let kmin = kmin.clamp(1, kmax);
-        NgDraft { idx: (kmin..=kmax).rev().map(Idx::new).collect(), ctx: vec![], d: d.clamp(1, 7), cost, always: false, ema: 1.0, mtp_tpr: 2.59,
+        NgDraft { idx: (kmin..=kmax).rev().map(|k| Idx::new(k, false)).collect(), ctx: vec![],
+                  suffix: false, resp_buf: vec![], resp_idx: (kmin..=kmax).rev().map(|k| Idx::new(k, true)).collect(),
+                  d: d.clamp(1, 7), cost, always: false, ema: 1.0, mtp_tpr: 2.59,
                   ng_rounds: 0, mtp_rounds: 0, ng_tokens: 0, mtp_tokens: 0, hist: [0; 8], tot: [0; 4], pending_prop: vec![], used: false, rng: 1 }
+    }
+    pub fn with_suffix(mut self, on: bool) -> Self {
+        self.suffix = on;
+        for i in self.idx.iter_mut() { *i = Idx::new(i.k, on); }
+        self.ctx.clear();
+        self
     }
     /// Enabled by default (XTX_Q4_NGRAM=0 turns it off; --ngram forces it on); XTX_Q4_NGRAM_D (4), XTX_Q4_NGRAM_K (4, back-off down to 2),
     /// XTX_Q4_NGRAM_COST=plain,row,mtp_round (ms)
@@ -81,20 +158,35 @@ impl NgDraft {
         }
         let kmin: usize = std::env::var("XTX_Q4_NGRAM_KMIN").ok().map(|v| v.parse()).transpose()?.unwrap_or(2);
         if d == 0 || !(2..=4).contains(&k) || !(1..=k).contains(&kmin) { anyhow::bail!("n-gram: D 1..{max_d}, K 2..4, KMIN 1..K"); }
-        let mut n = Self::with_kmin(d, k, kmin, c);
+        let mut n = Self::with_kmin(d, k, kmin, c).with_suffix(suffix_on());
         n.always = std::env::var("XTX_Q4_NGRAM_GATE").map(|v| v == "always").unwrap_or(false);
         Ok(Some(n))
     }
     pub fn describe(&self) -> String {
-        format!("n-gram drafting: D {}, k {}..{}, {} (plain {} ms, row {} ms, MTP round {} ms)", self.d, self.idx[0].k, self.idx.last().map(|i| i.k).unwrap_or(0), if self.always { "ALWAYS (gate off)" } else { "gated" }, self.cost.plain, self.cost.row, self.cost.mtp_round)
+        format!("n-gram drafting: D {}, k {}..{}, {}{} (plain {} ms, row {} ms, MTP round {} ms)", self.d, self.idx[0].k, self.idx.last().map(|i| i.k).unwrap_or(0),
+                if self.always { "ALWAYS (gate off)" } else { "gated" }, if self.suffix { ", suffix+cross-turn" } else { "" }, self.cost.plain, self.cost.row, self.cost.mtp_round)
     }
-    /// start of a generation
+    /// start of a generation (preserves cross-turn `resp_buf`/`resp_idx` when `suffix` is enabled)
     pub fn reset(&mut self) {
-        for i in self.idx.iter_mut() { *i = Idx::new(i.k); }
+        let ch = self.suffix;
+        for i in self.idx.iter_mut() { *i = Idx::new(i.k, ch); }
         self.ctx.clear();
         self.ema = 1.0; self.mtp_tpr = 2.59;
         self.ng_rounds = 0; self.mtp_rounds = 0; self.ng_tokens = 0; self.mtp_tokens = 0; self.hist = [0; 8];
         self.pending_prop.clear(); self.used = false;
+    }
+    /// PEAK-4: record generated assistant tokens into the persistent cross-turn response ring.
+    pub fn record_response(&mut self, toks: &[i32]) {
+        if !self.suffix || toks.is_empty() { return; }
+        if !self.resp_buf.is_empty() { self.resp_buf.push(-1); }
+        self.resp_buf.extend_from_slice(toks);
+        if self.resp_buf.len() > RESP_RING_CAP {
+            let keep = RESP_RING_CAP / 2;
+            let drop_n = self.resp_buf.len() - keep;
+            self.resp_buf.drain(..drop_n);
+            for i in self.resp_idx.iter_mut() { *i = Idx::new(i.k, true); }
+        }
+        for i in self.resp_idx.iter_mut() { i.advance_resp(&self.resp_buf); }
     }
     /// the index follows hist + pending (hist = every committed token, pending = the next input token); anything but an
     /// append (new request, prompt cache change) rebuilds it
@@ -111,7 +203,7 @@ impl NgDraft {
             let t = e.saturating_sub(64);
             self.ctx[t..e] == hist[t..e] && (0..t).step_by(1024).all(|i| self.ctx[i] == hist[i])
         };
-        if !ok { for i in self.idx.iter_mut() { *i = Idx::new(i.k); } self.ctx.clear(); }
+        if !ok { let ch = self.suffix; for i in self.idx.iter_mut() { *i = Idx::new(i.k, ch); } self.ctx.clear(); }
         let have = self.ctx.len().saturating_sub(1);
         self.ctx.truncate(have);
         self.ctx.extend_from_slice(&hist[have..]);
@@ -119,15 +211,49 @@ impl NgDraft {
         for i in self.idx.iter_mut() { i.advance(&self.ctx); }
     }
     /// proposal after hist + pending: up to d tokens that followed the most recent earlier occurrence of the longest
-    /// matching suffix (k = 4, 3, 2)
+    /// matching suffix (k = 4, 3, 2; with `suffix`, extends up to 32 tokens and checks persistent cross-turn responses)
     pub fn lookup(&mut self, hist: &[i32], pending: i32) -> Vec<i32> {
         self.sync(hist, pending);
         let len = self.ctx.len();
-        for i in &self.idx {
-            if let Some(j) = i.query(&self.ctx) {
-                let l = self.d.min(len - j);
-                if l > 0 { return self.ctx[j..j + l].to_vec(); }
+        if !self.suffix {
+            for i in &self.idx {
+                if let Some(j) = i.query(&self.ctx) {
+                    let l = self.d.min(len - j);
+                    if l > 0 { return self.ctx[j..j + l].to_vec(); }
+                }
             }
+            return vec![];
+        }
+        let mut ctx_best: Option<(usize, usize)> = None;
+        for i in &self.idx {
+            if let Some(m) = i.query_best(&self.ctx, &self.ctx) {
+                ctx_best = Some(m);
+                break;
+            }
+        }
+        let mut resp_best: Option<(usize, usize)> = None;
+        if !self.resp_buf.is_empty() {
+            for i in &self.resp_idx {
+                if let Some(m) = i.query_best(&self.resp_buf, &self.ctx) {
+                    resp_best = Some(m);
+                    break;
+                }
+            }
+        }
+        let c_len = ctx_best.map(|x| x.0).unwrap_or(0);
+        let r_len = resp_best.map(|x| x.0).unwrap_or(0);
+        if r_len > c_len {
+            let j = resp_best.unwrap().1;
+            let mut out = Vec::with_capacity(self.d);
+            for &t in &self.resp_buf[j..(j + self.d).min(self.resp_buf.len())] {
+                if t < 0 { break; }
+                out.push(t);
+            }
+            if !out.is_empty() { return out; }
+        }
+        if let Some((_, j)) = ctx_best {
+            let l = self.d.min(len - j);
+            if l > 0 { return self.ctx[j..j + l].to_vec(); }
         }
         vec![]
     }
@@ -237,5 +363,33 @@ mod tests {
         for _ in 0..10 { n.pending_prop = vec![1, 2, 3, 4]; n.used = true; n.observe(&[9, 9]); }
         assert!(!n.worth(4));
         assert!(!n.worth(0));
+    }
+    #[test]
+    fn suffix_chain_picks_longer_earlier_match() {
+        // Earlier occurrence has a 7-token suffix [10, 20, 30, 1, 2, 3, 4] -> [88, 89, 90, 91];
+        // later occurrence has only the 4-gram [1, 2, 3, 4] -> [55, 56, 57, 58].
+        // Standard n-gram picks the recent 4-gram; SuffixDecoding walks the chain and picks the 7-token match!
+        let hist = [10, 20, 30, 1, 2, 3, 4, 88, 89, 90, 91, 99, 1, 2, 3, 4, 55, 56, 57, 58, 10, 20, 30, 1, 2, 3];
+        let mut base = ng();
+        assert_eq!(base.lookup(&hist, 4), vec![55, 56, 57, 58]);
+        let mut suf = ng().with_suffix(true);
+        assert_eq!(suf.lookup(&hist, 4), vec![88, 89, 90, 91]);
+    }
+    #[test]
+    fn suffix_cross_turn_persists_across_reset_and_isolates_responses() {
+        let mut suf = ng().with_suffix(true);
+        suf.record_response(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        suf.record_response(&[100, 101, 102, 103, 104]);
+        suf.reset();
+        // New turn has no in-context match for [10, 20, 30, 40]: retrieves cross-turn continuation [50, 60, 70, 80]
+        assert_eq!(suf.lookup(&[10, 20, 30], 40), vec![50, 60, 70, 80]);
+        // Continuation near end of response 1 stops cleanly at sentinel (never bleeds into response 2's 100..104)
+        assert_eq!(suf.lookup(&[40, 50, 60], 70), vec![80]);
+        // In-context match of equal length (4) wins over cross-turn match of length 4; longer cross-turn (6) wins over shorter in-context (4)
+        let h_tie = [10, 20, 30, 40, 9, 9, 9, 9, 10, 20, 30];
+        assert_eq!(suf.lookup(&h_tie, 40), vec![9, 9, 9, 9]);
+        suf.record_response(&[7, 8, 10, 20, 30, 40, 77, 78, 79, 80]);
+        let h_longer = [10, 20, 30, 40, 9, 9, 9, 9, 7, 8, 10, 20, 30];
+        assert_eq!(suf.lookup(&h_longer, 40), vec![77, 78, 79, 80]);
     }
 }
