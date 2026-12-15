@@ -188,7 +188,7 @@ pub const I8_SH_GU: u32 = 8;
 pub const I8_SH_DOWN: u32 = 16;
 pub const I8_HC_DOWN: u32 = 32;
 
-/// XTX_Q4_F16EPI (default off; NOT bit-identical, one f16 rounding of each stored value): GEMM outputs stored as f16 for DRAM-bound
+/// XTX_Q4_F16EPI (default all = 7, 0 = off; NOT bit-identical, one f16 rounding of each stored value): GEMM outputs stored as f16 for DRAM-bound
 /// consumers. Value: "all" or a bit mask: 1 GDN qkvz projection (100 MB f32 per ubatch of 2048 -> gdn_pre / ring / gdn_out),
 /// 2 hc gate (hc up GEMM, 67 MB -> q4b_mix4), 4 MoE down rows yd (134 MB) + shared down ysh (17 MB) -> mode-9 hc_pre. A site
 /// falls back to f32 when its writer GEMM has no f16 kernel (XTX_Q4_DEQ_FAST / XTX_Q4_GEMM_PIPE not default) or a non-default
@@ -196,8 +196,8 @@ pub const I8_HC_DOWN: u32 = 32;
 pub fn f16epi_mask() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("XTX_Q4_F16EPI").unwrap_or_default().trim() {
-        "" | "0" => 0,
-        "all" => 7,
+        "0" => 0,
+        "" | "all" => 7,
         v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_F16EPI={v}: use all or a bit mask (1..7)"); 0 }) & 7,
     })
 }
