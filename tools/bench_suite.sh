@@ -64,7 +64,7 @@ run_tg_long() {
 run_tg_long 32768 40960
 run_tg_long 98304 131072
 
-# 4. Multi-turn realistic 6-turn coding session via live xtx serve (MTP2 + SuffixDecoding + prompt cache)
+# 4. Multi-turn realistic 6-turn coding session via live xtx serve (default hybrid KV + MTPa3 + adaptive draft vocab + SuffixDecoding + prompt cache)
 echo "--- [Multi-turn] 6 sequential coding turns (xtx serve) ---"
 SRV_NAME="xtx-bench-srv-$$"
 cleanup_srv() { docker rm -f "$SRV_NAME" >/dev/null 2>&1 || true; }
@@ -76,7 +76,7 @@ docker run -d --rm --name "$SRV_NAME" --user $(id -u):$(id -g) $XTX_GPU \
   env ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ./target/release/xtx serve \
     -m "$M" --alias qwen4-35b-a3b --host 0.0.0.0 --port 8099 \
     -c 32768 -ub 2048 -b 2048 -np 1 --jinja \
-    --spec-type draft-mtp --spec-draft-n-max 2 --cache-ram 1024 --budget-mb 23500 \
+    --spec-type draft-mtp --cache-ram 1024 --budget-mb 23500 \
   > "$OUT/serve.cid" 2>&1
 for _ in $(seq 1 60); do
   if curl -fsS http://127.0.0.1:8099/health >/dev/null 2>&1; then break; fi
@@ -178,7 +178,7 @@ for d in ("32768", "98304"):
 if multiturn:
     lines += [
         "",
-        "## 4. Multi-Turn Live Coding Session (6 sequential turns, `xtx serve` MTP2 + SuffixDecoding)",
+        "## 4. Multi-Turn Live Coding Session (6 sequential turns, `xtx serve` default hybrid KV + MTPa3 + SuffixDecoding)",
         f"- **Aggregate TG**: **{multiturn.get('agg_tg_tps', 0):.1f} tok/s** ({multiturn.get('total_gen_n', 0)} tok in {multiturn.get('total_gen_ms', 0):.0f} ms)",
         f"- **Prompt cache reuse**: {multiturn.get('total_cache_n', 0)}/{multiturn.get('total_prompt_n', 0) + multiturn.get('total_cache_n', 0)} tokens",
         f"- **Draft acceptance**: {multiturn.get('total_draft_acc', 0)}/{multiturn.get('total_draft_n', 0)} ({multiturn.get('agg_draft_acc_pct', 0):.1f}%)",

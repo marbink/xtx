@@ -9,25 +9,25 @@ Detailed design notes: [docs/QWEN4.md](docs/QWEN4.md) and [DESIGN.md](DESIGN.md)
 
 ## Current Performance (`Qwen4-35B-A3B-UD-IQ3_XXS`)
 
-Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV cache, ~22.7 GB VRAM at `ctx 131072`) with the reproducible zero-duplicate benchmark suite (`./tools/bench_suite.sh`, 0 duplicate 32-grams across 110k tokens). Every speculative run is bit-identical to plain greedy decoding.
+Measured on one RX 7900 XTX (`ROCm 10.2.0`, default hybrid KV `-ctk f16 -ctv q8_0`, `--ple on --ub 2048 --mtp 2`, ~20.0 GB VRAM in `decode-bench` / ~22.0 GB in `xtx serve` at `ctx 131072`) with the reproducible zero-duplicate benchmark suite (`./tools/bench_suite.sh`, 0 duplicate 32-grams across 110k tokens). Every speculative run is bit-identical to plain greedy decoding.
 
 | Depth / Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | Draft acc |
 | --- | ---: | ---: | ---: | ---: |
-| Short — 4 fresh prompts (`prose` / `code` / `reason` / `json`, 256 tok × 3) | — | **192.7** | **324.7** *(285–379)* | **67.7%** |
-| 4k (`4096`, `ctx 8192`) | **7590–7714** | — | — | — |
-| 32k (`32768`, unique prefix + fresh question, 128 tok × 2) | **7474** | **166.7** | **280.2** | **64.3%** |
-| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7210** | **160.7** | **249.5** | **56.6%** |
-| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV + `MTPa3` + adaptive draft vocab + SuffixDecoding) | — | — | **408.8** *(343–523)* | **87.5%** |
+| Short — 4 fresh prompts (`prose` / `code` / `reason` / `json`, 256 tok × 3) | — | **192.2** | **330.2** *(300–356)* | **69.9%** |
+| 4k (`4096`, `ctx 8192`) | **7512** | — | — | — |
+| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7403** | **165.6** | **292.7** | **70.8%** |
+| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7064** | **161.6** | **262.2** | **59.3%** |
+| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV + `MTPa3` + adaptive draft vocab + SuffixDecoding) | — | — | **408.8** *(343–525)* | **87.5%** |
 
-### KV Cache Formats (`ctx 131072`, all fused `q4b_fdxs_sel1_fused_{hh,hq,qq}`)
+### KV Cache Formats (`ctx 131072`, all fused `q4b_fdxs_sel1_fused_{hh,hq,qq}` + `QSAFUSE=1`)
 
 Measured at 32k / 96k (`ctx 131072`, `--ple on --ub 2048 --mtp 2`, `--pp-reps 3`, `--runs 2 --n 128`) with 32k quality evaluated over 256 tokens (`q4-forward`):
 
 | KV Mode | Flags | 131k KV VRAM | 32k / 96k Warm PP | 32k / 96k MTP2 TG | 32k PPL (`ΔPPL`) | Mean KL | Top-1 Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **FP16** | `-ctk f16 -ctv f16` | 2816 MB | 7296 / 6963 tok/s | 293.0 / 240.6 tok/s | 7.5855 *(ref)* | — | 100.0% |
-| **Hybrid K f16 + V q8_0 (default)** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7007** tok/s | **299.6** / **252.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
-| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 259.8 / 244.5 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
+| **Hybrid K f16 + V q8_0 (default)** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7064** tok/s | **299.6** / **262.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
+| **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 259.8 / 257.2 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
 
@@ -106,7 +106,7 @@ All active optimisations are enabled by default and can be toggled individually:
 - Targets `gfx1100` only; built specifically for **Qwen4-35B-A3B** (`qwen4exp`, `UD-IQ3_XXS` GGUF).
 - Single-slot server (`-np 1`); concurrent requests are queued.
 - `tool_choice: required` is treated as `auto`; `response_format` JSON-schema output is not implemented.
-- Qwen4 at `ctx 131072` uses ~22.7 GB VRAM and ~10.7 GiB SSD for the PLE shard.
+- Qwen4 at `ctx 131072` (default hybrid `K f16 + V q8_0` KV) uses ~20.0 GB VRAM in `decode-bench` (~22.0 GB in `xtx serve` with VRAM prompt snapshots) and ~10.7 GiB SSD for the PLE shard.
 
 ## Layout & Acknowledgements
 
