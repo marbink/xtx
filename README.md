@@ -10,13 +10,15 @@ Detailed design notes: [docs/QWEN4.md](docs/QWEN4.md) and [DESIGN.md](DESIGN.md)
 
 ## Current Performance (`Qwen4-35B-A3B-UD-IQ3_XXS`)
 
-Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV cache, ~22.7 GB VRAM at `ctx 131072`). Speculative output is bit-identical to plain greedy decoding.
+Measured on one RX 7900 XTX (`ROCm 10.2.0`, `--ple on --ub 2048 --mtp 2`, f16 KV cache, ~22.7 GB VRAM at `ctx 131072`) with the reproducible zero-duplicate benchmark suite (`./tools/bench_suite.sh`, 0 duplicate 32-grams across 110k tokens). Every speculative run is bit-identical to plain greedy decoding.
 
-| Prompt depth | Warm prefill (tok/s) | Plain decode (tok/s) | MTP2 decode (tok/s) |
-| --- | ---: | ---: | ---: |
-| 4k (`4096`) | **7590–7685** | **182.5** | **316.4** *(71.4% acc)* |
-| 35k (`34816`) | **7221** | **179.4** | **381.1** *(high-match prompt)* |
-| ~100k (`99840`, `ctx 131072`) | **6962** *(no MTP)* / **6760+** *(MTP2)* | **174.8** | **209.4** *(35.0% acc)* |
+| Depth / Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | Draft acc |
+| --- | ---: | ---: | ---: | ---: |
+| Short — 4 fresh prompts (`prose` / `code` / `reason` / `json`, 256 tok × 3) | — | **192.7** | **324.7** *(285–379)* | **67.7%** |
+| 4k (`4096`, `ctx 8192`) | **7714** | — | — | — |
+| 32k (`32768`, unique prefix + fresh question, 128 tok × 2) | **7316** | **166.7** | **280.2** | **64.3%** |
+| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **6998** | **160.7** | **249.5** | **56.6%** |
+| Multi-turn live coding (`xtx serve`, 6 sequential turns × 256 tok, SuffixDecoding + prompt cache) | — | — | **393.6** *(319–516)* | **85.2%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
 
