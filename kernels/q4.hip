@@ -798,6 +798,134 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abv(const float * _
     gdn_bw_impl<true>(qkvz, sab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, B, outf, outq, outd, sav, eps, inplace);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// XTX_Q4_GDNOUT_FUSE (roadmap NEW-3 / V6a): the GDN launch also computes the ssm_out GEMV (Q8_0 [K -> nrows], decode: B = 1,
+// verify: B <= 5 tokens). The 32 head workgroups run the scan exactly as gdn_bw_q4_ab / gdn_bw_q4_abv, publish their q8 output
+// (release fence) and count themselves in cnt[0]; the npf >= 1 workgroups past them first read the ssm_out weights (gdn_pf, as
+// XTX_Q4_GDNPF), then wait (bounded spin, s_sleep, err bit 0x100 on timeout) until the 32 heads are counted and compute the GEMV
+// rows: wave task g (2 rows, 16 lanes per row) = the wave of gemv_q8_0_t16_w2_u1 (B = 1) / gemvb<B>_q8_0_t16_w2_u1 (B > 1) that
+// covers rows 2 g, 2 g + 1, with the same unit loop, accumulation order and row reduction (the same values bit for bit). The
+// heads (lower workgroup ids, dispatched first) never wait, so no co-residency is needed. The last GEMV workgroup resets cnt.
+template <int NB>
+static __device__ __forceinline__ void gdno_rows(const uint8_t * __restrict__ W, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ y, int K, int nrows, int npf) {
+    using T = T_Q8_0;
+    constexpr int TPR = 16;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int nblk = K / T::QK;
+    const int xtok = K, ytok = nrows;
+    for (int g = wave * npf + (blockIdx.x - 32); g < nrows / 2; g += 32 * npf) {
+        const int row = g * (32 / TPR) + lane / TPR;
+        const int sub = lane % TPR;
+        const uint8_t * w = W + (long long) row * nblk * T::BYTES;
+        float acc[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) acc[b] = 0.f;
+        if (row < nrows) {
+            const int nunits = nblk * T::UNITS;
+#pragma unroll 1
+            for (int t = sub; t < nunits; t += TPR) {
+                const int blk = t / T::UNITS, u = t % T::UNITS;
+                if constexpr (NB == 1) {
+                    acc[0] += dot<T>(w + blk * T::BYTES, u, xq + blk * T::QK, xd + blk * (T::QK / 32), T::TAB());
+                } else {
+                    const typename T::R r = T::load(w + blk * T::BYTES, u);
+#pragma unroll
+                    for (int b = 0; b < NB; ++b)
+                        acc[b] += T::dotr(r, u, xq + (long long) b * xtok + blk * T::QK, xd + (long long) b * xtok / 32 + blk * (T::QK / 32), T::TAB());
+                }
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            float a = acc[b];
+            a += xshf<8>(a); a += xshf<4>(a); a += xshf<2>(a); a += xshf<1>(a);   // reduce_row<16>
+            if (sub == 0 && row < nrows) y[(long long) b * ytok + row] = a;
+        }
+    }
+}
+// head side: publish the outputs, count the head (call after gdn_bw_impl, all threads)
+static __device__ __forceinline__ void gdno_head_done(unsigned * cnt) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) atomicAdd(cnt, 1u);
+}
+// GEMV side: prefetch, wait for the 32 heads, rows, reset
+static __device__ __forceinline__ void gdno_tail(const uint4 * __restrict__ pf, long long pf16, float * __restrict__ sink, const uint8_t * __restrict__ Wo,
+        const int8_t * __restrict__ xq, const float * __restrict__ xd, float * __restrict__ yo, int K, int nrows, int B, unsigned * __restrict__ cnt,
+        unsigned * __restrict__ err) {
+    gdn_pf(pf, pf16, sink);
+    if (threadIdx.x == 0) {
+        unsigned spins = 0;
+        while (__hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < 32u) {
+            if (++spins > BAR_SPINS) { if (err) atomicOr(err, 0x100u); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    const int npf = gridDim.x - 32;
+    switch (B) {
+    case 1: gdno_rows<1>(Wo, xq, xd, yo, K, nrows, npf); break;
+    case 2: gdno_rows<2>(Wo, xq, xd, yo, K, nrows, npf); break;
+    case 3: gdno_rows<3>(Wo, xq, xd, yo, K, nrows, npf); break;
+    case 4: gdno_rows<4>(Wo, xq, xd, yo, K, nrows, npf); break;
+    default: gdno_rows<5>(Wo, xq, xd, yo, K, nrows, npf); break;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt + 1, 1u) == (unsigned) npf - 1) { cnt[0] = 0; cnt[1] = 0; }
+}
+// gdn_bw_q4_ab + ssm_out (decode, B = 1). grid (32 + npf) x 1024, npf >= 1; pf / pf16 = the ssm_out weight range (pf_range)
+extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abo(const float * __restrict__ qkvz, const uint8_t * __restrict__ Wab,
+        const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+        const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
+        long long slot_stride, const int * __restrict__ posp, float * __restrict__ outf, int8_t * __restrict__ outq,
+        float * __restrict__ outd, float eps, const uint4 * __restrict__ pf, long long pf16,
+        const uint8_t * __restrict__ Wo, float * __restrict__ yo, int K, int nrows, unsigned * __restrict__ cnt, unsigned * __restrict__ err) {
+    __shared__ float sab[64];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
+    if (h >= 32) { gdno_tail(pf, pf16, outd, Wo, outq, outd, yo, K, nrows, 1, cnt, err); return; }
+    if (wave < 2) {
+        const int row = wave * 32 + h;
+        const uint8_t * wr = Wab + (long long) row * (D_EMBD / 32) * T_Q8_0::BYTES;
+        float acc = 0.f;
+        acc += dot<T_Q8_0>(wr + lane * T_Q8_0::BYTES, 0, xq + lane * 32, xd + lane, nullptr);
+        acc += dot<T_Q8_0>(wr + (lane + 32) * T_Q8_0::BYTES, 0, xq + (lane + 32) * 32, xd + lane + 32, nullptr);
+        acc += xshf<16>(acc); acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        if (lane == 0) sab[row] = acc;
+    }
+    __syncthreads();
+    gdn_bw_impl<true>(qkvz, sab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, 1, outf, outq, outd, nullptr, eps, 1);
+    gdno_head_done(cnt);
+}
+// gdn_bw_q4_abv + ssm_out (MTP verify, B <= 5 tokens; y rows of token tk at yo + nrows tk, q8 input of token tk at outq + K tk)
+extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abvo(const float * __restrict__ qkvz, const uint8_t * __restrict__ Wab,
+        const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        const float * __restrict__ convw, const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+        const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
+        long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
+        float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace, const uint4 * __restrict__ pf, long long pf16,
+        const uint8_t * __restrict__ Wo, float * __restrict__ yo, int K, int nrows, unsigned * __restrict__ cnt, unsigned * __restrict__ err) {
+    __shared__ float sab[5 * 64];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
+    if (h >= 32) { gdno_tail(pf, pf16, outd, Wo, outq, outd, yo, K, nrows, B, cnt, err); return; }
+    if (wave < 2 * B && wave < 10) {
+        const int tk = wave >> 1, row = (wave & 1) * 32 + h;
+        const int8_t * xq_t = xq + (long long) tk * D_EMBD;
+        const float * xd_t = xd + tk * (D_EMBD / 32);
+        const uint8_t * wr = Wab + (long long) row * (D_EMBD / 32) * T_Q8_0::BYTES;
+        float acc = 0.f;
+        acc += dot<T_Q8_0>(wr + lane * T_Q8_0::BYTES, 0, xq_t + lane * 32, xd_t + lane, nullptr);
+        acc += dot<T_Q8_0>(wr + (lane + 32) * T_Q8_0::BYTES, 0, xq_t + (lane + 32) * 32, xd_t + lane + 32, nullptr);
+        acc += xshf<16>(acc); acc += xshf<8>(acc); acc += xshf<4>(acc); acc += xshf<2>(acc); acc += xshf<1>(acc);
+        if (lane == 0) sab[tk * 64 + row] = acc;
+    }
+    __syncthreads();
+    gdn_bw_impl<true>(qkvz, sab, convw, dt_bias, ssm_a, normw, conv, state, par, slot_stride, posp, B, outf, outq, outd, sav, eps, inplace);
+    gdno_head_done(cnt);
+}
+
 // ---------------------------------------------------------------- QSA (Qwen sparse attention): lightning indexer + top-k
 // docs/QWEN4.md 2.3. Per attention layer: raw indexer key k = k_proj . x (128, f16 cache row per cell); when cell p with
 // p % 4 == 3 is written, pool p / 4 = rope(rms(mean of the 4 raw keys) * k_norm, position p - 3) -> f16 pool cache;
@@ -1428,6 +1556,172 @@ extern "C" __global__ void __launch_bounds__(1024) q4v_idx_select(const float * 
     const int tk = blockIdx.x;
     idx_select_impl(scores + (long long) tk * lds, posp[0] + tk, topk, sel + (long long) tk * sels);
 }
+// ---------------------------------------------------------------------------------------------------------------------------
+// XTX_Q4_SCSEL (roadmap section 15 #3): indexer pool score + top-k select in ONE launch for the decode step, the MTP draft step and
+// the verify (B tokens). Output = q4v_idx_score_b<B> + q4v_idx_select3 (same scores bit for bit, same selection):
+//  - score phase: G persistent workgroups x 32 waves; wave w of the grid scores pools w + 32 G (it NP + p) with the arithmetic of
+//    idx_score_b_impl (the NP pool keys of a wave are loaded before the first is scored: more bytes in flight). Each workgroup also
+//    counts its scores per token in an LDS histogram of the top 11 bits (= pass 1 of sel_radix3) and adds the non-zero bins to
+//    the token's global histogram gh[t][2048].
+//  - ticket: after its scores and bins are stored (release fence) a workgroup takes a ticket cnt[0]; the workgroups with the last
+//    B tickets become the selectors of tokens 0..B-1. A selector waits (bounded spin, s_sleep, err bit 0x100 on timeout) until all
+//    G tickets are taken; the others exit at once, so no co-residency is needed. The selector runs sel_radix3 with pass 1 read
+//    from gh (the counts of the same pools, so the same bins; then passes 2 and 3, the bitmaps and the list of sel_list3), and
+//    zeroes its gh row; the last selector resets cnt[0..1]. gh and cnt are zero between launches (hipGraph safe).
+// The radix of the topk-th largest bits is unique, so the selection equals idx_select_impl3's for every R (its R <= 8 paths use
+// other passes for the same set). grid G x 1024 (G from the host, any value >= B).
+#define SCSEL_NP 8
+#define SCSEL_SPINS (1u << 22)
+template <int RB>
+static __device__ __forceinline__ void scsel_list(const float * __restrict__ scores, int nvis, int topk, int * __restrict__ sel,
+        unsigned * hist, unsigned * sh, int * wt, unsigned * gtb, unsigned * eqb) {
+    const int t = threadIdx.x;
+    const int R = (nvis + 1023) >> 10;
+    unsigned u[RB];
+#pragma unroll
+    for (int i = 0; i < RB; ++i) { const int j = t + 1024 * i; u[i] = (i < R && j < nvis) ? __float_as_uint(scores[j]) : 0u; }
+    // sel_radix3 with the pass-1 histogram already in hist[0..2048)
+    unsigned prefix = 0, mask = 0, k = topk;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const int nb = pass == 2 ? 10 : 11, nbins = 1 << nb;
+        if (pass > 0) {
+            hist[t] = 0; if (nb == 11) hist[t + 1024] = 0;
+            __syncthreads();
+            unsigned cb = 0, cc = 0;
+#pragma unroll
+            for (int i = 0; i < RB; ++i) {
+                const int j = t + 1024 * i;
+                if (i < R && j < nvis && (u[i] & mask) == prefix) {
+                    const unsigned b = (u[i] >> shift) & (nbins - 1);
+                    if (b != cb) { if (cc) atomicAdd(&hist[cb], cc); cb = b; cc = 0; }
+                    ++cc;
+                }
+            }
+            if (cc) atomicAdd(&hist[cb], cc);
+        }
+        __syncthreads();
+        const int pb = nbins >> 10;
+        const unsigned h0 = hist[nbins - 1 - pb * t], h1 = pb == 2 ? hist[nbins - 2 - pb * t] : 0u;
+        int tot;
+        const int above = blk_excl_scan((int) (h0 + h1), wt, &tot);
+        if ((unsigned) above < k && (unsigned) above + h0 + h1 >= k) {
+            if ((unsigned) above + h0 >= k) { sh[0] = prefix | ((unsigned) (nbins - 1 - pb * t) << shift); sh[1] = k - above; }
+            else { sh[0] = prefix | ((unsigned) (nbins - 2 - pb * t) << shift); sh[1] = k - above - h0; }
+        }
+        __syncthreads();
+        prefix = sh[0]; k = sh[1]; mask |= (unsigned) (nbins - 1) << shift;
+    }
+    sel_tail<RB>(u, nvis, prefix, k, wt, gtb, eqb);
+    const int nw = (nvis + 31) >> 5;
+    const unsigned w0 = 2 * t < nw ? gtb[2 * t] : 0u, w1 = 2 * t + 1 < nw ? gtb[2 * t + 1] : 0u;
+    int tot;
+    int out = 2 + blk_excl_scan(__popc(w0) + __popc(w1), wt, &tot);
+    for (unsigned w = w0; w; w &= w - 1) sel[out++] = 64 * t + __ffs(w) - 1;
+    for (unsigned w = w1; w; w &= w - 1) sel[out++] = 64 * t + 32 + __ffs(w) - 1;
+}
+template <int B>
+static __device__ __forceinline__ void idx_scsel_impl(const _Float16 * __restrict__ pool, const float * __restrict__ q, const int pos0,
+        float * __restrict__ scores, const int lds, const int topk, int * __restrict__ sel, const int sels, unsigned * __restrict__ gh,
+        unsigned * __restrict__ cnt, unsigned * __restrict__ err) {
+    constexpr int SM = B * 2048 > 6144 ? B * 2048 : 6144;
+    __shared__ unsigned sm[SM];                          // score phase: B x 2048 bins; select phase: hist 2048 | gtb 2048 | eqb 2048
+    __shared__ unsigned sh[4];
+    __shared__ int wt[32];
+    const int tid = threadIdx.x, lane = tid & 31, wv = tid >> 5;
+    for (int i = tid; i < B * 2048; i += 1024) sm[i] = 0;
+    __syncthreads();
+    // ---- score phase (idx_score_b_impl arithmetic per pool and token)
+    {
+        const int nvis_max = (pos0 + B) >> 2;
+        const float w = 1.f / sqrtf((float) IDX_D);
+        float4 qv[B][IDX_H];
+#pragma unroll
+        for (int t = 0; t < B; ++t)
+#pragma unroll
+            for (int hh = 0; hh < IDX_H; ++hh) qv[t][hh] = *(const float4 *)(q + (long long) t * 512 + hh * IDX_D + lane * 4);
+        const int nwv = gridDim.x * 32, gw = blockIdx.x * 32 + wv;
+        for (int j0 = gw; j0 < nvis_max; j0 += nwv * SCSEL_NP) {
+            uint2 kw[SCSEL_NP];
+#pragma unroll
+            for (int p = 0; p < SCSEL_NP; ++p) {
+                const int j = j0 + p * nwv;
+                kw[p] = j < nvis_max ? *(const uint2 *)(pool + (long long) j * IDX_D + lane * 4) : make_uint2(0u, 0u);
+            }
+#pragma unroll
+            for (int p = 0; p < SCSEL_NP; ++p) {
+                const int j = j0 + p * nwv;
+                if (j >= nvis_max) break;                // wave-uniform
+                const _Float16 * kh = (const _Float16 *) &kw[p];
+                const float k0 = (float) kh[0], k1 = (float) kh[1], k2 = (float) kh[2], k3 = (float) kh[3];
+#pragma unroll
+                for (int t = 0; t < B; ++t) {
+                    float sc = 0.f;
+#pragma unroll
+                    for (int hh = 0; hh < IDX_H; ++hh) {
+                        const float qk = warp_sum(qv[t][hh].x * k0 + qv[t][hh].y * k1 + qv[t][hh].z * k2 + qv[t][hh].w * k3);
+                        sc += fmaxf(qk, 0.f) * w;
+                    }
+                    if (lane == 0 && j < ((pos0 + t + 1) >> 2)) {
+                        scores[(long long) t * lds + j] = sc;
+                        atomicAdd(&sm[t * 2048 + (__float_as_uint(sc) >> 21)], 1u);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < B * 2048; i += 1024) { const unsigned v = sm[i]; if (v) atomicAdd(&gh[i], v); }
+    // ---- ticket: the last B workgroups select (token = ticket - (G - B))
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) sh[0] = atomicAdd(cnt, 1u);
+    __syncthreads();
+    const int tk = (int) sh[0] - ((int) gridDim.x - B);
+    if (tk < 0) return;                                  // uniform
+    if (tid == 0) {
+        unsigned spins = 0;
+        while (__hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gridDim.x) {
+            if (++spins > SCSEL_SPINS) { if (err) atomicOr(err, 0x100u); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    // ---- select phase for token tk (idx_select_impl3's header, then sel_list3 with pass 1 from gh)
+    unsigned * hist = sm, * gtb = sm + 2048, * eqb = sm + 4096;
+    unsigned * ght = gh + tk * 2048;
+    const int pos = pos0 + tk;
+    int * selt = sel + (long long) tk * sels;
+    const float * sct = scores + (long long) tk * lds;
+    hist[tid] = __hip_atomic_load(ght + tid, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    hist[tid + 1024] = __hip_atomic_load(ght + tid + 1024, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    ght[tid] = 0; ght[tid + 1024] = 0;
+    __syncthreads();
+    const int nvis = (pos + 1) >> 2, ntail = (pos + 1) & 3;
+    const int ntop = min(nvis, topk);
+    if (tid == 0) { selt[0] = ntop + (ntail > 0); selt[1] = 4 * ntop + ntail - 1; if (ntail) selt[2 + ntop] = nvis; }
+    if (nvis <= topk) {
+        for (int g = tid; g < nvis; g += 1024) selt[2 + g] = g;
+    } else {
+        const int R = (nvis + 1023) >> 10;
+        if (R <= 2) scsel_list<2>(sct, nvis, topk, selt, hist, sh, wt, gtb, eqb);
+        else if (R <= 4) scsel_list<4>(sct, nvis, topk, selt, hist, sh, wt, gtb, eqb);
+        else if (R <= 8) scsel_list<8>(sct, nvis, topk, selt, hist, sh, wt, gtb, eqb);
+        else if (R <= 16) scsel_list<16>(sct, nvis, topk, selt, hist, sh, wt, gtb, eqb);
+        else if (R <= 32) scsel_list<32>(sct, nvis, topk, selt, hist, sh, wt, gtb, eqb);
+        else scsel_list<64>(sct, nvis, topk, selt, hist, sh, wt, gtb, eqb);
+    }
+    if (tid == 0 && atomicAdd(cnt + 1, 1u) == B - 1) { cnt[0] = 0; cnt[1] = 0; }
+}
+#define SCSEL_ARGS const _Float16 * __restrict__ pool, const float * __restrict__ q, const int * __restrict__ posp, float * __restrict__ scores, \
+        int lds, int topk, int * __restrict__ sel, int sels, unsigned * __restrict__ gh, unsigned * __restrict__ cnt, unsigned * __restrict__ err
+#define SCSEL_PASS pool, q, posp[0], scores, lds, topk, sel, sels, gh, cnt, err
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_scsel_b1(SCSEL_ARGS) { idx_scsel_impl<1>(SCSEL_PASS); }
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_scsel_b2(SCSEL_ARGS) { idx_scsel_impl<2>(SCSEL_PASS); }
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_scsel_b3(SCSEL_ARGS) { idx_scsel_impl<3>(SCSEL_PASS); }
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_scsel_b4(SCSEL_ARGS) { idx_scsel_impl<4>(SCSEL_PASS); }
+extern "C" __global__ void __launch_bounds__(1024) q4v_idx_scsel_b5(SCSEL_ARGS) { idx_scsel_impl<5>(SCSEL_PASS); }
 // copy the selected 4-cell groups of both kv heads (f16 tiled layout, k_off / v_off of prefill.hip) to the compact
 // scratch caches: group i of the list -> scratch cells 4i..4i+3. grid (max groups, 2 kv heads) x 64
 static __device__ __forceinline__ void kv_gather_impl(const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
@@ -2096,6 +2390,56 @@ extern "C" __global__ void __launch_bounds__(256) q4_spec_finish(const float * _
         dpos[0] = pos[0];
         par[0] ^= 1;
     }
+}
+// q4_spec_finish + the copy of the round result res[0..nres) to host-mapped hres (the q4_copy_n launch after it; W8, XTX_Q4_COPYFOLD)
+extern "C" __global__ void __launch_bounds__(256) q4_spec_finish_h(const float * __restrict__ th, float * __restrict__ pend,
+        int * __restrict__ vt, const int * __restrict__ st, const int * __restrict__ nacc, int * __restrict__ pos,
+        int * __restrict__ dpos, int * __restrict__ par, const int * __restrict__ res, int * __restrict__ hres, int nres) {
+    const int n = nacc[0];
+    for (int i = threadIdx.x; i < HC_D; i += 256) pend[i] = th[(long long) n * HC_D + i];
+    if ((int) threadIdx.x < nres) hres[threadIdx.x] = res[threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        vt[0] = st[n];
+        pos[0] += n + 1;
+        dpos[0] = pos[0];
+        par[0] ^= 1;
+    }
+}
+// argmax_mb (kernels/model.hip, the same reduction) + the copy of the token to host-mapped htok (the q4_copy_i32 launch after the
+// decode step's argmax; W8, XTX_Q4_COPYFOLD). map: as argmax_mb
+extern "C" __global__ void __launch_bounds__(256) q4_argmax_mb_h(const float * __restrict__ x, int n, int * __restrict__ tok,
+        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map, int * __restrict__ htok) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ bool last;
+    const int t = threadIdx.x, G = gridDim.x;
+    float v = -INFINITY; int idx = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
+    amax_block(v, idx, bv, bi);
+    if (t == 0) {
+        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx;
+        __threadfence();
+        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = t < G ? ld_dev(part + t) : -INFINITY;
+    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
+    __syncthreads();
+    amax_block(v, idx, bv, bi);
+    if (t == 0) {
+        const int r = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx;
+        tok[0] = r; htok[0] = r; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1;
+    }
+}
+// start of speculative decoding (W6, XTX_Q4_HOST_FAST): vt[0] = tok, dpos = pos, par = 0, stats[0..4) = 0 on the stream (the host path
+// synchronised the device twice and made 4 synchronous copies + 2 memsets). grid 1 x 32
+extern "C" __global__ void q4_spec_start(const int * __restrict__ tok, const int * __restrict__ pos, int * __restrict__ vt, int * __restrict__ dpos,
+        int * __restrict__ par, int * __restrict__ stats) {
+    if (threadIdx.x == 0) { vt[0] = tok[0]; dpos[0] = pos[0]; par[0] = 0; }
+    if (threadIdx.x < 4) stats[threadIdx.x] = 0;
 }
 // MTP input of nt tokens (draft: nt = 1; ingest: nt = B): token tok[t], hidden h_t = hrow(t) (8192: t = 0 -> h0, else
 // hrows + (t - 1) * 8192). e = rms(embd(tok)) * enorm (2048), hn = rms(h) * hnorm over the whole 8192 (llama.cpp #33778:

@@ -23,7 +23,7 @@ pub const BMAX: usize = 5;
 const SAV: usize = 32 * 258;              // gdn_bw saved operands per token per layer (floats)
 const AMXV: usize = (8 * BMAX + 1) * 16 * 4;
 
-pub struct SK { posv: Kernel, ab: Kernel, gdn_abv: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
+pub struct SK { posv: Kernel, ab: Kernel, gdn_abv: Kernel, gdn_abvo: Kernel, finish_h: Kernel, start: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
                 copy_n: Kernel, argmax_rows: Kernel, argmax_rows_mb: Kernel, act_b: Kernel }
 
 pub struct VBufs {
@@ -66,10 +66,10 @@ fn argmax_mb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::Onc
 /// XTX_Q4_VATT: the verify's attention (indexer, top-k, gather, attention, merge) as one launch per op for the B tokens
 /// (bit-identical per token to the decode step; docs/QWEN4.md 22). Default on since the 2026-12-06 B1 window;
 /// XTX_Q4_VATT=0: one launch per op and token (the old path)
-pub fn vatt_on() -> bool { std::env::var("XTX_Q4_VATT").map(|v| v != "0").unwrap_or(true) }
+pub fn vatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VATT").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_VGATHER=8: the batched verify gathers with q4_kv_gather's 8-byte V pieces (q4v_kv_gather); default: 16-cell tiles
 /// (q4v_kv_gather16) for B >= 2 (B = 1: q4v_kv_gather, the faster one for a single scratch)
-fn gather16() -> bool { std::env::var("XTX_Q4_VGATHER").map(|v| v != "8").unwrap_or(true) }
+fn gather16() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VGATHER").map(|v| v != "8").unwrap_or(true)) }
 /// selection row stride (ints) of the batched verify: [n, pos, up to topk + 1 groups] (topk <= 512)
 const SELS: usize = 520;
 /// indexer projection rows [k_raw 128 | 4 query heads x 128]: the k_raw rows (the only ones the MTP ingest keeps)
@@ -87,7 +87,7 @@ impl VBufs {
     /// qsa: (hsk, hsv) of the QSA scratch (QSA_SCR cells) when QSA is on: the batched verify attention's buffers (XTX_Q4_VATT)
     pub fn new(h: &Hip, m: &Module, n_gdn: usize, vocab: usize, ctx: usize, qsa: Option<(usize, usize)>) -> Result<Self> {
         let kk = |n: &str| h.kernel(m, n);
-        let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, gdn_abv: kk("gdn_bw_q4_abv")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
+        let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, gdn_abv: kk("gdn_bw_q4_abv")?, gdn_abvo: kk("gdn_bw_q4_abvo")?, finish_h: kk("q4_spec_finish_h")?, start: kk("q4_spec_start")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
                      mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: kk("q4_argmax_rows")?, argmax_rows_mb: kk("q4_argmax_rows_mb")?,
                      act_b: kk("moe_act_b")? };
         let a = |n: usize| h.alloc(n);
@@ -135,13 +135,15 @@ pub fn draft_prompt(a: &[String]) -> Result<bool> {
 }
 
 /// XTX_Q4_MTP_NT=0: the MTP block's weights keep the default cache policy (else they follow XTX_IC like the trunk)
-fn mtp_nt() -> bool { std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true) }
+fn mtp_nt() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true)) }
 
 fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
 /// XTX_CHECK=1: debug guard mode for the MTP path (host validation of the device token / position lists after the
 /// drafts and after every round, device guard flags checked every round; a sync after the drafts)
-pub fn xcheck() -> bool { std::env::var("XTX_CHECK").map(|v| v == "1").unwrap_or(false) }
+pub fn xcheck() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_CHECK").map(|v| v == "1").unwrap_or(false)) }
+fn route_dump_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var_os("XTX_ROUTE_DUMP").is_some()) }
+fn ingest_token() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST").map(|v| v == "token").unwrap_or(false)) }
 
 fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
     let mut v = vec![0u8; 4 * n];
@@ -153,6 +155,9 @@ fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
 /// (fdxs_hh); default: fdxs_sel_hh reads the layer's caches through the selection lists, no gather launch
 /// XTX_Q4_ABFUSE=0: the verify's ssm_beta_alpha GEMV runs as its own launch (q4v_ab) before gdn_bw_q4; default: inside the
 /// GDN launch (gdn_bw_q4_abv, bit-identical)
+/// XTX_Q4_HOST_FAST=0: the previous host code of the MTP round (history copy for the PLE gather, device sync + synchronous copies on
+/// n-gram rounds); default 1 (roadmap section 17 W1 / W5; the same device work and results)
+pub(crate) fn host_fast() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_HOST_FAST").map(|v| v != "0").unwrap_or(true)) }
 fn abfuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ABFUSE").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_VSCORE=0: the verify pool scores with one workgroup grid per token (q4v_idx_score); default: one pass over the pool for
 /// all tokens, persistent grid of XTX_Q4_VSCORE_G workgroups (q4v_idx_score_b, same arithmetic)
@@ -296,16 +301,26 @@ impl<'g> Q4<'g> {
                 self.gemvb(h, base, &ly.qkvz, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
                 if ly.ab.q != Some(QType::Q8_0) || ly.ab.k != D || ly.ab.nrows != 64 { bail!("MTP verify: ssm_beta_alpha Q8_0 [2048 -> 64] expected"); }
                 let gi = ly.gdn_idx;
+                let mut gdn_out_done = false;
                 if abfuse_on() {
                     if nb > BMAX { bail!("MTP verify: {nb} tokens > {BMAX}"); }
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
                     let npf = crate::q4model::gdnpf();
                     let (pfp, pf16) = if npf > 0 { crate::q4model::pf_range(base, &ly.ssm_out) } else { (null(), 0) };
-                    self.run(h, &vb.k.gdn_abv, (32 + npf, 1, 1), 1024, &mut Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
+                    let args = Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
                         .ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
                         .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
                         .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
-                        .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0).ptr(pfp).i64(pf16))?;
+                        .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0).ptr(pfp).i64(pf16);
+                    if crate::q4model::gdnout_ok(&ly.ssm_out) {
+                        // GDN scan + ssm_out GEMV of the nb tokens in one launch (bit-identical to the gemvb below)
+                        let _o2 = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(nb));
+                        self.run(h, &vb.k.gdn_abvo, (32 + npf, 1, 1), 1024, &mut args.ptr(p(base, ly.ssm_out.off)).buf(&vb.ya).i32(ly.ssm_out.k as i32)
+                            .i32(ly.ssm_out.nrows as i32).ptr(p(b.gh.ptr, crate::q4model::GDNO_CNT)).buf(&b.err))?;
+                        gdn_out_done = true;
+                    } else {
+                        self.run(h, &vb.k.gdn_abv, (32 + npf, 1, 1), 1024, &mut { args })?;
+                    }
                 } else {
                     self.run(h, &vb.k.ab, (64, u, 1), 32, &mut Args::new().ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md).buf(&vb.ab))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
@@ -314,8 +329,10 @@ impl<'g> Q4<'g> {
                         .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
                         .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0))?;
                 }
-                let _o = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(nb));
-                self.gemvb(h, base, &ly.ssm_out, vb.oq.ptr, vb.od.ptr, vb.ya.ptr, nb, ly.ssm_out.k)?;
+                if !gdn_out_done {
+                    let _o = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(nb));
+                    self.gemvb(h, base, &ly.ssm_out, vb.oq.ptr, vb.od.ptr, vb.ya.ptr, nb, ly.ssm_out.k)?;
+                }
             }
             let routed = self.mixer_v(h, base, &ly.mix_f, nb, vb.li_f.ptr, vb.r.ptr, 1, vb.ya.ptr, null(), D, null(), vb.li_a.ptr, false, Some(ly))?;
             self.moe_v(h, base, ly, nb, routed)?;
@@ -389,6 +406,14 @@ impl<'g> Q4<'g> {
         }
         let topk = self.hp.idx_top_k / self.hp.kpool;
         if topk + 3 > SELS { bail!("QSA top-k {topk} > {}", SELS - 3); }
+        if crate::q4model::scsel_on() {
+            // score + select in one launch (bit-identical to the two launches below with the default kernels)
+            let _o = prof::op(|| Op::new("idx_scsel").lt("qsa").bytes(256 * 64).tok(nb));
+            let gh = &self.b.gh;
+            self.run(h, &self.k.scsel[nb.clamp(1, 5) - 1], (crate::q4model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
+                .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::q4model::SCSEL_CNT))
+                .buf(&self.b.err))?;
+        } else {
         {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64).tok(nb));
             if vscore_on() {
@@ -403,6 +428,7 @@ impl<'g> Q4<'g> {
             let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));
             self.run(h, &va.select, (u, 1, 1), 1024, &mut Args::new().buf(&va.scores).i32(va.lds as i32).buf(&vb.posv).i32(topk as i32)
                 .buf(&va.sel).i32(SELS as i32))?;
+        }
         }
         let selatt = selatt_on();
         if !selatt {
@@ -438,7 +464,7 @@ impl<'g> Q4<'g> {
                 .buf(&vb.router).buf(&vb.ids).buf(&vb.wts).buf(&vb.cnt))?;
         }
         // dev statistics (OPT-05): XTX_ROUTE_DUMP=FILE appends [kind 0, layer, ntok, ids[ntok * 8]] of every verify batch (eager runs only: --no-graph)
-        if std::env::var_os("XTX_ROUTE_DUMP").is_some() {
+        if route_dump_on() {
             let il = self.layers.iter().position(|l| std::ptr::eq(l, ly)).unwrap_or(0);
             crate::model::route_dump(h, 0, il, vb.ids.ptr, nb)?;
         }
@@ -603,7 +629,7 @@ impl<'g> Q4<'g> {
         // batched (Q8_0 MTP mixers, the default): the fused mixer, the qkv GEMV and the K / V store over the nb tokens at
         // once (the verify kernels: per token the decode step's arithmetic), the indexer projections per token, then the
         // raw indexer keys and the pools completed by the batch with the batched prefill kernels. K / V + indexer keys only.
-        if Self::fusable(&ly.mix_a) && std::env::var("XTX_Q4_INGEST").map(|v| v != "token").unwrap_or(true) {
+        if Self::fusable(&ly.mix_a) && !ingest_token() {
             let u = nb as u32;
             self.mixer_v(h, mb, &ly.mix_a, nb, vb.li_a.ptr, vb.mrv.ptr, 0, null(), null(), 0, null(), null(), false, None)?;
             if ingest_trim_on() && self.ingest_trim(h, mb, ly, nb, kcl, vcl, raw, pool, theta_scale)? { return Ok(()); }
@@ -732,6 +758,10 @@ impl<'g> Q4<'g> {
             self.run(h, &vb.k.replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64).i64(GSTATE as i64)
                 .buf(&vb.par).buf(&vb.nacc).i32(nb as i32).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
         }
+        if crate::q4model::copyfold_on() {
+            return self.run(h, &vb.k.finish_h, (1, 1, 1), 256, &mut Args::new().buf(&vb.r).buf(&vb.pend).buf(&vb.vt).buf(&vb.st).buf(&vb.nacc)
+                .buf(&b.pos).buf(&vb.dpos).buf(&vb.par).buf(&vb.res).buf(&vb.hres).i32(nb as i32 + 1));
+        }
         self.run(h, &vb.k.finish, (1, 1, 1), 256, &mut Args::new().buf(&vb.r).buf(&vb.pend).buf(&vb.vt).buf(&vb.st).buf(&vb.nacc)
             .buf(&b.pos).buf(&vb.dpos).buf(&vb.par))?;
         self.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.res).buf(&vb.hres).i32(nb as i32 + 1))
@@ -778,6 +808,10 @@ impl<'g> Q4<'g> {
     /// start of speculative decoding after a prefill: vt[0] = the sampled token, dpos = pos, par = 0, stats zero
     pub fn spec_start(&self, h: &Hip) -> Result<()> {
         let (b, vb) = (&self.b, self.vb());
+        if host_fast() {
+            // the same four writes as below, in stream order after the work that produced b.tok / b.pos (no host round trip)
+            return self.run(h, &vb.k.start, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.pos).buf(&vb.vt).buf(&vb.dpos).buf(&vb.par).buf(&vb.stats));
+        }
         h.sync()?;
         let mut t = [0u8; 4];
         h.d2h(&mut t, &b.tok)?;
@@ -1122,9 +1156,19 @@ impl Spec {
         let short = m.qsa && pos + nb - 1 <= QSA_SHORT_MAX && !no_short();
         m.qsa_short.set(short);
         let toks: Vec<i32> = if let Some(f) = forced {
-            h.sync()?;
-            h.h2d_at(&vb.vt, 4, &i32s(&f[..nd]))?;
-            h.h2d(&vb.hvt, &i32s(&[&[pending], &f[..nd]].concat()))?;
+            if host_fast() {
+                // W5 (roadmap section 17): the stream is idle (the last round ended with stream_sync) and part D (the only writer /
+                // reader of hvt) does not run in this round: the drafts go through the pinned hvt with one async copy on the stream
+                // (ordered before part A), no device sync and no synchronous copies
+                if nd > 0 {
+                    for (i, &t) in f[..nd].iter().enumerate() { unsafe { std::ptr::write_volatile((vb.hvt.ptr as *mut i32).add(1 + i), t); } }
+                    h.h2d_async(p(vb.vt.ptr, 4), p(vb.hvt.ptr, 4), 4 * nd)?;
+                }
+            } else {
+                h.sync()?;
+                h.h2d_at(&vb.vt, 4, &i32s(&f[..nd]))?;
+                h.h2d(&vb.hvt, &i32s(&[&[pending], &f[..nd]].concat()))?;
+            }
             [&[pending], &f[..nd]].concat()
         } else {
             self.launch(m, h, nd, short, 0)?;
@@ -1160,18 +1204,31 @@ impl Spec {
             if forced.is_none() { /* drafts already enqueued */ }
             self.launch(m, h, nd, short, 3)?;
         } else {
-            // the rows of the B tokens: wait for the drafts only, gather while part A runs
-            h.record(&self.ev)?;
+            // the rows of the B tokens: wait for the drafts only, gather while part A runs (forced drafts: nothing to wait for)
+            let wait = !(host_fast() && forced.is_some());
+            if wait { h.record(&self.ev)?; }
             self.launch(m, h, nd, short, 1)?;
-            h.event_sync(&self.ev)?;
+            if wait { h.event_sync(&self.ev)?; }
             let vt: Vec<i32> = if forced.is_some() { toks.clone() } else {
                 (0..nb).map(|i| unsafe { *(vb.hvt.ptr as *const i32).add(i) }).collect()
             };
             let t0 = std::time::Instant::now();
-            let mut seq = hist.to_vec();
-            seq.extend_from_slice(&vt);
             let dst = unsafe { std::slice::from_raw_parts_mut(vb.hrows.ptr as *mut u8, nb * 16 * PLE_ROW) };
-            m.ple.as_ref().unwrap().gather_many(&m.hp, &seq, hist.len(), nb, dst)?;
+            if host_fast() {
+                // W1 (roadmap section 17): the gather reads the ple_ngram - 1 tokens before vt[0] and vt, not the whole history
+                // (the old path copied the history, up to 512 KB per round): the same rows
+                let np = m.hp.ple_ngram.saturating_sub(1);
+                let tail = &hist[hist.len().saturating_sub(np)..];
+                let mut sb = [0i32; 32];
+                if tail.len() + nb > sb.len() { bail!("PLE gather: {} + {nb} tokens", tail.len()); }
+                sb[..tail.len()].copy_from_slice(tail);
+                sb[tail.len()..tail.len() + nb].copy_from_slice(&vt);
+                m.ple.as_ref().unwrap().gather_many(&m.hp, &sb[..tail.len() + nb], tail.len(), nb, dst)?;
+            } else {
+                let mut seq = hist.to_vec();
+                seq.extend_from_slice(&vt);
+                m.ple.as_ref().unwrap().gather_many(&m.hp, &seq, hist.len(), nb, dst)?;
+            }
             self.gather_us.push(t0.elapsed().as_secs_f64() * 1e6);
             self.launch(m, h, nd, short, 2)?;
         }

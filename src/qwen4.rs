@@ -118,7 +118,7 @@ impl Hp {
         if has_ple {
             if hp.ple_layers.len() != 1 { bail!("only one PLE layer is supported (llama.cpp)"); }
             let nh = hp.ple_heads();
-            if hp.ple_ngram < 2 || nh == 0 || nh > MAX_PLE_HEADS { bail!("PLE n-gram {} / heads {nh} out of range", hp.ple_ngram); }
+            if hp.ple_ngram < 2 || hp.ple_ngram > 8 || nh == 0 || nh > MAX_PLE_HEADS { bail!("PLE n-gram {} / heads {nh} out of range", hp.ple_ngram); }
             if hp.ple_mult.len() < hp.ple_ngram || hp.ple_off.len() < nh || hp.ple_vocab.len() < nh { bail!("PLE arrays too short"); }
             for h in 0..nh { if hp.ple_vocab[h] == 0 || hp.ple_off[h] + hp.ple_vocab[h] > i32::MAX as u64 { bail!("PLE head {h} range"); } }
             for &l in &hp.ple_layers { if l >= n_layer_all || !hp.recurrent[l] { bail!("PLE layer {l} must be a linear-attention layer"); } }
@@ -227,6 +227,27 @@ impl Hp {
             }
         }
         rows
+    }
+    /// ple_rows(ple_ctx(tok, prev)) without heap allocations (the host gather of every decode step / MTP round, W7): the same
+    /// context rule and the same row arithmetic; prev = the ple_ngram - 1 preceding tokens oldest first (< 0 = missing).
+    /// Writes ple_heads() rows to out (ple_ngram <= 8, checked at load: MAX_PLE_HEADS bounds the heads)
+    pub fn ple_rows_into(&self, tok: i64, prev: &[i64], out: &mut [u32]) {
+        let n = self.ple_ngram;
+        let mut ctx = [tok; 8];
+        let mut cut = false;
+        for s in 1..n {
+            let t = if cut { -1 } else { prev[n - 1 - s] };
+            cut = cut || t < 0 || t == self.ple_eos;
+            ctx[s] = if cut { self.ple_eos } else { t };
+        }
+        for nn in 2..=n {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(self.ple_mult[0]);
+            for j in 1..nn { mixed ^= (ctx[j] as u64).wrapping_mul(self.ple_mult[j]); }
+            for gi in 0..self.ple_per_ngram {
+                let h = (nn - 2) * self.ple_per_ngram + gi;
+                out[h] = (mixed % self.ple_vocab[h] + self.ple_off[h]) as u32;
+            }
+        }
     }
     /// rows for a whole sequence starting at position 0
     pub fn ple_rows_seq(&self, toks: &[i64]) -> Vec<Vec<u32>> {

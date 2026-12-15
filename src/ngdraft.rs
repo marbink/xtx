@@ -55,6 +55,8 @@ pub struct NgDraft {
     rng: u64,
 }
 
+fn ngsync_full() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_NGSYNC_FULL").map(|v| v == "1").unwrap_or(false)) }
+
 impl NgDraft {
     pub fn new(d: usize, kmax: usize, cost: NgCost) -> Self { Self::with_kmin(d, kmax, 2.min(kmax), cost) }
     pub fn with_kmin(d: usize, kmax: usize, kmin: usize, cost: NgCost) -> Self {
@@ -101,7 +103,14 @@ impl NgDraft {
         let m = self.ctx.len();
         // the index only holds grams that end before the last context token, so the previous last token (a pending token,
         // possibly replaced by a grammar fix-up) may differ; everything before it must be the same
-        let ok = m >= 1 && m <= n && self.ctx[..m - 1] == hist[..m - 1];
+        // W2 (roadmap section 17): within a generation hist only grows (reset() at every start), so the check compares the last
+        // 64 tokens and every 1024th token instead of the whole prefix (O(1) per round; the full compare cost ~20-40 us at 128k).
+        // XTX_Q4_NGSYNC_FULL=1: the full compare. The drafts are verified exactly either way (the output cannot change).
+        let ok = m >= 1 && m <= n && if ngsync_full() { self.ctx[..m - 1] == hist[..m - 1] } else {
+            let e = m - 1;
+            let t = e.saturating_sub(64);
+            self.ctx[t..e] == hist[t..e] && (0..t).step_by(1024).all(|i| self.ctx[i] == hist[i])
+        };
         if !ok { for i in self.idx.iter_mut() { *i = Idx::new(i.k); } self.ctx.clear(); }
         let have = self.ctx.len().saturating_sub(1);
         self.ctx.truncate(have);

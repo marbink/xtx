@@ -16,18 +16,34 @@ pub struct Kernel(*mut c_void, pub &'static str);
 pub struct DevBuf { pub ptr: *mut c_void, pub bytes: usize }
 pub struct Event(*mut c_void);
 
-macro_rules! sym { ($s:expr, $n:literal, $t:ty) => { unsafe { let f: Symbol<$t> = $s.lib.get($n)?; f } } }
+// W3 (roadmap section 17): the address of each entry point is looked up (dlsym) once per call site, then cached (one process loads
+// one libamdhip64; the Library lives as long as the Hip)
+macro_rules! sym { ($s:expr, $n:literal, $t:ty) => { unsafe {
+    static P: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut a = P.load(std::sync::atomic::Ordering::Relaxed);
+    if a == 0 { let f: Symbol<$t> = $s.lib.get($n)?; a = *f as usize; P.store(a, std::sync::atomic::Ordering::Relaxed); }
+    std::mem::transmute::<usize, $t>(a)
+} } }
 
 /// Kernel argument list: every argument is stored in its own 8-byte slot (HIP reads the real size from the code
 /// object metadata; little-endian, so a 4-byte int in a u64 slot is read correctly).
-#[derive(Default)]
-pub struct Args { vals: Vec<u64> }
+/// Fixed capacity (ARGS_MAX), no heap allocation per launch (W3).
+const ARGS_MAX: usize = 48;
+pub struct Args { vals: [u64; ARGS_MAX], n: usize }
+impl Default for Args { fn default() -> Self { Args { vals: [0; ARGS_MAX], n: 0 } } }
 impl Args {
     pub fn new() -> Self { Self::default() }
-    pub fn ptr(mut self, p: *mut c_void) -> Self { self.vals.push(p as u64); self }
+    fn push(mut self, v: u64) -> Self { assert!(self.n < ARGS_MAX, "more than {ARGS_MAX} kernel arguments"); self.vals[self.n] = v; self.n += 1; self }
+    pub fn ptr(self, p: *mut c_void) -> Self { self.push(p as u64) }
     pub fn buf(self, b: &DevBuf) -> Self { self.ptr(b.ptr) }
-    pub fn i32(mut self, v: i32) -> Self { self.vals.push(v as u32 as u64); self }
-    pub fn i64(mut self, v: i64) -> Self { self.vals.push(v as u64); self }
+    pub fn i32(self, v: i32) -> Self { self.push(v as u32 as u64) }
+    pub fn i64(self, v: i64) -> Self { self.push(v as u64) }
+    /// pointers to the argument slots (hipModuleLaunchKernel's kernelParams) and their count
+    fn ptrs(&mut self) -> ([*mut c_void; ARGS_MAX], usize) {
+        let mut p = [null_mut(); ARGS_MAX];
+        for (d, v) in p.iter_mut().zip(self.vals[..self.n].iter_mut()) { *d = v as *mut u64 as *mut c_void; }
+        (p, self.n)
+    }
 }
 
 impl Hip {
@@ -251,7 +267,7 @@ impl Hip {
     }
     /// launch without the profiler hook / pad probe (profiler stamps and calibration)
     pub fn launch_raw(&self, k: &Kernel, grid: (u32, u32, u32), block: (u32, u32, u32), shm: u32, args: &mut Args) -> Result<()> {
-        let mut ptrs: Vec<*mut c_void> = args.vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        let (mut ptrs, _) = args.ptrs();
         self.check(unsafe {
             (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
                 (k.0, grid.0, grid.1, grid.2, block.0, block.1, block.2, shm, self.stream, ptrs.as_mut_ptr(), null_mut())
@@ -260,8 +276,8 @@ impl Hip {
     pub fn run(&self, k: &Kernel, grid: (u32, u32, u32), block: u32, args: &mut Args) -> Result<()> { self.run_shm(k, grid, block, 0, args) }
     /// launch with `shm` bytes of dynamic LDS
     pub fn run_shm(&self, k: &Kernel, grid: (u32, u32, u32), block: u32, shm: u32, args: &mut Args) -> Result<()> {
-        let mut ptrs: Vec<*mut c_void> = args.vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
-        self.launch(k, grid, (block, 1, 1), shm, &mut ptrs)
+        let (mut ptrs, n) = args.ptrs();
+        self.launch(k, grid, (block, 1, 1), shm, &mut ptrs[..n])
     }
     pub fn event(&self) -> Result<Event> {
         let mut e = null_mut();
@@ -336,7 +352,7 @@ impl Hip {
         self.check(unsafe { (sym!(self, b"hipStreamWaitEvent\0", unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> Err))(st, e.0, 0) }, "hipStreamWaitEvent")
     }
     pub fn run_on(&self, st: *mut c_void, k: &Kernel, grid: (u32, u32, u32), block: u32, args: &mut Args) -> Result<()> {
-        let mut ptrs: Vec<*mut c_void> = args.vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        let (mut ptrs, _) = args.ptrs();
         self.check(unsafe {
             (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
                 (k.0, grid.0, grid.1, grid.2, block, 1, 1, 0, st, ptrs.as_mut_ptr(), null_mut())

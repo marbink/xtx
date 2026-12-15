@@ -687,7 +687,8 @@ template <class V> static __device__ __forceinline__ void opaque(V & v) {
 // dequantised again every step), 2 (b) no WMMA (fragments read and consumed by an empty asm), 3 (c) the fragments of kk = 0
 // only, reused by all 32 WMMA, 4 (d) all fragments of two sub-steps read before their 16 WMMA, 5 (e) no barrier before
 // the LDS store.
-template <class T, int BM, bool SW, int PR, int PL, int WMV = 2>
+// YH (XTX_Q4_F16EPI): plain epilogue stores f16 (Y is a _Float16 array, row stride ldy halves; values saturated to +-65504)
+template <class T, int BM, bool SW, int PR, int PL, int WMV = 2, bool YH = false>
 static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__ W, long long estride, int K,
         const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
         const int * __restrict__ tiles, const int * __restrict__ ntiles, _Float16 * __restrict__ Y16 = nullptr) {
@@ -898,7 +899,8 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
                 for (int v = 0; v < 8; ++v) {
                     const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
                     const int n = n0 + wn * 16 * TN + j * 16 + (lane & 15);
-                    if (t < nr) Y[(long long)(r0 + t) * ldy + n] = acc[i][j][v];
+                    if constexpr (YH) { if (t < nr) ((_Float16 *) Y)[(long long)(r0 + t) * ldy + n] = (_Float16) __builtin_amdgcn_fmed3f(acc[i][j][v], -65504.f, 65504.f); }
+                    else if (t < nr) Y[(long long)(r0 + t) * ldy + n] = acc[i][j][v];
                 }
     }
 }
@@ -925,6 +927,13 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
 #define GEMM_PL_W4_ALL(name, T) GEMM_PL_W4(name, T, 1) GEMM_PL_W4(name, T, 3) GEMM_PL_W4(name, T, 11)
 #define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
 XTX_FOR_PL_TYPES(GEMM_PL_ALL)
+// XTX_Q4_F16EPI: the default (PL 1) GEMMs with an f16 output (Y f16 [rows][ldy]); same WMMA chains, the f32 result rounded once
+#define GEMM_PL_H(name, T) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd_pl1_h(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 64, false, 0, 1, 2, true>(W, es, K, X, ldx, xr, (float *) Y, ldy, M, tl, nt); } \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128_fd_pl1_h(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 128, false, 0, 1, 2, true>(W, es, K, X, ldx, xr, (float *) Y, ldy, M, tl, nt); }
+XTX_FOR_PL_TYPES(GEMM_PL_H)
 XTX_FOR_PL_TYPES(GEMM_PL_W4_ALL)
 // Qwen4 prefill hc mixer, up GEMM + mix in one kernel (docs/QWEN4.md 21): the up GEMM of gemm_impl<T_Q8_0, 64> over the
 // weight rows s * 2048 + d0 + j (stream s = N column group wn of the tile, d0 = blockIdx.y * 32, j < 32) instead of 128
@@ -2581,6 +2590,13 @@ extern "C" __global__ void __launch_bounds__(256) gdn_ring_b(const float * __res
     const int pos0 = posp[0];
     for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 7) * 8192 + c] = qkvz[(long long)(T - d) * ld + c];
 }
+// gdn_ring_b over an f16 qkvz (XTX_Q4_F16EPI bit 1): the ring keeps f32 (the f16 values, exactly)
+extern "C" __global__ void __launch_bounds__(256) gdn_ring_b_h(const _Float16 * __restrict__ qkvz, int ld, float * __restrict__ ring,
+        const int * __restrict__ posp, int T) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int pos0 = posp[0];
+    for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 7) * 8192 + c] = (float) qkvz[(long long)(T - d) * ld + c];
+}
 // L2-normalise q and k per (token, k head), k.q, and the per-(token, v head) decay and beta. grid (T, 16) x 128.
 // qn/kn: [T][16][128]; kq [T][16]; eg/beta [T][32] (v heads kh and kh+16 handled by the block of k head kh).
 extern "C" __global__ void __launch_bounds__(128) gdn_prep_b(const float * __restrict__ conv, const float * __restrict__ ab, int ldab,
@@ -2661,6 +2677,61 @@ extern "C" __global__ void __launch_bounds__(640) gdn_pre_b(const float * __rest
     } else {
         const int c0 = (w - 16) * 1024;
         for (int i = lane; i < 1024; i += 32) vout[(long long) t * 4096 + c0 + i] = conv4(qkvz, ld, ring, convw, pos0, t, 4096 + c0 + i);
+    }
+}
+// gdn_pre_b over an f16 qkvz (XTX_Q4_F16EPI bit 1): a copy with the f16 values widened to f32 (same arithmetic)
+static __device__ __forceinline__ float conv4h(const _Float16 * __restrict__ qkvz, int ld, const float * __restrict__ ring,
+        const float * __restrict__ convw, int pos0, int t, int c) {
+    const float4 w = *(const float4 *)(convw + c * 4);
+    const float wv[4] = {w.x, w.y, w.z, w.w};
+    float acc = 0.f;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        const int tt = t - 3 + d;
+        acc += (tt >= 0 ? (float) qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c]) * wv[d];
+    }
+    return silu(acc);
+}
+extern "C" __global__ void __launch_bounds__(640) gdn_pre_b_h(const _Float16 * __restrict__ qkvz, int ld, const float * __restrict__ ring,
+        const float * __restrict__ convw, const int * __restrict__ posp, const float * __restrict__ ab, int ldab,
+        const float * __restrict__ dt_bias, const float * __restrict__ ssm_a, float * __restrict__ qn, float * __restrict__ kn,
+        float * __restrict__ kq, float * __restrict__ vout, float * __restrict__ eg, float * __restrict__ beta, float eps) {
+    const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int pos0 = posp[0];
+    if (w < 16) {
+        const int kh = w;
+        float qv[4], kv[4];
+        float qs = 0.f, ks = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + 32 * i;
+            qv[i] = conv4h(qkvz, ld, ring, convw, pos0, t, kh * 128 + d);
+            kv[i] = conv4h(qkvz, ld, ring, convw, pos0, t, 2048 + kh * 128 + d);
+            qs += qv[i] * qv[i]; ks += kv[i] * kv[i];
+        }
+        qs = warp_sum(qs); ks = warp_sum(ks);
+        const float qr = 1.f / sqrtf(qs + eps), kr = 1.f / sqrtf(ks + eps);
+        float dqk = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + 32 * i;
+            const float a = qv[i] * qr, b = kv[i] * kr;
+            qn[((long long) t * 16 + kh) * 128 + d] = a;
+            kn[((long long) t * 16 + kh) * 128 + d] = b;
+            dqk += a * b;
+        }
+        dqk = warp_sum(dqk);
+        if (lane == 0) kq[t * 16 + kh] = dqk;
+        if (lane < 2) {
+            const int h = kh + 16 * lane;
+            const float al = ab[(long long) t * ldab + h] + dt_bias[h];
+            const float sp = al > 20.f ? al : log1pf(expf(al));
+            eg[t * 32 + h] = expf(sp * ssm_a[h]);
+            beta[t * 32 + h] = sigm(ab[(long long) t * ldab + 32 + h]);
+        }
+    } else {
+        const int c0 = (w - 16) * 1024;
+        for (int i = lane; i < 1024; i += 32) vout[(long long) t * 4096 + c0 + i] = conv4h(qkvz, ld, ring, convw, pos0, t, 4096 + c0 + i);
     }
 }
 // sequential delta rule over the batch. grid (32 v heads, 4 row blocks) x 256: thread -> state row j = 32*blockIdx.y +
@@ -2920,4 +2991,313 @@ extern "C" __global__ void __launch_bounds__(256) copy_row(const float * __restr
         int * __restrict__ pos, int newpos) {
     for (int i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
     if (threadIdx.x == 0 && pos) pos[0] = newpos;
+}
+
+// ==================================================================== int8 WMMA path for the Q8_0 GEMMs (XTX_Q4_Q8I8, opt-in, NOT bit-identical)
+// Y[r][n] = sum_b (dw[n][b] * dx[r][b]) * sum_{k in block b} qw[n][k] * qx[r][k]: Q8_0 weights as stored (int8 q, f16 scale d per 32),
+// activations quantised per (row, 32-block) by q8x_quant (Q8_1-like: dx = amax / 127, qx = round(x / dx) in [-127, 127], dx f32).
+// The 32 multiplications of one block are summed exactly in i32 by two v_wmma_i32_16x16x16_iu8 (|sum| <= 32 * 127 * 128 < 2^20, so the
+// conversion to f32 is exact); the block result is added to the f32 accumulator with one fma(f32(i), dw * dx, acc), blocks in K order.
+// Numerics vs the f16 path: the f16 path rounds x to f16 (relative error <= 2^-11) and runs the f16 WMMA (f32 accumulation); this
+// path replaces that by the int8 rounding of x (absolute error <= dx / 2 = amax_block / 254 per element). Tile, wave layout, K
+// steps (GBK 64 = two blocks) and software pipelining (loads of step k + 64 issued before the WMMA of step k) as gemm_pl_impl PL 1.
+typedef int i32x4v __attribute__((ext_vector_type(4)));
+typedef int i32x2v __attribute__((ext_vector_type(2)));
+typedef int i32x8v __attribute__((ext_vector_type(8)));
+static __device__ __forceinline__ i32x8v wmma_i8(const i32x4v & a, const i32x4v & b, const i32x8v & c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+// X f16 [M][ldx] (K columns) -> Xq int8 [M][K] (row stride K), Xd f32 [M][K / 32]. One thread per 32-block. grid ceil(M * K / 32 / 256) x 256
+extern "C" __global__ void __launch_bounds__(256) q8x_quant(const _Float16 * __restrict__ X, int ldx, int K, int M,
+        int8_t * __restrict__ Xq, float * __restrict__ Xd) {
+    const int nb = K / 32;
+    const long long g = (long long) blockIdx.x * 256 + threadIdx.x;
+    if (g >= (long long) M * nb) return;
+    const int r = (int)(g / nb), b = (int)(g % nb);
+    const h16x8 * src = (const h16x8 *)(X + (long long) r * ldx + b * 32);
+    float v[32];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { const h16x8 h = src[i];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[8 * i + j] = (float) h[j]; }
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    const float d = amax / 127.f, id = amax > 0.f ? 127.f / amax : 0.f;
+    uint32_t w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t p = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) p |= ((uint32_t)(uint8_t)(int8_t) fminf(127.f, fmaxf(-127.f, rintf(v[4 * i + j] * id)))) << (8 * j);
+        w[i] = p;
+    }
+    uint4 * dst = (uint4 *)(Xq + (long long) r * K + b * 32);
+    dst[0] = make_uint4(w[0], w[1], w[2], w[3]); dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    Xd[(long long) r * nb + b] = d;
+}
+#define I8LD 80      // LDS row stride (bytes) of the int8 tiles: 64 K bytes + 16
+template <int BM, bool SW>
+static __device__ __forceinline__ void gemm_i8_impl(const uint8_t * __restrict__ W, int K, const int8_t * __restrict__ Xq,
+        const float * __restrict__ Xd, float * __restrict__ Y, int ldy, int M, _Float16 * __restrict__ Y16) {
+    constexpr int BN = 128, TM = BM / 32, TN = 2, XV = BM / 64;
+    __shared__ __attribute__((aligned(16))) int8_t Wsq[BN * I8LD];
+    __shared__ __attribute__((aligned(16))) int8_t Xsq[BM * I8LD];
+    __shared__ __attribute__((aligned(16))) float Wsd[BN * 2];
+    __shared__ __attribute__((aligned(16))) float Xsd[BM * 2];
+    const int r0 = blockIdx.x * BM, nr = min(BM, M - r0);
+    const int n0 = blockIdx.y * BN;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const long long rowbytes = (long long)(K / 32) * 34;
+    const int wr = tid >> 1, wg = tid & 1;               // weight row of the tile, 32-block within GBK
+    const uint8_t * wrow = SW
+        ? W + (long long)(((wr >> 4) & 1) * (int)(gridDim.y * 64) + (int) blockIdx.y * 64 + (wr >> 5) * 16 + (wr & 15)) * rowbytes
+        : W + (long long)(n0 + wr) * rowbytes;
+    const int8_t * xp[XV];
+    int xo[XV];
+#pragma unroll
+    for (int v = 0; v < XV; ++v) {
+        const int idx = tid * XV + v, r = idx >> 2, c = idx & 3;
+        xo[v] = r * I8LD + c * 16;
+        xp[v] = Xq + (long long)(r < nr ? r0 + r : r0) * K + c * 16;
+    }
+    const bool sdo = tid < BM;
+    const float * xdp = Xd + (long long)(tid < nr ? r0 + tid : r0) * (K / 32);
+    const int wm = wave >> 2, wn = wave & 3;
+    f32x8 acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = f32x8{};
+    u32x4e q0, q1, xv[XV]; uint32_t dw; float2 xs = make_float2(0.f, 0.f);
+    auto load = [&](const int k0) __attribute__((always_inline)) {
+        const uint8_t * b = wrow + (long long)(k0 / 32 + wg) * 34;
+        q0 = WLD(u32x4e, b + 2); q1 = WLD(u32x4e, b + 18); dw = ld32(b);
+#pragma unroll
+        for (int v = 0; v < XV; ++v) xv[v] = *(const u32x4e *)(xp[v] + k0);
+        if (sdo) xs = *(const float2 *)(xdp + k0 / 32);
+    };
+    auto store = [&]() __attribute__((always_inline)) {
+        __syncthreads();
+        *(u32x4e *)(Wsq + wr * I8LD + wg * 32) = q0;
+        *(u32x4e *)(Wsq + wr * I8LD + wg * 32 + 16) = q1;
+        Wsd[wg * BN + wr] = (float) __builtin_bit_cast(_Float16, (uint16_t)(dw & 0xFFFF));
+#pragma unroll
+        for (int v = 0; v < XV; ++v) *(u32x4e *)(Xsq + xo[v]) = xv[v];
+        if (sdo) { Xsd[tid] = xs.x; Xsd[BM + tid] = xs.y; }
+        __syncthreads();
+    };
+    // block b outer (both blocks of a K step use their own scales; per output the blocks are still added in K order)
+    auto mma = [&]() __attribute__((always_inline)) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            i32x4v bf[TN][2];
+            float sw[TN];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                const int s = wn * 32 + j * 16 + (lane & 15);
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) bf[j][hh] = *(const i32x4v *)(Wsq + s * I8LD + b * 32 + hh * 16);
+                sw[j] = Wsd[b * BN + s];
+            }
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                if ((wm * TM + i) * 16 >= nr) break;
+                const int ra = wm * TM * 16 + i * 16;
+                i32x4v af[2];
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) af[hh] = *(const i32x4v *)(Xsq + (ra + (lane & 15)) * I8LD + b * 32 + hh * 16);
+                float sx[8];
+#pragma unroll
+                for (int v = 0; v < 8; ++v) sx[v] = Xsd[b * BM + ra + 2 * v + (lane >> 4)];
+#pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    i32x8v t = wmma_i8(af[0], bf[j][0], i32x8v{});
+                    t = wmma_i8(af[1], bf[j][1], t);
+#pragma unroll
+                    for (int v = 0; v < 8; ++v) acc[i][j][v] = __builtin_fmaf((float) t[v], sx[v] * sw[j], acc[i][j][v]);
+                }
+            }
+        }
+    };
+    load(0);
+    for (int k0 = 0; k0 < K; k0 += GBK) {
+        store();
+        if (k0 + GBK < K) load(k0 + GBK);
+        mma();
+    }
+    if constexpr (SW) {
+        (void) Y;
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
+                const int d = (int) blockIdx.y * 64 + wn * 16 + (lane & 15);
+                if (t < nr) {
+                    const float g = acc[i][0][v], u = acc[i][1][v];
+                    Y16[(long long)(r0 + t) * ldy + d] = (_Float16)(silu(g) * u);
+                }
+            }
+    } else {
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j)
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
+                    const int n = n0 + wn * 32 + j * 16 + (lane & 15);
+                    if (t < nr) Y[(long long)(r0 + t) * ldy + n] = acc[i][j][v];
+                }
+    }
+}
+#define GEMM_I8_ARGS const uint8_t * W, int K, const int8_t * Xq, const float * Xd
+extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m64_i8(GEMM_I8_ARGS, float * Y, int ldy, int M) { gemm_i8_impl<64, false>(W, K, Xq, Xd, Y, ldy, M, nullptr); }
+extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m128_i8(GEMM_I8_ARGS, float * Y, int ldy, int M) { gemm_i8_impl<128, false>(W, K, Xq, Xd, Y, ldy, M, nullptr); }
+extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m64_sw_i8(GEMM_I8_ARGS, _Float16 * Y, int ldy, int M) { gemm_i8_impl<64, true>(W, K, Xq, Xd, nullptr, ldy, M, Y); }
+extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m128_sw_i8(GEMM_I8_ARGS, _Float16 * Y, int ldy, int M) { gemm_i8_impl<128, true>(W, K, Xq, Xd, nullptr, ldy, M, Y); }
+// WMMA issue-rate probe (`xtx wmma-rate`): every wave runs `iters` rounds of 8 independent WMMA chains on register operands.
+// mode 0 f16 (v_wmma_f32_16x16x16_f16), 1 iu8 (v_wmma_i32_16x16x16_iu8), 2 iu4 (v_wmma_i32_16x16x16_iu4); 16 x 16 x 16 per instruction.
+template <int MODE>
+static __device__ __forceinline__ void wmma_rate_impl(const uint32_t * __restrict__ in, int iters, uint32_t * __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    uint32_t s[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s[i] = in[(lane + i) & 31];
+    if constexpr (MODE == 0) {
+        h16x16 a, b;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const h2v x = uh(s[i]); a[2 * i] = x[0]; a[2 * i + 1] = x[1]; b[2 * i] = x[1]; b[2 * i + 1] = x[0]; }
+        f32x8 c[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) c[q] = f32x8{};
+        for (int it = 0; it < iters; ++it)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) c[q] = wmma(a, b, c[q]);
+        float t = 0.f;
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) t += c[q][v];
+        if (t == 1.2345f) out[threadIdx.x] = 1;
+    } else {
+        i32x8v c[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) c[q] = i32x8v{};
+        if constexpr (MODE == 1) {
+            const i32x4v a = {(int) s[0], (int) s[1], (int) s[2], (int) s[3]}, b = {(int) s[4], (int) s[5], (int) s[6], (int) s[7]};
+            for (int it = 0; it < iters; ++it)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) c[q] = wmma_i8(a, b, c[q]);
+        } else {
+            const i32x2v a = {(int) s[0], (int) s[1]}, b = {(int) s[2], (int) s[3]};
+            for (int it = 0; it < iters; ++it)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) c[q] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, b, c[q], false);
+        }
+        int t = 0;
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+#pragma unroll
+            for (int v = 0; v < 8; ++v) t += c[q][v];
+        if (t == 12345) out[threadIdx.x] = 1;
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) wmma_rate_f16(const uint32_t * in, int iters, uint32_t * out) { wmma_rate_impl<0>(in, iters, out); }
+extern "C" __global__ void __launch_bounds__(256) wmma_rate_iu8(const uint32_t * in, int iters, uint32_t * out) { wmma_rate_impl<1>(in, iters, out); }
+extern "C" __global__ void __launch_bounds__(256) wmma_rate_iu4(const uint32_t * in, int iters, uint32_t * out) { wmma_rate_impl<2>(in, iters, out); }
+
+// ==================================================================== f16 GEMM outputs for DRAM-bound consumers (XTX_Q4_F16EPI, opt-in, NOT bit-identical)
+// Copies of the q4.hip prefill kernels (same expressions, same order) that read the GEMM output as f16 instead of f32:
+//   bit 1: GDN qkvz projection [T][12288] -> gdn_pre_b_h / gdn_ring_b_h (above) + q4b_gdn_out_h (z)
+//   bit 2: hc gate [T][8192] (hc up GEMM) -> q4b_mix4_h
+//   bit 4: MoE routed down rows yd [T*8][2048] + shared down ysh [T][2048] -> q4b_hc_pre4w_h
+// The only numerical change: each stored value is the f32 GEMM result rounded once to f16 (relative error <= 2^-11).
+#define Q4P_D 2048
+#define Q4P_HC 4
+#define Q4P_LI 384
+// = q4b_gdn_out with z from an f16 qkvz. grid ceil(T*32/8) x 256
+extern "C" __global__ void __launch_bounds__(256) q4b_gdn_out_h(const float * __restrict__ o, const _Float16 * __restrict__ qkvz, int ld,
+        const float * __restrict__ normw, _Float16 * __restrict__ out, float eps, int T) {
+    const int u = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (u >= T * 32) return;
+    const int t = u >> 5, h = u & 31;
+    const float4 ov = *(const float4 *)(o + (long long) u * 128 + lane * 4);
+    const float ss = warp_sum(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z + ov.w * ov.w);
+    const float r = 1.f / sqrtf(ss / 128 + eps);
+    const h2v z01 = *(const h2v *)(qkvz + (long long) t * ld + 8192 + h * 128 + lane * 4);
+    const h2v z23 = *(const h2v *)(qkvz + (long long) t * ld + 8192 + h * 128 + lane * 4 + 2);
+    const float4 z = make_float4((float) z01[0], (float) z01[1], (float) z23[0], (float) z23[1]);
+    const float4 nw = *(const float4 *)(normw + lane * 4);
+    _Float16 * dst = out + (long long) t * 4096 + h * 128 + lane * 4;
+    dst[0] = (_Float16)(ov.x * r * nw.x * sigm(z.x)); dst[1] = (_Float16)(ov.y * r * nw.y * sigm(z.y));
+    dst[2] = (_Float16)(ov.z * r * nw.z * sigm(z.z)); dst[3] = (_Float16)(ov.w * r * nw.w * sigm(z.w));
+}
+// = q4b_mix4 with an f16 gate. grid T x 256
+extern "C" __global__ void __launch_bounds__(256) q4b_mix4_h(const float * __restrict__ R, const float * __restrict__ scs,
+        const float * __restrict__ nw, const _Float16 * __restrict__ gate, float * __restrict__ mf, _Float16 * __restrict__ m16) {
+    const int t = blockIdx.x;
+    const float * Rt = R + (long long) t * Q4P_HC * Q4P_D;
+    const _Float16 * gt = gate + (long long) t * Q4P_HC * Q4P_D;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = j * 256 + threadIdx.x;
+        float m = Rt[d] * scs[t * Q4P_HC] * nw[d] * sigm((float) gt[d]);
+#pragma unroll
+        for (int s = 1; s < Q4P_HC; ++s) m += Rt[s * Q4P_D + d] * scs[t * Q4P_HC + s] * nw[s * Q4P_D + d] * sigm((float) gt[s * Q4P_D + d]);
+        m *= 1.f / Q4P_HC;
+        mf[(long long) t * Q4P_D + d] = m;
+        m16[(long long) t * Q4P_D + d] = (_Float16) m;
+    }
+}
+// = q4b_hc_pre4w with f16 yd / ysh (mode 9 reads them; modes 0 / 1 as q4b_hc_pre4w). grid T x 1024
+extern "C" __global__ void __launch_bounds__(1024) q4b_hc_pre4w_h(float * __restrict__ R, int mode, const float * __restrict__ ya,
+        const _Float16 * __restrict__ yd, const int * __restrict__ pos_of, const float * __restrict__ wts, const _Float16 * __restrict__ ysh,
+        const float * __restrict__ li, const float * __restrict__ nw, float * __restrict__ scs, _Float16 * __restrict__ xn16, float eps) {
+    __shared__ float red[32];
+    const int t = blockIdx.x, s = threadIdx.x >> 8, tid = threadIdx.x & 255;
+    float * Rs = R + (long long) t * Q4P_HC * Q4P_D + s * Q4P_D;
+    int po[8]; float wk[9];
+    if (mode == 9) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { po[k] = pos_of[t * 8 + k]; wk[k] = wts[t * 9 + k]; }
+        wk[8] = wts[t * 9 + 8];
+    }
+    const float ws = mode != 0 && li ? 2.f * sigm(li[(long long) t * Q4P_LI + 256 + s] * (1.f / Q4P_HC)) : 1.f;
+    float v[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = tid + 256 * r;
+        float a = Rs[i];
+        if (mode == 1) a += ya[(long long) t * Q4P_D + i] * ws;
+        else if (mode == 9) {
+            float o = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) o += wk[k] * (float) yd[(long long) po[k] * Q4P_D + i];
+            o += wk[8] * (float) ysh[(long long) t * Q4P_D + i];
+            a += o * ws;
+        }
+        v[r] = a;
+        ss += a * a;
+    }
+    if (mode != 0) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) Rs[tid + 256 * r] = v[r];
+    }
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += red[8 * s + i];
+    const float sc = 1.f / sqrtf(sum / Q4P_D + eps);
+    if (tid == 0) scs[t * Q4P_HC + s] = sc;
+    if (!xn16) return;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = s * Q4P_D + tid + 256 * r;
+        xn16[(long long) t * Q4P_HC * Q4P_D + i] = (_Float16)(v[r] * sc * nw[i]);
+    }
 }

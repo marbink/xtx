@@ -360,7 +360,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let (mut finish, mut stop_word, mut stop_cut) = ("length", String::new(), None::<usize>);
         let mut dec = Utf8Inc::default();
         let mut n_probs_sent = 0usize;
-        if let Some(sp) = self.spec.as_mut() { m.spec_start(h)?; sp.reset(); sp.pol.reset_stats(); }
+        if let Some(sp) = self.spec.as_mut() { m.spec_start(h)?; sp.reset(); sp.pol.reset_stats(); sp.gather_us.clear(); }
+        // W9 (roadmap section 17): the per-step / per-round timing records (read by decode-bench only) would grow without bound in a server
+        self.dec.clear();
         'outer: loop {
             for &t in &emit {
                 if stops.contains(&t) { finish = "stop"; break 'outer; }

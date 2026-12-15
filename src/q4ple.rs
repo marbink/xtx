@@ -70,8 +70,10 @@ impl Gather {
     pub fn gather(&self, hp: &Hp, seq: &[i32], dst: &mut [u8]) -> Result<()> {
         let n = seq.len();
         let np = hp.ple_ngram - 1;
-        let prev: Vec<i64> = (0..np).map(|k| { let i = n as i64 - 1 - np as i64 + k as i64; if i < 0 { -1 } else { seq[i as usize] as i64 } }).collect();
-        let rows = hp.ple_rows(&hp.ple_ctx(seq[n - 1] as i64, &prev));
+        let (mut prev, mut rbuf) = ([0i64; 8], [0u32; 64]);
+        for k in 0..np { let i = n as i64 - 1 - np as i64 + k as i64; prev[k] = if i < 0 { -1 } else { seq[i as usize] as i64 }; }
+        let rows = &mut rbuf[..hp.ple_heads()];
+        hp.ple_rows_into(seq[n - 1] as i64, &prev[..np], rows);
         let rb = self.row_bytes;
         if dst.len() < rows.len() * rb { bail!("PLE gather buffer too small"); }
         let fd = self.file.as_raw_fd();
@@ -109,8 +111,10 @@ impl Gather {
         let mut pending = 0usize;
         for i in 0..n {
             let e = start + i + 1;
-            let prev: Vec<i64> = (0..np).map(|k| { let j = e as i64 - 1 - np as i64 + k as i64; if j < 0 { -1 } else { seq[j as usize] as i64 } }).collect();
-            let rows = hp.ple_rows(&hp.ple_ctx(seq[e - 1] as i64, &prev));
+            let (mut prev, mut rbuf) = ([0i64; 8], [0u32; 64]);
+            for k in 0..np { let j = e as i64 - 1 - np as i64 + k as i64; prev[k] = if j < 0 { -1 } else { seq[j as usize] as i64 }; }
+            let rows = &mut rbuf[..hp.ple_heads()];
+            hp.ple_rows_into(seq[e - 1] as i64, &prev[..np], rows);
             for (hh, &r) in rows.iter().enumerate() {
                 if r as u64 >= self.nrows { bail!("PLE row {r} out of range"); }
                 let off = (self.base + r as u64 * rb as u64) as i64;

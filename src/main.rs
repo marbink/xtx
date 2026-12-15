@@ -25,6 +25,7 @@ mod qwen4;
 mod q4model;
 mod q4ple;
 mod q4cmd;
+mod dtest;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
 use hip::{DevBuf, Hip};
@@ -135,6 +136,9 @@ fn main() -> Result<()> {
         Some("fdx-sel-test") => ktest::fdx_sel_test(&a),
         Some("hcpf-test") => ktest::hcpf_test(&a, pos[2]),
         Some("pfx-test") => ktest::pfx_test(&a),
+        Some("wmma-rate") => ktest::wmma_rate(&a),
+        Some("q8i8-bench") => ktest::q8i8_bench(&a, pos[2], pos[3]),
+        Some("f16epi-test") => ktest::f16epi_test(&a),
         Some("argmax-bench") => ktest::argmax_bench(&a),
         Some("route-bench") => ktest::route_bench(&a),
         Some("gdn-bench") => ktest::gdn_bench(&a),
@@ -157,6 +161,8 @@ fn main() -> Result<()> {
         Some("spec-check") => model::spec::spec_check(&a, &a[2]),
         Some("sample-test") => model::spec::sample_test(&a),
         Some("gemvb-test") => model::spec::gemvb_test(&a, &a[2]),
+        Some("scsel-test") => dtest::scsel_test(&a),
+        Some("gdno-test") => dtest::gdno_test(&a),
         _ => bail!("{USAGE}"),
     }
 }

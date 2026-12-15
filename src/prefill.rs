@@ -59,6 +59,15 @@ pub struct PK {
     pub gout: Kernel,
     pub copy_row: Kernel,
     pub wmma_test: Kernel,
+    /// XTX_Q4_Q8I8 (opt-in, not bit-identical): activation quantisation (q8x_quant), int8 WMMA Q8_0 GEMMs keyed (bm, swiglu
+    /// epilogue), WMMA rate probes f16 / iu8 / iu4 (`xtx wmma-rate`)
+    pub q8x_quant: Kernel,
+    gemm_i8: HashMap<(u32, bool), Kernel>,
+    pub wmma_rate: [Kernel; 3],
+    /// XTX_Q4_F16EPI (opt-in, not bit-identical): the default (pipelined, PL 1) GEMMs with an f16 output, keyed (type, bm), and the
+    /// f16-reading copies of their consumers (GDN qkvz: gdn_pre_b_h / gdn_ring_b_h / q4b_gdn_out_h; hc gate: q4b_mix4_h; MoE yd / ysh: q4b_hc_pre4w_h)
+    gemm_h: HashMap<(QType, u32), Kernel>,
+    pub gpre_h: Kernel, pub ring_h: Kernel, pub gdn_out_h: Kernel, pub mix4_h: Kernel, pub hc_pre4w_h: Kernel,
 }
 
 /// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/prefill.hip), plus the Hadamard
@@ -159,6 +168,43 @@ pub fn gemm_bm256() -> bool {
     *V.get_or_init(|| std::env::var("XTX_Q4_GEMM_BM256").map(|v| v == "1").unwrap_or(false))
 }
 
+/// XTX_Q4_Q8I8 (default off; NOT bit-identical): prefill Q8_0 GEMMs on the int8 WMMA (v_wmma_i32_16x16x16_iu8) with the
+/// activation quantised per (token, 32-block) by q8x_quant (Q8_1-like, f32 scale). Value: "all" or a bit mask of sites:
+/// 1 attn_qkv, 2 attn_output, 4 ssm_out, 8 shared expert gate/up, 16 shared expert down, 32 hc down / inject (K 8192).
+/// Unset or 0 = off. Only Q8_0 weights are affected (other types keep the f16 path).
+pub fn q8i8_mask() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("XTX_Q4_Q8I8").unwrap_or_default().trim() {
+        "" | "0" => 0,
+        "all" => 63,
+        v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_Q8I8={v}: use all or a site bit mask (1..63)"); 0 }) & 63,
+    })
+}
+/// XTX_Q4_Q8I8 site bits
+pub const I8_QKV: u32 = 1;
+pub const I8_WO: u32 = 2;
+pub const I8_SSM_OUT: u32 = 4;
+pub const I8_SH_GU: u32 = 8;
+pub const I8_SH_DOWN: u32 = 16;
+pub const I8_HC_DOWN: u32 = 32;
+
+/// XTX_Q4_F16EPI (default off; NOT bit-identical, one f16 rounding of each stored value): GEMM outputs stored as f16 for DRAM-bound
+/// consumers. Value: "all" or a bit mask: 1 GDN qkvz projection (100 MB f32 per ubatch of 2048 -> gdn_pre / ring / gdn_out),
+/// 2 hc gate (hc up GEMM, 67 MB -> q4b_mix4), 4 MoE down rows yd (134 MB) + shared down ysh (17 MB) -> mode-9 hc_pre. A site
+/// falls back to f32 when its writer GEMM has no f16 kernel (XTX_Q4_DEQ_FAST / XTX_Q4_GEMM_PIPE not default) or a non-default
+/// consumer variant is selected (XTX_Q4_GDNPRE8, XTX_Q4_HCPF=0, XTX_Q4_HCPF_UPMIX=fused, XTX_Q4_HCDEFER, XTX_Q4_MIX4V, XTX_Q4_HCPRE_LDS).
+pub fn f16epi_mask() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("XTX_Q4_F16EPI").unwrap_or_default().trim() {
+        "" | "0" => 0,
+        "all" => 7,
+        v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_F16EPI={v}: use all or a bit mask (1..7)"); 0 }) & 7,
+    })
+}
+pub const F16_GDN: u32 = 1;
+pub const F16_GATE: u32 = 2;
+pub const F16_MOE: u32 = 4;
+
 /// f32 bits as a kernel argument
 pub fn fb(v: f32) -> i64 { v.to_bits() as i64 }
 pub fn null() -> *mut c_void { std::ptr::null_mut() }
@@ -172,7 +218,7 @@ impl PK {
     /// none, None = from XTX_Q4_GEMM_PIPE / XTX_GEMM_PROBE
     pub fn load_cfg(h: &Hip, fd: Option<bool>, pipe: Option<u32>) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
-        let (mut gemm, mut gemm_sw) = (HashMap::new(), HashMap::new());
+        let (mut gemm, mut gemm_sw, mut gemm_h) = (HashMap::new(), HashMap::new(), HashMap::new());
         // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
         // current one (registers double buffered); same arithmetic, same results
         // XTX_GEMM_PF = q6 (default: Q6_K only), 0 off, all (the other types gain nothing or lose 1-11 %, see docs/QWEN4.md 33)
@@ -193,6 +239,10 @@ impl PK {
                 let g = match probe { Some(c) if bm == 128 => format!("gemm_{kn}_m128_fd_x{c}"), _ => g };
                 gemm.insert((q, bm), h.kernel(&m, &g)?);
                 gemm_sw.insert((q, bm), h.kernel(&m, &gs)?);
+            }
+            // XTX_Q4_F16EPI: f16-output kernels exist for the default configuration (fast dequantisation + pipelining mask 1)
+            if pl == Some(1) && probe.is_none() {
+                for bm in [64u32, 128] { gemm_h.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}_fd_pl1_h", q.kname().unwrap()))?); }
             }
             // the 256-row tile with 64 x 64 wave tiles (plain GEMM; masks 1, 3, 11): used by PK::gemm, see gemm_bm256
             if let Some(v @ (1 | 3 | 11)) = pl { gemm.insert((q, 256), h.kernel(&m, &format!("gemm_{}_m256_fd_pl{v}", q.kname().unwrap()))?); }
@@ -246,7 +296,14 @@ impl PK {
             embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gscan_c: k("gdn_scan_c")?,
-            gdn_chunk_min: if std::env::var("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) { std::env::var("XTX_GDN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64) } else { usize::MAX }, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?, _m: m,
+            gdn_chunk_min: if std::env::var("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) { std::env::var("XTX_GDN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64) } else { usize::MAX }, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?,
+            q8x_quant: k("q8x_quant")?,
+            gemm_i8: [((64, false), "gemm_q8_0_m64_i8"), ((128, false), "gemm_q8_0_m128_i8"), ((64, true), "gemm_q8_0_m64_sw_i8"), ((128, true), "gemm_q8_0_m128_sw_i8")]
+                .iter().map(|(key, n)| Ok((*key, k(n)?))).collect::<Result<HashMap<_, _>>>()?,
+            wmma_rate: [k("wmma_rate_f16")?, k("wmma_rate_iu8")?, k("wmma_rate_iu4")?],
+            gemm_h, gpre_h: k("gdn_pre_b_h")?, ring_h: k("gdn_ring_b_h")?, gdn_out_h: k("q4b_gdn_out_h")?, mix4_h: k("q4b_mix4_h")?,
+            hc_pre4w_h: k("q4b_hc_pre4w_h")?,
+            _m: m,
         })
     }
 
@@ -268,6 +325,39 @@ impl PK {
         if gx == 0 { return Ok(()); }
         h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
             .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
+    }
+    /// XTX_Q4_F16EPI: an f16-output kernel exists for type q (None: not a quantised GEMM type) and tile rows bm
+    pub fn has_h(&self, q: Option<QType>, bm: u32) -> bool { q.map(|q| self.gemm_h.contains_key(&(q, bm))).unwrap_or(false) }
+    /// PK::gemm with an f16 output y (row stride ldy halves), XTX_Q4_F16EPI; bm 64 or 128 (no BM 256 variant)
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_h(&self, h: &Hip, q: QType, w: *mut c_void, estride: usize, k: usize, nrows: usize, x: *mut c_void, ldx: usize,
+                  xrows: *mut c_void, y: *mut c_void, ldy: usize, m: usize, tiles: *mut c_void, ntiles: *mut c_void, max_tiles: usize,
+                  bm: u32) -> Result<()> {
+        if nrows % 128 != 0 || k % 64 != 0 { bail!("gemm_h: nrows {nrows} % 128 or K {k} % 64 != 0"); }
+        let kern = self.gemm_h.get(&(q, bm)).with_context(|| format!("no f16-output gemm kernel for {q:?} bm {bm}"))?;
+        let gx = if tiles.is_null() { m.div_ceil(bm as usize) } else { max_tiles };
+        if gx == 0 { return Ok(()); }
+        h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
+            .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
+    }
+    /// XTX_Q4_Q8I8: x f16 [m][ldx] (k columns, k % 64 == 0) -> xq int8 [m][k] + xd f32 [m][k / 32] (per 32-block scale amax / 127)
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8x_quant(&self, h: &Hip, x: *mut c_void, ldx: usize, k: usize, m: usize, xq: *mut c_void, xd: *mut c_void) -> Result<()> {
+        if k % 64 != 0 { bail!("q8x_quant: K {k} % 64 != 0"); }
+        let n = m * k / 32;
+        if n == 0 { return Ok(()); }
+        h.run(&self.q8x_quant, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x).i32(ldx as i32).i32(k as i32).i32(m as i32).ptr(xq).ptr(xd))
+    }
+    /// XTX_Q4_Q8I8: dense Q8_0 GEMM on the int8 WMMA: y[r][n] = sum_b dw dx sum_k qw qx (xq / xd from q8x_quant over the same k);
+    /// sw: gate/up with the swiglu epilogue (W = [gate H | up H], y = f16 [m][ldy] halves, as gemm_sw)
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_i8(&self, h: &Hip, w: *mut c_void, k: usize, nrows: usize, xq: *mut c_void, xd: *mut c_void, y: *mut c_void, ldy: usize,
+                   m: usize, bm: u32, sw: bool) -> Result<()> {
+        if nrows % 128 != 0 || k % 64 != 0 { bail!("gemm_i8: nrows {nrows} % 128 or K {k} % 64 != 0"); }
+        let bm = if bm >= 128 { 128 } else { 64 };
+        if m == 0 { return Ok(()); }
+        h.run(&self.gemm_i8[&(bm, sw)], (m.div_ceil(bm as usize) as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i32(k as i32)
+            .ptr(xq).ptr(xd).ptr(y).i32(ldy as i32).i32(m as i32))
     }
     /// gate/up GEMM with the swiglu epilogue (gemm_*_sw, XTX_Q4_SWIGLU_EPI): W = [gate H rows | up H rows] (nrows = 2H),
     /// y16[r][d] = f16(silu(g) * u) (row stride ldy halves), bit for bit the gemm + swiglu_b pair; same tiles and arguments as gemm

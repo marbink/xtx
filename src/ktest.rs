@@ -1840,3 +1840,250 @@ pub fn pfx_test(a: &[String]) -> Result<()> {
     Ok(())
 }
 // ================================================================ end of the prefill non-GEMM block (2026-12-14)
+// ================================================================ prefill numerics block (2026-12-14): XTX_Q4_Q8I8 / XTX_Q4_F16EPI tests
+
+/// wmma-rate [--iters 4096] [--wg 1536]: issue rate of v_wmma_f32_16x16x16_f16, v_wmma_i32_16x16x16_iu8 and v_wmma_i32_16x16x16_iu4
+/// (wave32, 8 independent chains per wave, register operands, 256-thread workgroups). Prints T(FL)OP/s per type: on gfx1100
+/// the int8 GEMM path (XTX_Q4_Q8I8) can only beat the f16 one by its smaller loads / LDS traffic unless iu8 runs faster than f16.
+pub fn wmma_rate(a: &[String]) -> Result<()> {
+    let iters: usize = opt(a, "--iters").map(|v| v.parse().unwrap()).unwrap_or(4096);
+    let wg: usize = opt(a, "--wg").map(|v| v.parse().unwrap()).unwrap_or(1536);
+    let h = Hip::new()?;
+    let pk = PK::load(&h)?;
+    let mut seed = 3u64;
+    let inb: Vec<u8> = (0..32).flat_map(|_| ((lcg(&mut seed) * 1e9) as i32 as u32 & 0x3C003C00 | 0x01010101).to_le_bytes()).collect();
+    let din = h.alloc(128)?; h.h2d(&din, &inb)?;
+    let dout = h.alloc(256 * 4)?;
+    let (e0, e1) = (h.event()?, h.event()?);
+    for (i, nm) in ["f16 (v_wmma_f32_16x16x16_f16)", "iu8 (v_wmma_i32_16x16x16_iu8)", "iu4 (v_wmma_i32_16x16x16_iu4)"].iter().enumerate() {
+        let k = &pk.wmma_rate[i];
+        let run = || h.run(k, (wg as u32, 1, 1), 256, &mut Args::new().buf(&din).i32(iters as i32).buf(&dout));
+        run()?; h.sync()?;
+        let mut best = f64::MAX;
+        for _ in 0..5 { h.record(&e0)?; run()?; h.record(&e1)?; h.sync()?; best = best.min(h.elapsed(&e0, &e1)? as f64); }
+        let ops = (wg * 8) as f64 * iters as f64 * 8.0 * 16.0 * 16.0 * 16.0 * 2.0;
+        println!("wmma-rate {nm}: {best:.3} ms, {:.1} T(FL)OP/s ({} waves x {iters} x 8 WMMA)", ops / best / 1e9, wg * 8);
+    }
+    Ok(())
+}
+
+/// q8i8-bench <gguf> <Q8_0 tensor> [--m 2048] [--reps 5] [--bm 64,128] [--xdist normal|uniform|outlier] [--ref-rows 16]:
+/// XTX_Q4_Q8I8 microbenchmark: the default f16 GEMM (PK::gemm, the kernel the engine runs) against q8x_quant + gemm_q8_0_m*_i8 on
+/// the same weights (rows padded with zero to a multiple of 128) and inputs; times (best of reps x 5) and the error of the int8
+/// result against the f16 kernel (max |d|, rms(d) / rms(y)) and of both against an f64 host reference on --ref-rows sampled rows
+/// (x before its f16 rounding, w = d * q exactly). --xdist outlier: normal with 1 % of the channels x 20 (LLM-like activations).
+pub fn q8i8_bench(a: &[String], path: &str, name: &str) -> Result<()> {
+    let g = Gguf::open(path)?;
+    let t = g.tensor(name)?;
+    if t.qtype != QType::Q8_0 { bail!("q8i8-bench: {name} is {:?}, not Q8_0", t.qtype); }
+    let k = t.dims[0] as usize; let n = t.dims[1] as usize;
+    if t.dims.len() > 2 && t.dims[2] > 1 { bail!("q8i8-bench: 2-D tensors only"); }
+    let np = n.div_ceil(128) * 128;
+    let m: usize = opt(a, "--m").map(|v| v.parse().unwrap()).unwrap_or(2048);
+    let reps: usize = opt(a, "--reps").map(|v| v.parse().unwrap()).unwrap_or(5);
+    let refr: usize = opt(a, "--ref-rows").map(|v| v.parse().unwrap()).unwrap_or(16).min(m);
+    let dist = opt(a, "--xdist").unwrap_or("normal");
+    let bms: Vec<u32> = match opt(a, "--bm") { Some(v) => v.split(',').map(|s| s.parse().unwrap()).collect(), None => vec![64, 128] };
+    let h = Hip::new()?;
+    let pk = PK::load(&h)?;
+    let rb = (k / 32) * 34;
+    let wbytes = g.bytes(t);
+    let mut wpad = wbytes[..n * rb].to_vec(); wpad.resize(np * rb, 0);
+    let w = h.alloc(wpad.len())?; h.h2d(&w, &wpad)?;
+    let mut seed = 11u64;
+    let gauss = |s: &mut u64| -> f32 { let u1 = (lcg(s) * 0.5 + 0.5).max(1e-7); let u2 = lcg(s) * 0.5 + 0.5; (-2.0 * u1.ln()).sqrt() * (6.2831853 * u2).cos() };
+    let hot: Vec<bool> = (0..k).map(|c| (c * 2654435761usize) % 100 == 7).collect();
+    let xs: Vec<f32> = (0..m * k).map(|i| match dist {
+        "uniform" => lcg(&mut seed),
+        "outlier" => gauss(&mut seed) * if hot[i % k] { 20.0 } else { 1.0 },
+        _ => gauss(&mut seed),
+    }).collect();
+    let x = h.alloc(m * k * 2)?; h.h2d(&x, &f16_bytes(&xs))?;
+    let xq = h.alloc(m * k)?; let xd = h.alloc(m * k / 32 * 4)?;
+    let (y16, y8) = (h.alloc(m * np * 4)?, h.alloc(m * np * 4)?);
+    let (e0, e1) = (h.event()?, h.event()?);
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        for _ in 0..3 { f()?; }
+        let mut best = f64::MAX;
+        for _ in 0..reps { h.record(&e0)?; for _ in 0..5 { f()?; } h.record(&e1)?; h.sync()?; best = best.min(h.elapsed(&e0, &e1)? as f64 / 5.0); }
+        Ok(best)
+    };
+    let rdf = |b: &crate::hip::DevBuf| -> Result<Vec<f32>> { h.sync()?; let mut v = vec![0u8; m * np * 4]; h.d2h(&mut v, b)?; Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()) };
+    // f64 reference on sampled rows
+    let rows: Vec<usize> = (0..refr).map(|i| i * m / refr.max(1)).collect();
+    let wf: Vec<f32> = {
+        let mut o = vec![0f32; n * k];
+        for r in 0..n { for b in 0..k / 32 {
+            let blk = &wbytes[r * rb + b * 34..r * rb + b * 34 + 34];
+            let d = crate::qwen4::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            for j in 0..32 { o[r * k + b * 32 + j] = d * (blk[2 + j] as i8) as f32; }
+        } }
+        o
+    };
+    let yref: Vec<f64> = rows.iter().flat_map(|&r| { let xr = &xs[r * k..(r + 1) * k]; let wf = &wf; (0..n).map(move |c| (0..k).map(|i| wf[c * k + i] as f64 * xr[i] as f64).sum::<f64>()) }).collect();
+    let rel_ref = |y: &[f32]| -> (f64, f64) {
+        let (mut se, mut sr, mut mx) = (0f64, 0f64, 0f64);
+        for (ri, &r) in rows.iter().enumerate() { for c in 0..n { let e = y[r * np + c] as f64 - yref[ri * n + c]; se += e * e; sr += yref[ri * n + c].powi(2); mx = mx.max(e.abs()); } }
+        ((se / sr.max(1e-30)).sqrt(), mx)
+    };
+    println!("q8i8-bench {name} Q8_0 K={k} N={n} (padded {np}) M={m} x={dist}");
+    let tq = time(&mut || pk.q8x_quant(&h, x.ptr, k, k, m, xq.ptr, xd.ptr))?;
+    println!("  q8x_quant: {tq:.3} ms ({:.0} GB/s on {:.1} MB)", (m * k * 2 + m * k + m * k / 8) as f64 / tq / 1e6, (m * k * 2 + m * k + m * k / 8) as f64 / 1e6);
+    for bm in bms {
+        let flops = 2.0 * m as f64 * k as f64 * np as f64;
+        let tf = time(&mut || pk.gemm(&h, QType::Q8_0, w.ptr, 0, k, np, x.ptr, k, null(), y16.ptr, np, m, null(), null(), 0, bm))?;
+        let ti = time(&mut || pk.gemm_i8(&h, w.ptr, k, np, xq.ptr, xd.ptr, y8.ptr, np, m, bm, false))?;
+        let (yf, yi) = (rdf(&y16)?, rdf(&y8)?);
+        let (mut md, mut sd, mut sy) = (0f64, 0f64, 0f64);
+        for r in 0..m { for c in 0..n { let (p, q) = (yf[r * np + c] as f64, yi[r * np + c] as f64); md = md.max((p - q).abs()); sd += (p - q).powi(2); sy += p * p; } }
+        let (ef, mf) = rel_ref(&yf); let (ei, mi) = rel_ref(&yi);
+        println!("  bm={bm}: f16 {tf:.3} ms ({:.1} TFLOP/s) | i8 {ti:.3} ms ({:.1} TFLOP/s), i8 + quant {:.3} ms: {:+.1} % (GEMM only {:+.1} %)",
+                 flops / tf / 1e9, flops / ti / 1e9, ti + tq, 100.0 * (ti + tq - tf) / tf, 100.0 * (ti - tf) / tf);
+        println!("         i8 vs f16 kernel: max |d| {md:.3e}, rms(d)/rms(y) {:.3e} | vs f64 ref ({} rows): f16 rel {ef:.3e} (max {mf:.3e}), i8 rel {ei:.3e} (max {mi:.3e})",
+                 (sd / sy.max(1e-30)).sqrt(), rows.len());
+    }
+    Ok(())
+}
+
+/// f16epi-test [--m 2048] [--reps 20] [--hsaco kernels/q4.hsaco] [--gguf G --tensors t1,t2,..]: XTX_Q4_F16EPI.
+/// (1) every f16-reading consumer copy against the kernel it replaces, fed with the same values (the old kernel gets the f16 values
+/// widened to f32): outputs must be BIT-IDENTICAL (so the only numerical change of the switch is the one f16 rounding of the stored
+/// GEMM output); median times old / new at --m (the DRAM saving). q4b_mix4 / q4b_hc_pre4w (mode 9) / q4b_gdn_out (q4.hsaco),
+/// gdn_pre_b / gdn_ring_b (prefill.hsaco). (2) with --gguf: for each tensor (2-D, or expert 0 of a 3-D one) the default GEMM
+/// (PK::gemm) against its f16-output kernel (gemm_*_fd_pl1_h): y16 must equal f16(y32) bit for bit; times.
+pub fn f16epi_test(a: &[String]) -> Result<()> {
+    use std::ffi::c_void;
+    let m: usize = opt(a, "--m").map(|v| v.parse()).transpose()?.unwrap_or(2048);
+    let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(20);
+    let h = Hip::new()?;
+    let pk = PK::load(&h)?;
+    let q4m = h.load_module(&std::fs::read(opt(a, "--hsaco").unwrap_or("kernels/q4.hsaco"))?)?;
+    let (e0, e1) = (h.event()?, h.event()?);
+    let rd = |p: *mut c_void, n: usize| -> Result<Vec<u8>> { h.sync()?; let mut v = vec![0u8; n]; h.d2h_ptr(&mut v, p)?; Ok(v) };
+    let time = |f: &dyn Fn() -> Result<()>| -> Result<f64> {
+        f()?; h.sync()?;
+        let mut v = vec![];
+        for _ in 0..reps { h.record(&e0)?; f()?; h.record(&e1)?; h.event_sync(&e1)?; v.push(h.elapsed(&e0, &e1)? as f64 * 1e3); }
+        v.sort_by(|x, y| x.partial_cmp(y).unwrap()); Ok(v[v.len() / 2])
+    };
+    let mut seed = 5u64;
+    // f16 values (as f16 bytes and as the same values in f32 bytes)
+    let hv = |n: usize, s: &mut u64, sc: f32| -> (Vec<u8>, Vec<u8>) {
+        let h16: Vec<u16> = (0..n).map(|_| f32_to_f16(lcg(s) * sc)).collect();
+        (h16.iter().flat_map(|v| v.to_le_bytes()).collect(), h16.iter().flat_map(|v| crate::qwen4::f16_to_f32(*v).to_le_bytes()).collect())
+    };
+    let fv = |n: usize, s: &mut u64, sc: f32| -> Vec<u8> { (0..n).flat_map(|_| (lcg(s) * sc).to_le_bytes()).collect() };
+    let up = |b: &[u8]| -> Result<crate::hip::DevBuf> { let d = h.alloc(b.len().max(4))?; h.h2d(&d, b)?; Ok(d) };
+    let mut bad = 0usize;
+    let mut report = |nm: &str, same: bool, t0: f64, t1: f64| {
+        if !same { bad += 1; }
+        println!("f16epi {nm:<34} {}  old {t0:8.1} us  new {t1:8.1} us  ({:+.1} %)", if same { "bit-identical" } else { "DIFFER" }, (t1 / t0 - 1.0) * 100.0);
+    };
+    const D: usize = 2048; const HD: usize = 8192;
+    // ---- hc mix: gate f32 vs f16
+    {
+        let (k0, k1) = (h.kernel(&q4m, "q4b_mix4")?, &pk.mix4_h);
+        let r = up(&fv(m * HD, &mut seed, 2.0))?; let scs = up(&fv(m * 4, &mut seed, 1.0))?; let nw = up(&fv(HD, &mut seed, 1.5))?;
+        let (g16, g32) = hv(m * HD, &mut seed, 6.0); let (g16, g32) = (up(&g16)?, up(&g32)?);
+        let outs: Vec<(crate::hip::DevBuf, crate::hip::DevBuf)> = (0..2).map(|_| Ok((h.alloc(m * D * 4)?, h.alloc(m * D * 2)?))).collect::<Result<_>>()?;
+        let run = |i: usize| -> Result<()> { h.run(if i == 0 { &k0 } else { k1 }, (m as u32, 1, 1), 256, &mut Args::new().buf(&r).buf(&scs).buf(&nw)
+            .buf(if i == 0 { &g32 } else { &g16 }).buf(&outs[i].0).buf(&outs[i].1)) };
+        let (t0, t1) = (time(&|| run(0))?, time(&|| run(1))?);
+        let same = rd(outs[0].0.ptr, m * D * 4)? == rd(outs[1].0.ptr, m * D * 4)? && rd(outs[0].1.ptr, m * D * 2)? == rd(outs[1].1.ptr, m * D * 2)?;
+        report("hc mix (q4b_mix4 / _h)", same, t0, t1);
+    }
+    // ---- mode-9 hc_pre: yd / ysh f32 vs f16
+    {
+        let (k0, k1) = (h.kernel(&q4m, "q4b_hc_pre4w")?, &pk.hc_pre4w_h);
+        let r0 = fv(m * HD, &mut seed, 2.0);
+        let rr: Vec<crate::hip::DevBuf> = (0..2).map(|_| h.alloc(m * HD * 4)).collect::<Result<_>>()?;
+        let (yd16, yd32) = hv(m * 8 * D, &mut seed, 3.0); let (yd16, yd32) = (up(&yd16)?, up(&yd32)?);
+        let (ys16, ys32) = hv(m * D, &mut seed, 3.0); let (ys16, ys32) = (up(&ys16)?, up(&ys32)?);
+        // pos_of: a permutation of the m * 8 rows (scattered, as the expert-grouped order)
+        let mut perm: Vec<i32> = (0..(m * 8) as i32).collect();
+        for i in (1..perm.len()).rev() { let j = ((lcg(&mut seed) * 0.5 + 0.5) * (i + 1) as f32) as usize % (i + 1); perm.swap(i, j); }
+        let pos_of = up(&perm.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let wts = up(&fv(m * 9, &mut seed, 0.3))?; let li = up(&fv(m * 384, &mut seed, 2.0))?; let nw = up(&fv(HD, &mut seed, 1.5))?;
+        let outs: Vec<(crate::hip::DevBuf, crate::hip::DevBuf)> = (0..2).map(|_| Ok((h.alloc(m * 16)?, h.alloc(m * HD * 2)?))).collect::<Result<_>>()?;
+        let run = |i: usize| -> Result<()> {
+            h.h2d(&rr[i], &r0)?;
+            h.run(if i == 0 { &k0 } else { k1 }, (m as u32, 1, 1), 1024, &mut Args::new().buf(&rr[i]).i32(9).ptr(crate::prefill::null())
+                .buf(if i == 0 { &yd32 } else { &yd16 }).buf(&pos_of).buf(&wts).buf(if i == 0 { &ys32 } else { &ys16 }).buf(&li).buf(&nw)
+                .buf(&outs[i].0).buf(&outs[i].1).i64(crate::prefill::fb(1e-6)))
+        };
+        run(0)?; run(1)?;
+        let same = rd(rr[0].ptr, m * HD * 4)? == rd(rr[1].ptr, m * HD * 4)? && rd(outs[0].0.ptr, m * 16)? == rd(outs[1].0.ptr, m * 16)?
+            && rd(outs[0].1.ptr, m * HD * 2)? == rd(outs[1].1.ptr, m * HD * 2)?;
+        // timing without the h2d of R (R grows by the add each launch; fine for timing)
+        let runk = |i: usize| -> Result<()> { h.run(if i == 0 { &k0 } else { k1 }, (m as u32, 1, 1), 1024, &mut Args::new().buf(&rr[i]).i32(9).ptr(crate::prefill::null())
+                .buf(if i == 0 { &yd32 } else { &yd16 }).buf(&pos_of).buf(&wts).buf(if i == 0 { &ys32 } else { &ys16 }).buf(&li).buf(&nw)
+                .buf(&outs[i].0).buf(&outs[i].1).i64(crate::prefill::fb(1e-6))) };
+        let (t0, t1) = (time(&|| runk(0))?, time(&|| runk(1))?);
+        report("hc_pre mode 9 (q4b_hc_pre4w / _h)", same, t0, t1);
+    }
+    // ---- GDN: gdn_pre_b / gdn_ring_b (prefill.hsaco) and q4b_gdn_out (q4.hsaco) over an f32 vs f16 qkvz
+    {
+        let ld = 12288usize;
+        let (q16, q32) = hv(m * ld, &mut seed, 1.5); let (q16, q32) = (up(&q16)?, up(&q32)?);
+        let ring0 = fv(8 * 8192, &mut seed, 1.5);
+        let rings: Vec<crate::hip::DevBuf> = (0..2).map(|_| h.alloc(8 * 8192 * 4)).collect::<Result<_>>()?;
+        let convw = up(&fv(8192 * 4, &mut seed, 0.7))?; let ab = up(&fv(m * 128, &mut seed, 4.0))?; let dtb = up(&fv(32, &mut seed, 2.0))?;
+        let ssa = up(&(0..32).flat_map(|_| (-0.1 - 4.0 * (lcg(&mut seed) + 1.0)).to_le_bytes()).collect::<Vec<u8>>())?;
+        let posb = up(&1001i32.to_le_bytes())?;
+        let sizes = [m * 2048 * 4, m * 2048 * 4, m * 16 * 4, m * 4096 * 4, m * 32 * 4, m * 32 * 4];
+        let outs: Vec<Vec<crate::hip::DevBuf>> = (0..2).map(|_| sizes.iter().map(|&n| h.alloc(n)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
+        for r in &rings { h.h2d(r, &ring0)?; }
+        let pre = |i: usize| -> Result<()> {
+            let o = &outs[i];
+            h.run(if i == 0 { &pk.gpre } else { &pk.gpre_h }, (m as u32, 1, 1), 640, &mut Args::new().buf(if i == 0 { &q32 } else { &q16 }).i32(ld as i32)
+                .buf(&rings[i]).buf(&convw).buf(&posb).buf(&ab).i32(128).buf(&dtb).buf(&ssa).buf(&o[0]).buf(&o[1]).buf(&o[2]).buf(&o[3]).buf(&o[4]).buf(&o[5])
+                .i64(crate::prefill::fb(1e-6)))
+        };
+        let ring = |i: usize| -> Result<()> { h.run(if i == 0 { &pk.ring } else { &pk.ring_h }, (32, 1, 1), 256, &mut Args::new().buf(if i == 0 { &q32 } else { &q16 })
+            .i32(ld as i32).buf(&rings[i]).buf(&posb).i32(m as i32)) };
+        pre(0)?; pre(1)?;
+        let mut same = true;
+        for (j, &n) in sizes.iter().enumerate() { same &= rd(outs[0][j].ptr, n)? == rd(outs[1][j].ptr, n)?; }
+        let (t0, t1) = (time(&|| pre(0))?, time(&|| pre(1))?);
+        report("gdn_pre (gdn_pre_b / _h)", same, t0, t1);
+        ring(0)?; ring(1)?;
+        let same = rd(rings[0].ptr, 8 * 8192 * 4)? == rd(rings[1].ptr, 8 * 8192 * 4)?;
+        let (t0, t1) = (time(&|| ring(0))?, time(&|| ring(1))?);
+        report("gdn ring (gdn_ring_b / _h)", same, t0, t1);
+        let k0 = h.kernel(&q4m, "q4b_gdn_out")?;
+        let o = up(&fv(m * 4096, &mut seed, 3.0))?; let nw = up(&fv(128, &mut seed, 1.5))?;
+        let go: Vec<crate::hip::DevBuf> = (0..2).map(|_| h.alloc(m * 4096 * 2)).collect::<Result<_>>()?;
+        let gout = |i: usize| -> Result<()> { h.run(if i == 0 { &k0 } else { &pk.gdn_out_h }, ((m * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().buf(&o)
+            .buf(if i == 0 { &q32 } else { &q16 }).i32(ld as i32).buf(&nw).buf(&go[i]).i64(crate::prefill::fb(1e-6)).i32(m as i32)) };
+        gout(0)?; gout(1)?;
+        let same = rd(go[0].ptr, m * 4096 * 2)? == rd(go[1].ptr, m * 4096 * 2)?;
+        let (t0, t1) = (time(&|| gout(0))?, time(&|| gout(1))?);
+        report("gdn out (q4b_gdn_out / _h)", same, t0, t1);
+    }
+    // ---- (2) GEMM f16 epilogue against f16(f32 epilogue)
+    if let (Some(path), Some(names)) = (opt(a, "--gguf"), opt(a, "--tensors")) {
+        let g = Gguf::open(path)?;
+        for name in names.split(',') {
+            let t = g.tensor(name)?;
+            let ne = t.dims.get(2).copied().unwrap_or(1) as usize;
+            let (k, n) = (t.dims[0] as usize, t.dims[1] as usize);
+            let eb = t.n_bytes() as usize / ne;
+            let w = up(&g.bytes(t)[..eb])?;
+            let x = up(&f16_bytes(&(0..m * k).map(|_| lcg(&mut seed)).collect::<Vec<f32>>()))?;
+            let (y32, y16) = (h.alloc(m * n * 4)?, h.alloc(m * n * 2)?);
+            for bm in [64u32, 128] {
+                if !pk.has_h(Some(t.qtype), bm) { println!("f16epi gemm {name}: no f16-output kernel for {:?} (XTX_Q4_DEQ_FAST / XTX_Q4_GEMM_PIPE not default)", t.qtype); break; }
+                let r32 = || pk.gemm(&h, t.qtype, w.ptr, 0, k, n, x.ptr, k, null(), y32.ptr, n, m, null(), null(), 0, bm);
+                let r16 = || pk.gemm_h(&h, t.qtype, w.ptr, 0, k, n, x.ptr, k, null(), y16.ptr, n, m, null(), null(), 0, bm);
+                r32()?; r16()?;
+                let a32 = rd(y32.ptr, m * n * 4)?; let a16 = rd(y16.ptr, m * n * 2)?;
+                let want: Vec<u8> = a32.chunks_exact(4).flat_map(|c| f32_to_f16(f32::from_le_bytes(c.try_into().unwrap()).clamp(-65504.0, 65504.0)).to_le_bytes()).collect();
+                let (t0, t1) = (time(&r32)?, time(&r16)?);
+                report(&format!("gemm {:?} {}x{} K {k} bm {bm}", t.qtype, m, n), want == a16, t0, t1);
+            }
+        }
+    }
+    if bad > 0 { bail!("f16epi-test: {bad} comparisons differ"); }
+    println!("f16epi-test: all consumer copies bit-identical on f16-representable inputs");
+    Ok(())
+}
