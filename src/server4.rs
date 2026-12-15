@@ -680,7 +680,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             if dvn > 0 { *sh.dv.lock().unwrap() = json!({"enabled": true, "adaptive": false, "n": dvn, "prompt_mix": dv_prompt, "ranked_file": argv(a, &["--draft-vocab-file"])}); }
             dh
         };
-        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
+        let sp = Spec4::new(&m, &h, nd, graphs)?.with_draft(dh)?.with_policy(a, MTP_ADAPTIVE_DEFAULT)?.with_ngram(a)?.with_tool_depth(k.tc as i32, k.tce as i32);
         println!("mtp: {nd} drafts per round ({})", sp.pol.describe());
         Some(sp)
     } else { None };
@@ -710,6 +710,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "draft_vocab": spec.as_ref().and_then(|s| s.dh.as_ref()).map(|d| d.n).unwrap_or(0), "draft_vocab_adaptive": dv.is_some(),
         "draft_vocab_prompt": dv_prompt, "mtp_adaptive": spec.as_ref().map(|s| s.pol.describe()),
+        "kv": m.kv.describe(),
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let protect = crate::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false, protect,
@@ -721,7 +722,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
     *sh.stats.cfg.lock().unwrap() = json!({"arch": "qwen4exp", "ctx": ctx, "ub": ub, "mtp": nd, "mtp_policy": e.spec.as_ref().map(|s| s.pol.describe()),
-        "cache_ram_mb": cache_ram, "snapshots": nsnap, "anchors": e.ac.on, "ngram": e.spec.as_ref().map(|s| s.ng.is_some()).unwrap_or(false),
+        "kv": m.kv.describe(), "cache_ram_mb": cache_ram, "snapshots": nsnap, "anchors": e.ac.on, "ngram": e.spec.as_ref().map(|s| s.ng.is_some()).unwrap_or(false),
         "ngram_desc": e.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| n.describe()), "host_page_mb": HPAGE >> 20});
     sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);

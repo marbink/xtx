@@ -74,7 +74,7 @@ pub struct PK {
 /// rotations llama.cpp applies to quantised caches (K and Q by H_256 when K is q8_0, V by H_64 when V is q8_0)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvFmt { pub kq8: bool, pub vq8: bool, pub krot: bool, pub vrot: bool, pub vq4: bool }
-impl Default for KvFmt { fn default() -> Self { KvFmt { kq8: false, vq8: false, krot: false, vrot: false, vq4: false } } }
+impl Default for KvFmt { fn default() -> Self { KvFmt { kq8: false, vq8: true, krot: false, vrot: true, vq4: false } } }
 impl KvFmt {
     pub fn new(kq8: bool, vq8: bool, rot: bool) -> Self { KvFmt { kq8, vq8, krot: kq8 && rot, vrot: vq8 && rot, vq4: false } }
     /// V cache in q4 (OPT-14b: 4-bit values, 32-dim f16 scales; K f16 or q8_0): data ctx * 128 + scales ctx * 16 bytes per head
@@ -90,7 +90,7 @@ impl KvFmt {
         format!("K {} V {}{}", Self::name(self.kq8), if self.vq4 { "q4" } else { Self::name(self.vq8) },
                 if self.krot || self.vrot { format!(" (Hadamard rotation{}{})", if self.krot { " K/Q H256" } else { "" }, if self.vrot { " V H64" } else { "" }) } else { String::new() })
     }
-    /// --kv-type f16|q8_0 (both), -ctk/--cache-type-k, -ctv/--cache-type-v (llama.cpp spelling), --kv-rot on|off
+    /// --kv-type f16|q8_0 (both), -ctk/--cache-type-k (default f16), -ctv/--cache-type-v (default q8_0), --kv-rot on|off
     /// (default on, as llama.cpp; env LLAMA_ATTN_ROT_DISABLE=1 also disables it)
     pub fn from_args(a: &[String]) -> anyhow::Result<Self> {
         let get = |names: &[&str]| -> Option<String> { a.iter().position(|x| names.contains(&x.as_str())).and_then(|i| a.get(i + 1)).cloned() };
@@ -98,7 +98,7 @@ impl KvFmt {
         let both = get(&["--kv-type"]).map(|v| parse(&v)).transpose()?;
         let k = get(&["-ctk", "--cache-type-k"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false);
         let vq4 = matches!(get(&["-ctv", "--cache-type-v"]).as_deref(), Some("q4_0") | Some("q4"));
-        let v = if vq4 { false } else { get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false) };
+        let v = if vq4 { false } else { get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(true) };
         let env_off = std::env::var("LLAMA_ATTN_ROT_DISABLE").ok().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
         let rot = match get(&["--kv-rot"]).as_deref() { Some("on") | Some("1") => true, Some("off") | Some("0") => false, Some(x) => anyhow::bail!("--kv-rot {x}: on|off"), None => !env_off };
         let f = Self::new(k, v, rot);
@@ -107,7 +107,7 @@ impl KvFmt {
 }
 
 static KV_FMT: std::sync::OnceLock<KvFmt> = std::sync::OnceLock::new();
-/// process-wide KV cache format (set once from the command line by main; default f16)
+/// process-wide KV cache format (set once from the command line by main; default K f16 + V q8_0)
 pub fn set_kv_fmt(k: KvFmt) { let _ = KV_FMT.set(k); }
 pub fn kv_fmt() -> KvFmt { KV_FMT.get().copied().unwrap_or_default() }
 
@@ -502,5 +502,24 @@ impl PK {
         h.run(&self.prep_b, (18, t as u32, 1), 256, &mut Args::new().ptr(qkv).i32(ld as i32).ptr(qn).ptr(kn).ptr(kc).ptr(vc).ptr(posp)
             .i32(ctx as i32).ptr(q16).i64(fb(qscale)).i64(fb(eps)).i64(fb(theta_scale)).i32(n_rot as i32).i64(kv.hsk(ctx) as i64)
             .i64(kv.hsv(ctx) as i64).i32(kv.kq8 as i32).i32(if kv.vq4 { 2 } else { kv.vq8 as i32 }).i32(kv.krot as i32).i32(kv.vrot as i32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn kv_fmt_defaults_to_hybrid_hq() {
+        let f = KvFmt::from_args(&args(&["xtx", "serve"])).unwrap();
+        assert_eq!(f.tag(), "hq");
+        assert!(!f.kq8 && f.vq8 && !f.krot && f.vrot);
+        let f16 = KvFmt::from_args(&args(&["xtx", "serve", "--kv-type", "f16"])).unwrap();
+        assert_eq!(f16.tag(), "hh");
+        let qq = KvFmt::from_args(&args(&["xtx", "serve", "--kv-type", "q8_0"])).unwrap();
+        assert_eq!(qq.tag(), "qq");
+        assert!(qq.kq8 && qq.vq8 && qq.krot && qq.vrot);
     }
 }

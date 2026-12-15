@@ -40,7 +40,7 @@ const USAGE: &str = "usage:
   xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
   xtx decode-bench <gguf> [--prompt id0,id1,.. | --tokens-file F] [--n N] [--runs R] [--pp-reps R] [--ctx C] [--ub 2048] [--mtp N] [DRAFT]
   xtx generate <gguf> --prompt-file F [--chat|--json] [--no-think] --n N [--ctx C] [--ub U] [--ignore-eos] [--mtp N] [DRAFT] [--ngram]
-  xtx serve <gguf> [--host 0.0.0.0] [--port 8080] [--ctx 131072] [--ub 2048] [--mtp 2] [--cache-ram 1024] [--snapshots 4] [--alias NAME] [DRAFT]
+  xtx serve <gguf> [--host 0.0.0.0] [--port 8080] [--ctx 131072] [--ub 2048] [--mtp 3] [--mtp-adaptive on|off] [--cache-ram 1024] [--snapshots 4] [--alias NAME] [DRAFT]
   xtx tokenize <gguf> (--text T | --file F | --cases C.json) [--no-special]
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]
   xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
@@ -52,7 +52,7 @@ const USAGE: &str = "usage:
   xtx mtp-sim ...
   xtx draft-vocab <gguf> ... | draft-vocab-sim <gguf> ... | draft-vocab-export <gguf> ...
   xtx parse-test --cases F.json | parse-stream ... | chat4 ... | grammar-dump ... | grammar-test ...
-  KV cache (every model command): --kv-type f16|q8_0 (default f16), or -ctk/-ctv f16|q8_0 separately; --kv-rot on|off";
+  KV cache (every model command): default hybrid -ctk f16 -ctv q8_0; override with --kv-type f16|q8_0 or -ctk/-ctv separately; --kv-rot on|off";
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();

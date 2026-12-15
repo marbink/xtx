@@ -25,8 +25,8 @@ Measured at 32k / 96k (`ctx 131072`, `--ple on --ub 2048 --mtp 2`, `--pp-reps 3`
 
 | KV Mode | Flags | 131k KV VRAM | 32k / 96k Warm PP | 32k / 96k MTP2 TG | 32k PPL (`ΔPPL`) | Mean KL | Top-1 Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **FP16 (default)** | `-ctk f16 -ctv f16` | 2816 MB | 7296 / 6963 tok/s | 293.0 / 240.6 tok/s | 7.5855 *(ref)* | — | 100.0% |
-| **Hybrid K f16 + V q8_0** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7007** tok/s | **296.1** / **252.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
+| **FP16** | `-ctk f16 -ctv f16` | 2816 MB | 7296 / 6963 tok/s | 293.0 / 240.6 tok/s | 7.5855 *(ref)* | — | 100.0% |
+| **Hybrid K f16 + V q8_0 (default)** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7007** tok/s | **296.1** / **252.2** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
 | **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 245.7 / 244.5 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
 
 Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/s FP16 WMMA peak, 2.7–3.8 µs hipGraph launch cost.
@@ -65,7 +65,8 @@ docker run -d --name qwen4 \
   -m /models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
   --alias Qwen4-35B-A3B-UD-IQ3_XXS --host 0.0.0.0 --port 8080 \
   -c 131072 -ub 2048 -b 2048 -np 1 --jinja \
-  --spec-type draft-mtp --spec-draft-n-max 2 \
+  --spec-type draft-mtp --spec-draft-n-max 3 --mtp-adaptive on \
+  -ctk f16 -ctv q8_0 \
   --cache-ram 1024 --budget-mb 23500
 ```
 

@@ -617,15 +617,15 @@ fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: 
 #[path = "server4.rs"]
 mod q4srv;
 
-/// Qwen4 draft count: --spec-draft-n-max N (default 2), 0 with --spec-type none
+/// Qwen4 draft count: --spec-draft-n-max N (default 3, paired with --mtp-adaptive on), 0 with --spec-type none
 fn nd_q4(a: &[String]) -> Result<usize> {
     if argv(a, &["--spec-type"]).as_deref() == Some("none") { return Ok(0); }
-    Ok(argv(a, &["--spec-draft-n-max", "--mtp", "--draft-max", "--draft"]).map(|v| v.parse()).transpose()?.unwrap_or(2))
+    Ok(argv(a, &["--spec-draft-n-max", "--mtp", "--draft-max", "--draft"]).map(|v| v.parse()).transpose()?.unwrap_or(3))
 }
 
 // ------------------------------------------------------------------------------------------------ CLI
 pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server --jinja -np 1 semantics). Flags (llama-server spelling accepted):
-  -m, --model PATH            GGUF (Qwen3.6-35B-A3B qwen35moe; or the first positional argument; env LLAMA_ARG_MODEL)
+  -m, --model PATH            GGUF (Qwen4-35B-A3B qwen4exp; or the first positional argument; env LLAMA_ARG_MODEL)
   --host ADDR                 bind address (default 0.0.0.0; env LLAMA_ARG_HOST)
   --port N                    port (default 8080; env LLAMA_ARG_PORT)
   -a, --alias NAME            model name reported by /v1/models and responses (default: file name; env LLAMA_ARG_ALIAS)
@@ -636,11 +636,10 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
   --mtp-adaptive off|on|step  Opt 7 draft count per round (default {MTPD}): on = the next round's nd in [--mtp-min, n-max]
                               maximises expected tokens per modelled round cost from moving averages of the per-depth
                               acceptance of this request (deterministic; outputs never change); off = always n-max
-  --mtp-min N                 smallest draft count of the adaptive policy (default 1)
-  --mtp-cost C0,C1,CPOS       round cost model in ms: C0 + C1 * drafts + CPOS * position/1024 (default 5.0,1.3,0.05 with
-                              the full draft head, 5.0,0.85,0.05 with --draft-vocab; --mtp-cost-compact for the latter
-                              only); --mtp-alpha / --mtp-relax / --mtp-prior
-                              tune the moving averages (0.15 / 0.05 / 0.8)
+  --mtp-min N                 smallest draft count of the adaptive policy (default 2 when max >= 2)
+  --mtp-cost C0,C1,CPOS       round cost model in ms: C0 + C1 * drafts + CPOS * position/1024 (default 3.85,1.75,0.020
+                              with compact draft head, 3.85,2.20,0.020 with full head); --mtp-alpha / --mtp-relax / --mtp-prior
+                              tune the moving averages (0.15 / 0.05 / 0.78)
   --cache-ram MB              host RAM for the prompt cache (default 1024; 0 = off; Qwen4: pinned at load)
   --snapshots N               device prompt-cache snapshots (default 4, ~71 MB each on the full model, allocated at load,
                               counted in --budget-mb)
@@ -677,8 +676,8 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               start. Suggested: a mounted directory, e.g. /state/draft_vocab.counts (tools/xtx_serve.sh). Env
                               XTX_ARG_DRAFT_VOCAB_STATE (the Docker image sets /state/draft_vocab.counts)
   -np, --parallel 1           only 1 slot is supported (requests queue)
-  --kv-type f16|q8_0          KV cache type of K and V (default f16); q8_0 = llama.cpp q8_0 blocks (32 dims, f16 scale),
-                              ~53% of the f16 VRAM. -ctk/--cache-type-k and -ctv/--cache-type-v set K and V separately
+  --kv-type f16|q8_0          KV cache type for both K and V (default hybrid: -ctk f16 -ctv q8_0); q8_0 = llama.cpp
+                              q8_0 blocks (32 dims, f16 scale). -ctk/--cache-type-k and -ctv/--cache-type-v set K and V separately
   --kv-rot on|off             Hadamard rotation of quantised K/V as llama.cpp (default on; env LLAMA_ATTN_ROT_DISABLE=1 = off)
   --jinja, -ngl N, -fa on, -lm dio      accepted for compatibility (xtx always behaves so)
   --log-requests              one line per request (sizes, finish, drafts; never content)
@@ -694,7 +693,7 @@ Endpoints: /v1/chat/completions, /completion, /v1/completions, /tokenize, /detok
   POST /draft-vocab/reset (forget the counts, re-rank from the seed). Request field \"xtx_draft_learn\": false = not counted.";
 
 /// Opt 7: draft-count policy of `xtx serve` when --mtp-adaptive is not given (env XTX_MTP_ADAPTIVE also applies)
-const MTP_ADAPTIVE_DEFAULT: &str = "off";
+const MTP_ADAPTIVE_DEFAULT: &str = "on";
 
 fn argv(a: &[String], names: &[&str]) -> Option<String> {
     for (i, x) in a.iter().enumerate() { if names.contains(&x.as_str()) { return a.get(i + 1).cloned(); } }
