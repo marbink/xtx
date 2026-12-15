@@ -4,6 +4,27 @@
 //! as the MTP drafts (the forced-draft path of `Spec::round`), so the emitted tokens never depend on this module; only
 //! the speed does.
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic hasher for integer n-gram keys (`u128`), avoiding SipHash overhead on 100k+ prompts.
+#[derive(Default)]
+struct FxHasher(u64);
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 { self.0 }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes { self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517cc1b727220a95); }
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        let lo = i as u64;
+        let hi = (i >> 64) as u64;
+        self.0 = (self.0.rotate_left(5) ^ lo).wrapping_mul(0x517cc1b727220a95);
+        self.0 = (self.0.rotate_left(5) ^ hi).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// cost model (ms) of the gate: a plain 1-row step, each extra verify row, one MTP round (fitted to current Qwen4 7900 XTX)
 #[derive(Clone, Copy, Debug)]
@@ -22,13 +43,18 @@ const SUFFIX_MAX_EXT: usize = 32;
 const RESP_RING_CAP: usize = 65_536;
 
 /// the most recent earlier occurrence of every k-gram (k <= 4, packed in a u128): continuation index = position after it
-struct Idx { k: usize, map: HashMap<u128, u32>, prev: Vec<u32>, upto: usize, chain: bool }
+struct Idx { k: usize, map: FxMap<u128, u32>, prev: Vec<u32>, upto: usize, chain: bool }
 fn key(g: &[i32]) -> u128 { g.iter().fold(0u128, |a, &t| (a << 32) | t as u32 as u128) }
 impl Idx {
-    fn new(k: usize, chain: bool) -> Self { Idx { k, map: HashMap::new(), prev: Vec::new(), upto: 0, chain } }
+    fn new(k: usize, chain: bool) -> Self { Idx { k, map: FxMap::default(), prev: Vec::new(), upto: 0, chain } }
     /// index every k-gram that ends at a position <= len - 2 of ctx (the query gram ending at len - 1 is not its own match)
     fn advance(&mut self, ctx: &[i32]) {
         let len = ctx.len();
+        let add = len.saturating_sub(self.upto + self.k);
+        if add > 0 {
+            self.map.reserve(add);
+            if self.chain { self.prev.reserve(add); }
+        }
         while self.upto + self.k + 1 <= len {
             let j = (self.upto + self.k) as u32;
             let old = self.map.insert(key(&ctx[self.upto..self.upto + self.k]), j).unwrap_or(0);
@@ -39,6 +65,11 @@ impl Idx {
     /// index every valid k-gram in a cross-turn response buffer (skipping sentinel < 0 boundaries)
     fn advance_resp(&mut self, buf: &[i32]) {
         let len = buf.len();
+        let add = len.saturating_sub(self.upto + self.k);
+        if add > 0 {
+            self.map.reserve(add);
+            if self.chain { self.prev.reserve(add); }
+        }
         while self.upto + self.k < len {
             let g = &buf[self.upto..self.upto + self.k];
             let next_tok = buf[self.upto + self.k];
@@ -100,6 +131,9 @@ pub struct NgDraft {
     idx: Vec<Idx>,
     /// the context the index was built on (committed tokens + the pending one)
     ctx: Vec<i32>,
+    /// force a full prefix comparison on the next `sync()` (set by `reset()` across requests so multi-turn
+    /// prefix extensions reuse `idx` incrementally while edited/different prompts trigger a clean rebuild)
+    check_full: bool,
     /// PEAK-4: persistent cross-turn assistant response ring & index (preserved across `reset()`)
     pub suffix: bool,
     resp_buf: Vec<i32>,
@@ -131,7 +165,7 @@ impl NgDraft {
     pub fn with_kmin(d: usize, kmax: usize, kmin: usize, cost: NgCost) -> Self {
         let kmax = kmax.clamp(1, 4);
         let kmin = kmin.clamp(1, kmax);
-        NgDraft { idx: (kmin..=kmax).rev().map(|k| Idx::new(k, false)).collect(), ctx: vec![],
+        NgDraft { idx: (kmin..=kmax).rev().map(|k| Idx::new(k, false)).collect(), ctx: vec![], check_full: false,
                   suffix: false, resp_buf: vec![], resp_idx: (kmin..=kmax).rev().map(|k| Idx::new(k, true)).collect(),
                   d: d.clamp(1, 7), cost, always: false, ema: 1.0, mtp_tpr: 2.59,
                   ng_rounds: 0, mtp_rounds: 0, ng_tokens: 0, mtp_tokens: 0, hist: [0; 8], tot: [0; 4], pending_prop: vec![], used: false, rng: 1 }
@@ -166,11 +200,10 @@ impl NgDraft {
         format!("n-gram drafting: D {}, k {}..{}, {}{} (plain {} ms, row {} ms, MTP round {} ms)", self.d, self.idx[0].k, self.idx.last().map(|i| i.k).unwrap_or(0),
                 if self.always { "ALWAYS (gate off)" } else { "gated" }, if self.suffix { ", suffix+cross-turn" } else { "" }, self.cost.plain, self.cost.row, self.cost.mtp_round)
     }
-    /// start of a generation (preserves cross-turn `resp_buf`/`resp_idx` when `suffix` is enabled)
+    /// start of a generation: keep `idx`/`ctx` so multi-turn prefix extensions update incrementally in `sync()`
+    /// (verified via full prefix compare on first `sync()`), and preserve cross-turn `resp_buf`/`resp_idx`
     pub fn reset(&mut self) {
-        let ch = self.suffix;
-        for i in self.idx.iter_mut() { *i = Idx::new(i.k, ch); }
-        self.ctx.clear();
+        self.check_full = true;
         self.ema = 1.0; self.mtp_tpr = 2.59;
         self.ng_rounds = 0; self.mtp_rounds = 0; self.ng_tokens = 0; self.mtp_tokens = 0; self.hist = [0; 8];
         self.pending_prop.clear(); self.used = false;
@@ -198,7 +231,9 @@ impl NgDraft {
         // W2 (roadmap section 17): within a generation hist only grows (reset() at every start), so the check compares the last
         // 64 tokens and every 1024th token instead of the whole prefix (O(1) per round; the full compare cost ~20-40 us at 128k).
         // XTX_Q4_NGSYNC_FULL=1: the full compare. The drafts are verified exactly either way (the output cannot change).
-        let ok = m >= 1 && m <= n && if ngsync_full() { self.ctx[..m - 1] == hist[..m - 1] } else {
+        let full = self.check_full || ngsync_full();
+        self.check_full = false;
+        let ok = m >= 1 && m <= n && if full { self.ctx[..m - 1] == hist[..m - 1] } else {
             let e = m - 1;
             let t = e.saturating_sub(64);
             self.ctx[t..e] == hist[t..e] && (0..t).step_by(1024).all(|i| self.ctx[i] == hist[i])
@@ -391,5 +426,27 @@ mod tests {
         suf.record_response(&[7, 8, 10, 20, 30, 40, 77, 78, 79, 80]);
         let h_longer = [10, 20, 30, 40, 9, 9, 9, 9, 7, 8, 10, 20, 30];
         assert_eq!(suf.lookup(&h_longer, 40), vec![77, 78, 79, 80]);
+    }
+    #[test]
+    fn reset_reuses_index_on_append_and_rebuilds_on_edit() {
+        let mut suf = ng().with_suffix(true);
+        let turn1: Vec<i32> = (0..100).map(|i| (i * 7 + 3) % 29).collect();
+        let _ = suf.lookup(&turn1[..99], turn1[99]);
+        let prev_upto = suf.idx[0].upto;
+        suf.reset();
+        // Multi-turn append: exact prefix matches, so idx extends incrementally without losing prior entries
+        let mut turn2 = turn1.clone();
+        turn2.extend_from_slice(&[1, 2, 3, 4, 99, 98, 97, 96, 1, 2, 3]);
+        let p_inc = suf.lookup(&turn2, 4);
+        assert!(suf.idx[0].upto > prev_upto);
+        let mut fresh = ng().with_suffix(true);
+        assert_eq!(p_inc, fresh.lookup(&turn2, 4));
+        // Edited middle token in a new request: full check catches the divergence and rebuilds cleanly
+        suf.reset();
+        let mut edited = turn2.clone();
+        edited[10] ^= 12345;
+        let p_ed = suf.lookup(&edited, 4);
+        let mut fresh2 = ng().with_suffix(true);
+        assert_eq!(p_ed, fresh2.lookup(&edited, 4));
     }
 }

@@ -1181,7 +1181,7 @@ impl Spec {
                             h.begin_capture()?;
                             let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
                             let g = h.end_capture()?;
-                            r?;
+                            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
                             self.g.insert(key, g);
                             captured += 1;
                         }
@@ -1195,7 +1195,7 @@ impl Spec {
                                 h.begin_capture()?;
                                 let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
                                 let g = h.end_capture()?;
-                                r?;
+                                if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
                                 self.g.insert(key, g);
                                 captured += 1;
                             }

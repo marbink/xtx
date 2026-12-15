@@ -142,6 +142,11 @@ impl Big4K {
         })
     }
 
+    /// true when persistent MoE WMMA kernels exist for both buckets (BM 128 and 64) of `(q, mode)`
+    pub fn has_moe_persist(&self, q: Option<QType>, mode: u8) -> bool {
+        q.is_some_and(|qt| self.moe_persist.contains_key(&(qt, 128, mode)) && self.moe_persist.contains_key(&(qt, 64, mode)))
+    }
+
     /// Launch adaptive 2-bucket (128 -> 64) persistent work-stealing MoE WMMA
     /// mode: 0 = plain f32, 1 = plain f16, 2 = SwiGLU f16; ctr_base = 4 (for gate/up) or 8 (for down)
     #[allow(clippy::too_many_arguments)]

@@ -35,7 +35,7 @@ run_pp() {
     --tokens-file /w/out/bench_data/unique_110k.ids --prompt-len "$depth" \
     --ctx "$ctx" --ub 2048 --ple on --pp-reps "$reps" --n 1 --runs 1 --budget-mb 23500 \
     > "$OUT/pp_${depth}.log" 2>&1
-  grep -E "^(q4-big4:|prefill:|prefill reps:)" "$OUT/pp_${depth}.log"
+  grep -E "^(q4-opt:|prefill:|prefill reps:)" "$OUT/pp_${depth}.log"
 }
 run_pp 4096  8192   3
 run_pp 32768 40960  3

@@ -166,7 +166,7 @@ Host-RAM prompt cache (`--cache-ram 1024`):
 - **Control-token protection**: prevents user or tool text from injecting special tokens (`<|im_start|>`, `<|im_end|>`, `<tool_call>`).
 - **Grammar (`src/grammar4.rs`)**: enforces valid `<tool_call>` XML/JSON structure during generation.
 - **Verification commands**:
-  - `cargo test --release --locked` runs the Rust unit test suite (21 tests).
+  - `cargo test --release --locked` runs the Rust unit test suite (22 tests).
   - `./tools/bench_suite.sh <tag>` runs the reproducible zero-duplicate PP, TG, MTP parity, and 6-turn live server suite.
   - `xtx q4-forward <gguf> --tokens-file F --last 256 --dump DIR --names none` dumps reference logits for PPL, KL, and top-1 checks.
   - `xtx q4-sample-test <gguf>` checks sampled speculative distribution equivalence.

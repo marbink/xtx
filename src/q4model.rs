@@ -365,9 +365,10 @@ impl PX {
         let a = |n: usize| n.div_ceil(256) * 256;
         let gate_b = u * HD * if cfg.f16_gate { 2 } else { 4 };
         let proj_b = if cfg.f16_gdn { (u * 9216 * 4).max(u * 12288 * 2) } else { u * 12288 * 4 };
+        let mask_b = (u * ctx / 32).max(520 * 4);
         let pers = a(u * D * 4) * 3 + a(u * 8 * 4) + a(u * 9 * 4) + a(u * 16) + a(u * HD * 2) + a(u * 384 * 4) * 2 + a(u * 256 * 2)
             + a(gate_b) + a(u * D * 2) + a(proj_b) + a(u * 128 * 4) + a(u * 4096 * 2) + a(u * 257 * 4) + a(u * 8 * 4) * 2
-            + a(1024) * 2 + a((u * 8 / 64 + 260) * 12) + 256 + a(u * ctx / 32);
+            + a(1024) * 2 + a((u * 8 / 64 + 260) * 12) + 256 + a(mask_b);
         let tm = (a(u * D * 4) * 2 + a(u * 64) + a(u * 4096 * 4) + a(u * 128) * 2 + a(u * 4096 * 4))
             .max(a(u * 16 * 256 * 2) + a(u * 16 * 256 * 4) + a(u * 16 * 3 * 4) + a(u * 640 * 4) + a(u * 512 * 4) + a(PX_SB.min(u) * ctx))
             .max(a(u * HD * 4));
@@ -392,7 +393,8 @@ impl PX {
         let (li_a, li_f, lo16, gate, m16) = (c.take(u * 384 * 4), c.take(u * 384 * 4), c.take(u * 256 * 2), c.take(gate_b), c.take(u * D * 2));
         let (proj, ab, o16, rl) = (c.take(proj_b), c.take(u * 128 * 4), c.take(u * 4096 * 2), c.take(u * 257 * 4));
         let (ids, sorted, counts, cursor) = (c.take(u * 8 * 4), c.take(u * 8 * 4), c.take(1024), c.take(1024));
-        let (tiles, ntiles, mask) = (c.take((u * 8 / 64 + 260) * 12), c.take(256), c.take(u * ctx / 32));
+        let mask_b = (u * ctx / 32).max(520 * 4);
+        let (tiles, ntiles, mask) = (c.take((u * 8 / 64 + 260) * 12), c.take(256), c.take(mask_b));
         let mut t = C { base: bt.ptr, off: 0 };
         let (qn, kn, kq, v, eg, beta, o) = (t.take(u * D * 4), t.take(u * D * 4), t.take(u * 64), t.take(u * 4096 * 4), t.take(u * 128), t.take(u * 128), t.take(u * 4096 * 4));
         let mut t = C { base: bt.ptr, off: 0 };
@@ -737,7 +739,7 @@ impl<'g> Q4<'g> {
             f16_gate: fe & crate::prefill::F16_GATE != 0 && hcpf && !hcpf_f && !defer && !mix4v_on()
                 && run_layers.iter().all(|&il| has_h_both(layers[il].mix_a.up.q) && has_h_both(layers[il].mix_f.up.q))
                 && (!mtp || has_h_both(layers[nl].mix_a.up.q)),
-            f16_gdn: fe & crate::prefill::F16_GDN != 0 && run_layers.iter().all(|&il| layers[il].attn || has_h_both(layers[il].qkvz.q)),
+            f16_gdn: fe & crate::prefill::F16_GDN != 0 && !gdnpre8_on() && run_layers.iter().all(|&il| layers[il].attn || has_h_both(layers[il].qkvz.q)),
             f16_moe: fe & crate::prefill::F16_MOE != 0 && hcpf && !defer && !hcpre_lds_on()
                 && run_layers.iter().all(|&il| has_h_both(layers[il].down.q) && has_h_both(layers[il].down_sh.q)),
             swiglu_epi: swiglu_epi_on(),
@@ -1784,7 +1786,8 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("moe_route").lt("moe").tok(u));
                 self.run(h, &pk.route, (u.div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.rl).i32(257).ptr(x.ids).ptr(x.wts).i32(u as i32))?;
                 let np = (u * 8) as i32;
-                let moe_pers = crate::big4::moe_persist_on() && swiglu_epi_on();
+                let moe_pers = crate::big4::moe_persist_on() && swiglu_epi_on()
+                    && self.b4.has_moe_persist(ly.gu.q, 2) && self.b4.has_moe_persist(ly.down.q, if f16y { 1 } else { 0 });
                 self.run(h, &pk.count, ((u * 8).div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x.ids).i32(np).ptr(x.counts))?;
                 if moe_pers {
                     if crate::big4::moe_lpt_on() {
