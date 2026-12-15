@@ -2,9 +2,8 @@
 
 Single-GPU LLM inference engine for the **AMD Radeon RX 7900 XTX (RDNA3, `gfx1100`)** written in Rust + HIP C++, with an OpenAI-compatible server (`llama-server`-style CLI) and live `/stats` dashboard.
 
-Supported models (mixed-quantisation GGUF `UD-IQ3_XXS`, batch size 1):
-- **Qwen4-35B-A3B** (`qwen4exp`) — hybrid Gated DeltaNet + sparse attention (QSA), 256-expert MoE, 4 hyper-connection streams, SSD PLE table, MTP head (primary target).
-- **Qwen3.6-35B-A3B** (`qwen35moe`) — hybrid Gated DeltaNet + full attention, 256-expert MoE, MTP head.
+Supported model (mixed-quantisation GGUF `UD-IQ3_XXS`, batch size 1):
+- **Qwen4-35B-A3B** (`qwen4exp`) — hybrid Gated DeltaNet + sparse attention (QSA), 256-expert MoE, 4 hyper-connection streams, SSD PLE table, MTP head.
 
 Detailed design notes: [docs/QWEN4.md](docs/QWEN4.md) and [DESIGN.md](DESIGN.md).
 
@@ -24,7 +23,7 @@ Hardware ceilings on `gfx1100`: 917 GB/s measured read ceiling, 115–122 TFLOP/
 
 ## Architecture & Active Optimizations
 
-- **Decode (`gemv.hip`, `q4.hip`, `model.hip`)**
+- **Decode (`gemv.hip`, `q4.hip`)**
   - Wave32 `v_dot4_i32_iu8` GEMVs (batch-1 and fused batch 2–5 verify), reading 690–890 GB/s on large matrices.
   - Fused single-launch hyper-connection mixer + router (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`), fused routed + shared MoE (`XTX_Q4_MOEFUSE`), register-resident GDN + `ssm_beta_alpha` with Infinity Cache weight prefetch (`XTX_Q4_GDNPF`, `XTX_Q4_ATTPF`, `XTX_Q4_ABFUSE`).
   - Whole speculative round (draft, verify, sample, accept, GDN rollback replay) captured in one `hipGraph`.
@@ -54,7 +53,7 @@ docker run -d --name qwen4 \
   -v /path/to/models:/models:ro -v xtx-state:/state \
   xtx:latest serve \
   -m /models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
-  --alias qwen4-35b-a3b --host 0.0.0.0 --port 8080 \
+  --alias Qwen4-35B-A3B-UD-IQ3_XXS --host 0.0.0.0 --port 8080 \
   -c 131072 -ub 2048 -b 2048 -np 1 --jinja \
   --spec-type draft-mtp --spec-draft-n-max 2 \
   --cache-ram 1024 --budget-mb 23500
@@ -93,7 +92,7 @@ All active optimisations are enabled by default and can be toggled individually:
 
 ## Limitations
 
-- Targets `gfx1100` only; tested on `qwen4exp` and `qwen35moe` `UD-IQ3_XXS` GGUFs.
+- Targets `gfx1100` only; built specifically for **Qwen4-35B-A3B** (`qwen4exp`, `UD-IQ3_XXS` GGUF).
 - Single-slot server (`-np 1`); concurrent requests are queued.
 - `tool_choice: required` is treated as `auto`; `response_format` JSON-schema output is not implemented.
 - Qwen4 at `ctx 131072` uses ~22.7 GB VRAM and ~10.7 GiB SSD for the PLE shard.
@@ -101,5 +100,5 @@ All active optimisations are enabled by default and can be toggled individually:
 ## Layout & Acknowledgements
 
 - `src/` — Rust host, GGUF reader, HIP runtime (`hipGraph`), model/spec drivers, OpenAI server + `/stats`, tokenizer/chat/grammar, profiler.
-- `kernels/` — HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `model.hip`, `big4.hip`).
+- `kernels/` — HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `dequant.hip`, `prof.hip`).
 - `vendor/ggml-common.h` and the tokenizer/chat/grammar/quantisation semantics follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).

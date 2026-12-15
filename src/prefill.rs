@@ -270,12 +270,6 @@ impl PK {
             fattn_t.insert(tag, k(&format!("fattn_{tag}_t"))?);
             fdx.insert(tag, k(&format!("fdx_{tag}"))?);
         }
-        if crate::model::ic_nt("kv") {
-            // Infinity Cache study (XTX_IC=kv): decode / verify / draft attention K/V loads non-temporal
-            let im = h.load_module(&std::fs::read("kernels/prefill_ic.hsaco").context("kernels/prefill_ic.hsaco (run ./build.sh)")?)?;
-            for tag in ["hh", "qh", "hq", "qq"] { fdx.insert(tag, h.kernel(&im, &format!("fdx_{tag}"))?); }
-            std::mem::forget(im);
-        }
         let mut fattn_qsa = HashMap::new();
         let mut fdxs_sel = HashMap::new();
         for tag in ["hh", "qh", "hq", "qq", "hp", "qp"] {

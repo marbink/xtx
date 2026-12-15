@@ -182,11 +182,6 @@ impl<'g> Q4<'g> {
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
 
     fn gemvb(&self, h: &Hip, base: *mut c_void, m: &Mat, xq: *mut c_void, xd: *mut c_void, y: *mut c_void, nb: usize, xtok: usize) -> Result<()> {
-        if m.repacked {
-            let nt = self.ks.nt.get() && self.ks.ntrole.get();
-            self.launches.set(self.launches.get() + 1);
-            return self.b4.run_gemv_rp(h, m.q.unwrap(), p(base, m.off), 0, m.k, m.nrows, null(), 1, 0, xq, xd, xtok, y, m.nrows, m.nrows, nb, nt);
-        }
         let n = self.ks.gemvb_raw(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xq, xd, y, nb, xtok, m.nrows)?;
         self.launches.set(self.launches.get() + n);
         Ok(())
@@ -477,62 +472,19 @@ impl<'g> Q4<'g> {
         let ms = &ly.gu_sh;
         // profiler: the distinct routed experts of all 8 nb slots (vb.ids holds 8 BMAX ids) + the shared expert's bytes
         let _o = prof::op(|| Op::new("moe_gate_up").lt("moe").q(qname(&ly.gu)).experts(ly.gu.estride as u64, vb.ids.ptr, 8 * nb).bytes(wbytes(ms)).tok(nb));
-        if ly.gu.repacked || ms.repacked {
-            let nt = self.ks.nt.get() && self.ks.ntrole.get();
-            for tk in 0..nb {
-                if ly.gu.repacked {
-                    self.b4.run_gemv_rp(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows,
-                        p(vb.ids.ptr, tk * 8 * 4), 8, 0, p(vb.mq.ptr, tk * D), p(vb.md.ptr, tk * sz(D / 32)), D,
-                        p(vb.gu.ptr, tk * sz(8 * 1024)), 1024, 1024, 1, nt)?;
-                } else {
-                    let g1 = GemvArgs { w: p(base, ly.gu.off), k: ly.gu.k, nrows: ly.gu.nrows, expert_stride: ly.gu.estride, ids: p(vb.ids.ptr, tk * 8 * 4), nslots: 8, x_stride: 0 };
-                    let q = ly.gu.q.unwrap();
-                    self.ks.gemv_raw(h, q, QKernels::default_cfg(q, ly.gu.k), &g1, p(vb.mq.ptr, tk * D), p(vb.md.ptr, tk * sz(D / 32)), p(vb.gu.ptr, tk * sz(8 * 1024)))?;
-                }
-            }
-            if ms.repacked {
-                self.b4.run_gemv_rp(h, ms.q.unwrap(), p(base, ms.off), 0, ms.k, ms.nrows, null(), 1, 0, vb.mq.ptr, vb.md.ptr, D, vb.gus.ptr, ms.nrows, ms.nrows, nb, nt)?;
-            } else {
-                self.ks.gemvb_raw(h, ms.q.unwrap(), p(base, ms.off), ms.k, ms.nrows, vb.mq.ptr, vb.md.ptr, vb.gus.ptr, nb, D, ms.nrows)?;
-            }
-            self.launches.set(self.launches.get() + nb + 1);
+        let fused = self.ks.gemv_moe_shared_act(h, ly.gu.q.unwrap(), &ga(&ly.gu, D), vb.mq.ptr, vb.md.ptr, vb.gu.ptr, 3, ms.q.unwrap(), p(base, ms.off),
+            ms.k, ms.nrows, vb.mq.ptr, vb.md.ptr, vb.gus.ptr, nb, D, ms.nrows, vb.aq.ptr, vb.ad.ptr, vb.aqs.ptr, vb.ads.ptr, vb.amx.ptr)?;
+        if let Some(n) = fused { self.launches.set(self.launches.get() + n); } else {
+            let n = self.ks.gemv_moe_shared(h, ly.gu.q.unwrap(), &ga(&ly.gu, D), vb.mq.ptr, vb.md.ptr, vb.gu.ptr, 3, ms.q.unwrap(), p(base, ms.off),
+                ms.k, ms.nrows, vb.mq.ptr, vb.md.ptr, vb.gus.ptr, nb, D, ms.nrows)?;
+            self.launches.set(self.launches.get() + n);
             self.run(h, &vb.k.act_b, (9, 2, u), 256, &mut Args::new().buf(&vb.gu).buf(&vb.gus).buf(&vb.aq).buf(&vb.ad).buf(&vb.aqs).buf(&vb.ads))?;
-        } else {
-            let fused = self.ks.gemv_moe_shared_act(h, ly.gu.q.unwrap(), &ga(&ly.gu, D), vb.mq.ptr, vb.md.ptr, vb.gu.ptr, 3, ms.q.unwrap(), p(base, ms.off),
-                ms.k, ms.nrows, vb.mq.ptr, vb.md.ptr, vb.gus.ptr, nb, D, ms.nrows, vb.aq.ptr, vb.ad.ptr, vb.aqs.ptr, vb.ads.ptr, vb.amx.ptr)?;
-            if let Some(n) = fused { self.launches.set(self.launches.get() + n); } else {
-                let n = self.ks.gemv_moe_shared(h, ly.gu.q.unwrap(), &ga(&ly.gu, D), vb.mq.ptr, vb.md.ptr, vb.gu.ptr, 3, ms.q.unwrap(), p(base, ms.off),
-                    ms.k, ms.nrows, vb.mq.ptr, vb.md.ptr, vb.gus.ptr, nb, D, ms.nrows)?;
-                self.launches.set(self.launches.get() + n);
-                self.run(h, &vb.k.act_b, (9, 2, u), 256, &mut Args::new().buf(&vb.gu).buf(&vb.gus).buf(&vb.aq).buf(&vb.ad).buf(&vb.aqs).buf(&vb.ads))?;
-            }
         }
         let md = &ly.down_sh;
         let _o = prof::op(|| Op::new("moe_down").lt("moe").q(qname(&ly.down)).experts(ly.down.estride as u64, vb.ids.ptr, 8 * nb).bytes(wbytes(md)).tok(nb));
-        if ly.down.repacked || md.repacked {
-            let nt = self.ks.nt.get() && self.ks.ntrole.get();
-            for tk in 0..nb {
-                if ly.down.repacked {
-                    self.b4.run_gemv_rp(h, ly.down.q.unwrap(), p(base, ly.down.off), ly.down.estride, ly.down.k, ly.down.nrows,
-                        p(vb.ids.ptr, tk * 8 * 4), 8, 512, p(vb.aq.ptr, tk * 8 * 512), p(vb.ad.ptr, tk * sz(8 * 16)), 512,
-                        p(vb.y.ptr, tk * sz(8 * D)), D, D, 1, nt)?;
-                } else {
-                    let g1 = GemvArgs { w: p(base, ly.down.off), k: ly.down.k, nrows: ly.down.nrows, expert_stride: ly.down.estride, ids: p(vb.ids.ptr, tk * 8 * 4), nslots: 8, x_stride: 512 };
-                    let q = ly.down.q.unwrap();
-                    self.ks.gemv_raw(h, q, QKernels::default_cfg(q, ly.down.k), &g1, p(vb.aq.ptr, tk * 8 * 512), p(vb.ad.ptr, tk * sz(8 * 16)), p(vb.y.ptr, tk * sz(8 * D)))?;
-                }
-            }
-            if md.repacked {
-                self.b4.run_gemv_rp(h, md.q.unwrap(), p(base, md.off), 0, md.k, md.nrows, null(), 1, 0, vb.aqs.ptr, vb.ads.ptr, 512, vb.ysh.ptr, md.nrows, md.nrows, nb, nt)?;
-            } else {
-                self.ks.gemvb_raw(h, md.q.unwrap(), p(base, md.off), md.k, md.nrows, vb.aqs.ptr, vb.ads.ptr, vb.ysh.ptr, nb, 512, md.nrows)?;
-            }
-            self.launches.set(self.launches.get() + nb + 1);
-        } else {
-            let n = self.ks.gemv_moe_shared(h, ly.down.q.unwrap(), &ga(&ly.down, 512), vb.aq.ptr, vb.ad.ptr, vb.y.ptr, 0, md.q.unwrap(), p(base, md.off),
-                md.k, md.nrows, vb.aqs.ptr, vb.ads.ptr, vb.ysh.ptr, nb, 512, md.nrows)?;
-            self.launches.set(self.launches.get() + n);
-        }
+        let n = self.ks.gemv_moe_shared(h, ly.down.q.unwrap(), &ga(&ly.down, 512), vb.aq.ptr, vb.ad.ptr, vb.y.ptr, 0, md.q.unwrap(), p(base, md.off),
+            md.k, md.nrows, vb.aqs.ptr, vb.ads.ptr, vb.ysh.ptr, nb, 512, md.nrows)?;
+        self.launches.set(self.launches.get() + n);
         Ok(())
     }
 

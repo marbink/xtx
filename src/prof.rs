@@ -320,8 +320,7 @@ pub fn enable(on: bool) {
 /// kernels (hip events), noop attributed = (noop, stamp) chain interval - d0 (must equal the boundary)
 fn quick_calib(h: &Hip, m: &Module, ks: &Kernel, log: &DevBuf, cap: u64) -> Result<Calib> {
     let spin = h.kernel(m, "xtx_prof_spin")?;
-    let mm = h.load_module(&std::fs::read("kernels/model.hsaco")?)?;
-    let noop = h.kernel(&mm, "xtx_noop")?;
+    let noop = h.kernel(m, "xtx_noop")?;
     let scratch = h.alloc(64)?;
     let st = |id: u32| h.launch_raw(ks, (1, 1, 1), (64, 1, 1), 0, &mut Args::new().buf(log).i32(cap as i32).i32(id as i32).ptr(std::ptr::null_mut()).i32(0));
     let read = |h: &Hip| -> Result<Vec<(u32, u64)>> {
@@ -912,8 +911,7 @@ pub fn calib_cmd(a: &[String]) -> Result<()> {
     let wm = wmma_peak(&h, &m)?;
     println!("prof-calib: WMMA f16 peak {wm:.1} TFLOP/s");
     // alternatives: noop chain eager with hip events after every launch vs plain eager vs graph
-    let mm = h.load_module(&std::fs::read("kernels/model.hsaco")?)?;
-    let noop = h.kernel(&mm, "xtx_noop")?;
+    let noop = h.kernel(&m, "xtx_noop")?;
     let n = 256;
     let ev: Vec<_> = (0..=n).map(|_| h.event()).collect::<Result<_>>()?;
     let chain = |evs: bool| -> Result<()> {

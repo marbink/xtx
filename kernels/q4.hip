@@ -3,7 +3,7 @@
 // with Qwen3.6 (kernels/model.hip, prefill.hip, gemv.hip). Semantics: llama.cpp src/models/qwen4exp.cpp (MIT, (c) the
 // ggml authors), see docs/QWEN4.md section 2. One token per launch (the layer-major prefill calls these per token too).
 // Layouts: residual R = [4 streams][2048] f32; norm weights [4][2048] (gamma already folded to 1 + w by the converter).
-#include "model.hip"
+#include "model.h"
 
 #define HC 4
 #define HC_D (HC * D_EMBD)

@@ -49,3 +49,8 @@ extern "C" __global__ void xtx_prof_spin(long long ticks, int * out) {
     while (t - t0 < ticks) t = wall_clock64();
     if (t == 0) out[0] = 1;
 }
+
+// Launch-overhead probe (XTX_PAD_NOOP / prof-calib): does nothing while keeping its argument alive
+extern "C" __global__ void xtx_noop(int * p, int n) {
+    if (n < 0 && blockIdx.x == 0 && threadIdx.x == 0) p[0] = n;
+}

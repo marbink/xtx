@@ -6,8 +6,6 @@ mod prefill;
 mod tokenizer;
 mod unicode_data;
 mod chat;
-mod gen;
-mod ktest;
 mod server;
 mod grammar;
 mod grammar4;
@@ -19,13 +17,10 @@ mod dvocab;
 mod adapt;
 mod ndpol;
 mod prof;
-mod anom;
-mod ic;
 mod qwen4;
 mod q4model;
 mod q4ple;
 mod q4cmd;
-mod dtest;
 mod big4;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, QType, TensorInfo};
@@ -41,56 +36,23 @@ const USAGE: &str = "usage:
   xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--no-mmap]   (PLE row gather latency: O_DIRECT reads, mmap)
   xtx q4-sample-test <gguf> [--samples N] [--mtp N] [--temp T --top-k K ...] [model opts]   (Qwen4 sampled-serving distribution check)
   xtx spec-tf <gguf> --tokens-file F (--depths D1,D2,.. | --prompt-len P) [--n 256] [--mtp 2[,a3,..]] [--runs 3] [--no-plain] [--make-text OUT]
-                  [--json OUT] [--ctx C] [--ub 2048] [--budget-mb MB] [DRAFT] [--ngram]   (Qwen4: teacher-forced speculative decoding on
-                  the fixed text of F: plain and MTP rounds over the N tokens after each depth; cost per round + accept histogram)
+                  [--json OUT] [--ctx C] [--ub 2048] [--budget-mb MB] [DRAFT] [--ngram]   (Qwen4: teacher-forced speculative decoding)
   xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
-                  (Qwen4: prefill / decode with the logits of every position and llama.cpp-named per-token dumps)
-  Qwen4 (qwen4exp) models: decode-bench and generate take --ple on|off|auto (default auto = on if the PLE table split is
-  present), --ple-file SHARD (PLE-only GGUF shard), decode-bench --ple-evict (cold PLE gathers) --pp-reps R (warm prefill median); --mtp N [DRAFT]
-  (decode-bench: --mtp list of N / aN = adaptive with at most N, x --draft-variants N[@K],..; --profile-nd 0,1,2 = draft counts
-  of the profiled rounds; --mtp-adaptive on|step; generate / serve: --ngram or XTX_Q4_NGRAM=1 (n-gram drafts gated against MTP, --ngram-d D --ngram-k K --ngram-cost plain,row,mtp ms);
-  Qwen4: --mtp 2 is the measured best, the draft head defaults to 32768 rows, docs/QWEN4.md 13.1);
-  generate --auto-chat (raw / *.chat.txt / *.nothink.txt per prompt file); no chat server yet
-  xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]      (group = 32 elements)
+  xtx decode-bench <gguf> [--prompt id0,id1,.. | --tokens-file F] [--n N] [--runs R] [--pp-reps R] [--ctx C] [--ub 2048] [--mtp N] [DRAFT]
+  xtx generate <gguf> --prompt-file F [--chat|--json] [--no-think] --n N [--ctx C] [--ub U] [--ignore-eos] [--mtp N] [DRAFT] [--ngram]
+  xtx serve <gguf> [--host 0.0.0.0] [--port 8080] [--ctx 131072] [--ub 2048] [--mtp 2] [--cache-ram 1024] [--snapshots 4] [--alias NAME] [DRAFT]
+  xtx tokenize <gguf> (--text T | --file F | --cases C.json) [--no-special]
+  xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]
   xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
-  variant = base + 100*wide: base 1|2|4 direct kernel with that unroll, 11|13 LDS-staged pipelined (prefetch 1|3),
-            99 load-only probe; wide 0|1|2 = 32|128|64-weight units per lane step (see src/qk.rs)
-  xtx bench-read [--mb-per-call MB] [--set-mb MB] [--blocks N]     (streaming-read ceiling, same rotation protocol)
-  xtx prof-calib [--out F.json] [--read-mb 256] [--set-mb 768]      (profiler ceilings: read GB/s, WMMA peak, boundary / stamp / event costs)
-  xtx ngram-probe --model GGUF --set REPLAY.json [--k 2,3,4] [--d 4,8] [--no-history] [--json OUT] [--t-plain MS --t-mtp2 MS
-                  --mtp-tpr T --row MS]   (CPU: prompt-lookup drafting potential on a replay set; aggregates only)
-  xtx prof-summary F.json                                           (human summary of a --profile JSON)
-  PROFILE (decode-bench, depth-bench, spec-check --bench, generate, serve): --profile F.json or env XTX_PROFILE=F.json
-  xtx forward <gguf> --tokens id0 id1 .. [--stream] [--layers 0,3,..] [--ctx N] [--dump DIR] [--top N] [--budget-mb MB]
-  xtx decode-bench <gguf> [--prompt id0,id1,..] [--n N] [--layers ..] [--vocab-limit V] [--ctx N] [--budget-mb MB] [--no-graph] [--check]
-  xtx tokenize <gguf> (--text T | --file F) [--no-special]
-  xtx chat-render <gguf> --json REQUEST.json [--no-gen]             (OpenAI-style body: messages, tools, chat_template_kwargs)
-  xtx generate <gguf> --prompt-file F [--chat|--json] [--no-think] --n N [--ctx C] [--ub U] [--ignore-eos] [--margins] [--budget-mb MB] [--mtp N] [DRAFT]
-  xtx depth-bench <gguf> [--depths 0,65536,126976] [--chunk 2048] [--gen 128] [--reps 5] [--warmup 1] [--ub 2048] [--ctx 131072]
-                  [--mtp N] [DRAFT] [--filler-text F1,F2] [--dump-ids FILE] [--save-gen FILE] [--forced-gen FILE]
-                  [--draft-variants V1,V2,..]   (V = N[@K]: draft vocab N (0 = full) with K full-head draft steps; per depth
-                  and rep every variant runs on the same snapshot, generated text compared with the first variant's)
-  DRAFT = MTP draft vocabulary (Opt 5; outputs never change, only acceptance/speed): --draft-vocab N (0 = full, default; Qwen4: 32768)
-          [--draft-vocab-file IDS.bin: top N of a ranked u32 id list, else the first N ids] [--draft-full-steps K]
-          [Qwen4: --draft-vocab-prompt on|off (default on): N/2 ids of that order + the prompt's tokens by count + the rest]
-  xtx draft-vocab <gguf> --count F1,F2 [--prio-cases C.json] [--out IDS.bin] [--cover name=heldout|gen:F|json:F|cases:F,..] [--ns ..]
-                  (frequency-ranked draft vocabulary + offline coverage; text files by path, aggregates only) [--out-heldout F]
-  xtx draft-vocab-sim <gguf> --src name=gen:F|json:F|cases:F|text:F1+..,.. [--seed-file IDS.bin] [--scenario mix|shift:A+B>C]
-                  [--variants name:n=../hl=../every=../pw=../prior=../drop=../seed=file|none/adaptive=0|1;..] [--checkpoints ..]
-                  (Opt 6 adaptive draft vocabulary, offline: learn on the even requests, coverage on the odd ones; aggregates only)
-  xtx draft-vocab-export <gguf> --state S [--draft-vocab N] [--draft-vocab-file SEED] [--draft-prior P] [--vocab-limit V] --out IDS.bin
-                  (ranked id list = the top-N set a server with this --draft-vocab-state installs, then the rest by score)
-  xtx kv-eval <gguf> --prompt-file F1,F2 --n N (--save DIR | --compare DIR) [--ctx C] [--ub U] [--stream]   (KV / decode-path quality vs a reference)
-  xtx serve <gguf> [--host 0.0.0.0] [--port 8080] [--ctx 131072] [--ub 2048] [--mtp 3] [--cache-ram 1024] [--snapshots 2] [--alias NAME] [DRAFT]
-  xtx spec-check <gguf> --tokens a,b,.. [--layers ..] [--vocab-limit V] [--mtp N] [DRAFT] [--n N] [--force] [--verbose] [--bench]   (MTP rounds vs step(), bitwise)
-  xtx gemvb-test <gguf> <tensor>..                                    (batched GEMV vs batch-1, bitwise)
-  xtx parse-test --cases F.json                                       (chat output parser: reasoning / content / tool calls)
-  xtx grammar-dump --body REQUEST.json                                (tool-call GBNF llama-server would use for the request)
-  xtx grammar-test <gguf> (--pieces LLAMA_PIECES | --spec SPEC.json)  (grammar matcher vs the llama.cpp oracle, tools/grammar_check.py)
-  xtx prefill-check <gguf> --tokens .. [--layers ..] [--stream] [--ub U] [--dump DIR] [--prefill-only]
-  KV cache (every model command): --kv-type f16|q8_0 (default f16), or -ctk/-ctv f16|q8_0 separately; --kv-rot on|off
-            (Hadamard rotation of quantised K/V as llama.cpp, default on; env LLAMA_ATTN_ROT_DISABLE=1 = off)
-  xtx bench-gemv <gguf> <tensor> [--experts N] [--tpr 4|8|16|32|all] [--nw 2|4|all] [--variant V|all] [--wgs N] [--f32x] [--with-quantize] [--hot] [--cold-mb MB] [--reps R] [--ms MS] [--warmup-ms MS] [--nb 1..4] [--rows R]";
+  xtx bench-gemv <gguf> <tensor> [--experts N] [--tpr 4|8|16|32|all] [--nw 2|4|all] [--variant V|all] [--wgs N] [--f32x] [--with-quantize] [--hot] [--cold-mb MB] [--reps R] [--ms MS] [--warmup-ms MS] [--nb 1..4] [--rows R]
+  xtx bench-read [--mb-per-call MB] [--set-mb MB] [--blocks N]
+  xtx prof-calib [--out F.json] [--read-mb 256] [--set-mb 768]
+  xtx prof-summary F.json
+  xtx ngram-probe --model GGUF --set REPLAY.json [--k 2,3,4] [--d 4,8] [--no-history] [--json OUT]
+  xtx mtp-sim ...
+  xtx draft-vocab <gguf> ... | draft-vocab-sim <gguf> ... | draft-vocab-export <gguf> ...
+  xtx parse-test --cases F.json | parse-stream ... | chat4 ... | grammar-dump ... | grammar-test ...
+  KV cache (every model command): --kv-type f16|q8_0 (default f16), or -ctk/-ctv f16|q8_0 separately; --kv-rot on|off";
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
@@ -111,45 +73,10 @@ fn main() -> Result<()> {
         Some("bench-read") => bench_read(&a),
         Some("prof-calib") => prof::calib_cmd(&a),
         Some("prof-summary") => prof::summary_cmd(&a),
-        Some("forward") => forward(&a, &a[2]),
-        Some("decode-bench") if q4cmd::is_q4(&a[2]) => q4cmd::decode_bench(&a, &a[2]),
-        Some("decode-bench") => decode_bench(&a, &a[2]),
-        Some("tokenize") => gen::tokenize_cmd(&a, &a[2]),
-        Some("chat-render") => gen::chat_render_cmd(&a, &a[2]),
-        Some("generate") if q4cmd::is_q4(&a[2]) => q4cmd::generate(&a, &a[2]),
-        Some("generate") => gen::generate(&a, &a[2]),
-        Some("depth-bench") => gen::depth_bench(&a, &a[2]),
-        Some("spec-trace") => gen::spec_trace(&a, &a[2]),
+        Some("decode-bench") => q4cmd::decode_bench(&a, &a[2]),
+        Some("tokenize") => tokenize_cmd(&a, &a[2]),
+        Some("generate") => q4cmd::generate(&a, &a[2]),
         Some("mtp-sim") => ndpol::mtp_sim(&a),
-        Some("kv-eval") => gen::kv_eval(&a, &a[2]),
-        Some("prefill-check") => prefill_check(&a, &a[2]),
-        Some("prefill-split") => prefill_split(&a, &a[2]),
-        Some("wmma-test") => ktest::wmma_test(&a),
-        Some("gdn-chunk-test") => ktest::gdn_chunk_test(&a),
-        Some("gemm-test") => ktest::gemm_test(&a, pos[2], pos[3]),
-        Some("gemm-bench") => ktest::gemm_bench(&a, pos[2], pos[3]),
-        Some("deq-check") => ktest::deq_check(&a),
-        Some("fattn-test") => ktest::fattn_test(&a),
-        Some("fattn-bench") => ktest::fattn_bench(&a),
-        Some("prep-test") => ktest::prep_test(&a),
-        Some("qsa-select-test") => ktest::qsa_select_test(&a),
-        Some("idx-score-test") => ktest::idx_score_test(&a),
-        Some("fdx-sel-test") => ktest::fdx_sel_test(&a),
-        Some("hcpf-test") => ktest::hcpf_test(&a, pos[2]),
-        Some("pfx-test") => ktest::pfx_test(&a),
-        Some("wmma-rate") => ktest::wmma_rate(&a),
-        Some("q8i8-bench") => ktest::q8i8_bench(&a, pos[2], pos[3]),
-        Some("f16epi-test") => ktest::f16epi_test(&a),
-        Some("argmax-bench") => ktest::argmax_bench(&a),
-        Some("route-bench") => ktest::route_bench(&a),
-        Some("gdn-bench") => ktest::gdn_bench(&a),
-        Some("hostcache-bench") => ktest::hostcache_bench(&a),
-        Some("moe-bench") => ktest::moe_bench(&a, &a[2]),
-        Some("launch-bench") => ktest::launch_bench(&a),
-        Some("nr-bench") => ktest::nr_bench(&a),
-        Some("pf-bench") => ktest::pf_bench(&a),
-        Some("anom-bench") => anom::bench(&a),
-        Some("ic-bench") => ic::bench(&a),
         Some("serve") => server::serve(&a, &a[2]),
         Some("draft-vocab") => dvocab::cmd(&a, &a[2]),
         Some("draft-vocab-sim") => adapt::sim(&a, &a[2]),
@@ -159,11 +86,6 @@ fn main() -> Result<()> {
         Some("parse-stream") => toolparse::stream_cmd(&a),
         Some("chat4") => chat4::cmd(&a),
         Some("ngram-probe") => ngram::cmd(&a),
-        Some("spec-check") => model::spec::spec_check(&a, &a[2]),
-        Some("sample-test") => model::spec::sample_test(&a),
-        Some("gemvb-test") => model::spec::gemvb_test(&a, &a[2]),
-        Some("scsel-test") => dtest::scsel_test(&a),
-        Some("gdno-test") => dtest::gdno_test(&a),
         _ => bail!("{USAGE}"),
     }
 }
@@ -459,253 +381,20 @@ pub(crate) fn tokens_arg(a: &[String], name: &str) -> Vec<i32> {
     a[i + 1..].iter().take_while(|x| !x.starts_with("--")).flat_map(|x| x.split(',').filter(|s| !s.is_empty()).map(|s| s.parse::<i32>().unwrap()).collect::<Vec<_>>()).collect()
 }
 
-fn forward(a: &[String], path: &str) -> Result<()> {
-    let toks = tokens_arg(a, "--tokens");
-    if toks.is_empty() { bail!("--tokens required"); }
+fn tokenize_cmd(a: &[String], path: &str) -> Result<()> {
     let g = Gguf::open(path)?;
-    let h = Hip::new()?;
-    let (layers, ctx, budget) = model_opts(a);
-    let m = model::Model::new(&h, &g, layers, ctx, flag(a, "--stream"), budget)?;
-    let top: usize = opt(a, "--top").map(|v| v.parse().unwrap()).unwrap_or(10);
-    let dump_dir = opt(a, "--dump").map(|s| s.to_string());
-    for (i, &t) in toks.iter().enumerate() {
-        m.set_token(&h, t)?;
-        m.launches.set(0);
-        let t0 = std::time::Instant::now();
-        match &dump_dir {
-            Some(dir) => {
-                let td = format!("{dir}/t{i}");
-                std::fs::create_dir_all(&td)?;
-                let hh = &h;
-                let mut f = |name: &str, ptr: *mut std::ffi::c_void, n: usize| -> Result<()> {
-                    hh.sync()?;
-                    let mut v = vec![0u8; n * 4];
-                    hh.d2h_ptr(&mut v, ptr)?;
-                    std::fs::write(format!("{td}/{name}.f32"), &v)?;
-                    Ok(())
-                };
-                m.step(&h, Some(&mut f))?;
-            }
-            None => m.step(&h, None)?,
-        }
-        h.sync()?;
-        let lg = m.logits(&h)?;
-        if let Some(dir) = &dump_dir { std::fs::write(format!("{dir}/t{i}/logits.f32"), as_bytes(&lg))?; }
-        let next = m.read_i32(&h, "tok")?;
-        println!("token {i} id {t} -> argmax {next} logit {:.4} ({} launches, {:.1} ms)", lg[next as usize], m.launches.get(), t0.elapsed().as_secs_f64() * 1e3);
-        if i + 1 == toks.len() {
-            let mut idx: Vec<usize> = (0..lg.len()).collect();
-            idx.sort_by(|&x, &y| lg[y].partial_cmp(&lg[x]).unwrap());
-            for &j in idx.iter().take(top) { println!("  {j:7} {:.4}", lg[j]); }
-        }
+    let t = tokenizer::Tokenizer::from_gguf(&g)?;
+    if let Some(f) = opt(a, "--cases") {
+        let cases: Vec<String> = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+        for c in cases { println!("{}", serde_json::to_string(&t.encode(&c, true))?); }
+        return Ok(());
     }
-    Ok(())
-}
-
-fn decode_bench(a: &[String], path: &str) -> Result<()> {
-    let g = Gguf::open(path)?;
-    let h = Hip::new()?;
-    let (layers, ctx, budget) = model_opts(a);
-    let partial = layers.is_some();
-    let m = model::Model::new_full(&h, &g, layers, ctx, false, budget, 0, 0, opt(a, "--vocab-limit").map(|v| v.parse().unwrap()))?;
-    let profiling = match prof::path_from(a) { Some(pp) => { prof::init(&h, &pp, a)?; true } None => false };
-    let prompt = { let p = tokens_arg(a, "--prompt"); if p.is_empty() { vec![760] } else { p } };
-    let n: usize = opt(a, "--n").map(|v| v.parse().unwrap()).unwrap_or(64);
-    if prompt.len() + n + 8 > ctx { bail!("ctx too small"); }
-    let feed = |m: &model::Model| -> Result<()> {
-        m.reset(&h)?;
-        for &t in &prompt { m.set_token(&h, t)?; m.step(&h, None)?; }
-        h.sync()
+    let text = match (opt(a, "--text"), opt(a, "--file")) {
+        (Some(s), _) => s.to_string(),
+        (None, Some(f)) => std::fs::read_to_string(f)?,
+        _ => bail!("--text or --file"),
     };
-    m.launches.set(0);
-    feed(&m)?;
-    let per_step = m.launches.get() / prompt.len();
-    println!("launches per decode step: {per_step}{}", if partial { "  [PARTIAL MODEL: --layers subset, timings are not model tok/s]" } else { "" });
-    let use_graph = !flag(a, "--no-graph");
-    let graph = if use_graph {
-        h.begin_capture()?; m.step(&h, None)?; let gr = h.end_capture()?; Some(gr)
-    } else { None };
-    let one = |m: &model::Model| -> Result<()> { match &graph { Some(gr) => h.graph_launch(gr), None => m.step(&h, None) } };
-    if flag(a, "--check") {
-        // greedy token sequence: eager vs the selected mode, read back after every step
-        let mut seqs = vec![];
-        for mode in 0..2 {
-            feed(&m)?;
-            let mut s = vec![m.read_i32(&h, "tok")?];
-            for _ in 0..n { if mode == 0 { m.step(&h, None)?; } else { one(&m)?; } h.sync()?; s.push(m.read_i32(&h, "tok")?); }
-            seqs.push(s);
-        }
-        println!("eager tokens: {:?}", seqs[0]);
-        println!("{} tokens: {:?}", if use_graph { "graph" } else { "eager" }, seqs[1]);
-        println!("check: {}", if seqs[0] == seqs[1] { "IDENTICAL" } else { "DIFFERENT" });
-    }
-    let (e0, e1) = (h.event()?, h.event()?);
-    let mut res = vec![];
-    for _ in 0..3 {
-        feed(&m)?;
-        for _ in 0..4.min(n) { one(&m)?; } // warmup (clocks)
-        h.sync()?;
-        let t0 = std::time::Instant::now();
-        h.record(&e0)?;
-        for _ in 0..n { one(&m)?; }
-        h.record(&e1)?;
-        let ms = h.elapsed(&e0, &e1)? as f64;
-        let wall = t0.elapsed().as_secs_f64() * 1e3;
-        res.push((ms, wall));
-    }
-    res.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-    let (ms, wall) = res[1];
-    println!("decode {} tokens after a {}-token prompt ({}): median of 3 runs {:.3} ms/token GPU-event, {:.3} ms/token wall -> {:.1} tok/s{}",
-             n, prompt.len(), if use_graph { "hipGraph" } else { "eager launches" }, ms / n as f64, wall / n as f64, 1000.0 * n as f64 / ms,
-             if partial { "  [PARTIAL MODEL]" } else { "" });
-    if profiling {
-        // one more run of the same protocol with the profiler (a graph captured with stamps, or eager steps)
-        feed(&m)?;
-        prof::enable(true);
-        let gp = if use_graph { h.begin_capture()?; m.step(&h, None)?; Some(h.end_capture()?) } else { None };
-        let onep = |m: &model::Model| -> Result<()> { match &gp { Some(gr) => h.graph_launch(gr), None => m.step(&h, None) } };
-        for _ in 0..4.min(n) { onep(&m)?; }
-        prof::discard(&h)?;
-        h.record(&e0)?;
-        for _ in 0..n { onep(&m)?; }
-        h.record(&e1)?;
-        let pms = h.elapsed(&e0, &e1)? as f64 / n as f64;
-        prof::harvest(&h)?;
-        prof::enable(false);
-        prof::seg_ref("decode step", ms / n as f64, &format!("decode-bench median of 3 runs x {n} steps ({}), hip events, no profiler", if use_graph { "graph" } else { "eager" }));
-        prof::seg_prof_ms("decode step", pms);
-        println!("decode (profiled): {pms:.3} ms/token GPU-event (unprofiled {:.3}, x{:.3})", ms / n as f64, pms * n as f64 / ms);
-        if let Some(gr) = gp { h.graph_destroy(gr)?; }
-        prof::finish(&h)?;
-    }
-    Ok(())
-}
-
-fn dumper<'a>(h: &'a Hip, dir: String) -> impl FnMut(&str, *mut std::ffi::c_void, usize) -> Result<()> + 'a {
-    std::fs::create_dir_all(&dir).unwrap();
-    move |name: &str, ptr: *mut std::ffi::c_void, n: usize| -> Result<()> {
-        h.sync()?;
-        let mut v = vec![0u8; n * 4];
-        h.d2h_ptr(&mut v, ptr)?;
-        std::fs::write(format!("{dir}/{name}.f32"), &v)?;
-        Ok(())
-    }
-}
-
-fn logit_cmp(a: &[f32], b: &[f32]) -> String {
-    let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m }).0;
-    let num: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
-    let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
-    let top = |v: &[f32]| { let mut i: Vec<usize> = (0..v.len()).collect(); i.sort_by(|&x, &y| v[y].partial_cmp(&v[x]).unwrap()); i.truncate(10); i };
-    let (ta, tb) = (top(a), top(b));
-    format!("argmax {} vs {} top10 overlap {}/10 relL2 {:.2e}", am(a), am(b), ta.iter().filter(|x| tb.contains(x)).count(), (num / den).sqrt())
-}
-
-/// prefill the tokens (ubatch --ub) and compare the last token's logits and per-layer hidden states with the
-/// token-by-token decode path of the same model; dumps under --dump DIR/{prefill,decode}
-fn prefill_check(a: &[String], path: &str) -> Result<()> {
-    let mut toks = tokens_arg(a, "--tokens");
-    if let Some(n) = opt(a, "--filler") { let n: usize = n.parse()?; toks = (0..n).map(|i| 1000 + ((i * 7919) % 100_000) as i32).collect(); }
-    if toks.is_empty() { bail!("--tokens required"); }
-    let g = Gguf::open(path)?;
-    let h = Hip::new()?;
-    let (layers, ctx, budget) = model_opts(a);
-    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(512);
-    let m = model::Model::new_ub(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub)?;
-    let dir = opt(a, "--dump").unwrap_or("out/pcheck").to_string();
-    let t0 = std::time::Instant::now();
-    if flag(a, "--reset") { m.reset(&h)?; }
-    { let mut f = dumper(&h, format!("{dir}/prefill")); m.prefill(&h, &toks, Some(&mut f))?; }
-    h.sync()?;
-    let lp = m.logits(&h)?;
-    std::fs::write(format!("{dir}/prefill/logits.f32"), as_bytes(&lp))?;
-    println!("prefill {} tokens: argmax {} ({:.1} ms incl. dumps), pos after {}", toks.len(), m.read_i32(&h, "tok")?, t0.elapsed().as_secs_f64() * 1e3, m.pos(&h)?);
-    if flag(a, "--prefill-only") { return Ok(()); }
-    m.reset(&h)?;
-    for (i, &t) in toks.iter().enumerate() {
-        m.set_token(&h, t)?;
-        if i + 1 == toks.len() { let mut f = dumper(&h, format!("{dir}/decode")); m.step(&h, Some(&mut f))?; } else { m.step(&h, None)?; }
-    }
-    h.sync()?;
-    let ld = m.logits(&h)?;
-    std::fs::write(format!("{dir}/decode/logits.f32"), as_bytes(&ld))?;
-    println!("decode argmax {}", m.read_i32(&h, "tok")?);
-    println!("last-token logits prefill vs decode: {}", logit_cmp(&lp, &ld));
-    Ok(())
-}
-
-/// Opt 10: prefill split invariance. Prefill a prompt from token 0 (pieces of --piece tokens, default 4*ub, as the server)
-/// vs. with stops at --at a1,a2,... where the recurrent state is snapshotted and restored (restore_from + set_pos +
-/// write_pend, exactly as a prompt-cache resume), then compare the last-token logits, every GDN layer's state + conv
-/// ring, the MTP pending h and the KV bytes of every attention layer (first differing key position per layer).
-///   xtx prefill-split MODEL --text-file F | --filler N [--at A,B] [--piece P] [--ub U] [--ctx C] [--layers L] [--stream] [--mtp]
-fn prefill_split(a: &[String], path: &str) -> Result<()> {
-    let g = Gguf::open(path)?;
-    let tk = tokenizer::Tokenizer::from_gguf(&g)?;
-    let mut toks = match opt(a, "--text-file") { Some(f) => tk.encode(&std::fs::read_to_string(f)?, true), None => vec![] };
-    if let Some(n) = opt(a, "--filler") { let n: usize = n.parse()?; toks = (0..n).map(|i| 1000 + ((i * 7919) % 100_000) as i32).collect(); }
-    if let Some(n) = opt(a, "--n") { toks.truncate(n.parse()?); }
-    if toks.len() < 2 { bail!("--text-file or --filler required"); }
-    let n = toks.len();
-    let h = Hip::new()?;
-    let (layers, ctx, budget) = model_opts(a);
-    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(512);
-    let piece: usize = opt(a, "--piece").map(|v| v.parse().unwrap()).unwrap_or(4 * ub);
-    let mtp = flag(a, "--mtp");
-    let m = model::Model::new_full(&h, &g, layers, ctx, flag(a, "--stream"), budget, ub, if mtp { 4 } else { 1 }, opt(a, "--vocab-limit").map(|v| v.parse().unwrap()))?;
-    let cuts: Vec<usize> = opt(a, "--at").map(|v| v.split(',').map(|x| x.parse().unwrap()).filter(|&c: &usize| c > 0 && c < n - 1).collect()).unwrap_or_default();
-    let sc = h.alloc(m.n_gdn.max(1) * model::RING * 8192 * 4)?; let ss = h.alloc(m.n_gdn.max(1) * model::GSTATE * 4)?;
-    let ddir = opt(a, "--dump").map(|s| s.to_string());
-    let run = |cuts: &[usize], prekv: Option<&Vec<Vec<u8>>>| -> Result<(Vec<f32>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<Vec<u8>>)> {
-        m.reset(&h)?;
-        // --prekv: the KV cache starts with the scratch run's values (as a server's stale KV past the resume point)
-        if let Some(kv) = prekv { for ((p, _), v) in m.kv_regions(n).into_iter().zip(kv) { h.h2d_ptr(p, v)?; } }
-        let mut at = 0;
-        let tag = if cuts.is_empty() { "scratch" } else { "resumed" };
-        for &c in cuts.iter().chain([n - 1].iter()) {
-            for p in toks[at..c].chunks(piece) {
-                match &ddir { Some(d) => { let mut f = dumper(&h, format!("{d}/{tag}")); m.prefill(&h, p, Some(&mut f))?; } None => m.prefill(&h, p, None)? }
-            }
-            at = c;
-            if c < n - 1 {
-                let pend = if m.has_mtp() { m.read_pend(&h)? } else { vec![] };
-                m.snapshot_into(&h, &sc, &ss)?;
-                // (the live state is never reused: a resume restores the snapshot; KV before c stays)
-                m.restore_from(&h, &sc, &ss)?; m.set_pos(&h, c)?;
-                if m.has_mtp() { m.write_pend(&h, &pend)?; }
-            }
-        }
-        m.prefill(&h, &toks[n - 1..], None)?;
-        h.sync()?;
-        let lg = m.logits(&h)?;
-        let pend = if m.has_mtp() { m.read_pend(&h)? } else { vec![] };
-        m.snapshot_into(&h, &sc, &ss)?;
-        let mut c = vec![0u8; sc.bytes]; h.d2h(&mut c, &sc)?;
-        let mut s = vec![0u8; ss.bytes]; h.d2h(&mut s, &ss)?;
-        let kv = m.kv_regions(n).into_iter().map(|(p, len)| { let mut v = vec![0u8; len]; h.d2h_ptr(&mut v, p).map(|_| v) }).collect::<Result<Vec<_>>>()?;
-        Ok((lg, c, s, pend, kv))
-    };
-    let t0 = std::time::Instant::now();
-    let r0 = run(&[], None)?;
-    let t1 = t0.elapsed().as_secs_f64();
-    // --stale: the resumed run starts on a cache full of other (finite, realistic) values: the scratch KV rotated by
-    // 4 KiB (as a server's KV holding an earlier, longer conversation past the resume point)
-    let stale: Vec<Vec<u8>> = r0.4.iter().map(|v| { let mut w = v.clone(); let k = 4096.min(w.len()); w.rotate_left(k); w }).collect();
-    let r1 = run(&cuts, if flag(a, "--prekv") { Some(&r0.4) } else if flag(a, "--stale") { Some(&stale) } else { None })?;
-    println!("prefill-split: {n} tokens, ub {ub}, piece {piece}, cuts {cuts:?}, {} GDN + {} attention layers{} ({t1:.1} s per prefill)", m.n_gdn, m.n_attn, if m.has_mtp() { " + MTP" } else { "" });
-    let ne = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
-    let gl = model::GSTATE * 4; let cl = model::RING * 8192 * 4;
-    let bad_s: Vec<usize> = (0..m.n_gdn).filter(|&l| r0.2[l * gl..(l + 1) * gl] != r1.2[l * gl..(l + 1) * gl]).collect();
-    // conv ring: only the slots of the last 3 positions are ever read (gdn_ring_b writes 3 per call; older slots are stale)
-    let slot = |l: usize, q: usize| (l * cl + (q & 7) * 8192 * 4)..(l * cl + ((q & 7) + 1) * 8192 * 4);
-    let bad_c: Vec<usize> = (0..m.n_gdn).filter(|&l| (1..=3).any(|d| r0.1[slot(l, n - d)] != r1.1[slot(l, n - d)])).collect();
-    println!("logits identical: {} ({})", r0.0 == r1.0, logit_cmp(&r0.0, &r1.0));
-    println!("GDN state differs in GDN layers {bad_s:?}; conv ring differs in {bad_c:?}; MTP pending identical: {}", r0.3 == r1.3);
-    let per = r0.4.len() / (m.n_attn + m.has_mtp() as usize).max(1);
-    for (i, (x, y)) in r0.4.iter().zip(&r1.4).enumerate() {
-        if let Some(o) = ne(x, y) { println!("KV region {i} (attention layer {}, part {}): first difference at byte {o} (16-key tile from key {})", i / per.max(1), i % per.max(1), o / 8192 * 16); }
-    }
-    let ok = r0.0 == r1.0 && bad_s.is_empty() && bad_c.is_empty() && r0.3 == r1.3 && r0.4 == r1.4;
-    println!("prefill-split: {}", if ok { "IDENTICAL" } else { "DIFFERENT" });
+    let ids = t.encode(&text, !flag(a, "--no-special"));
+    println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
     Ok(())
 }

@@ -65,7 +65,7 @@ impl Hip {
         // Opt 8 probe: XTX_PAD_NOOP=1 launches a no-op kernel after every kernel (graphs included), so the change of a
         // graph's time / its extra launches = the marginal cost of one dependent kernel boundary at the real clocks
         if std::env::var("XTX_PAD_NOOP").map(|v| v == "1").unwrap_or(false) {
-            let m = h.load_module(&std::fs::read("kernels/model.hsaco")?)?;
+            let m = h.load_module(&std::fs::read("kernels/prof.hsaco")?)?;
             let k = h.kernel(&m, "xtx_noop")?;
             let b = h.alloc(64)?;
             h.pad = Some((m, k, b));

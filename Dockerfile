@@ -1,12 +1,12 @@
-# xtx: build + runtime image for AMD RX 7900 XTX (gfx1100).
+# xtx: build + runtime image for AMD RX 7900 XTX (gfx1100), Qwen4-35B-A3B.
 #
 #   docker build -t xtx .
 #   docker run --rm --device /dev/kfd --device /dev/dri --group-add video --group-add render \
 #     -p 8080:8080 -v /path/to/model.gguf:/model.gguf:ro -v xtx-state:/state xtx
 #
-# Only the model has to be mounted: the default command `serve` already runs the recommended configuration (README
-# "Recommended configuration"). Extra flags: `docker run ... xtx serve -c 65536`; other env: LLAMA_ARG_PORT,
-# LLAMA_ARG_ALIAS, XTX_ARG_DRAFT_VOCAB (0 = full head), XTX_ARG_DRAFT_VOCAB_STATE; `docker run ... xtx --help`.
+# Only the model has to be mounted: the default command `serve` already runs the recommended configuration.
+# Extra flags: `docker run ... xtx serve -c 65536`; other env: LLAMA_ARG_PORT, LLAMA_ARG_ALIAS,
+# XTX_ARG_DRAFT_VOCAB (0 = full head), XTX_ARG_DRAFT_VOCAB_STATE; `docker run ... xtx --help`.
 # Build args: ROCM_IMAGE (ROCm dev image with hipcc, default 10.2.0), GPU_ARCH (default gfx1100).
 
 ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:10.2.0-full
@@ -22,12 +22,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor vendor
 COPY kernels kernels
-RUN set -e; HIPCC="hipcc --offload-arch=${GPU_ARCH} --genco -O3 -Ivendor"; T="-mllvm -amdgpu-use-amdgpu-trackers"; \
-    for k in kernels/*.hip; do X=""; { [ "$k" = kernels/prefill.hip ] || [ "$k" = kernels/big4.hip ]; } && X="$T"; $HIPCC $X -o "${k%.hip}.hsaco" "$k"; done; \
-    $HIPCC -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip; \
-    $HIPCC -DXTX_IC_NT -o kernels/model_ic.hsaco kernels/model.hip; \
-    $HIPCC $T -DXTX_IC_NT -o kernels/prefill_ic.hsaco kernels/prefill.hip; \
-    $HIPCC $T -DXTX_NT_WEIGHTS -o kernels/big4_nt.hsaco kernels/big4.hip
+RUN set -e; H="hipcc --offload-arch=${GPU_ARCH} --genco -O3 -Ivendor"; T="-mllvm -amdgpu-use-amdgpu-trackers"; \
+    { for k in kernels/*.hip; do X=""; { [ "$k" = kernels/prefill.hip ] || [ "$k" = kernels/big4.hip ]; } && X="$T"; echo "$H $X -o ${k%.hip}.hsaco $k"; done; \
+      echo "$H -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip"; } \
+    | xargs -P "$(nproc)" -I{} sh -c "{}"
 COPY src src
 RUN cargo build --release --locked
 
@@ -41,11 +39,8 @@ RUN mkdir -p /state
 VOLUME ["/state"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 CMD curl -fs http://localhost:8080/health || exit 1
-# Container defaults: the model is a single GGUF mounted at /model.gguf, and the adaptive 32k draft vocabulary persists
-# in /state. Every other serve default in the binary is already the recommended configuration (MTP 3 drafts, ctx 131072,
-# ub 2048, f16 KV, --cache-ram 1024, prompt-cache anchors, Infinity Cache policy). Override with env or flags.
 ENV LLAMA_ARG_MODEL=/model.gguf \
-    LLAMA_ARG_ALIAS=qwen3.6-35b-a3b \
+    LLAMA_ARG_ALIAS=Qwen4-35B-A3B-UD-IQ3_XXS \
     XTX_ARG_DRAFT_VOCAB=32768 \
     XTX_ARG_DRAFT_VOCAB_STATE=/state/draft_vocab.counts
 ENV LD_LIBRARY_PATH=/opt/rocm/lib
