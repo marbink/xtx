@@ -68,7 +68,7 @@ At the output head:
 - `attn_qkv_gate` (`Q6_K`, `[2048 -> 12288]`) produces `qkv` (`8192`) and `z` (`4096`) in one projection.
 - `ssm_beta_alpha` (`Q8_0`, `[2048 -> 64]`) produces `beta` (`0..31`) and `alpha` (`32..63`).
 - A 4-tap causal depthwise conv, delta-rule state update (`32 × 128 × 128`), and `rms(o) * ssm_norm * sigma(z)` output gate complete the block.
-- In prefill, `XTX_GDN_CHUNK=on` runs a 32-token WMMA chunked scan (`gdn_scan_c`).
+- In prefill, `XTX_Q4_GDN_WY=1` runs a two-stage parallel WY WMMA scan (`gdn_wy_prep` + `gdn_scan_wy`) that reuses inactive MoE scratch memory. Setting `XTX_Q4_GDN_WY=0` selects the legacy single-stage `gdn_scan_c` kernel, and `XTX_GDN_CHUNK=0` selects the exact sequential scan.
 
 ### 2.3 QSA Sparse Attention Layers (10 Trunk + 1 MTP)
 
@@ -85,15 +85,15 @@ score(pool) = sum_h(relu(q_h . k_pool)) / sqrt(128)
 Each token attends to the top `min(n_pools, 512)` complete pools (`<= 2048` keys) plus the `(pos + 1) mod 4` tail keys (`<= 2051` keys total).
 At `pos <= 2050`, every complete pool is selected, so QSA uses the dense short-context fast path (`QSA_SHORT_MAX = 2050`).
 
-#### Compact 8-Slot Raw Indexer Ring (`IDXR_RING = 8`)
+#### Compact 16-Slot Raw Indexer Ring (`IDXR_RING = 16`)
 
 Completed pools in `idxp` never read old `k_raw` entries again.
-`xtx` stores `k_raw` in an 8-slot ring per attention layer (`11 × 8 × 256 B = 22 KB` total) instead of a full-context buffer (`352 MB` at `ctx 131072`).
-Three prior tail slots plus up to `BMAX = 5` parallel verify tokens occupy at most 8 consecutive positions.
-Therefore, slots never collide modulo 8 during verify or MTP rollback.
+`xtx` stores `k_raw` in a 16-slot ring per attention layer (`11 × 16 × 256 B = 44 KB` total) instead of a full-context buffer (`352 MB` at `ctx 131072`).
+Three prior tail slots plus up to `BMAX = 8` parallel verify tokens occupy at most 11 consecutive positions.
+Therefore, slots never collide modulo 16 during verify or MTP rollback.
 In prefill, `q4b_idx_pool` runs before `q4b_idx_raw`: it reads cells `>= pos0` directly from `iproj` and cells `< pos0` from the ring.
 `q4b_idx_raw` then writes only the final incomplete pool tail (`pos >= (end & ~3)`) into the ring.
-Each VRAM snapshot and host-RAM cache entry stores this `22 KB` ring inside `state_regions()`.
+Each VRAM snapshot and host-RAM cache entry stores this `44 KB` ring inside `state_regions()`.
 
 ### 2.4 MoE
 
@@ -104,7 +104,8 @@ Each VRAM snapshot and host-RAM cache entry stores this `22 KB` ring inside `sta
 ### 2.5 Per-Layer N-Gram Embedding (PLE, Layer 1)
 
 For each token, the host hashes the 2-gram and 3-gram token history (`ctx[0..2]`, cut at EOS `248044`) into 16 row indices in the 160M-row `IQ4_NL` table on SSD (`16 × 72 B = 1152 B` per token).
-A 16-thread `preadv2(RWF_NOWAIT)` pool gathers rows in parallel with GPU part A (embedding + layer 0).
+A 16-thread `preadv2(RWF_NOWAIT)` pool gathers rows in parallel with GPU kernels.
+In speculative decode (`XTX_Q4_PLE_PIPE=1`), the host streams per-draft `hipGraph` steps so `pending` overlaps `draft_0` and each draft token overlaps subsequent draft steps and GPU part A (embedding + layer 0).
 In prefill, the host gathers rows for chunk `k + 1` while the GPU runs chunk `k`.
 
 On the GPU, layer 1 dequantises the 16 rows into `e` (`[2048]`), projects `ple_key . e` and `ple_value . e` (`BF16`), gates each stream against `R`, runs a 4-tap dilation-3 depthwise conv (`F16`, 9-token recurrent history ring), and adds the result to `R`.
@@ -120,7 +121,7 @@ At load, `xtx` requantises the MTP `Q4_K` HC mixers to `Q8_0` (`XTX_Q4_MTP_Q8=1`
 
 ## 3. KV Cache Formats and Rotations
 
-`xtx` stores KV caches in 16-key contiguous tiles per head.
+`xtx` stores KV caches in pool-contiguous 4-key groups per head (16 keys = 4 pools), with V scales laid out as `[pool][8][4]` so `kv_regions()` copies 22 contiguous slices instead of 176.
 Default format: hybrid `-ctk f16 -ctv q8_0` with orthonormal Walsh-Hadamard rotation (`V` by `H_64`).
 
 | Mode | Flags | K Bytes / Key / Head | V Bytes / Key / Head | 11-Layer KV at 131k |
@@ -130,16 +131,17 @@ Default format: hybrid `-ctk f16 -ctv q8_0` with orthonormal Walsh-Hadamard rota
 | Full Q8_0 | `-ctk q8_0 -ctv q8_0` | 272 B (`H_256`) | 272 B (`H_64`) | **1496 MB** |
 
 - Decode, verify, and ingest use fused `q4_attn_idx_prep`, `q4v_attn_idx_prep`, and `q4v_ingest_kv_idx_prep` (`XTX_Q4_QSAFUSE=1`) for all three formats.
-- Sparse prefill attention uses single-pass fused `q4b_fdxs_sel1_fused_{hh,hq,qq}` (`XTX_Q4_FDXFUSE=1`) with in-register `H_64` inverse rotation.
+- Sparse prefill attention uses single-pass fused `q4b_fdxs_sel1_fused_{hh,hq,qq}` (`XTX_Q4_FDXFUSE=1`) with wave-local `expf`, double-buffered LDS, and in-register `H_64` inverse rotation.
 
 ## 4. Speculative Decoding and Adaptive Draft Vocabulary
 
 All speculative paths are exact: the target model verifies every draft token and produces bit-identical greedy tokens (or exact rejection-sampled tokens when `temperature > 0`).
 
 - **Adaptive `MTPa3` (`--spec-draft-n-max 3 --mtp-adaptive on`)**: an EMA policy (`alpha 0.15`, `prior 0.78`, calibrated cost `3.85 + 1.75 * nd + 0.02 * pos/1k ms`) chooses 2 or 3 draft steps per round. Inside `<tool_call>`, draft depth defaults to 3 (`XTX_Q4_TCDEPTH=3`).
-- **SuffixDecoding (`XTX_Q4_NGRAM=1`, `XTX_Q4_SUFFIX=1`)**: proposes up to 4 tokens from prompt and cross-turn response suffixes when the calibrated cost model (`plain 5.65 ms`, `row 0.55 ms`, `MTP round 7.50 ms`) predicts higher throughput than MTP.
+- **SuffixDecoding (`XTX_Q4_NGRAM=1`, `XTX_Q4_SUFFIX=1`, `BMAX=8`)**: proposes up to 4 tokens on standard suffix matches and up to 7 tokens on matches >= 8 tokens (`XTX_Q4_SUFFIX_MINEXT=8`) from prompt and cross-turn response suffixes when the two-slope cost model predicts higher throughput than MTP.
 - **Adaptive draft vocabulary (`src/adapt.rs`)**: tracks observed token frequencies (half-life `262144` tokens, persisted in `/state/draft_vocab.counts`) and mixes current prompt tokens into the 32768-row compact draft head on GPU via `gather_rows` (`0.39 ms`).
-- **Startup `hipGraph` warmup (`Spec::warmup`)**: pre-captures all 40 active MTP and SuffixDecoding `hipGraph` objects at server load (about 160 ms) without running kernels.
+- **Single-token trailing prefill fast path (`XTX_Q4_LAST_DEC=1`)**: routes a single trailing prompt token (or full-cache-hit final token) through `Decoder::step` plus `ingest_last_tok(1)` instead of batched prefill.
+- **Startup `hipGraph` warmup (`Spec::warmup`, `Decoder::warmup`)**: pre-captures all active MTP, streamed draft, SuffixDecoding, and single-token decode `hipGraph` objects at server load without running kernels.
 
 ## 5. Memory Budget (`ctx 131072`, Default Hybrid KV)
 
@@ -149,7 +151,7 @@ Measured on one RX 7900 XTX (`24560 MB` total VRAM, `--ub 2048`, `--ple on`, `--
 | --- | ---: | ---: |
 | Resident weights (40 layers + embd + head + MTP) | 16464 MB | 16464 MB |
 | KV cache (11 attention layers, `K f16 + V q8_0`) | 2156 MB | 2156 MB |
-| Indexer cache (`idxp` pooled + 22 KB `idxr` ring) | 92 MB | 92 MB |
+| Indexer cache (`idxp` pooled + 44 KB `idxr` ring) | 92 MB | 92 MB |
 | Live GDN + PLE recurrent state (2 rollback slots) | 128 MB | 128 MB |
 | Prefill scratch (`ub 2048`, default-aware FP16 sizing) | 453 MB | 453 MB |
 | VRAM prompt-cache snapshots (`4 × 68.1 MB`) | — | 272 MB |
@@ -157,7 +159,7 @@ Measured on one RX 7900 XTX (`24560 MB` total VRAM, `--ub 2048`, `--ple on`, `--
 | **Total `xtx` process VRAM** | **19416 MB** | **19736 MB** |
 
 Host-RAM prompt cache (`--cache-ram 1024`):
-- Each cached prefix stores `kv_regions(pos)` (`17.5 KB/token` with hybrid KV and the 8-slot `idxr` ring) plus `state_regions()` (`68.1 MB`) in 16 MB pinned host pages.
+- Each cached prefix stores `kv_regions(pos)` (`17.5 KB/token` with hybrid KV and the 16-slot `idxr` ring) plus `state_regions()` (`68.1 MB`) in 16 MB pinned host pages.
 - Anchor snapshots keep system, tool, and turn boundaries in VRAM for fast multi-turn reuse.
 
 ## 6. Chat Template, Grammar, and Verification
@@ -166,7 +168,7 @@ Host-RAM prompt cache (`--cache-ram 1024`):
 - **Control-token protection**: prevents user or tool text from injecting special tokens (`<|im_start|>`, `<|im_end|>`, `<tool_call>`).
 - **Grammar (`src/grammar4.rs`)**: enforces valid `<tool_call>` XML/JSON structure during generation.
 - **Verification commands**:
-  - `cargo test --release --locked` runs the Rust unit test suite (22 tests).
+  - `cargo test --release --locked` runs the Rust unit test suite (23 tests).
   - `./tools/bench_suite.sh <tag>` runs the reproducible zero-duplicate PP, TG, MTP parity, and 6-turn live server suite.
   - `xtx q4-forward <gguf> --tokens-file F --last 256 --dump DIR --names none` dumps reference logits for PPL, KL, and top-1 checks.
   - `xtx q4-sample-test <gguf>` checks sampled speculative distribution equivalence.

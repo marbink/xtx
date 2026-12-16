@@ -21,11 +21,11 @@ Every speculative decode run produces the exact same tokens as plain greedy deco
 
 | Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | Draft acc |
 | --- | ---: | ---: | ---: | ---: |
-| Short — 4 fresh prompts (`prose`, `code`, `reason`, `json`, 256 tok × 3) | — | **192.2** | **330.2** *(300–356)* | **69.9%** |
-| 4k (`4096`, `ctx 8192`) | **7512** | — | — | — |
-| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7421** | **167.4** | **295.5** | **70.8%** |
-| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7094** | **162.9** | **261.8** | **59.3%** |
-| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding) | — | — | **410.4** *(344–524)* | **87.5%** |
+| Short — 4 fresh prompts (`prose`, `code`, `reason`, `json`, 256 tok × 3) | — | **193.1** | **329.3** *(280–359)* | **69.0%** |
+| 4k (`4096`, `ctx 8192`) | **7490** | — | — | — |
+| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7461** | **164.4** | **261.8** | **56.7%** |
+| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7202** | **164.2** | **274.1** | **64.0%** |
+| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding `D=7`) | — | — | **408.0** *(346–518; warm pass 560+)* | **84.8%** |
 
 ### KV Cache Formats (`ctx 131072`)
 
@@ -47,23 +47,24 @@ Measured hardware limits on `gfx1100`:
 
 ### Decode (`kernels/gemv.hip`, `kernels/q4.hip`)
 
-- Wave32 `v_dot4_i32_iu8` GEMVs run batch-1 decode and batch 2–5 verify at 690–890 GB/s on large matrices.
+- Wave32 `v_dot4_i32_iu8` GEMVs run batch-1 decode and batch 2–8 verify at 690–890 GB/s on large matrices.
 - Single-launch kernels fuse the hyper-connection mixer and router (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`).
 - One fused kernel runs routed and shared MoE experts (`XTX_Q4_MOEFUSE`).
 - Register-resident GDN kernels fuse `ssm_beta_alpha` and prefetch weights into the Infinity Cache (`XTX_Q4_GDNPF`, `XTX_Q4_ATTPF`, `XTX_Q4_ABFUSE`).
-- `xtx serve` pre-captures all active `hipGraph` objects at startup (40 graphs in about 160 ms) to prevent first-turn stalls.
-- Fused `attn_idx_prep` kernels (`XTX_Q4_QSAFUSE`) run on `f16/f16`, hybrid `f16/q8_0`, and `q8_0/q8_0` caches.
-- Exact speculative decoding combines calibrated adaptive `MTPa3`, SuffixDecoding (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`), and an adaptive prompt-mixed draft vocabulary (`src/adapt.rs`).
-- A 16-thread `preadv2` pool reads the 10.7 GiB SSD PLE table in parallel with early GPU kernels.
+- `xtx serve` pre-captures all active `hipGraph` objects at startup (`Spec::warmup` and `Decoder::warmup`) to prevent first-turn stalls.
+- A fast decode path handles single trailing prompt tokens (`XTX_Q4_LAST_DEC=1`), reducing multi-turn TTFT by 15–34%.
+- Fused `attn_idx_prep` kernels (`XTX_Q4_QSAFUSE`) run on `f16/f16`, hybrid `f16/q8_0`, and `q8_0/q8_0` caches with a pool-contiguous 4-key layout.
+- Exact speculative decoding combines calibrated adaptive `MTPa3`, SuffixDecoding (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`, up to 7 draft tokens on matches >= 8 tokens), and an adaptive prompt-mixed draft vocabulary (`src/adapt.rs`).
+- A 16-thread `preadv2` pool reads the 10.7 GiB SSD PLE table and overlaps row gathers with per-draft GPU steps (`XTX_Q4_PLE_PIPE=1`).
 
 ### Prefill (`kernels/prefill.hip`, `kernels/big4.hip`, `kernels/q4.hip`)
 
 - RDNA3 FP16 WMMA GEMMs use software-pipelined K-loops (`XTX_Q4_GEMM_PIPE=1`), fast packed-f16 dequantisation (`XTX_Q4_DEQ_FAST`), fused SwiGLU epilogues (`XTX_Q4_SWIGLU_EPI`), and FP16 outputs (`XTX_Q4_F16EPI=all`).
 - Persistent work-stealing MoE WMMA uses 2 tile buckets (`BM=128` and `BM=64`) in LPT order (`XTX_Q4_MOE_PERSIST`, `XTX_Q4_MOE_LPT`).
 - The hyper-connection residual stream uses FP16 storage with 16-byte loads and stores (`XTX_Q4_HC_F16`).
-- Prefill uses balanced 8-token FP16 GDN pre-conv (`XTX_Q4_GDN_PRE8H`), 32-token WMMA chunked GDN scan (`XTX_GDN_CHUNK`), and BF16 WMMA for router, `ple_kv`, and `idx_proj` (`XTX_Q4_WMMAF=2`).
-- Sparse prefill attention uses a single-pass fused selection-list kernel (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
-- An 8-slot per-layer raw indexer ring (`22 KB` total) and default-aware FP16 prefill scratch (`453 MB` at `ub 2048`) keep memory use low.
+- Prefill uses balanced 8-token FP16 GDN pre-conv (`XTX_Q4_GDN_PRE8H`), a two-stage parallel WY WMMA GDN scan (`XTX_Q4_GDN_WY=1`), and BF16 WMMA for router, `ple_kv`, and `idx_proj` (`XTX_Q4_WMMAF=2`).
+- Sparse prefill attention uses a single-pass fused selection-list kernel with wave-local `expf`, double-buffered LDS, and pool-contiguous KV tiles (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
+- A 16-slot per-layer raw indexer ring (`44 KB` total) and default-aware FP16 prefill scratch (`453 MB` at `ub 2048`) keep memory use low.
 
 ### Server (`xtx serve`)
 
@@ -126,8 +127,12 @@ Set an environment variable to change or disable a feature:
 | `XTX_Q4_PFSEL` | `2048` | Start selection-list sparse prefill attention at this token depth (`off` = mask path) |
 | `XTX_Q4_QSAFUSE` | `1` | Fuse `attn_prep` and `idx_prep` in decode, verify, and ingest (`0` = separate launches) |
 | `XTX_Q4_GDN_PRE8H` | `1` | Use balanced 8-token FP16 GDN pre-conv (`0` = legacy 1-token kernel) |
+| `XTX_Q4_GDN_WY` | `1` | Use two-stage parallel WY WMMA GDN prefill scan (`0` = single-stage `gdn_scan_c`) |
 | `XTX_Q4_IDX_WMMA` | `1` | Use FP16 WMMA prefill indexer scoring (`0` = VALU `idx_score5`, `2` = 2-pass `hi+lo`) |
+| `XTX_Q4_PLE_PIPE` | `1` | Stream per-draft `hipGraph` steps and overlap PLE host gather with drafting (`0` = legacy) |
+| `XTX_Q4_LAST_DEC` | `1` | Run single trailing prompt tokens through `Decoder::step` instead of batched prefill (`0` = off) |
 | `XTX_Q4_SUFFIX` | `1` | Use SuffixDecoding 32-token chain and cross-turn ring (`0` = basic n-gram) |
+| `XTX_Q4_SUFFIX_MINEXT` | `8` | Minimum suffix match length to draft up to 7 tokens (`BMAX=8`) |
 | `XTX_Q4_NGRAM` | `1` | Enable prompt-lookup speculative drafting (`0` = MTP only) |
 | `XTX_Q4_F16EPI` | `all` | Write FP16 GEMM outputs for GDN `qkvz`, HC gate, and MoE down (`0` = FP32) |
 | `XTX_GDN_CHUNK` | `on` | Use 32-token WMMA chunked GDN prefill scan (`0` = exact sequential scan) |
