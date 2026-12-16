@@ -325,6 +325,7 @@ pub fn switches() -> Value {
     eff.push(("XTX_Q4_FDXFUSE", flag_s(crate::big4::fdxfuse_on())));
     eff.push(("XTX_Q4_IDX_WMMA", (crate::big4::idx_wmma_mode().to_string(), "1")));
     eff.push(("XTX_Q4_GDN_PRE8H", flag_s(crate::big4::gdn_pre8h_on())));
+    eff.push(("XTX_Q4_GDN_WY", flag_s(crate::big4::gdn_wy_on())));
     eff.push(("XTX_Q4_HC_F16", flag_s(crate::big4::hc_f16_on())));
     eff.push(("XTX_Q4_MOE_PERSIST", flag_s(crate::big4::moe_persist_on())));
     eff.push(("XTX_Q4_MOE_LPT", flag_s(crate::big4::moe_lpt_on())));
@@ -333,10 +334,13 @@ pub fn switches() -> Value {
     eff.push(("XTX_Q4_SWIGLU_EPI", onoff("XTX_Q4_SWIGLU_EPI")));
     eff.push(("XTX_Q4_QSAFUSE", flag_s(crate::q4model::qsafuse_on())));
     eff.push(("XTX_Q4_INGEST_TRIM", onoff("XTX_Q4_INGEST_TRIM")));
+    eff.push(("XTX_Q4_PLE_PIPE", onoff("XTX_Q4_PLE_PIPE")));
+    eff.push(("XTX_Q4_LAST_DEC", onoff("XTX_Q4_LAST_DEC")));
     eff.push(("XTX_Q4_IC", onoff("XTX_Q4_IC")));
     // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
     eff.push(("XTX_Q4_NGRAM", (if env("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true) { "on" } else { "off" }.to_string(), "on")));
     eff.push(("XTX_Q4_SUFFIX", flag_s(crate::ngdraft::suffix_on())));
+    eff.push(("XTX_Q4_SUFFIX_MINEXT", (env("XTX_Q4_SUFFIX_MINEXT").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).to_string(), "8")));
     // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
     eff.push(("XTX_GDN_CHUNK", (if env("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) {
         format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
@@ -415,7 +419,8 @@ mod tests {
         assert_eq!(find("XTX_Q4_PFSEL")["default"], json!("2048"));
         assert_eq!(find("XTX_Q4_F16EPI")["default"], json!("all"));
         assert_eq!(find("XTX_Q4_IDX_WMMA")["default"], json!("1"));
-        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_SUFFIX"] {
+        assert_eq!(find("XTX_Q4_SUFFIX_MINEXT")["default"], json!("8"));
+        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
             assert_eq!(find(k)["default"], json!("on"));
         }
     }
