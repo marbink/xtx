@@ -1845,7 +1845,9 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
         const uint8_t * __restrict__ vc, long long hsk, long long hsv, int ctx, int T, const int * __restrict__ posp,
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int pst = 0, long long kts = 0, long long vts = 0,
         const int * __restrict__ sel = nullptr, int sels = 0, const uint4 * __restrict__ pf = nullptr, long long pf16 = 0) {
-    __shared__ float ssh[4][8][32];
+    __shared__ uint4 psh[2][4][16][2];
+    __shared__ float msh[2][4][32];
+    __shared__ float lsh[2][4][32];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int tok = blockIdx.x, sp = blockIdx.z, kv = blockIdx.y;
     if (tok >= T) { if (pf) fdx_pf(pf, pf16, T, pml); return; }   // workgroup-uniform
@@ -1964,36 +1966,34 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
                 s = wmma(a, b, s);
             }
         }
+        const int bi = ((jb - j0) >> 6) & 1;
+        float mxw = -INFINITY;
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const int j = jt + 2 * v + hi;
             if (j > pos || !real) s[v] = -INFINITY;
-            ssh[w][v][lane] = s[v];
+            mxw = fmaxf(mxw, s[v]);
         }
+        mxw = fmaxf(mxw, xshf<16>(mxw));
+        msh[bi][w][lane] = mxw;
         __syncthreads();
-        float S[4][8];
-#pragma unroll
-        for (int pt = 0; pt < 4; ++pt)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) S[pt][v] = ssh[pt][v][lane];
-        __syncthreads();                                   // ssh is rewritten by the next block
-        float mx = -INFINITY;
-#pragma unroll
-        for (int pt = 0; pt < 4; ++pt)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) mx = fmaxf(mx, S[pt][v]);
-        mx = fmaxf(mx, xshf<16>(mx));
+        const float mx = fmaxf(fmaxf(msh[bi][0][lane], msh[bi][1][lane]), fmaxf(msh[bi][2][lane], msh[bi][3][lane]));
         const float mn = fmaxf(m, mx);
         const float corr = mn == -INFINITY ? 1.f : expf(m - mn);
-        float ls = 0.f;
+        float lsw = 0.f;
+        h16x16 bw;
 #pragma unroll
-        for (int pt = 0; pt < 4; ++pt)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const float pv = mn == -INFINITY ? 0.f : expf(S[pt][v] - mn);
-                S[pt][v] = pv;
-                ls += pv;
-            }
+        for (int v = 0; v < 8; ++v) {
+            const float pv = mn == -INFINITY ? 0.f : expf(s[v] - mn);
+            lsw += pv;
+            const float oth = xshf<16>(pv);
+            bw[2 * v] = (_Float16)(hi ? oth : pv);
+            bw[2 * v + 1] = (_Float16)(hi ? pv : oth);
+        }
+        lsh[bi][w][lane] = lsw;
+        psh[bi][w][col][hi] = ((const uint4 *) &bw)[hi];
+        __syncthreads();
+        const float ls = ((lsh[bi][0][lane] + lsh[bi][1][lane]) + lsh[bi][2][lane]) + lsh[bi][3][lane];
         l = l * corr + ls;
         m = mn;
 #pragma unroll
@@ -2002,13 +2002,8 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
         for (int pt = 0; pt < 4; ++pt) {
             const int r = min(pos - (jb + pt * 16), 15);
             if (r < 0) continue;                           // wave-uniform: all keys of the tile past the position
-            h16x16 b;
-#pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const float other = xshf<16>(S[pt][v]);
-                b[2 * v] = (_Float16)(hi ? other : S[pt][v]);
-                b[2 * v + 1] = (_Float16)(hi ? S[pt][v] : other);
-            }
+            struct U8 { uint4 a, b; } bu{psh[bi][pt][col][0], psh[bi][pt][col][1]};
+            const h16x16 b = __builtin_bit_cast(h16x16, bu);
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 h16x16 a;
