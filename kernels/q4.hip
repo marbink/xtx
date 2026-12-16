@@ -938,9 +938,10 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abvo(const float * 
 // decode attention runs over it. Pools are 4 aligned cells, the tail starts at a multiple of 4: the selection is a list
 // of 4-cell groups. RoPE: NEOX pairs on the first n_rot dims (IMRoPE with equal text positions), as attn_prep_b.
 #define IDX_D 128
-// tiled f16 K / V cache offsets (elements), as k_off / v_off in prefill.hip
-static __device__ __forceinline__ long long q4_k_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 8) + (j & 15) * 16 + (d & 15); }
-static __device__ __forceinline__ long long q4_v_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 8) + (d & 15) * 16 + (j & 15); }
+// Pool-contiguous 4-key K / V cache offsets (elements), matching k_off / v_off / v_sc_off in prefill.hip
+static __device__ __forceinline__ long long q4_k_off(int j, int d) { return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((j & 3) << 4) + (d & 15); }
+static __device__ __forceinline__ long long q4_v_off(int j, int d) { return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((d & 15) << 2) + (j & 3); }
+static __device__ __forceinline__ long long q4_v_sc_off(int j, int d) { return ((long long)(j >> 2) << 5) + ((d >> 5) << 2) + (j & 3); }
 #define IDX_H 4
 // group of 128 threads (wave w of the group = threadIdx.x / 32 % 4): sum over the group, red = 4 floats of the group
 static __device__ __forceinline__ float group128_sum(float v, float * red) {
@@ -1091,7 +1092,7 @@ static __device__ __forceinline__ void attn_idx_prep_impl(const float * __restri
             float v = row[NH * 2 * D + 2 * D + kv * D + t];
             if (vrot) v = q4_fwht<64>(v, sx);
             uint8_t * vh = vc + kv * hsv;
-            if (vq8) q4_q8_store(v, (int8_t *) vh + q4_v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + (long long)(t >> 5) * ctx + pos);
+            if (vq8) q4_q8_store(v, (int8_t *) vh + q4_v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + q4_v_sc_off(pos, t));
             else ((_Float16 *) vh)[q4_v_off(pos, t)] = (_Float16) v;
         }
         return;
@@ -1853,9 +1854,8 @@ extern "C" __global__ void __launch_bounds__(256) q4v_kv_gather16(const _Float16
             const int gi = 4 * bi + q;
             pc[q] = gi < ng ? *(const uint2 *)(vh + q4_v_off(4 * sel[2 + gi], d)) : make_uint2(0u, 0u);
         }
-        uint4 * dst = (uint4 *)(vsh + q4_v_off(16 * bi, d));
-        dst[0] = make_uint4(pc[0].x, pc[0].y, pc[1].x, pc[1].y);
-        dst[1] = make_uint4(pc[2].x, pc[2].y, pc[3].x, pc[3].y);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) *(uint2 *)(vsh + q4_v_off(16 * bi + 4 * q, d)) = pc[q];
     }
 }
 

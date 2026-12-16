@@ -869,7 +869,7 @@ impl<'g> Q4<'g> {
                     for blk in 0..8 { v.push((p(vh, self.ctx * 128 + blk * self.ctx * 2), tiles * 2)); }
                 } else if self.kv.vq8 {
                     v.push((vh, tiles * 256));
-                    for blk in 0..8 { v.push((p(vh, self.ctx * 256 + blk * self.ctx * 2), tiles * 2)); }
+                    v.push((p(vh, self.ctx * 256), tiles * 16));
                 } else { v.push((vh, tiles * 512)); }
             }
             if self.qsa {

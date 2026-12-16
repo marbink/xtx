@@ -1179,8 +1179,11 @@ extern "C" __global__ void __launch_bounds__(256) gemmf_f16(const uint8_t * W, i
 // multiplied by the orthonormal Walsh-Hadamard matrix H_256 (whole head) when K is q8_0, V by H_64 per 64 dims when V is
 // q8_0 and the attention output by H_64 again (H^2 = I) before the output gate.
 #define QLD 264
-static __device__ __forceinline__ long long k_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 8) + (j & 15) * 16 + (d & 15); }
-static __device__ __forceinline__ long long v_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 8) + (d & 15) * 16 + (j & 15); }
+// Pool-contiguous 4-key K / V cache layout: 1024 elements per 4-key pool (f16: 2048 B, q8: 1024 B),
+// eliminating 4x V-tile and 16x V-scale HBM bandwidth amplification under QSA sparse pool selection.
+static __device__ __forceinline__ long long k_off(int j, int d) { return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((j & 3) << 4) + (d & 15); }
+static __device__ __forceinline__ long long v_off(int j, int d) { return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((d & 15) << 2) + (j & 3); }
+static __device__ __forceinline__ long long v_sc_off(int j, int d) { return ((long long)(j >> 2) << 5) + ((d >> 5) << 2) + (j & 3); }
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 // 4 signed int8 (one dword) -> two half2 (exact): (q ^ 0x80) = q + 128 is placed in the mantissa of 1024.0 (0x6400),
 // then 1152 is subtracted (all values are integers <= 2048: exact in f16)
@@ -1240,20 +1243,25 @@ static __device__ __forceinline__ h16x16 frag_x16f(const _Float16 * p) {
 }
 // K fragment (rows = 16 keys of key tile kt, columns = dims of dim tile dt) of a q8_0 K cache (head base kc, ctx)
 static __device__ __forceinline__ h16x16 frag_k8(const uint8_t * kc, int ctx, int kt, int dt, int col, int hi) {
-    const uint2 q = *(const uint2 *)(kc + ((long long)(kt * 16 + dt) << 8) + col * 16 + hi * 8);
+    const int pk = kt * 4 + (col >> 2), ki = col & 3;
+    const uint2 q = *(const uint2 *)(kc + ((long long) pk << 10) + (dt << 6) + (ki << 4) + hi * 8);
     const _Float16 s = ((const _Float16 *)(kc + (long long) ctx * 256))[(kt * 16 + col) * 8 + (dt >> 1)];
     return frag_mine(deq8s(q, s), hi);
 }
 // V^T fragment (rows = 16 dims of dim tile dt, columns = 16 keys of key tile kt) of a q8_0 V cache
 static __device__ __forceinline__ h16x16 frag_v8(const uint8_t * vc, int ctx, int kt, int dt, int col, int hi) {
-    const uint2 q = *(const uint2 *)(vc + ((long long)(kt * 16 + dt) << 8) + col * 16 + hi * 8);
-    const uint4 s = *(const uint4 *)((const _Float16 *)(vc + (long long) ctx * 256) + (long long)(dt >> 1) * ctx + kt * 16 + hi * 8);
-    return frag_mine(deq8(q, s), hi);
+    const int pA = kt * 4 + 2 * hi, pB = pA + 1;
+    const uint32_t pa = *(const uint32_t *)(vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+    const uint32_t pb = *(const uint32_t *)(vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
+    const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256);
+    const uint2 sa = *(const uint2 *)(sb + ((long long) pA << 5) + ((dt >> 1) << 2));
+    const uint2 sbv = *(const uint2 *)(sb + ((long long) pB << 5) + ((dt >> 1) << 2));
+    return frag_mine(deq8(make_uint2(pa, pb), make_uint4(sa.x, sa.y, sbv.x, sbv.y)), hi);
 }
 template <bool Q8>
 static __device__ __forceinline__ h16x16 frag_k(const uint8_t * kc, int ctx, int kt, int dt, int col, int hi) {
     if constexpr (Q8) return frag_k8(kc, ctx, kt, dt, col, hi);
-    else return frag_x16((const _Float16 *) kc + ((long long)(kt * 16 + dt) << 8) + col * 16, hi);
+    else return frag_x16((const _Float16 *) kc + ((long long)(kt * 4 + (col >> 2)) << 10) + (dt << 6) + ((col & 3) << 4), hi);
 }
 // OPT-14b q4 V cache: tile (16 keys x 16 dims) = 128 bytes, dim row (d & 15) = 8 bytes = 16 keys as nibbles (key j & 15 in byte
 // (j & 15) / 2, low nibble first); scales as q8_0 (halves [dim group][ctx]) at vc + ctx * 128
@@ -1266,18 +1274,22 @@ template <int VT>
 static __device__ __forceinline__ h16x16 frag_v(const uint8_t * vc, int ctx, int kt, int dt, int col, int hi) {
     if constexpr (VT == 2) return frag_v4(vc, ctx, kt, dt, col, hi);
     else if constexpr (VT == 1) return frag_v8(vc, ctx, kt, dt, col, hi);
-    else return frag_x16((const _Float16 *) vc + ((long long)(kt * 16 + dt) << 8) + col * 16, hi);
+    else {
+        const int pA = kt * 4 + 2 * hi, pB = pA + 1;
+        const uint2 pa = *(const uint2 *)((const _Float16 *) vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+        const uint2 pb = *(const uint2 *)((const _Float16 *) vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
+        return frag_mine(make_uint4(pa.x, pa.y, pb.x, pb.y), hi);
+    }
 }
 // FR: f16 caches read with full-row loads (XTX_Q4_FATTN_PT bit 1)
 template <bool Q8, bool FR>
 static __device__ __forceinline__ h16x16 frag_k2(const uint8_t * kc, int ctx, int kt, int dt, int col, int hi) {
-    if constexpr (FR && !Q8) return frag_x16f((const _Float16 *) kc + ((long long)(kt * 16 + dt) << 8) + col * 16);
+    if constexpr (FR && !Q8) return frag_x16f((const _Float16 *) kc + ((long long)(kt * 4 + (col >> 2)) << 10) + (dt << 6) + ((col & 3) << 4));
     else return frag_k<Q8>(kc, ctx, kt, dt, col, hi);
 }
 template <int VT, bool FR>
 static __device__ __forceinline__ h16x16 frag_v2(const uint8_t * vc, int ctx, int kt, int dt, int col, int hi) {
-    if constexpr (FR && VT == 0) return frag_x16f((const _Float16 *) vc + ((long long)(kt * 16 + dt) << 8) + col * 16);
-    else return frag_v<VT>(vc, ctx, kt, dt, col, hi);
+    return frag_v<VT>(vc, ctx, kt, dt, col, hi);
 }
 // V^T fragment with the keys (columns, 0..15) past r zeroed
 static __device__ __forceinline__ h16x16 vmask(h16x16 a, int r) {
@@ -1740,7 +1752,8 @@ static __device__ __forceinline__ void fdw_impl(const _Float16 * __restrict__ q,
                 for (int pt = 0; pt < 4; ++pt) {
                     h16x16 a;
                     if constexpr (KQ) {
-                        const uint2 qv = *(const uint2 *)(kc + ((long long)(((jb >> 4) + pt) * 16 + c) << 8) + col * 16 + hi * 8);
+                        const int pk = ((jb >> 4) + pt) * 4 + (col >> 2), ki = col & 3;
+                        const uint2 qv = *(const uint2 *)(kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
                         a = frag_mine(deq8s(qv, __builtin_bit_cast(h2, ksw[pt])[ci >> 1]), hi);
                     } else a = frag_k<false>(kc, ctx, (jb >> 4) + pt, c, col, hi);
                     s[pt] = wmma(a, b, s[pt]);
@@ -1785,13 +1798,23 @@ static __device__ __forceinline__ void fdw_impl(const _Float16 * __restrict__ q,
             }
 #pragma unroll
             for (int dt2 = 0; dt2 < 8; ++dt2) {
+                const int pA = ((jb >> 4) + pt) * 4 + 2 * hi, pB = pA + 1;
                 uint4 vsc = {};
-                if constexpr (VQ) vsc = *(const uint4 *)((const _Float16 *)(vc + (long long) ctx * 256) + (long long) dt2 * ctx + jb + pt * 16 + hi * 8);
+                if constexpr (VQ) {
+                    const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256);
+                    const uint2 sa = *(const uint2 *)(sb + ((long long) pA << 5) + (dt2 << 2));
+                    const uint2 sbv = *(const uint2 *)(sb + ((long long) pB << 5) + (dt2 << 2));
+                    vsc = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
+                }
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     const int dt = 2 * dt2 + e;
                     h16x16 a;
-                    if constexpr (VQ) a = frag_mine(deq8(*(const uint2 *)(vc + ((long long)(((jb >> 4) + pt) * 16 + dt) << 8) + col * 16 + hi * 8), vsc), hi);
+                    if constexpr (VQ) {
+                        const uint32_t pa = *(const uint32_t *)(vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+                        const uint32_t pb = *(const uint32_t *)(vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
+                        a = frag_mine(deq8(make_uint2(pa, pb), vsc), hi);
+                    }
                     else a = frag_v<false>(vc, ctx, (jb >> 4) + pt, dt, col, hi);
                     o[dt] = wmma(vmask(a, r), b, o[dt]);   // r = 15: unchanged; r < 0: all zero (adds exactly 0)
                 }
@@ -1885,10 +1908,15 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
             if (jb + pt * 16 > pos) continue;
-            int vcA = 0, vcB = 0;
+            int pA, pB, vcA = 0, vcB = 0;
             if constexpr (SEL) {
                 const int gA = 4 * (kt0 + pt) + 2 * hi;
-                vcA = 4 * (gA < ng ? selt[2 + gA] : 0); vcB = 4 * (gA + 1 < ng ? selt[3 + gA] : 0);
+                pA = gA < ng ? selt[2 + gA] : 0;
+                pB = gA + 1 < ng ? selt[3 + gA] : 0;
+                vcA = 4 * pA; vcB = 4 * pB;
+            } else {
+                pA = 4 * (kt0 + pt) + 2 * hi;
+                pB = pA + 1;
             }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -1902,28 +1930,33 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
                     } else vq[pt][e] = make_uint2(*(const uint32_t *)(vc + ((long long)((kt0 + pt) * 16 + dt) << 7) + col * 8 + hi * 4), 0u);
                 }
                 else if constexpr (VQ == 1) {
-                    if constexpr (SEL) {
-                        // OPT-14b: the 8 keys of the lane are two groups of 4 (cells vcA, vcB): 4 bytes from each
-                        const uint32_t pa = *(const uint32_t *)(vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
-                        const uint32_t pb = *(const uint32_t *)(vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
-                        vq[pt][e] = make_uint2(pa, pb);
-                    } else vq[pt][e] = KLD2(vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
+                    const uint32_t pa = *(const uint32_t *)(vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+                    const uint32_t pb = *(const uint32_t *)(vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
+                    vq[pt][e] = make_uint2(pa, pb);
                 }
-                else if constexpr (SEL) {
-                    const uint2 pa = KLD2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
-                    const uint2 pb = KLD2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                else {
+                    const uint2 pa = KLD2((const _Float16 *) vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+                    const uint2 pb = KLD2((const _Float16 *) vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
                     vr[pt][e] = make_uint4(pa.x, pa.y, pb.x, pb.y);
                 }
-                else vr[pt][e] = KLD4((const _Float16 *) vc + ((long long)((kt0 + pt) * 16 + dt) << 8) + col * 16 + hi * 8);
             }
-            if constexpr (VQ != 0) {
+            if constexpr (VQ == 2) {
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2) {
                     if constexpr (SEL) {
-                        const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * (VQ == 2 ? 128 : 256)) + (long long)(2 * w + e2) * ctx;
+                        const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 128) + (long long)(2 * w + e2) * ctx;
                         const uint2 sa = *(const uint2 *)(sb + vcA), sbv = *(const uint2 *)(sb + vcB);
                         vs[pt][e2] = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
-                    } else vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * (VQ == 2 ? 128 : 256)) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+                    } else vs[pt][e2] = KLD4((const _Float16 *)(vc + (long long) ctx * 128) + (long long)(2 * w + e2) * ctx + jb + pt * 16 + hi * 8);
+                }
+            } else if constexpr (VQ == 1) {
+                const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256);
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    const int dg = 2 * w + e2;
+                    const uint2 sa = *(const uint2 *)(sb + ((long long) pA << 5) + (dg << 2));
+                    const uint2 sbv = *(const uint2 *)(sb + ((long long) pB << 5) + (dg << 2));
+                    vs[pt][e2] = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
                 }
             }
         }
@@ -1933,26 +1966,17 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
         const int jt = jb + w * 16;
         if (jt <= pos) {
             uint4 kr[16]; uint2 kq[16]; uint4 ks;
+            const int gk = 4 * (kt0 + w) + (col >> 2);
+            const int pk = SEL ? (gk < ng ? selt[2 + gk] : 0) : gk;
+            const int ki = col & 3;
+            const int cellk = 4 * pk + ki;
             if constexpr (KQ) {
-                if constexpr (SEL) {
-                    const int gk = 4 * (kt0 + w) + (col >> 2);
-                    const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
-                    ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) cellk * 8);
+                ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) cellk * 8);
 #pragma unroll
-                    for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
-                } else {
-                ks = KLD4((const _Float16 *)(kc + (long long) ctx * 256) + (jt + col) * 8);
-#pragma unroll
-                for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
-                }
-            } else if constexpr (SEL) {
-                const int gk = 4 * (kt0 + w) + (col >> 2);
-                const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
-#pragma unroll
-                for (int c = 0; c < 16; ++c) kr[c] = KLD4((const _Float16 *) kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+                for (int c = 0; c < 16; ++c) kq[c] = KLD2(kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
             } else {
 #pragma unroll
-                for (int c = 0; c < 16; ++c) kr[c] = KLD4((const _Float16 *) kc + ((long long)((kt0 + w) * 16 + c) << 8) + col * 16 + hi * 8);
+                for (int c = 0; c < 16; ++c) kr[c] = KLD4((const _Float16 *) kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
             }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
@@ -2400,7 +2424,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float * __re
         if (vrot) v = fwht<64>(v, shr);
         uint8_t * vh = vc + kv * hsv;
         if (vq8 == 2) q4_store_v(v, vh, pos, t, ctx);
-        else if (vq8) q8_store(v, (int8_t *) vh + v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + (long long)(t >> 5) * ctx + pos);
+        else if (vq8) q8_store(v, (int8_t *) vh + v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + v_sc_off(pos, t));
         else ((_Float16 *) vh)[v_off(pos, t)] = (_Float16) v;
     }
 }

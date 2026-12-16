@@ -1012,26 +1012,28 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         for (int pt = 0; pt < 4; ++pt) {
             if (jb + pt * 16 > pos) continue;
             const int gA = 4 * (kt0 + pt) + 2 * hi;
-            const int vcA = 4 * (gA < ng ? selt[2 + gA] : 0);
-            const int vcB = 4 * (gA + 1 < ng ? selt[3 + gA] : 0);
+            const int pA = gA < ng ? selt[2 + gA] : 0;
+            const int pB = gA + 1 < ng ? selt[3 + gA] : 0;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
                 if constexpr (VQ) {
-                    const uint32_t pa = *(const uint32_t *)(vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
-                    const uint32_t pb = *(const uint32_t *)(vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                    const uint32_t pa = *(const uint32_t *)(vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+                    const uint32_t pb = *(const uint32_t *)(vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
                     vq[pt][e] = make_uint2(pa, pb);
                 } else {
-                    const uint2 pa = b4_kld2((const _Float16 *) vc + ((long long)((vcA >> 4) * 16 + dt) << 8) + col * 16 + (vcA & 15));
-                    const uint2 pb = b4_kld2((const _Float16 *) vc + ((long long)((vcB >> 4) * 16 + dt) << 8) + col * 16 + (vcB & 15));
+                    const uint2 pa = b4_kld2((const _Float16 *) vc + ((long long) pA << 10) + (dt << 6) + (col << 2));
+                    const uint2 pb = b4_kld2((const _Float16 *) vc + ((long long) pB << 10) + (dt << 6) + (col << 2));
                     vr[pt][e] = make_uint4(pa.x, pa.y, pb.x, pb.y);
                 }
             }
             if constexpr (VQ) {
+                const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256);
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2) {
-                    const _Float16 * sb = (const _Float16 *)(vc + (long long) ctx * 256) + (long long)(2 * w + e2) * ctx;
-                    const uint2 sa = *(const uint2 *)(sb + vcA), sbv = *(const uint2 *)(sb + vcB);
+                    const int dg = 2 * w + e2;
+                    const uint2 sa = *(const uint2 *)(sb + ((long long) pA << 5) + (dg << 2));
+                    const uint2 sbv = *(const uint2 *)(sb + ((long long) pB << 5) + (dg << 2));
                     vs[pt][e2] = make_uint4(sa.x, sa.y, sbv.x, sbv.y);
                 }
             }
@@ -1042,16 +1044,18 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         if (jt <= pos) {
             uint4 kr[16]; uint2 kq[16]; uint4 ks;
             const int gk = 4 * (kt0 + w) + (col >> 2);
-            const int cellk = 4 * (gk < ng ? selt[2 + gk] : 0) + (col & 3);
+            const int pk = gk < ng ? selt[2 + gk] : 0;
+            const int ki = col & 3;
+            const int cellk = 4 * pk + ki;
             if constexpr (KQ) {
                 ks = b4_kld4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) cellk * 8);
 #pragma unroll
                 for (int c = 0; c < 16; ++c)
-                    kq[c] = b4_kld2(kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+                    kq[c] = b4_kld2(kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
             } else {
 #pragma unroll
                 for (int c = 0; c < 16; ++c)
-                    kr[c] = b4_kld4((const _Float16 *) kc + ((long long)((cellk >> 4) * 16 + c) << 8) + (cellk & 15) * 16 + hi * 8);
+                    kr[c] = b4_kld4((const _Float16 *) kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
             }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
