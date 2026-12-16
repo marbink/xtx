@@ -274,29 +274,33 @@ static __device__ __forceinline__ void gemvb_impl(const uint8_t * __restrict__ W
         gemvb_impl<T, TPR, NW, UNR, NB>(W, xq, xd, y, K, nrows, xtok, ytok); }
 #define GEMVB(name, T, TPR, NW, UNR) GEMVB_ONE(name, T, TPR, NW, UNR, 2) GEMVB_ONE(name, T, TPR, NW, UNR, 3) GEMVB_ONE(name, T, TPR, NW, UNR, 4) \
     GEMVB_ONE(name, T, TPR, NW, UNR, 5)
+#define GEMVB8(name, T, TPR, NW, UNR) GEMVB(name, T, TPR, NW, UNR) GEMVB_ONE(name, T, TPR, NW, UNR, 6) GEMVB_ONE(name, T, TPR, NW, UNR, 7) \
+    GEMVB_ONE(name, T, TPR, NW, UNR, 8)
 // the default configurations of src/qk.rs default_cfg (the batch kernels exist only for those)
 GEMVB(iq2_s_x2, T_IQ2_S_X2, 16, 4, 1)
-GEMVB(iq3_s_x2, T_IQ3_S_X2, 16, 4, 1)
-GEMVB(iq3_s_x2, T_IQ3_S_X2, 8, 4, 1)
-GEMVB(iq4_xs, T_IQ4_XS, 16, 4, 2)
+GEMVB8(iq3_s_x2, T_IQ3_S_X2, 16, 4, 1)
+GEMVB8(iq3_s_x2, T_IQ3_S_X2, 8, 4, 1)
+GEMVB8(iq4_xs, T_IQ4_XS, 16, 4, 2)
 GEMVB(q2_k_x4, T_Q2_K_X4, 16, 4, 1)
 GEMVB(q3_k_x4, T_Q3_K_X4, 4, 4, 1)
 GEMVB(q3_k_x4, T_Q3_K_X4, 16, 4, 1)
 // Q6_K: full configuration set for bench-gemv --nb sweeps
 #define GEMVB_SWEEP(name, T, TPR) GEMVB(name, T, TPR, 2, 1) GEMVB(name, T, TPR, 2, 2) GEMVB(name, T, TPR, 4, 1) GEMVB(name, T, TPR, 4, 2)
 GEMVB_SWEEP(q6_k, T_Q6_K, 8) GEMVB_SWEEP(q6_k, T_Q6_K, 16) GEMVB_SWEEP(q6_k, T_Q6_K, 32)
+GEMVB_ONE(q6_k, T_Q6_K, 16, 4, 1, 6) GEMVB_ONE(q6_k, T_Q6_K, 16, 4, 1, 7) GEMVB_ONE(q6_k, T_Q6_K, 16, 4, 1, 8)
+GEMVB_ONE(q6_k, T_Q6_K, 32, 4, 2, 6) GEMVB_ONE(q6_k, T_Q6_K, 32, 4, 2, 7) GEMVB_ONE(q6_k, T_Q6_K, 32, 4, 2, 8)
 GEMVB(q6_k_x4, T_Q6_K_X4, 4, 4, 1) GEMVB(q6_k_x4, T_Q6_K_X4, 4, 4, 2) GEMVB(q6_k_x4, T_Q6_K_X4, 8, 4, 1) GEMVB(q6_k_x4, T_Q6_K_X4, 8, 4, 2)
 GEMVB(q6_k_x4, T_Q6_K_X4, 16, 4, 1) GEMVB(q6_k_x4, T_Q6_K_X4, 16, 4, 2)
-GEMVB(q8_0, T_Q8_0, 16, 2, 1)
-GEMVB(q8_0, T_Q8_0, 32, 4, 2)
+GEMVB8(q8_0, T_Q8_0, 16, 2, 1)
+GEMVB8(q8_0, T_Q8_0, 32, 4, 2)
 GEMVB(q8_0, T_Q8_0, 16, 4, 2)
 GEMVB(q8_0, T_Q8_0, 8, 4, 2)
-// Qwen4 types at their src/qk.rs default configurations (MTP verify batches)
-GEMVB(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)
-GEMVB(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
-GEMVB(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
-GEMVB(iq4_nl, T_IQ4_NL, 16, 4, 2)
-GEMVB(iq4_nl, T_IQ4_NL, 32, 4, 2)
+// Qwen4 types at their src/qk.rs default configurations (MTP verify batches, up to BMAX=8)
+GEMVB8(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)
+GEMVB8(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
+GEMVB8(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
+GEMVB8(iq4_nl, T_IQ4_NL, 16, 4, 2)
+GEMVB8(iq4_nl, T_IQ4_NL, 32, 4, 2)
 
 // ---------------------------------------------------------------- MoE slots + dense GEMV in one launch (Opt 1)
 // The routed-expert GEMV (type TA, nslots expert slots = blockIdx.y < nslots) and the shared-expert dense GEMV over NB
@@ -328,6 +332,9 @@ static __device__ __forceinline__ void gemv_fused_impl(
 #define GEMVFU(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 1) \
     GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) \
     GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5)
+#define GEMVFU8(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFU(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) \
+    GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) \
+    GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8)
 // combinations of src/qk.rs default_cfg that occur in Qwen3.6 (routed gate/up + shared gate/up, routed down + shared down)
 GEMVFU(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFU(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
@@ -337,9 +344,9 @@ GEMVFU(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFU(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
 // Qwen4 shared expert (Q8_0): down K = 512 runs at NW = 4 inside the routed kernel's workgroup (its stand-alone config is
 // (16, 2, 1)); the per-row work depends only on TPR / UNR, so the rows are those of gemv_q8_0_t16_w2_u1 (src/qk.rs, XTX_Q4_MOEFUSE=1)
-GEMVFU(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)
-GEMVFU(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
-GEMVFU(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFU8(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFU8(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFU8(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
 
 // ---------------------------------------------------------------- MoE expert dedup across the verify tokens (Opt 4)
 // Same slot grid as gemv_q8_core (blockIdx.y = expert slot s; token s >> 3, every token owns 8 consecutive slots), but an
@@ -394,7 +401,7 @@ static __device__ __forceinline__ void gemv_dd_core(const uint8_t * __restrict__
         | ((unsigned long long)(uint32_t) __builtin_amdgcn_ballot_w32(l + 32 < nslots && ids[l + 32] == e) << 32);
     const int rank = __builtin_popcountll(m & ((1ull << slot) - 1));
     if (rank % 2) return;
-    unsigned long long rest = m & ~((2ull << slot) - 1);
+    unsigned long long rest = m & ~(~0ull >> (63 - slot));
     int sl[NBX];   // this slot and its partner (or -1)
     sl[0] = slot;
 #pragma unroll
@@ -449,15 +456,18 @@ static __device__ __forceinline__ void gemv_fused_dd_impl(
 #define GEMVFD(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) \
     GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) \
     GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5)
+#define GEMVFD8(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFD(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) \
+    GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) \
+    GEMVFD_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8)
 GEMVFD(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(iq3_s_x2, T_IQ3_S_X2, 8, 1, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
-GEMVFD(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)     // Qwen4 down + shared Q8_0 (see GEMVFU)
-GEMVFD(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
-GEMVFD(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFD8(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)     // Qwen4 down + shared Q8_0 (see GEMVFU)
+GEMVFD8(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
+GEMVFD8(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
 
 // ---------------------------------------------------------------- Opt 9: MoE swiglu folded into the gate/up launch
 // gemvfa{u,d}<NB>_*: the fused routed + shared gate/up GEMV (gemv_fused_impl / gemv_fused_dd_impl, unchanged) followed by
@@ -508,7 +518,7 @@ static __device__ __forceinline__ void gemv_fused_act_impl(
             const unsigned long long m = (unsigned long long)(uint32_t) __builtin_amdgcn_ballot_w32(l < nslotsA && idsA[l] == e)
                 | ((unsigned long long)(uint32_t) __builtin_amdgcn_ballot_w32(l + 32 < nslotsA && idsA[l + 32] == e) << 32);
             if (__builtin_popcountll(m & ((1ull << slot) - 1)) % 2) return;
-            const unsigned long long rest = m & ~((2ull << slot) - 1);
+            const unsigned long long rest = m & ~(~0ull >> (63 - slot));
             c0 = slot; c1 = rest ? __builtin_ctzll(rest) : -1;
         } else c0 = slot;
     } else {
@@ -561,14 +571,18 @@ static __device__ __forceinline__ void gemv_fused_act_impl(
     GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5) \
     GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 2) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 3) \
     GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 4) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 5)
+#define GEMVFA8(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFA(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) \
+    GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) \
+    GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) \
+    GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8)
 // the gate/up combinations (routed K = 2048, shared Q6_K gate+up)
 GEMVFA(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFA(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFA(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 // Qwen4 gate/up (routed K = 2048) + shared Q8_0 gate/up (default config (32, 4, 2))
-GEMVFA(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
-GEMVFA(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 32, 2, 4)
-GEMVFA(iq3_s_x2, T_IQ3_S_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
+GEMVFA8(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
+GEMVFA8(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 32, 2, 4)
+GEMVFA8(iq3_s_x2, T_IQ3_S_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
 
 // batched f32-activation GEMV (F32/BF16 router and ssm_alpha/beta weights): same order as gemv_f32_impl per token
 template <class T, int NB>
@@ -611,7 +625,10 @@ static __device__ __forceinline__ void gemvfb_impl(const uint8_t * __restrict__ 
     extern "C" __global__ void __launch_bounds__(128) gemvfb2_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 2>(W, x, y, K, n, xt, yt); } \
     extern "C" __global__ void __launch_bounds__(128) gemvfb3_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 3>(W, x, y, K, n, xt, yt); } \
     extern "C" __global__ void __launch_bounds__(128) gemvfb4_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 4>(W, x, y, K, n, xt, yt); } \
-    extern "C" __global__ void __launch_bounds__(128) gemvfb5_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 5>(W, x, y, K, n, xt, yt); }
+    extern "C" __global__ void __launch_bounds__(128) gemvfb5_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 5>(W, x, y, K, n, xt, yt); } \
+    extern "C" __global__ void __launch_bounds__(128) gemvfb6_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 6>(W, x, y, K, n, xt, yt); } \
+    extern "C" __global__ void __launch_bounds__(128) gemvfb7_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 7>(W, x, y, K, n, xt, yt); } \
+    extern "C" __global__ void __launch_bounds__(128) gemvfb8_##name(const uint8_t * W, const float * x, float * y, int K, int n, int xt, int yt) { gemvfb_impl<T, 8>(W, x, y, K, n, xt, yt); }
 XTX_FOR_FLOAT_TYPES(GEMVFB)
 GEMVFB(f16, T_F16)
 

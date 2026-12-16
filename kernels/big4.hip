@@ -1205,7 +1205,7 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_gdn_pre8_rh(
     if (nt <= 0) return;
 
     auto ld_in = [&](int tt, int c) __attribute__((always_inline)) -> float {
-        return tt >= 0 ? (float) qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c];
+        return tt >= 0 ? (float) qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 15) * 8192 + c];
     };
 
     if (w < 16) {

@@ -2578,7 +2578,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_b(const float * __res
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
         const int tt = t - 3 + d;
-        const float xin = tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * CH + c];
+        const float xin = tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 15) * CH + c];
         acc += xin * w[d];
     }
     out[(long long) t * CH + c] = silu(acc);
@@ -2588,14 +2588,14 @@ extern "C" __global__ void __launch_bounds__(256) gdn_ring_b(const float * __res
         const int * __restrict__ posp, int T) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int pos0 = posp[0];
-    for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 7) * 8192 + c] = qkvz[(long long)(T - d) * ld + c];
+    for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 15) * 8192 + c] = qkvz[(long long)(T - d) * ld + c];
 }
 // gdn_ring_b over an f16 qkvz (XTX_Q4_F16EPI bit 1): the ring keeps f32 (the f16 values, exactly)
 extern "C" __global__ void __launch_bounds__(256) gdn_ring_b_h(const _Float16 * __restrict__ qkvz, int ld, float * __restrict__ ring,
         const int * __restrict__ posp, int T) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int pos0 = posp[0];
-    for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 7) * 8192 + c] = (float) qkvz[(long long)(T - d) * ld + c];
+    for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 15) * 8192 + c] = (float) qkvz[(long long)(T - d) * ld + c];
 }
 // L2-normalise q and k per (token, k head), k.q, and the per-(token, v head) decay and beta. grid (T, 16) x 128.
 // qn/kn: [T][16][128]; kq [T][16]; eg/beta [T][32] (v heads kh and kh+16 handled by the block of k head kh).
@@ -2633,7 +2633,7 @@ static __device__ __forceinline__ float conv4(const float * __restrict__ qkvz, i
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
         const int tt = t - 3 + d;
-        acc += (tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c]) * wv[d];
+        acc += (tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 15) * 8192 + c]) * wv[d];
     }
     return silu(acc);
 }
@@ -2688,7 +2688,7 @@ static __device__ __forceinline__ float conv4h(const _Float16 * __restrict__ qkv
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
         const int tt = t - 3 + d;
-        acc += (tt >= 0 ? (float) qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c]) * wv[d];
+        acc += (tt >= 0 ? (float) qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 15) * 8192 + c]) * wv[d];
     }
     return silu(acc);
 }

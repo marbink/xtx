@@ -38,6 +38,12 @@ pub fn suffix_on() -> bool {
     *B.get_or_init(|| std::env::var("XTX_Q4_SUFFIX").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Minimum suffix match length required to propose deeper drafts (> 4, up to `self.d = 7`).
+fn suffix_min_ext() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_SUFFIX_MINEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8))
+}
+
 const SUFFIX_MAX_CHAIN: usize = 32;
 const SUFFIX_MAX_EXT: usize = 32;
 const RESP_RING_CAP: usize = 65_536;
@@ -176,13 +182,15 @@ impl NgDraft {
         self.ctx.clear();
         self
     }
-    /// Enabled by default (XTX_Q4_NGRAM=0 turns it off; --ngram forces it on); XTX_Q4_NGRAM_D (4), XTX_Q4_NGRAM_K (4, back-off down to 2),
-    /// XTX_Q4_NGRAM_COST=plain,row,mtp_round (ms)
+    /// Enabled by default (XTX_Q4_NGRAM=0 turns it off; --ngram forces it on); XTX_Q4_NGRAM_D (7 with SuffixDecoding, else 4),
+    /// XTX_Q4_NGRAM_K (4, back-off down to 2), XTX_Q4_NGRAM_COST=plain,row,mtp_round (ms)
     pub fn from_env(a: &[String], max_d: usize) -> anyhow::Result<Option<Self>> {
         let on = crate::flag(a, "--ngram") || std::env::var("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true);
         if !on { return Ok(None); }
+        let suf = suffix_on();
         let g = |f: &str, e: &str| crate::opt(a, f).map(|s| s.to_string()).or_else(|| std::env::var(e).ok());
-        let d: usize = g("--ngram-d", "XTX_Q4_NGRAM_D").map(|v| v.parse()).transpose()?.unwrap_or(4).min(max_d);
+        let def_d = if suf { 7 } else { 4 };
+        let d: usize = g("--ngram-d", "XTX_Q4_NGRAM_D").map(|v| v.parse()).transpose()?.unwrap_or(def_d).min(max_d);
         let k: usize = g("--ngram-k", "XTX_Q4_NGRAM_K").map(|v| v.parse()).transpose()?.unwrap_or(4);
         let mut c = NgCost::default();
         if let Some(s) = g("--ngram-cost", "XTX_Q4_NGRAM_COST") {
@@ -192,7 +200,7 @@ impl NgDraft {
         }
         let kmin: usize = std::env::var("XTX_Q4_NGRAM_KMIN").ok().map(|v| v.parse()).transpose()?.unwrap_or(2);
         if d == 0 || !(2..=4).contains(&k) || !(1..=k).contains(&kmin) { anyhow::bail!("n-gram: D 1..{max_d}, K 2..4, KMIN 1..K"); }
-        let mut n = Self::with_kmin(d, k, kmin, c).with_suffix(suffix_on());
+        let mut n = Self::with_kmin(d, k, kmin, c).with_suffix(suf);
         n.always = std::env::var("XTX_Q4_NGRAM_GATE").map(|v| v == "always").unwrap_or(false);
         Ok(Some(n))
     }
@@ -277,24 +285,34 @@ impl NgDraft {
         }
         let c_len = ctx_best.map(|x| x.0).unwrap_or(0);
         let r_len = resp_best.map(|x| x.0).unwrap_or(0);
+        // Propose deeper drafts (> 4, up to self.d = 7) only on strong suffix matches (>= suffix_min_ext, default 8 tokens),
+        // keeping short 2..7-token matches capped at 4 rows so noisy continuations don't pay the heavier verify cost.
+        let min_ext = suffix_min_ext();
+        let lim_for = |mlen: usize| if mlen >= min_ext { self.d } else { self.d.min(4) };
         if r_len > c_len {
+            let lim = lim_for(r_len);
             let j = resp_best.unwrap().1;
-            let mut out = Vec::with_capacity(self.d);
-            for &t in &self.resp_buf[j..(j + self.d).min(self.resp_buf.len())] {
+            let mut out = Vec::with_capacity(lim);
+            for &t in &self.resp_buf[j..(j + lim).min(self.resp_buf.len())] {
                 if t < 0 { break; }
                 out.push(t);
             }
             if !out.is_empty() { return out; }
         }
-        if let Some((_, j)) = ctx_best {
-            let l = self.d.min(len - j);
+        if let Some((mlen, j)) = ctx_best {
+            let l = lim_for(mlen).min(len - j);
             if l > 0 { return self.ctx[j..j + l].to_vec(); }
         }
         vec![]
     }
     /// gate: is the proposal (length l) expected to emit more tokens per ms than an MTP round?
+    /// Rows 1..=4 cost `cost.row` (~0.55 ms/row); rows 5..=7 cross the MoE expert-dedup saturation knee (~1.15 ms/row).
     pub fn worth(&self, l: usize) -> bool {
-        l > 0 && (self.always || (self.ema + 1.0) / (self.cost.plain + self.cost.row * l as f64) > self.mtp_tpr / self.cost.mtp_round)
+        if l == 0 { return false; }
+        let lo = l.min(4) as f64;
+        let hi = l.saturating_sub(4) as f64;
+        let round_ms = self.cost.plain + self.cost.row * lo + (self.cost.row * 2.1) * hi;
+        self.always || (self.ema + 1.0) / round_ms > self.mtp_tpr / self.cost.mtp_round
     }
     /// proposal for this round, or None (MTP drafts). Remember it to score it after the round.
     pub fn propose(&mut self, hist: &[i32], pending: i32, vocab: i32) -> Option<Vec<i32>> {
@@ -308,6 +326,8 @@ impl NgDraft {
         }
         // ids outside the vocabulary (test vocabularies) cut the proposal
         if let Some(i) = p.iter().position(|t| !(0..vocab).contains(t)) { p.truncate(i); }
+        // If a long proposal (> 4) doesn't yet clear the gate (e.g. while EMA is ramping up), fall back to 4 rows if worth(4).
+        if self.suffix && p.len() > 4 && !self.worth(p.len()) && self.worth(4) { p.truncate(4); }
         self.used = !p.is_empty() && self.worth(p.len());
         self.pending_prop = p.clone();
         if self.used { Some(p) } else { None }
@@ -448,5 +468,15 @@ mod tests {
         let p_ed = suf.lookup(&edited, 4);
         let mut fresh2 = ng().with_suffix(true);
         assert_eq!(p_ed, fresh2.lookup(&edited, 4));
+    }
+    #[test]
+    fn suffix_deep_draft_only_on_long_match() {
+        let mut suf = NgDraft::new(7, 4, NgCost::default()).with_suffix(true);
+        // 4-token match -> capped at 4 drafts even with d = 7
+        let short_h = [1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 99, 1, 2, 3];
+        assert_eq!(suf.lookup(&short_h, 4), vec![10, 11, 12, 13]);
+        // 8-token match -> proposes all 7 drafts
+        let long_h = [5, 6, 7, 8, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 99, 5, 6, 7, 8, 1, 2, 3];
+        assert_eq!(suf.lookup(&long_h, 4), vec![10, 11, 12, 13, 14, 15, 16]);
     }
 }

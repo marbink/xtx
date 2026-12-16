@@ -19,7 +19,7 @@
 use super::*;
 use std::collections::HashMap;
 
-pub const BMAX: usize = 5;
+pub const BMAX: usize = 8;
 const SAV: usize = 32 * 258;              // gdn_bw saved operands per token per layer (floats)
 const AMXV: usize = (8 * BMAX + 1) * 16 * 4;
 
@@ -110,7 +110,7 @@ impl VBufs {
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
             let nsp = crate::q4model::qsa_nsp();
             let need_scr = !selatt_on();
-            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=5).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=BMAX).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?,
                             ks: a(if need_scr { bm * 2 * hsk } else { 4 })?, vs: a(if need_scr { bm * 2 * hsv } else { 4 })?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
@@ -203,10 +203,22 @@ impl<'g> Q4<'g> {
             let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && crate::q4model::router_fusable(&ly.router));
             let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), vb.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc").tok(nb));
-            self.run(h, &self.k.mixer, (64, u, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
-                .ptr(r).ptr(ya).ptr(ysh).i32(ytok as i32).ptr(wts).i32(na).ptr(li_prev).ptr(p(base, mx.norm)).buf(&vb.xnq).buf(&vb.xnd).buf(&vb.part)
-                .i64(fb(self.eps)).ptr(li).ptr(p(base, mx.up.off)).buf(&vb.mf).buf(&vb.mq).buf(&vb.md).buf(&vb.bar).buf(&self.b.err)
-                .ptr(wr).buf(&vb.router).buf(&vb.ids).buf(&vb.wts).ptr(cnt))?;
+            // Keep grid_barrier co-resident: single launch for nb <= 5 (unchanged), chunks of <= 4 tokens for nb > 5.
+            let mut b0 = 0;
+            while b0 < nb {
+                let c = if nb <= 5 { nb } else { (nb - b0).min(4) };
+                let opt = |ptr: *mut c_void, off: usize| if ptr.is_null() { null() } else { p(ptr, off) };
+                self.run(h, &self.k.mixer, (64, c as u32, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
+                    .ptr(p(r, b0 * sz(HD))).ptr(opt(ya, b0 * sz(ytok))).ptr(opt(ysh, b0 * sz(D))).i32(ytok as i32)
+                    .ptr(opt(wts, b0 * sz(9))).i32(na).ptr(opt(li_prev, b0 * sz(264))).ptr(p(base, mx.norm))
+                    .ptr(p(vb.xnq.ptr, b0 * HD)).ptr(p(vb.xnd.ptr, b0 * sz(HD / 32))).ptr(p(vb.part.ptr, b0 * sz(HD / 32)))
+                    .i64(fb(self.eps)).ptr(p(li, b0 * sz(264))).ptr(p(base, mx.up.off))
+                    .ptr(p(vb.mf.ptr, b0 * sz(D))).ptr(p(vb.mq.ptr, b0 * D)).ptr(p(vb.md.ptr, b0 * sz(D / 32)))
+                    .ptr(p(vb.bar.ptr, b0 * 32)).buf(&self.b.err)
+                    .ptr(wr).ptr(p(vb.router.ptr, b0 * sz(264))).ptr(p(vb.ids.ptr, b0 * 8 * 4))
+                    .ptr(p(vb.wts.ptr, b0 * sz(9))).ptr(opt(cnt, b0 * 4)))?;
+                b0 += c;
+            }
             return Ok(rtl.is_some());
         }
         if !pre_only && Self::hcfuse(mx) == 1 {
@@ -411,7 +423,7 @@ impl<'g> Q4<'g> {
         }
         let topk = self.hp.idx_top_k / self.hp.kpool;
         if topk + 3 > SELS { bail!("QSA top-k {topk} > {}", SELS - 3); }
-        if crate::q4model::scsel_on() {
+        if crate::q4model::scsel_on() && nb <= 5 {
             // score + select in one launch (bit-identical to the two launches below with the default kernels)
             let _o = prof::op(|| Op::new("idx_scsel").lt("qsa").bytes(256 * 64).tok(nb));
             let gh = &self.b.gh;
@@ -422,7 +434,7 @@ impl<'g> Q4<'g> {
         {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64).tok(nb));
             if vscore_on() {
-                self.run(h, if vscore_split_on() { &va.score_bn[nb.clamp(1, 5) - 1] } else { &va.score_b }, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                self.run(h, if vscore_split_on() { &va.score_bn[nb.clamp(1, BMAX) - 1] } else { &va.score_b }, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
                     .i32(va.lds as i32).i32(nb as i32))?;
             } else {
                 self.run(h, &va.score, ((ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)

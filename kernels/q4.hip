@@ -780,10 +780,10 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abv(const float * _
         const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
         long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
         float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace, const uint4 * __restrict__ pf, long long pf16) {
-    __shared__ float sab[5 * 64];
+    __shared__ float sab[8 * 64];
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
     if (h >= 32) { gdn_pf(pf, pf16, outd); return; }
-    if (wave < 2 * B && wave < 10) {
+    if (wave < 2 * B && wave < 16) {
         const int tk = wave >> 1, row = (wave & 1) * 32 + h;
         const int8_t * xq_t = xq + (long long) tk * D_EMBD;
         const float * xd_t = xd + tk * (D_EMBD / 32);
@@ -870,7 +870,10 @@ static __device__ __forceinline__ void gdno_tail(const uint4 * __restrict__ pf, 
     case 2: gdno_rows<2>(Wo, xq, xd, yo, K, nrows, npf); break;
     case 3: gdno_rows<3>(Wo, xq, xd, yo, K, nrows, npf); break;
     case 4: gdno_rows<4>(Wo, xq, xd, yo, K, nrows, npf); break;
-    default: gdno_rows<5>(Wo, xq, xd, yo, K, nrows, npf); break;
+    case 5: gdno_rows<5>(Wo, xq, xd, yo, K, nrows, npf); break;
+    case 6: gdno_rows<6>(Wo, xq, xd, yo, K, nrows, npf); break;
+    case 7: gdno_rows<7>(Wo, xq, xd, yo, K, nrows, npf); break;
+    default: gdno_rows<8>(Wo, xq, xd, yo, K, nrows, npf); break;
     }
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(cnt + 1, 1u) == (unsigned) npf - 1) { cnt[0] = 0; cnt[1] = 0; }
@@ -907,10 +910,10 @@ extern "C" __global__ void __launch_bounds__(1024) gdn_bw_q4_abvo(const float * 
         long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
         float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace, const uint4 * __restrict__ pf, long long pf16,
         const uint8_t * __restrict__ Wo, float * __restrict__ yo, int K, int nrows, unsigned * __restrict__ cnt, unsigned * __restrict__ err) {
-    __shared__ float sab[5 * 64];
+    __shared__ float sab[8 * 64];
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, h = blockIdx.x;
     if (h >= 32) { gdno_tail(pf, pf16, outd, Wo, outq, outd, yo, K, nrows, B, cnt, err); return; }
-    if (wave < 2 * B && wave < 10) {
+    if (wave < 2 * B && wave < 16) {
         const int tk = wave >> 1, row = (wave & 1) * 32 + h;
         const int8_t * xq_t = xq + (long long) tk * D_EMBD;
         const float * xd_t = xd + tk * (D_EMBD / 32);
@@ -962,9 +965,9 @@ static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int
     }
     return r;
 }
-// raw indexer key ring: 8 slots per attention layer (3 prior tail cells + up to BMAX=5 verify tokens are disjoint mod 8,
+// raw indexer key ring: 16 slots per attention layer (3 prior tail cells + up to BMAX=8 verify tokens are disjoint mod 16,
 // so verify/rollback never overwrite live tail cells; saves ~352 MB VRAM at ctx 131072 vs full-context raw cache).
-#define IDXR_RING 8
+#define IDXR_RING 16
 #define IDXR_MASK (IDXR_RING - 1)
 // proj = [k_raw 128 | q 4 x 128] (f32), grid 1 x 512: group h of 128 threads = query head h; group 0 also stores the raw
 // key (f16) and, at pool completion, the pooled key. V (MTP verify, q4v_idx_prep): the batch's tokens run in parallel;
@@ -1184,10 +1187,13 @@ extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b(const _Float16
     case 2: idx_score_b_impl<2>(pool, q, pos0, scores, lds); break;
     case 3: idx_score_b_impl<3>(pool, q, pos0, scores, lds); break;
     case 4: idx_score_b_impl<4>(pool, q, pos0, scores, lds); break;
-    default: idx_score_b_impl<5>(pool, q, pos0, scores, lds); break;
+    case 5: idx_score_b_impl<5>(pool, q, pos0, scores, lds); break;
+    case 6: idx_score_b_impl<6>(pool, q, pos0, scores, lds); break;
+    case 7: idx_score_b_impl<7>(pool, q, pos0, scores, lds); break;
+    default: idx_score_b_impl<8>(pool, q, pos0, scores, lds); break;
     }
 }
-// one entry point per B (OPT-02 follow-up): the register arrays are sized for B, not for the worst case B = 5 of the switch above
+// one entry point per B (OPT-02 follow-up): the register arrays are sized for B, not for the worst case B = 8 of the switch above
 extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b1(const _Float16 * __restrict__ pool, const float * __restrict__ q,
         const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
     idx_score_b_impl<1>(pool, q, posp[0], scores, lds);
@@ -1207,6 +1213,18 @@ extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b4(const _Float1
 extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b5(const _Float16 * __restrict__ pool, const float * __restrict__ q,
         const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
     idx_score_b_impl<5>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b6(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<6>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b7(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<7>(pool, q, posp[0], scores, lds);
+}
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b8(const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ posp, float * __restrict__ scores, int lds, int B) {
+    idx_score_b_impl<8>(pool, q, posp[0], scores, lds);
 }
 // block-wide exclusive prefix sum of v over the 1024 threads (thread order); wt = 32 ints of LDS; *total = the sum
 static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total) {
@@ -2834,7 +2852,7 @@ extern "C" __global__ void __launch_bounds__(256) q4b_idx_score5(const _Float16 
 // (independent outputs) are spread over 16 waves (gdn_pre_b: 4 waves of 1024 channels): 1024 threads. grid ceil(T / TT) x 1024.
 #define Q4B_GPRE_TT 8
 static __device__ __forceinline__ float q4b_gx(const float * __restrict__ qkvz, int ld, const float * __restrict__ ring, int pos0, int tt, int c) {
-    return tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 7) * 8192 + c];
+    return tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 15) * 8192 + c];
 }
 static __device__ __forceinline__ float q4b_conv4(const float (&x)[4], const float4 w) {
     const float wv[4] = {w.x, w.y, w.z, w.w};

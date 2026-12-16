@@ -4,6 +4,7 @@
 Measures TTFT, prompt tokens, cache reuse, generated tokens, TG tok/s, and
 speculative/suffix acceptance per turn and in aggregate using temperature=0.
 """
+import hashlib
 import json
 import sys
 import time
@@ -139,6 +140,7 @@ def main():
             "draft_n": dn,
             "draft_acc": da,
             "draft_acc_pct": round(acc, 1),
+            "sha256": hashlib.sha256(r["text"].encode("utf-8")).hexdigest()[:12],
         }
         results.append(row)
         print(

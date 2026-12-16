@@ -24,7 +24,7 @@ use std::ffi::c_void;
 pub const D: usize = 2048;
 pub const HC: usize = 4;
 pub const HD: usize = HC * D;
-const RING: usize = 8;                    // GDN conv ring (positions mod 8), as Qwen3.6
+const RING: usize = 16;                   // GDN conv ring (positions mod 16; 3 taps + BMAX=8 verify tokens disjoint)
 const PRING: usize = 16;                  // PLE conv history ring (positions mod 16; taps at p-3, p-6, p-9)
 const GSTATE: usize = 32 * 128 * 128;     // GDN state floats per layer
 const AMX_BYTES: usize = 2048 + 64 + 41 * 16 * 4;
@@ -336,8 +336,8 @@ struct Bufs {
 /// prefill buffers (layer-major): per token residual streams, token ids and positions; x: the batched path's scratch
 struct PBufs { r: DevBuf, tok: DevBuf, pos: DevBuf, rows: DevBuf, n: usize, x: Option<PX> }
 
-/// raw indexer key ring: 8 slots per attention layer (3 prior tail cells + up to BMAX=5 verify tokens are disjoint mod 8)
-pub(crate) const IDXR_RING: usize = 8;
+/// raw indexer key ring: 16 slots per attention layer (3 prior tail cells + up to BMAX=8 verify tokens are disjoint mod 16)
+pub(crate) const IDXR_RING: usize = 16;
 
 /// batched prefill scratch sizing flags (derived from active defaults so unused f32 / unfused regions aren't allocated)
 #[derive(Clone, Copy)]

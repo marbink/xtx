@@ -201,16 +201,17 @@ impl QKernels {
                          xd: *mut c_void, y: *mut c_void, nb: usize, xtok: usize, ytok: usize) -> Result<usize> {
         let mut launches = 0;
         let mut b0 = 0;
+        let base = Self::kernel_name(q, cfg);
+        let (pre, rest) = base.split_once('_').unwrap();
         while b0 < nb {
-            let n = (nb - b0).min(5);
+            let mut n = (nb - b0).min(8);
+            if n > 5 && self.gemv_kernel(h, &format!("{pre}b{n}_{rest}")).is_none() { n = 5; }
             let off = |p: *mut c_void, bytes: usize| unsafe { (p as *mut u8).add(bytes) as *mut c_void };
             let (xq_b, xd_b, y_b) = (off(xq, b0 * xtok), off(xd, b0 * xtok / 32 * 4), off(y, b0 * ytok * 4));
             if n == 1 {
                 let ga = GemvArgs { w, k, nrows, expert_stride: 0, ids: null(), nslots: 1, x_stride: 0 };
                 self.gemv_raw(h, q, cfg, &ga, xq_b, xd_b, y_b)?;
             } else {
-                let base = Self::kernel_name(q, cfg);
-                let (pre, rest) = base.split_once('_').unwrap();
                 let name = format!("{pre}b{n}_{rest}");
                 let kern = self.gemv_kernel(h, &name).with_context(|| format!("batched kernel {name} not compiled"))?;
                 let nw = cfg.1;
@@ -235,7 +236,7 @@ impl QKernels {
         let cb = Self::fused_cfg_b(qb, Self::default_cfg(qb, kb), ca);
         // Opt 4: routed experts deduplicated across the nb tokens (verify batches; slots = 8 per token)
         let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null() && !opt4_off();
-        let fusable = nb <= 5 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse();
+        let fusable = nb <= 8 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse();
         let name = format!("gemvf{}{nb}_{}__{}", if dd { "d" } else { "u" }, Self::kernel_name(qa, ca).trim_start_matches("gemv_"),
                            Self::kernel_name(qb, cb).trim_start_matches("gemv_"));
         let kern = if fusable { self.gemv_kernel(h, &name) } else { None };
@@ -267,8 +268,8 @@ impl QKernels {
         let ca = Self::default_cfg(qa, a.k);
         let cb = Self::fused_cfg_b(qb, Self::default_cfg(qb, kb), ca);
         let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null() && !opt4_off();
-        let fusable = nb <= 5 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse() && a.nrows == 1024 && nrowsb == 1024
-            && ytok == 1024 && a.nslots <= 40 && !a.ids.is_null();
+        let fusable = nb <= 8 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse() && a.nrows == 1024 && nrowsb == 1024
+            && ytok == 1024 && a.nslots <= 64 && !a.ids.is_null();
         if !fusable { return Ok(None); }
         let name = format!("gemvfa{}{nb}_{}__{}", if dd { "d" } else { "u" }, Self::kernel_name(qa, ca).trim_start_matches("gemv_"),
                            Self::kernel_name(qb, cb).trim_start_matches("gemv_"));
@@ -303,7 +304,7 @@ impl QKernels {
         let mut launches = 0;
         let mut b0 = 0;
         while b0 < nb {
-            let n = (nb - b0).min(5);
+            let n = (nb - b0).min(8);
             let off = |p: *mut c_void, fl: usize| unsafe { (p as *mut u8).add(fl * 4) as *mut c_void };
             if n == 1 {
                 let ga = GemvArgs { w, k, nrows, expert_stride: 0, ids: null(), nslots: 1, x_stride: 0 };

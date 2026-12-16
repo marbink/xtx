@@ -459,7 +459,7 @@ impl PK {
     #[allow(clippy::too_many_arguments)]
     pub fn fdq_pf(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
                nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
-        if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
+        if nt == 0 || nt > crate::q4model::Spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", crate::q4model::Spec::BMAX); }
         if self.dec_attn == "fdx" {
             return h.run(&self.fdx[kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
                 .ptr(kc).ptr(vc).i64(kv.hsk(ctx) as i64).i64(kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp)
@@ -480,7 +480,7 @@ impl PK {
     #[allow(clippy::too_many_arguments)]
     pub fn fdxs(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
                 posp: *mut c_void, pst: usize, kts: usize, vts: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
-        if nt == 0 || nt > 5 { bail!("decode attention: 1..=5 tokens, not {nt}"); }
+        if nt == 0 || nt > crate::q4model::Spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", crate::q4model::Spec::BMAX); }
         h.run(&self.fdxs, (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
             .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).i64(kts as i64).i64(vts as i64).i32(nsplit as i32).ptr(po).ptr(pml)
             .ptr(pf.0).i64(pf.1))

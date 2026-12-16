@@ -137,7 +137,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_step(const float * __restr
     const int kh = h % HK;
     const int pos = posp[0];
     state += par[0] * slot_stride;
-    const int r0 = (pos - 3) & 7, r1 = (pos - 2) & 7, r2 = (pos - 1) & 7, rc = pos & 7; // p-3, p-2, p-1, p (ring of 8)
+    const int r0 = (pos - 3) & 15, r1 = (pos - 2) & 15, r2 = (pos - 1) & 15, rc = pos & 15; // p-3, p-2, p-1, p (ring of 16)
     // conv + silu for this head's 384 channels
     for (int c3 = t; c3 < 3 * S; c3 += 256) {
         const int part = c3 / S, d = c3 % S;
@@ -549,14 +549,14 @@ extern "C" __global__ void __launch_bounds__(256) gdn_b(const float * __restrict
 #pragma unroll
             for (int e = 0; e < 3; ++e) {
                 const int p = pos - 3 + e;
-                in3[e] = p >= pos0 ? qkvz[(long long)(p - pos0) * LD + c] : conv[(p & 7) * CH + c];
+                in3[e] = p >= pos0 ? qkvz[(long long)(p - pos0) * LD + c] : conv[(p & 15) * CH + c];
             }
             float acc = 0.f;
             acc += in3[0] * wc[0];
             acc += in3[1] * wc[1];
             acc += in3[2] * wc[2];
             acc += xin * wc[3];
-            if (part == 2 || h < HK) conv[(pos & 7) * CH + c] = xin;
+            if (part == 2 || h < HK) conv[(pos & 15) * CH + c] = xin;
             const float y = silu(acc);
             if (part == 0) sq[d] = y; else if (part == 1) sk[d] = y; else sv[d] = y;
         }
@@ -666,14 +666,14 @@ static __device__ __forceinline__ float gdn_conv1(const float * __restrict__ row
 #pragma unroll
     for (int e = 0; e < 3; ++e) {
         const int p = pos - 3 + e;
-        in3[e] = p >= pos0 ? qkvz[(long long)(p - pos0) * LD + c] : conv[(p & 7) * CH + c];
+        in3[e] = p >= pos0 ? qkvz[(long long)(p - pos0) * LD + c] : conv[(p & 15) * CH + c];
     }
     float acc = 0.f;
     acc += in3[0] * wc[0];
     acc += in3[1] * wc[1];
     acc += in3[2] * wc[2];
     acc += xin * wc[3];
-    if (wr) conv[(pos & 7) * CH + c] = xin;
+    if (wr) conv[(pos & 15) * CH + c] = xin;
     return silu(acc);
 }
 // Sum of 128 values held 4 consecutive per lane (element 32i+l of gdn_step's wave i sits in lane 8i + l/4, component
@@ -716,7 +716,7 @@ static __device__ __forceinline__ void gdn_bw_impl(const float * __restrict__ qk
         const float * __restrict__ normw, float * __restrict__ conv, float * __restrict__ state, const int * __restrict__ par,
         long long slot_stride, const int * __restrict__ posp, int B, float * __restrict__ outf, int8_t * __restrict__ outq,
         float * __restrict__ outd, float * __restrict__ sav, float eps, int inplace) {
-    constexpr int S = 128, HK = 16, LD = 12288, BM = 5, R = 4, NW = 32, CHN = 3 * S, NT = NW * 32;
+    constexpr int S = 128, HK = 16, LD = 12288, BM = 8, R = 4, NW = 32, CHN = 3 * S, NT = NW * 32;
     __shared__ __attribute__((aligned(16))) float lq[BM][S], lk[BM][S];
     __shared__ float lv[BM][S], lg[BM][4], lo[BM][S];
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
