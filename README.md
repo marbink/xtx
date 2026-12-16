@@ -145,3 +145,4 @@ Set an environment variable to change or disable a feature:
 - `src/` contains the Rust host runtime, GGUF reader, HIP loader, model and speculative drivers, HTTP server, `/stats` UI, tokenizer, chat template, grammar, and profiler.
 - `kernels/` contains the HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `dequant.hip`, `prof.hip`).
 - `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
+- AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.
