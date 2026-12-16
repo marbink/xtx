@@ -19,6 +19,13 @@ use super::*;
 use crate::grammar4::Toks4;
 use crate::q4model::{Decoder, Spec as Spec4, Q4};
 
+/// XTX_Q4_LAST_DEC (default on, =0 off): evaluate the single trailing prompt token (u = 1) with the captured
+/// decode hipGraph + single-token MTP ingest (~6 ms) instead of the batched WMMA prefill path (~48 ms).
+fn last_dec_on() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("XTX_Q4_LAST_DEC").map(|v| v != "0").unwrap_or(true))
+}
+
 /// a device snapshot slot (allocated once at load): the recurrent state (Q4::state_regions) after the prefix `toks`
 /// (pos tokens), usable while the device caches hold that prefix (toks a prefix of `cur`: live). kind: Opt 10 reason
 struct Snap4 { pos: usize, valid: bool, buf: DevBuf, toks: Vec<i32>, used: u64, kind: SnapKind }
@@ -327,7 +334,13 @@ impl<'a, 'g> Engine4<'a, 'g> {
             }
         }
         let samp = m.set_sampling(h, &r.samp)?;
-        m.prefill(h, &r.prompt[..p - 1], &r.prompt[p - 1..], None, None)?;
+        if last_dec_on() {
+            m.set_token(h, r.prompt[p - 1])?;
+            self.dec.step(m, h, &r.prompt)?;
+            if m.has_mtp() { m.ingest_last_tok(h, r.prompt[p - 1], p - 1)?; } else { h.stream_sync()?; }
+        } else {
+            m.prefill(h, &r.prompt[..p - 1], &r.prompt[p - 1..], None, None)?;
+        }
         self.cur.push(r.prompt[p - 1]);
         let mut first = if samp { m.sample_first(h, &r.prompt)? } else { m.read_i32(h, "tok")? };
         let mut probs: Vec<TokProb> = vec![];
@@ -630,7 +643,12 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let layers = opt(a, "--layers").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0)?;
     let graphs = !m.stream && !flag(a, "--no-graph");
-    let dec = Decoder::new(&m, &h, graphs)?;
+    let mut dec = Decoder::new(&m, &h, graphs)?;
+    if last_dec_on() {
+        let tw = Instant::now();
+        let ndg = dec.warmup(&m, &h)?;
+        if ndg > 0 { println!("decode: pre-captured {ndg} hipGraphs in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
+    }
     let dv_prompt = crate::q4model::draft_prompt(a)?;
     let dvn: usize = match argv(a, &["--draft-vocab"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB").ok().filter(|s| !s.is_empty())) {
         Some(v) => v.parse().context("--draft-vocab / XTX_ARG_DRAFT_VOCAB")?,

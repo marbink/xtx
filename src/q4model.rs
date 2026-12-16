@@ -2013,9 +2013,32 @@ impl Decoder {
     }
     fn ensure(&mut self, m: &Q4, h: &Hip, mode: usize) -> Result<()> {
         if !self.graphs || self.ga[mode].is_some() { return Ok(()); }
-        let cap = |part: u32| -> Result<Graph> { h.begin_capture()?; m.step_part(h, part, None)?; h.end_capture() };
+        let cap = |part: u32| -> Result<Graph> {
+            h.begin_capture()?;
+            let r = m.step_part(h, part, None);
+            let g = h.end_capture()?;
+            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
+            Ok(g)
+        };
         if m.ple_on() { self.ga[mode] = Some(cap(1)?); self.gb[mode] = Some(cap(2)?); } else { self.ga[mode] = Some(cap(0)?); }
         Ok(())
+    }
+    /// Pre-capture decode hipGraphs (short and full QSA modes) without executing them.
+    pub fn warmup(&mut self, m: &Q4, h: &Hip) -> Result<usize> {
+        if !self.graphs { return Ok(0); }
+        let prev = m.qsa_short.get();
+        let mut n = 0usize;
+        let shorts: &[bool] = if m.qsa { &[false, true] } else { &[false] };
+        for &short in shorts {
+            let mode = short as usize;
+            if self.ga[mode].is_none() {
+                m.qsa_short.set(short);
+                self.ensure(m, h, mode)?;
+                n += if m.ple_on() { 2 } else { 1 };
+            }
+        }
+        m.qsa_short.set(prev);
+        Ok(n)
     }
     pub fn clear(&mut self) { self.gather_us.clear(); self.hidden.clear(); self.a_ms.clear(); self.pending_ev = false; }
     /// one decode step for the token in b.tok (= seq.last(), seq = the whole history incl. it); returns after the

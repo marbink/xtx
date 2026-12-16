@@ -725,6 +725,20 @@ impl<'g> Q4<'g> {
         Ok(())
     }
 
+    /// MTP K/V + indexer ingest for a single trailing prompt token (`tok` at `pos`, after `Decoder::step` wrote its
+    /// final trunk residual into `b.r` and advanced `b.pos` to `pos + 1`): runs `ingest(1)` with `vb.pend` (= residual
+    /// of `pos - 1`), then updates `vb.pend <- b.r` and restores `b.pos = pos + 1`.
+    pub fn ingest_last_tok(&self, h: &Hip, tok: i32, pos: usize) -> Result<()> {
+        let (b, vb) = (&self.b, self.vb());
+        h.h2d_at(&vb.vt, 0, &tok.to_le_bytes())?;
+        h.h2d(&b.pos, &(pos as i32).to_le_bytes())?;
+        h.h2d_at(&vb.posv, 0, &(pos as i32).to_le_bytes())?;
+        self.ingest(h, 1)?;
+        h.d2d_async(vb.pend.ptr, b.r.ptr, sz(HD))?;
+        h.h2d(&b.pos, &((pos + 1) as i32).to_le_bytes())?;
+        h.sync()
+    }
+
     /// XTX_Q4_INGEST_TRIM (default on): the batched ingest after the mixer, only the K / V qkv rows and the k_raw indexer rows (same
     /// per-row GEMV arithmetic, output rows at their usual offsets of vb.proj / vb.iproj), K / V + indexer keys stored as in the
     /// full path. The Q / gate rows of vb.proj and the query rows of vb.iproj are not refreshed: only vb.q16 / vb.qidx (scratch of
