@@ -64,6 +64,12 @@ pub fn moe_split_th() -> i32 {
     *V.get_or_init(|| std::env::var("XTX_Q4_MOE_SPLIT").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(64).clamp(64, 127))
 }
 
+/// Two-stage parallel WY GDN prefill scan (`XTX_Q4_GDN_WY`, default 1 = on; `0` = legacy `gdn_scan_c`).
+pub fn gdn_wy_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_GDN_WY").map(|v| v != "0").unwrap_or(true))
+}
+
 const TYPES: &[(QType, &str)] = &[
     (QType::Q8_0, "q8_0"),
     (QType::Q6K, "q6_k"),
@@ -101,6 +107,9 @@ pub struct Big4K {
     pub b_gdn_pre8_rh: Kernel,
     // LPT descending-size persistent MoE scan
     pub moe_scan_lpt: Kernel,
+    // Two-stage parallel WY GDN prefill scan
+    pub gdn_wy_prep: Kernel,
+    pub gdn_scan_wy: Kernel,
 }
 
 impl Big4K {
@@ -138,6 +147,8 @@ impl Big4K {
             b_fdxs_sel1_fused_qq: kk("q4b_fdxs_sel1_fused_qq")?,
             b_gdn_pre8_rh: kk("q4b_gdn_pre8_rh")?,
             moe_scan_lpt: kk("moe_scan_lpt")?,
+            gdn_wy_prep: kk("gdn_wy_prep")?,
+            gdn_scan_wy: kk("gdn_scan_wy")?,
             _m: m,
         })
     }

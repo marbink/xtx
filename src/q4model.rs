@@ -1771,8 +1771,21 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("gdn_ring").tok(u));
                     self.run(h, if f16p { &pk.ring_h } else { &pk.ring }, (32, 1, 1), 256, &mut Args::new().ptr(x.proj).i32(12288).ptr(ring).ptr(posp).i32(u as i32))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES).tok(u));
-                    self.run(h, if u >= pk.gdn_chunk_min { &pk.gscan_c } else { &pk.gscan }, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v).ptr(x.eg)
-                        .ptr(x.beta).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
+                    if u >= pk.gdn_chunk_min.max(32) && crate::big4::gdn_wy_on() {
+                        // Reuse dead MoE scratch (x.mtp_x16 = bm, >= 49152*u bytes > nc*598016 bytes for all u >= 32)
+                        let nc = u.div_ceil(32);
+                        let wy_w = x.mtp_x16;
+                        let wy_u = p(wy_w, nc * 32 * 4096 * 2);
+                        let wy_m = p(wy_u, nc * 32 * 4096 * 2);
+                        let wy_sc = p(wy_m, nc * 32 * 1024 * 2);
+                        self.run(h, &self.b4.gdn_wy_prep, (nc as u32, 32, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v)
+                            .ptr(x.eg).ptr(x.beta).i32(u as i32).ptr(wy_w).ptr(wy_u).ptr(wy_m).ptr(wy_sc))?;
+                        self.run(h, &self.b4.gdn_scan_wy, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(wy_w).ptr(wy_u).ptr(wy_m)
+                            .ptr(wy_sc).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
+                    } else {
+                        self.run(h, if u >= pk.gdn_chunk_min { &pk.gscan_c } else { &pk.gscan }, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v).ptr(x.eg)
+                            .ptr(x.beta).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
+                    }
                     let _o = prof::op(|| Op::new("gdn_norm").tok(u));
                     self.run(h, if f16p { &pk.gdn_out_h } else { &self.k.b_gdn_out }, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.o).ptr(x.proj).i32(12288)
                         .ptr(p(base, ly.ssm_norm)).ptr(x.o16).i64(fb(self.eps)).i32(u as i32))?;

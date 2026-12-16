@@ -1375,3 +1375,294 @@ extern "C" __global__ void __launch_bounds__(256) moe_scan_lpt(
         for (int k = 4; k < 16; ++k) ntiles[k] = 0;
     }
 }
+
+// ============================================================================
+// BLOCK 7: Two-stage parallel WY GDN prefill scan (XTX_Q4_GDN_WY)
+// ============================================================================
+// Stage 1 (gdn_wy_prep, grid (ceil(T/32), 32) x 256): computes chunk-local L, M, T = (I+L)^{-1}, W = T diag(beta*gam) K,
+//   U = T diag(beta) V, and scalars (gam, exp(cum[31]-cum[s])) in full parallel across all chunks and heads (no 4x jb redundancy).
+// Stage 2 (gdn_scan_wy, grid (32, 4) x 256, LDS 25.3 KB < 32 KB -> 2 WGs/WGP): sequential state recurrence over chunks
+//   with D = U - W S0^T, O = gam Q S0^T + M D, S_new = gam_C S0 + Dc^T K (zero logf/expf/triangular solve in serial loop).
+#define WY_GC 32
+#define WY_GKP 136
+#define WY_GSP 36
+#define WY_GFP 34
+static __device__ __forceinline__ h16x16 wy_frag_x16f(const _Float16 * p) {
+    struct U8 { uint4 a, b; } u{*(const uint4 *)p, *(const uint4 *)(p + 8)};
+    return __builtin_bit_cast(h16x16, u);
+}
+extern "C" __global__ void __launch_bounds__(256) gdn_wy_prep(const float * __restrict__ qn, const float * __restrict__ kn,
+        const float * __restrict__ kq, const float * __restrict__ v, const float * __restrict__ eg, const float * __restrict__ beta,
+        int T, _Float16 * __restrict__ wy_w, _Float16 * __restrict__ wy_u, _Float16 * __restrict__ wy_m, float * __restrict__ wy_sc) {
+    __shared__ _Float16 Ks[WY_GC * WY_GKP];
+    __shared__ union {
+        struct { _Float16 Qs[WY_GC * WY_GKP]; float Gk[WY_GC * WY_GFP]; } qg;
+        _Float16 Xt[128 * WY_GSP];
+    } sh;
+    __shared__ _Float16 Tm[WY_GC * WY_GSP], Aux[WY_GC * WY_GSP];
+    __shared__ float cum[WY_GC], gam[WY_GC], bet[WY_GC], kqs[WY_GC];
+    const int chunk = blockIdx.x, h = blockIdx.y, kh = h & 15, c0 = chunk * WY_GC;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, lc = lane & 15, hf = lane >> 4;
+    const long long ch_idx = (long long) chunk * 32 + h;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int idx = tid + 256 * r, s = idx >> 5, c = (idx & 31) * 4, t = c0 + s;
+        float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), qv = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (t < T) {
+            kv = *(const float4 *)(kn + ((long long) t * 16 + kh) * 128 + c);
+            qv = *(const float4 *)(qn + ((long long) t * 16 + kh) * 128 + c);
+        }
+        Ks[s * WY_GKP + c] = (_Float16) kv.x; Ks[s * WY_GKP + c + 1] = (_Float16) kv.y;
+        Ks[s * WY_GKP + c + 2] = (_Float16) kv.z; Ks[s * WY_GKP + c + 3] = (_Float16) kv.w;
+        sh.qg.Qs[s * WY_GKP + c] = (_Float16) qv.x; sh.qg.Qs[s * WY_GKP + c + 1] = (_Float16) qv.y;
+        sh.qg.Qs[s * WY_GKP + c + 2] = (_Float16) qv.z; sh.qg.Qs[s * WY_GKP + c + 3] = (_Float16) qv.w;
+    }
+    if (tid < 32) {
+        const int t = c0 + tid;
+        const float sg_g = t < T ? eg[t * 32 + h] : 1.f;
+        const float sg_b = t < T ? beta[t * 32 + h] : 0.f;
+        const float sg_kq = t < T ? kq[t * 16 + kh] : 0.f;
+        float l = logf(fmaxf(sg_g, 1e-30f));
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) { const float x = __shfl_up(l, off, 32); if (lane >= off) l += x; }
+        const float gC = __shfl(l, 31, 32);
+        const float gm = expf(l);
+        cum[tid] = l; gam[tid] = gm; bet[tid] = sg_b; kqs[tid] = sg_kq;
+        wy_sc[ch_idx * 64 + tid] = gm;
+        wy_sc[ch_idx * 64 + 32 + tid] = expf(gC - l);
+    }
+    for (int i = tid; i < WY_GC * WY_GSP / 8; i += 256) ((uint4 *) Tm)[i] = make_uint4(0u, 0u, 0u, 0u);
+    __syncthreads();
+    // 1. Waves 0..3: L = tril(beta * exp(cum_t - cum_c) * K K^T); Waves 4..7: M -> global wy_m
+    {
+        const int kind = w >> 2, tl = w & 3, tt = tl >> 1, tj = tl & 1;
+        const _Float16 * Ap = (kind ? sh.qg.Qs : Ks) + (tt * 16 + lc) * WY_GKP;
+        const _Float16 * Bp = Ks + (tj * 16 + lc) * WY_GKP;
+        f32x8 acc = {};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) acc = wmma(wy_frag_x16f(Ap + ks * 16), wy_frag_x16f(Bp + ks * 16), acc);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int t = tt * 16 + 2 * e + hf, c = tj * 16 + lc;
+            if (kind == 0) sh.qg.Gk[t * WY_GFP + c] = c < t ? bet[t] * expf(cum[t] - cum[c]) * acc[e] : 0.f;
+            else wy_m[ch_idx * 1024 + t * 32 + c] = (_Float16)(c < t ? expf(cum[t] - cum[c]) * acc[e] : c == t ? kqs[t] : 0.f);
+        }
+    }
+    __syncthreads();
+    // 2. T = (I + L)^{-1} in 16x16 blocks: T11, T22 (wave 0 forward sub), -L21 -> Aux[16..31], T11^T -> Aux[0..15]
+    if (w == 0) {
+        const int b0 = (lane >> 4) * 16, cc = lane & 15;
+        float t[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float a0 = r == cc ? 1.f : 0.f, a1 = 0.f;
+#pragma unroll
+            for (int q = 0; q < r; q += 2) { a0 -= sh.qg.Gk[(b0 + r) * WY_GFP + b0 + q] * t[q]; if (q + 1 < r) a1 -= sh.qg.Gk[(b0 + r) * WY_GFP + b0 + q + 1] * t[q + 1]; }
+            t[r] = a0 + a1;
+        }
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const _Float16 tv = (_Float16) t[r];
+            Tm[(b0 + r) * WY_GSP + b0 + cc] = tv;
+            if (b0 == 0) Aux[cc * WY_GSP + r] = tv;
+        }
+    } else {
+        for (int idx = tid - 32; idx < 256; idx += 224) Aux[(16 + (idx >> 4)) * WY_GSP + (idx & 15)] = (_Float16)(-sh.qg.Gk[(16 + (idx >> 4)) * WY_GFP + (idx & 15)]);
+    }
+    __syncthreads();
+    // P21 = (-L21) @ T11 -> P21^T in Aux[0..15], then T21 = T22 @ P21 -> Tm[16..31, 0..15]
+    if (w == 0) {
+        f32x8 p21 = {};
+        p21 = wmma(wy_frag_x16f(Aux + (16 + lc) * WY_GSP), wy_frag_x16f(Aux + lc * WY_GSP), p21);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) Aux[lc * WY_GSP + 2 * e + hf] = (_Float16) p21[e];
+    }
+    __syncthreads();
+    if (w == 0) {
+        f32x8 t21 = {};
+        t21 = wmma(wy_frag_x16f(Tm + (16 + lc) * WY_GSP + 16), wy_frag_x16f(Aux + lc * WY_GSP), t21);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) Tm[(16 + 2 * e + hf) * WY_GSP + lc] = (_Float16) t21[e];
+    }
+    __syncthreads();
+    // 3. W = T @ (diag(beta * gam) K) -> wy_w[ch_idx][32][128]
+    for (int idx = tid; idx < 32 * 128; idx += 256) {
+        const int s = idx >> 7, d = idx & 127;
+        sh.Xt[d * WY_GSP + s] = (_Float16)(bet[s] * gam[s] * (float) Ks[s * WY_GKP + d]);
+    }
+    __syncthreads();
+    {
+        const int d = w * 16 + lc;
+        const h16x16 x0 = wy_frag_x16f(sh.Xt + d * WY_GSP);
+        const h16x16 x1 = wy_frag_x16f(sh.Xt + d * WY_GSP + 16);
+        f32x8 w0 = wmma(wy_frag_x16f(Tm + lc * WY_GSP), x0, f32x8{});
+        f32x8 w1 = wmma(wy_frag_x16f(Tm + (16 + lc) * WY_GSP), x0, f32x8{});
+        w1 = wmma(wy_frag_x16f(Tm + (16 + lc) * WY_GSP + 16), x1, w1);
+        _Float16 * wd = wy_w + ch_idx * 4096;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            wd[(2 * e + hf) * 128 + d] = (_Float16) w0[e];
+            wd[(16 + 2 * e + hf) * 128 + d] = (_Float16) w1[e];
+        }
+    }
+    __syncthreads();
+    // 4. U = T @ (diag(beta) V) -> wy_u[ch_idx][jb 0..3][32][32]
+    for (int r = 0; r < 4; ++r) {
+        const int idx = tid + 256 * r, s = idx >> 5, c = (idx & 31) * 4, t = c0 + s;
+        float4 vv = t < T ? *(const float4 *)(v + ((long long) t * 32 + h) * 128 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float bs = bet[s];
+        sh.Xt[(c + 0) * WY_GSP + s] = (_Float16)(bs * vv.x); sh.Xt[(c + 1) * WY_GSP + s] = (_Float16)(bs * vv.y);
+        sh.Xt[(c + 2) * WY_GSP + s] = (_Float16)(bs * vv.z); sh.Xt[(c + 3) * WY_GSP + s] = (_Float16)(bs * vv.w);
+    }
+    __syncthreads();
+    {
+        const int d = w * 16 + lc, jb = w >> 1, cj = (w & 1) * 16 + lc;
+        const h16x16 x0 = wy_frag_x16f(sh.Xt + d * WY_GSP);
+        const h16x16 x1 = wy_frag_x16f(sh.Xt + d * WY_GSP + 16);
+        f32x8 u0 = wmma(wy_frag_x16f(Tm + lc * WY_GSP), x0, f32x8{});
+        f32x8 u1 = wmma(wy_frag_x16f(Tm + (16 + lc) * WY_GSP), x0, f32x8{});
+        u1 = wmma(wy_frag_x16f(Tm + (16 + lc) * WY_GSP + 16), x1, u1);
+        _Float16 * ud = wy_u + ch_idx * 4096 + jb * 1024;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            ud[(2 * e + hf) * 32 + cj] = (_Float16) u0[e];
+            ud[(16 + 2 * e + hf) * 32 + cj] = (_Float16) u1[e];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gdn_scan_wy(const float * __restrict__ qn, const float * __restrict__ kn,
+        const _Float16 * __restrict__ wy_w, const _Float16 * __restrict__ wy_u, const _Float16 * __restrict__ wy_m,
+        const float * __restrict__ wy_sc, float * __restrict__ state, const int * __restrict__ par, long long slot_stride,
+        int T, float * __restrict__ o) {
+    __shared__ __attribute__((aligned(16))) _Float16 S16[32 * WY_GKP], A16[WY_GC * WY_GKP];
+    __shared__ __attribute__((aligned(16))) _Float16 M16[WY_GC * WY_GSP], D16[32 * WY_GSP], Dc16[32 * WY_GSP];
+    __shared__ float gam[WY_GC], dsc[WY_GC];
+    const int h = blockIdx.x, kh = h & 15, jb = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int lc = lane & 15, hf = lane >> 4;
+    state += par[0] * slot_stride;
+    float * sg = state + ((long long) h * 128 + jb * 32) * 128;
+    f32x8 as[2];
+#pragma unroll
+    for (int jt = 0; jt < 2; ++jt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            as[jt][e] = sg[(jt * 16 + 2 * e + hf) * 128 + w * 16 + lc];
+            S16[(jt * 16 + 2 * e + hf) * WY_GKP + w * 16 + lc] = (_Float16) as[jt][e];
+        }
+    const int nc = (T + WY_GC - 1) / WY_GC;
+    for (int chunk = 0; chunk < nc; ++chunk) {
+        const int c0 = chunk * WY_GC;
+        const long long ch_idx = (long long) chunk * 32 + h;
+        __syncthreads();
+        {
+            const _Float16 * wp = wy_w + ch_idx * 4096;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int idx = tid + 256 * r, s = idx >> 4, c = (idx & 15) * 8;
+                *(uint4 *)(A16 + s * WY_GKP + c) = *(const uint4 *)(wp + s * 128 + c);
+            }
+            const _Float16 * mp = wy_m + ch_idx * 1024;
+            const int ms = tid >> 3, mc = (tid & 7) * 4;
+            *(uint2 *)(M16 + ms * WY_GSP + mc) = *(const uint2 *)(mp + ms * 32 + mc);
+            if (tid < 32) {
+                gam[tid] = wy_sc[ch_idx * 64 + tid];
+                dsc[tid] = wy_sc[ch_idx * 64 + 32 + tid];
+            }
+        }
+        __syncthreads();
+        float4 qv[8], kv[8];
+        if (w < 4) {
+            const int tt = w >> 1, tj = w & 1;
+            const _Float16 * Ap = A16 + (tt * 16 + lc) * WY_GKP;
+            const _Float16 * Bp = S16 + (tj * 16 + lc) * WY_GKP;
+            f32x8 ws = {};
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) ws = wmma(wy_frag_x16f(Ap + ks * 16), wy_frag_x16f(Bp + ks * 16), ws);
+            const _Float16 * up = wy_u + ch_idx * 4096 + jb * 1024;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = tt * 16 + 2 * e + hf, c = tj * 16 + lc;
+                const float d = (float) up[t * 32 + c] - ws[e];
+                D16[c * WY_GSP + t] = (_Float16) d;
+                Dc16[c * WY_GSP + t] = (_Float16)(dsc[t] * d);
+            }
+        } else {
+            const int t4 = tid - 128;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int idx = t4 + 128 * r, s = idx >> 5, c = (idx & 31) * 4, t = c0 + s;
+                qv[r] = t < T ? *(const float4 *)(qn + ((long long) t * 16 + kh) * 128 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+        __syncthreads();
+        if (w >= 4) {
+            const int t4 = tid - 128;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int idx = t4 + 128 * r, s = idx >> 5, c = (idx & 31) * 4;
+                A16[s * WY_GKP + c] = (_Float16) qv[r].x; A16[s * WY_GKP + c + 1] = (_Float16) qv[r].y;
+                A16[s * WY_GKP + c + 2] = (_Float16) qv[r].z; A16[s * WY_GKP + c + 3] = (_Float16) qv[r].w;
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int idx = tid + 128 * r, s = idx >> 5, c = (idx & 31) * 4, t = c0 + s;
+                kv[r] = t < T ? *(const float4 *)(kn + ((long long) t * 16 + kh) * 128 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+        __syncthreads();
+        if (w >= 4) {
+            const int tl = w - 4, tt = tl >> 1, tj = tl & 1;
+            const _Float16 * Ap = A16 + (tt * 16 + lc) * WY_GKP;
+            const _Float16 * Bp = S16 + (tj * 16 + lc) * WY_GKP;
+            f32x8 oo = {};
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) oo = wmma(wy_frag_x16f(Ap + ks * 16), wy_frag_x16f(Bp + ks * 16), oo);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) oo[e] *= gam[tt * 16 + 2 * e + hf];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+                oo = wmma(wy_frag_x16f(M16 + (tt * 16 + lc) * WY_GSP + ks * 16), wy_frag_x16f(D16 + (tj * 16 + lc) * WY_GSP + ks * 16), oo);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = c0 + tt * 16 + 2 * e + hf;
+                if (t < T) o[((long long) t * 32 + h) * 128 + jb * 32 + tj * 16 + lc] = oo[e] * 0.08838834764831845f;
+            }
+        }
+        __syncthreads();
+        if (w < 4) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int idx = tid + 128 * r, s = idx >> 5, c = (idx & 31) * 4;
+                A16[s * WY_GKP + c] = (_Float16) kv[r].x; A16[s * WY_GKP + c + 1] = (_Float16) kv[r].y;
+                A16[s * WY_GKP + c + 2] = (_Float16) kv[r].z; A16[s * WY_GKP + c + 3] = (_Float16) kv[r].w;
+            }
+        }
+        __syncthreads();
+        {
+            const float gCm = gam[WY_GC - 1];
+            h16x16 kt[2];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+#pragma unroll
+                for (int k = 0; k < 16; ++k) kt[ks][k] = A16[(ks * 16 + k) * WY_GKP + w * 16 + lc];
+#pragma unroll
+            for (int jt = 0; jt < 2; ++jt) {
+                f32x8 a = as[jt];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) a[e] *= gCm;
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks)
+                    a = wmma(wy_frag_x16f(Dc16 + (jt * 16 + lc) * WY_GSP + ks * 16), kt[ks], a);
+                as[jt] = a;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) S16[(jt * 16 + 2 * e + hf) * WY_GKP + w * 16 + lc] = (_Float16) a[e];
+            }
+        }
+    }
+#pragma unroll
+    for (int jt = 0; jt < 2; ++jt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sg[(jt * 16 + 2 * e + hf) * 128 + w * 16 + lc] = as[jt][e];
+}
