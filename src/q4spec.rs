@@ -1049,6 +1049,13 @@ impl<'g> Q4<'g> {
     }
 }
 
+/// XTX_Q4_PLE_PIPE (default on, 0 = off): stream per-draft hipGraphs and overlap PLE host gather
+/// (pending token + each draft token as its step completes) with Part D drafting and Part A verify.
+pub fn ple_pipe_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_PLE_PIPE").map(|v| v != "0").unwrap_or(true))
+}
+
 /// round driver (graphs per (drafts, QSA short path, part) captured on first use; eager with --stream)
 pub struct Spec {
     /// drafts per round (the maximum with an adaptive policy)
@@ -1062,6 +1069,7 @@ pub struct Spec {
     g: HashMap<(usize, bool, u32, bool), Graph>,
     pub gather_us: Vec<f64>,
     ev: crate::hip::Event,
+    evs: Vec<crate::hip::Event>,
     /// draft count of the last round (spec_fixup needs it)
     pub last_nd: usize,
     /// idea N1: host n-gram (prompt lookup) drafts gated against the MTP drafts (XTX_Q4_NGRAM=1); None: MTP drafts only
@@ -1082,7 +1090,9 @@ impl Spec {
         if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
         if m.mtp.is_none() { bail!("model built without the MTP block"); }
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
+        let mut evs = Vec::with_capacity(BMAX);
+        for _ in 0..BMAX { evs.push(h.event()?); }
+        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, evs, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
     }
     /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
@@ -1181,6 +1191,12 @@ impl Spec {
         match part {
             // D: drafts (+ the vt copy for the host's PLE gather)
             0 => { for i in 0..nd { m.draft_step(h, i, dh)?; } m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.hvt).i32(nb as i32)) }
+            // Streamed per-draft step (part = 10 + i): draft_step(i) + copy vt[i+1] -> hvt[i+1]
+            p_id if p_id >= 10 => {
+                let i = (p_id - 10) as usize;
+                m.draft_step(h, i, dh)?;
+                m.run(h, &m.k.copy_i32, (1, 1, 1), 32, &mut Args::new().ptr(p(vb.vt.ptr, 4 * (i + 1))).ptr(p(vb.hvt.ptr, 4 * (i + 1))))
+            }
             // A: verify embedding + layers before the PLE layer; B: the rest + the round tail; 3: all of the verify + tail
             1 => m.verify_part(h, nb, 1),
             2 => { m.verify_part(h, nb, 2)?; Self::tf_force(m, h, nb, tf)?; m.round_tail(h, nb, false) }
@@ -1217,6 +1233,20 @@ impl Spec {
                         }
                     }
                 }
+                if m.ple_on() && ple_pipe_on() && !smp {
+                    let max_nd = nds.iter().copied().max().unwrap_or(0);
+                    for i in 0..max_nd {
+                        let key = (0, short, 10 + i as u32, false);
+                        if !self.g.contains_key(&key) {
+                            h.begin_capture()?;
+                            let r = Self::part(m, h, 0, 10 + i as u32, self.dh.as_ref(), self.tf);
+                            let g = h.end_capture()?;
+                            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
+                            self.g.insert(key, g);
+                            captured += 1;
+                        }
+                    }
+                }
                 if ng_d > 0 {
                     for nd in 1..=ng_d {
                         for &part in vparts {
@@ -1245,6 +1275,19 @@ impl Spec {
         if !self.g.contains_key(&key) {
             h.begin_capture()?;
             let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
+            let g = h.end_capture()?;
+            r?;
+            self.g.insert(key, g);
+        }
+        h.graph_launch(&self.g[&key])
+    }
+    fn launch_draft_step(&mut self, m: &Q4, h: &Hip, i: usize, short: bool) -> Result<()> {
+        let part = 10 + i as u32;
+        if !self.graphs { return Self::part(m, h, 0, part, self.dh.as_ref(), self.tf); }
+        let key = (0, short, part, false);
+        if !self.g.contains_key(&key) {
+            h.begin_capture()?;
+            let r = Self::part(m, h, 0, part, self.dh.as_ref(), self.tf);
             let g = h.end_capture()?;
             r?;
             self.g.insert(key, g);
@@ -1290,6 +1333,7 @@ impl Spec {
         if prof::on() { prof::seg(h, &format!("q4 mtp{nd} round")); }
         let short = m.qsa && pos + nb - 1 <= QSA_SHORT_MAX && !no_short();
         m.qsa_short.set(short);
+        let ple_pipe = ple_pipe_on() && m.ple.is_some() && forced.is_none() && margin_mode() == Margin::Off && !chk && nd > 0;
         let toks: Vec<i32> = if let Some(f) = forced {
             if host_fast() {
                 // W5 (roadmap section 17): the stream is idle (the last round ended with stream_sync) and part D (the only writer /
@@ -1305,6 +1349,8 @@ impl Spec {
                 h.h2d(&vb.hvt, &i32s(&[&[pending], &f[..nd]].concat()))?;
             }
             [&[pending], &f[..nd]].concat()
+        } else if ple_pipe {
+            vec![]
         } else {
             self.launch(m, h, nd, short, 0)?;
             if chk {
@@ -1338,6 +1384,47 @@ impl Spec {
         if m.ple.is_none() {
             if forced.is_none() { /* drafts already enqueued */ }
             self.launch(m, h, nd, short, 3)?;
+        } else if ple_pipe {
+            // Exp 7: enqueue per-draft steps + events + Part A back-to-back, then stream PLE gathers
+            // (pending overlaps draft_0; draft i+1 overlaps draft_{i+1} / Part A) before launching Part B.
+            for i in 0..nd {
+                self.launch_draft_step(m, h, i, short)?;
+                h.record(&self.evs[i])?;
+            }
+            self.launch(m, h, nd, short, 1)?;
+            let ple = m.ple.as_ref().unwrap();
+            let per = 16 * PLE_ROW;
+            let dst = unsafe { std::slice::from_raw_parts_mut(vb.hrows.ptr as *mut u8, nb * per) };
+            let np = m.hp.ple_ngram.saturating_sub(1);
+            let tail = &hist[hist.len().saturating_sub(np)..];
+            let mut sb = [0i32; 32];
+            if tail.len() + nb > sb.len() { bail!("PLE gather: {} + {nb} tokens", tail.len()); }
+            sb[..tail.len()].copy_from_slice(tail);
+            sb[tail.len()] = pending;
+            let mut gather_s = 0.0f64;
+            let mut pending_io = 0usize;
+            let t0 = std::time::Instant::now();
+            pending_io += ple.submit_token(&m.hp, &sb[..tail.len() + 1], &mut dst[..per])?;
+            gather_s += t0.elapsed().as_secs_f64();
+            for i in 0..nd {
+                if let Err(e) = h.event_sync(&self.evs[i]) {
+                    let _ = ple.wait_submitted(pending_io);
+                    return Err(e);
+                }
+                let t1 = std::time::Instant::now();
+                let tok = unsafe { std::ptr::read_volatile((vb.hvt.ptr as *const i32).add(i + 1)) };
+                sb[tail.len() + 1 + i] = tok;
+                match ple.submit_token(&m.hp, &sb[..tail.len() + 2 + i], &mut dst[(i + 1) * per..(i + 2) * per]) {
+                    Ok(n_io) => pending_io += n_io,
+                    Err(e) => { let _ = ple.wait_submitted(pending_io); return Err(e); }
+                }
+                gather_s += t1.elapsed().as_secs_f64();
+            }
+            let t2 = std::time::Instant::now();
+            ple.wait_submitted(pending_io)?;
+            gather_s += t2.elapsed().as_secs_f64();
+            self.gather_us.push(gather_s * 1e6);
+            self.launch(m, h, nd, short, 2)?;
         } else {
             // the rows of the B tokens: wait for the drafts only, gather while part A runs (forced drafts: nothing to wait for)
             let wait = !(host_fast() && forced.is_some());

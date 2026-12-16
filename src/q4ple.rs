@@ -7,7 +7,7 @@ use crate::gguf::{Gguf, PLE_TABLE};
 use crate::qwen4::Hp;
 use anyhow::{bail, Context, Result};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 
@@ -31,6 +31,7 @@ pub struct Gather {
     pub table_bytes: u64,
     jobs: Vec<Sender<Job>>,
     done: Mutex<Receiver<Result<(), String>>>,
+    rr: AtomicUsize,
     nowait: std::sync::atomic::AtomicBool,
     /// rows served from the page cache (RWF_NOWAIT) / read by the pool
     pub hits: AtomicU64,
@@ -63,11 +64,13 @@ impl Gather {
         println!("q4: PLE table {} rows x {row_bytes} B in {fp} (offset {base}), host gather: preadv2 RWF_NOWAIT + {nt} reader threads",
                  t.dims[1]);
         Ok(Gather { file, base, row_bytes, nrows: t.dims[1], table_bytes: t.n_bytes(), jobs, done: Mutex::new(drx),
-                    nowait: std::sync::atomic::AtomicBool::new(true), hits: AtomicU64::new(0), misses: AtomicU64::new(0) })
+                    rr: AtomicUsize::new(0), nowait: std::sync::atomic::AtomicBool::new(true), hits: AtomicU64::new(0), misses: AtomicU64::new(0) })
     }
 
-    /// rows of the last token of `seq` (its n-gram history = the preceding tokens of seq) -> dst (heads x row_bytes)
-    pub fn gather(&self, hp: &Hp, seq: &[i32], dst: &mut [u8]) -> Result<()> {
+    /// Non-blocking submit of one token's PLE rows (last token of `seq` -> `dst`, `heads * row_bytes`).
+    /// Cached rows complete inline via `preadv2(RWF_NOWAIT)`; misses are enqueued on the reader pool.
+    /// Returns the number of pool jobs submitted (caller must pass the sum to `wait_submitted`).
+    pub fn submit_token(&self, hp: &Hp, seq: &[i32], dst: &mut [u8]) -> Result<usize> {
         let n = seq.len();
         let np = hp.ple_ngram - 1;
         let (mut prev, mut rbuf) = ([0i64; 8], [0u32; 64]);
@@ -79,7 +82,10 @@ impl Gather {
         let fd = self.file.as_raw_fd();
         let mut pending = 0usize;
         for (h, &r) in rows.iter().enumerate() {
-            if r as u64 >= self.nrows { bail!("PLE row {r} out of range"); }
+            if r as u64 >= self.nrows {
+                let _ = self.wait_submitted(pending);
+                bail!("PLE row {r} out of range");
+            }
             let off = (self.base + r as u64 * rb as u64) as i64;
             let d = &mut dst[h * rb..(h + 1) * rb];
             if self.nowait.load(Ordering::Relaxed) {
@@ -92,12 +98,35 @@ impl Gather {
                 }
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
-            self.jobs[pending % self.jobs.len()].send(Job { off, dst: d.as_mut_ptr() as usize, len: rb }).map_err(|_| anyhow::anyhow!("PLE reader gone"))?;
+            let slot = self.rr.fetch_add(1, Ordering::Relaxed) % self.jobs.len();
+            if self.jobs[slot].send(Job { off, dst: d.as_mut_ptr() as usize, len: rb }).is_err() {
+                let _ = self.wait_submitted(pending);
+                bail!("PLE reader gone");
+            }
             pending += 1;
         }
+        Ok(pending)
+    }
+
+    /// Wait for `pending` jobs previously returned by `submit_token`.
+    pub fn wait_submitted(&self, pending: usize) -> Result<()> {
+        if pending == 0 { return Ok(()); }
         let done = self.done.lock().unwrap();
-        for _ in 0..pending { done.recv()?.map_err(anyhow::Error::msg)?; }
-        Ok(())
+        let mut first_err: Option<String> = None;
+        for _ in 0..pending {
+            match done.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => { if first_err.is_none() { first_err = Some(e); } }
+                Err(_) => { if first_err.is_none() { first_err = Some("PLE reader gone".into()); } }
+            }
+        }
+        match first_err { Some(e) => Err(anyhow::Error::msg(e)), None => Ok(()) }
+    }
+
+    /// rows of the last token of `seq` (its n-gram history = the preceding tokens of seq) -> dst (heads x row_bytes)
+    pub fn gather(&self, hp: &Hp, seq: &[i32], dst: &mut [u8]) -> Result<()> {
+        let pending = self.submit_token(hp, seq, dst)?;
+        self.wait_submitted(pending)
     }
 
     /// rows of the tokens seq[start..start + n] (each with its own history in seq) -> dst (n x heads x row_bytes); all
@@ -106,36 +135,14 @@ impl Gather {
         let rb = self.row_bytes;
         let per = 16 * rb;
         if dst.len() < n * per { bail!("PLE gather buffer too small"); }
-        let fd = self.file.as_raw_fd();
-        let np = hp.ple_ngram - 1;
         let mut pending = 0usize;
         for i in 0..n {
-            let e = start + i + 1;
-            let (mut prev, mut rbuf) = ([0i64; 8], [0u32; 64]);
-            for k in 0..np { let j = e as i64 - 1 - np as i64 + k as i64; prev[k] = if j < 0 { -1 } else { seq[j as usize] as i64 }; }
-            let rows = &mut rbuf[..hp.ple_heads()];
-            hp.ple_rows_into(seq[e - 1] as i64, &prev[..np], rows);
-            for (hh, &r) in rows.iter().enumerate() {
-                if r as u64 >= self.nrows { bail!("PLE row {r} out of range"); }
-                let off = (self.base + r as u64 * rb as u64) as i64;
-                let d = &mut dst[i * per + hh * rb..i * per + (hh + 1) * rb];
-                if self.nowait.load(Ordering::Relaxed) {
-                    let iov = IoVec { base: d.as_mut_ptr(), len: rb };
-                    let got = unsafe { preadv2(fd, &iov, 1, off, RWF_NOWAIT) };
-                    if got == rb as isize { self.hits.fetch_add(1, Ordering::Relaxed); continue; }
-                    if got < 0 {
-                        let er = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if er != 11 { self.nowait.store(false, Ordering::Relaxed); }
-                    }
-                }
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                self.jobs[pending % self.jobs.len()].send(Job { off, dst: d.as_mut_ptr() as usize, len: rb }).map_err(|_| anyhow::anyhow!("PLE reader gone"))?;
-                pending += 1;
+            match self.submit_token(hp, &seq[..start + i + 1], &mut dst[i * per..(i + 1) * per]) {
+                Ok(p) => pending += p,
+                Err(e) => { let _ = self.wait_submitted(pending); return Err(e); }
             }
         }
-        let done = self.done.lock().unwrap();
-        for _ in 0..pending { done.recv()?.map_err(anyhow::Error::msg)?; }
-        Ok(())
+        self.wait_submitted(pending)
     }
 
     /// drop the table's pages from the page cache (POSIX_FADV_DONTNEED; read-only file, no privileges needed) so the next
