@@ -109,8 +109,10 @@ impl VBufs {
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
             let nsp = crate::q4model::qsa_nsp();
+            let need_scr = !selatt_on();
             let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=5).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
-                            scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?, ks: a(bm * 2 * hsk)?, vs: a(bm * 2 * hsv)?,
+                            scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?,
+                            ks: a(if need_scr { bm * 2 * hsk } else { 4 })?, vs: a(if need_scr { bm * 2 * hsv } else { 4 })?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
             v.va = Some(va);
@@ -162,9 +164,11 @@ fn abfuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLo
 /// XTX_Q4_VSCORE=0: the verify pool scores with one workgroup grid per token (q4v_idx_score); default: one pass over the pool for
 /// all tokens, persistent grid of XTX_Q4_VSCORE_G workgroups (q4v_idx_score_b, same arithmetic)
 fn vscore_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VSCORE").map(|v| v != "0").unwrap_or(true)) }
+pub(crate) fn vscore_enabled() -> bool { vscore_on() }
 static VSCORE_G_CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 #[allow(non_snake_case)]
 fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_VSCORE_G").ok().and_then(|v| v.parse().ok()).unwrap_or(384)) }
+pub(crate) fn vscore_g() -> u32 { VSCORE_G_get() }
 pub(crate) fn selatt_enabled() -> bool { selatt_on() }
 /// XTX_Q4_INGEST_IDXB=0: the MTP ingest projects the indexer queries / keys token by token (default: one batched launch, bit-identical)
 /// XTX_Q4_INGEST_TRIM=0: the batched MTP ingest projects every attn_qkv row (Q, gate, K, V) and every indexer row (k_raw + the 4 query
@@ -310,7 +314,7 @@ impl<'g> Q4<'g> {
                     let args = Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
                         .ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
                         .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
-                        .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
+                        .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).ptr(null()).buf(&vb.oq).buf(&vb.od)
                         .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0).ptr(pfp).i64(pf16);
                     if crate::q4model::gdnout_ok(&ly.ssm_out) {
                         // GDN scan + ssm_out GEMV of the nb tokens in one launch (bit-identical to the gemvb below)
@@ -326,7 +330,7 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
                     self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&vb.proj).buf(&vb.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
                         .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
-                        .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).buf(&vb.of).buf(&vb.oq).buf(&vb.od)
+                        .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).ptr(null()).buf(&vb.oq).buf(&vb.od)
                         .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0))?;
                 }
                 if !gdn_out_done {
@@ -621,7 +625,7 @@ impl<'g> Q4<'g> {
         let _o = prof::op(|| wop("mtp_eh", &mw.eh).tok(HC));
         self.gemvb(h, mb, &mw.eh, vb.cq.ptr, vb.cd.ptr, vb.mr.ptr, HC, 2 * D)?;
         let mut nod = |_: String, _: *mut c_void, _: usize| -> Result<()> { Ok(()) };
-        self.layer(h, nl, vb.mr.ptr, vb.dpos.ptr, None, null(), &mut nod)?;
+        self.layer(h, nl, vb.mr.ptr, vb.dpos.ptr, None, null(), false, &mut nod)?;
         let mb = self.block(h, nl + 2)?;
         self.mixer(h, mb, &mw.head_mix, &b.li_a, vb.mr.ptr, 9, b.wts.ptr, b.li_f.ptr, None)?;
         let hb = self.block(h, nl)?;

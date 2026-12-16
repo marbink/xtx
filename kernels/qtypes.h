@@ -54,6 +54,7 @@ static __device__ __forceinline__ void SST(float * p, float4 v) { __builtin_nont
 #endif
 static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return WLD(uint32_t, p); }
 static __device__ __forceinline__ uint2 ld64(const uint8_t * p) { const u32x2e v = WLD(u32x2e, p); return make_uint2(v.x, v.y); }
+static __device__ __forceinline__ uint4 ld128(const uint8_t * p) { const u32x4e v = WLD(u32x4e, p); return make_uint4(v.x, v.y, v.z, v.w); }
 // dword load that the compiler may not narrow to a d16/u8 load: sub-dword loads write half registers, and a half
 // register with a pending load blocks reads of the other half, which serialises the software pipeline
 // (the asm only hides the identity byte selector in an SGPR, so the v_perm demands all bits without waiting on the load)
@@ -108,18 +109,20 @@ struct T_Q8_0 {
         const float d = ldh(b);
         for (int i = 0; i < 32; ++i) o[i] = (float)(int8_t) b[2 + i] * d;
     }
-    struct R { uint32_t d; uint2 q[4]; };
+    struct R { uint32_t d; uint4 q[2]; };
     static __device__ __forceinline__ R load(const uint8_t * b, int) {
         R r; r.d = ld32k(b);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) r.q[k] = ld64(b + 2 + 8*k);
+        r.q[0] = ld128(b + 2);
+        r.q[1] = ld128(b + 18);
         return r;
     }
     static __device__ __forceinline__ float dotr(const R & r, int, const int8_t * xq, const float * xd, const uint8_t *) {
         int u[8]; ldx8(xq, u);
         int s = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) { s = DOT4SS(r.q[k].x, u[2*k], s); s = DOT4SS(r.q[k].y, u[2*k + 1], s); }
+        s = DOT4SS(r.q[0].x, u[0], s); s = DOT4SS(r.q[0].y, u[1], s);
+        s = DOT4SS(r.q[0].z, u[2], s); s = DOT4SS(r.q[0].w, u[3], s);
+        s = DOT4SS(r.q[1].x, u[4], s); s = DOT4SS(r.q[1].y, u[5], s);
+        s = DOT4SS(r.q[1].z, u[6], s); s = DOT4SS(r.q[1].w, u[7], s);
         return h2f(r.d & 0xFFFF) * xd[0] * (float) s;
     }
 };
@@ -582,7 +585,6 @@ typedef Wide<T_Q2_K, 4> T_Q2_K_X4;   typedef Wide<T_Q3_K, 4> T_Q3_K_X4;   typede
 typedef Wide<T_IQ4_XS, 4> T_IQ4_XS_X4; typedef Wide<T_Q4_K, 4> T_Q4_K_X4; typedef Wide<T_IQ3_XXS, 4> T_IQ3_XXS_X4;
 // IQ2_S / IQ3_S half blocks (128 weights) with explicit 16-byte loads: the generic Wide<> leaves them as dword loads
 // because the fields are only 2-byte aligned (the hardware runs in unaligned mode, the compiler cannot know that)
-static __device__ __forceinline__ uint4 ld128(const uint8_t * p) { const u32x4e v = WLD(u32x4e, p); return make_uint4(v.x, v.y, v.z, v.w); }
 struct T_IQ2_S_X4 : T_IQ2_S {
     static constexpr int UNITS = 2;
     struct R { uint4 g, sg; uint32_t qh, sc, d; };

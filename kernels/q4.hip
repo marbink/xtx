@@ -1217,9 +1217,15 @@ static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total
     __syncthreads();
     if (lane == 31) wt[wv] = x;
     __syncthreads();
-    int base = 0, tot = 0;
-    for (int w = 0; w < 32; ++w) { const int c = wt[w]; base += w < wv ? c : 0; tot += c; }
-    *total = tot;
+    if (wv == 0) {
+        int s = wt[lane];
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up(s, o, 32); if (lane >= o) s += y; }
+        wt[lane] = s;
+    }
+    __syncthreads();
+    const int base = wv > 0 ? wt[wv - 1] : 0;
+    *total = wt[31];
     return base + x - v;
 }
 // top-k pool selection (QSA): the topk largest of the nvis pool scores, ties to the lower index. Scores are >= 0 (relu

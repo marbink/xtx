@@ -288,7 +288,7 @@ struct K {
     // phase 3a fused kernels (bit-identical to the unfused sequence; XTX_Q4_FUSE=0 selects the old launches)
     hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
     // QSA
-    idx_prep: Kernel, attn_idx_prep: Kernel, idx_score: Kernel, idx_select: Kernel, kv_gather: Kernel,
+    idx_prep: Kernel, attn_idx_prep: Kernel, idx_score: Kernel, idx_score_b1: Kernel, idx_select: Kernel, kv_gather: Kernel,
     /// XTX_Q4_SCSEL: indexer score + select in one launch, q4v_idx_scsel_b1..b5 (decode / draft step: b1)
     scsel: Vec<Kernel>,
     /// XTX_Q4_GDNOUT_FUSE: gdn_bw_q4_ab with the ssm_out GEMV in the same launch
@@ -606,7 +606,7 @@ impl<'g> Q4<'g> {
             embed: kk("q4_embed")?, hc_norm: kk("q4_hc_norm")?, hc_lo: kk("q4_hc_lo")?, hc_mix: kk("q4_hc_mix")?, ple_deq: kk("q4_ple_deq")?,
             ple_block: kk("q4_ple_block")?, gdn: kk("gdn_bw_q4")?, copy_i32: kk("q4_copy_i32")?, route: kk("moe_route")?, act: kk("moe_act")?,
             argmax_mb: kk("argmax_mb")?, argmax_mbm: kk("argmax_mb_m")?,
-            idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
+            idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_score_b1: kk("q4v_idx_score_b1")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
             scsel: (1..=5).map(|b| kk(&format!("q4v_idx_scsel_b{b}"))).collect::<Result<Vec<_>>>()?, gdn_abo: kk("gdn_bw_q4_abo")?, argmax_mb_h: kk("q4_argmax_mb_h")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
@@ -728,7 +728,8 @@ impl<'g> Q4<'g> {
         let kv = crate::prefill::kv_fmt();
         let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(ctx) + kv.hsv(ctx));
         if qsa && (kv.kq8 || kv.vq8 || kv.vq4) && !(selatt_dec() && q4spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
-        let idx_bytes = if qsa { n_attn * (IDXR_RING * 256 + ctx / 4 * 256) + ctx + 2 * 2 * kv.hsk(QSA_SCR) } else { 0 };
+        let need_dec_scr = qsa && !selatt_dec();
+        let idx_bytes = if qsa { n_attn * (IDXR_RING * 256 + ctx / 4 * 256) + ctx + if need_dec_scr { 2 * (kv.hsk(QSA_SCR) + kv.hsv(QSA_SCR)) } else { 0 } } else { 0 };
         let gstride = if mtp { 2 * GSTATE } else { GSTATE };
         let state_b = n_gdn * (RING * 8192 * 4 + gstride * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
         let (hcpf, hcpf_f) = (hcpf_on(), hcpf_fused());
@@ -784,7 +785,7 @@ impl<'g> Q4<'g> {
             hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, bar: a(128)?, part: a(sz(256))?,
             idxr: a(if qsa { n_attn * IDXR_RING * 256 } else { 4 })?, idxp: a(if qsa { n_attn * ctx / 4 * 256 } else { 4 })?, iproj: a(sz(640))?,
             qidx: a(sz(512))?, scores: a(sz(ctx / 4))?, sel: a(4 * 520)?, gh: a(SCSEL_CNT + 64)?,
-            ks: a(if qsa { 2 * kv.hsk(QSA_SCR) } else { 4 })?, vs: a(if qsa { 2 * kv.hsv(QSA_SCR) } else { 4 })?,
+            ks: a(if need_dec_scr { 2 * kv.hsk(QSA_SCR) } else { 4 })?, vs: a(if need_dec_scr { 2 * kv.hsv(QSA_SCR) } else { 4 })?,
         };
         let pb = if ub > 0 { Some(PBufs { r: a(ub * r_row_b)?, tok: a(ub * 4)?, pos: a(ub * 4)?, rows: a(ub * 16 * PLE_ROW)?, n: ub,
                                          x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx, px_cfg)?) } }) } else { None };
@@ -1048,7 +1049,11 @@ impl<'g> Q4<'g> {
                 .buf(&b.sel).i32(0).buf(&b.gh).ptr(p(b.gh.ptr, SCSEL_CNT)).buf(&b.err))?;
         } else {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64));
-            self.run(h, &self.k.idx_score, ((ctx / 4).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores))?;
+            if q4spec::vscore_enabled() {
+                self.run(h, &self.k.idx_score_b1, (q4spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(1))?;
+            } else {
+                self.run(h, &self.k.idx_score, ((ctx / 4).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores))?;
+            }
             let _o = prof::op(|| Op::new("idx_select").lt("qsa"));
             self.run(h, &self.k.idx_select, (1, 1, 1), 1024, &mut Args::new().buf(&b.scores).ptr(pos).i32(topk as i32).buf(&b.sel))?;
         }
@@ -1121,7 +1126,7 @@ impl<'g> Q4<'g> {
     /// layer's MoE output (na = 9) not yet combined into R (pend = None: R is complete, e.g. after the embedding).
     /// Leaves its own MoE output pending in b.y (combined by the next layer's / the head's hc_norm with b.li_f).
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, h: &Hip, il: usize, r: *mut c_void, pos: *mut c_void, prev: Option<usize>, rows: *mut c_void, d: &mut dyn FnMut(String, *mut c_void, usize) -> Result<()>) -> Result<()> {
+    fn layer(&self, h: &Hip, il: usize, r: *mut c_void, pos: *mut c_void, prev: Option<usize>, rows: *mut c_void, ple_dbg: bool, d: &mut dyn FnMut(String, *mut c_void, usize) -> Result<()>) -> Result<()> {
         let (b, ly) = (&self.b, &self.layers[il]);
         let base = self.block(h, self.lblock(il))?;
         let _l = prof::layer(il as i32, if ly.attn { "attn" } else { "gdn" });
@@ -1133,7 +1138,7 @@ impl<'g> Q4<'g> {
                 self.hc_norm(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?;
             }
             if let Some(pl) = prev { d(format!("l_last-{pl}"), r, HD)?; }
-            self.ple_block(h, base, pl, r, pos, rows, true)?;
+            self.ple_block(h, base, pl, r, pos, rows, ple_dbg)?;
             d("ple_embd".into(), b.e.ptr, D)?;
             d(format!("ple_gate-{il}"), b.pdbg.ptr, 4)?;
             d(format!("ple_gated_value-{il}"), p(b.pdbg.ptr, 16), HD)?;
@@ -1187,7 +1192,7 @@ impl<'g> Q4<'g> {
                 let mut args = Args::new().buf(&b.proj).ptr(p(base, ly.ab.off)).buf(&b.mq).buf(&b.md)
                     .ptr(p(base, ly.convw)).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
                     .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).ptr(pos)
-                    .buf(&b.of).buf(&b.oq).buf(&b.od).i64(fb(self.eps)).ptr(pfp).i64(pf16);
+                    .ptr(null()).buf(&b.oq).buf(&b.od).i64(fb(self.eps)).ptr(pfp).i64(pf16);
                 if gdnout_ok(&ly.ssm_out) {
                     // GDN scan + ssm_out GEMV in one launch (bit-identical)
                     let _o = prof::op(|| { let o = wop("gdn_out", &ly.ssm_out); o.bytes(o.bytes + GDN_STATE_BYTES + wbytes(&ly.ab)) });
@@ -1204,7 +1209,7 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES));
                 self.run(h, &self.k.gdn, (32, 1, 1), 1024, &mut Args::new().buf(&b.proj).buf(&b.ab).ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
                     .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
-                    .buf(&b.zero).i64(GSTATE as i64).ptr(pos).i32(1).buf(&b.of).buf(&b.oq).buf(&b.od).ptr(null()).i64(fb(self.eps)).i32(1))?;
+                    .buf(&b.zero).i64(GSTATE as i64).ptr(pos).i32(1).ptr(null()).buf(&b.oq).buf(&b.od).ptr(null()).i64(fb(self.eps)).i32(1))?;
             }
             if !gdn_out_done {
                 let _o = prof::op(|| wop("gdn_out", &ly.ssm_out));
@@ -1299,7 +1304,7 @@ impl<'g> Q4<'g> {
         let range = match part { 1 => 0..split, 2 => split..self.run_layers.len(), _ => 0..self.run_layers.len() };
         for ri in range {
             let il = self.run_layers[ri];
-            self.layer(h, il, b.r.ptr, b.pos.ptr, if ri > 0 { Some(self.run_layers[ri - 1]) } else { None }, b.hrows.ptr, &mut d)?;
+            self.layer(h, il, b.r.ptr, b.pos.ptr, if ri > 0 { Some(self.run_layers[ri - 1]) } else { None }, b.hrows.ptr, has_dump, &mut d)?;
         }
         if part != 1 {
             self.head(h, b.r.ptr, !self.run_layers.is_empty(), &mut d)?;
@@ -1363,8 +1368,9 @@ impl<'g> Q4<'g> {
                 for i in 0..u {
                     self.qsa_short.set(self.qsa && pos0 + i <= QSA_SHORT_MAX && !no_short());
                     if ri > 0 { self.restore_pending(h, p(ysave.ptr, i * ysz))?; }
+                    let ple_dbg = dump.is_some();
                     let mut dd = |name: String, ptr: *mut c_void, n: usize| -> Result<()> { if let Some(f) = dump.as_mut() { f(&name, done + i, ptr, n) } else { Ok(()) } };
-                    self.layer(h, il, rt(i), p(pb.pos.ptr, i * 4), if ri > 0 { Some(self.run_layers[ri - 1]) } else { None }, p(pb.rows.ptr, i * 16 * PLE_ROW), &mut dd)?;
+                    self.layer(h, il, rt(i), p(pb.pos.ptr, i * 4), if ri > 0 { Some(self.run_layers[ri - 1]) } else { None }, p(pb.rows.ptr, i * 16 * PLE_ROW), ple_dbg, &mut dd)?;
                     self.save_pending(h, p(ysave.ptr, i * ysz))?;
                 }
             }

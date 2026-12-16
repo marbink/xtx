@@ -810,7 +810,7 @@ static __device__ __forceinline__ void gdn_bw_impl(const float * __restrict__ qk
         for (int i = 0; i < 4; ++i) {
             const int e = 32 * i + lane;
             const float y = ov[i] / sqrtf(oss / S + eps) * pn[i] * (Q4 ? sigm(pz[i]) : silu(pz[i]));
-            outf[(long long) tk * 4096 + h * S + e] = y;
+            if (outf) outf[(long long) tk * 4096 + h * S + e] = y;
             wave_quant(y, outq, outd, tk * 4096 + h * S + e);
         }
     }
