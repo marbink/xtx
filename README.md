@@ -19,13 +19,15 @@ At `ctx 131072`, the engine uses about 19.4 GB of VRAM in `decode-bench` and abo
 The benchmark suite (`./tools/bench_suite.sh`) uses a 110k-token stream with zero duplicate 32-grams.
 Every speculative decode run produces the exact same tokens as plain greedy decode.
 
-| Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | Draft acc |
-| --- | ---: | ---: | ---: | ---: |
-| Short — 4 fresh prompts (`prose`, `code`, `reason`, `json`, 256 tok × 3) | — | **193.1** | **329.3** *(280–359)* | **69.0%** |
-| 4k (`4096`, `ctx 8192`) | **7490** | — | — | — |
-| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7461** | **164.4** | **261.8** | **56.7%** |
-| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7202** | **164.2** | **274.1** | **64.0%** |
-| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding `D=7`) | — | — | **408.0** *(346–518; warm pass 560+)* | **84.8%** |
+| Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | MTP2 ms/round | Draft acc |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short — 4 fresh prompts (`prose`, `code`, `reason`, `json`, 256 tok × 3) | — | **193.1** | **329.3** *(280–359)* | **7.21** *(7.17–7.25)* | **69.0%** |
+| 4k (`4096`, `ctx 8192`) | **7490** | — | — | — | — |
+| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7461** | **164.4** | **261.8** | **8.10** | **56.7%** |
+| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7202** | **164.2** | **274.1** | **8.24** | **64.0%** |
+| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding `D=7`) | — | — | **408.0** *(346–518; warm pass 560+)* | *(TTFT 115 ms/turn)* | **84.8%** |
+
+`MTP2 ms/round` measures pure engine latency per speculative round, independent of per-prompt greedy acceptance variance.
 
 ### KV Cache Formats (`ctx 131072`)
 

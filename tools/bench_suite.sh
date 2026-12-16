@@ -112,13 +112,16 @@ for d in ("4096", "32768", "98304"):
 
 def parse_tg(txt):
     pl = re.search(r"^decode \d+ tokens.*-> ([\d.]+) tok/s", txt, re.M)
-    mtp = re.search(r"^MTP2 decode \d+ tokens.*-> ([\d.]+) tok/s;\s+acceptance \d+/\d+ = ([\d.]+) %,\s+([\d.]+) tokens per round", txt, re.M)
+    mtp = re.search(r"^MTP2 decode \d+ tokens.*median of \d+ runs ([\d.]+) ms/token wall -> ([\d.]+) tok/s;\s+acceptance \d+/\d+ = ([\d.]+) %,\s+([\d.]+) tokens per round", txt, re.M)
     ident = "identity vs plain greedy" in txt and "IDENTICAL" in txt
+    ms_tok = float(mtp.group(1)) if mtp else 0.0
+    tpr = float(mtp.group(4)) if mtp else 0.0
     return {
         "plain_tps": float(pl.group(1)) if pl else 0.0,
-        "mtp2_tps": float(mtp.group(1)) if mtp else 0.0,
-        "mtp2_acc_pct": float(mtp.group(2)) if mtp else 0.0,
-        "mtp2_tpr": float(mtp.group(3)) if mtp else 0.0,
+        "mtp2_tps": float(mtp.group(2)) if mtp else 0.0,
+        "mtp2_acc_pct": float(mtp.group(3)) if mtp else 0.0,
+        "mtp2_tpr": tpr,
+        "mtp2_ms_per_round": round(ms_tok * tpr, 3) if mtp else 0.0,
         "identical": ident,
     }
 
@@ -155,31 +158,35 @@ for d in ("4096", "32768", "98304"):
 lines += [
     "",
     "## 2. Short-Context Decode (4 fresh prompts, 256 tok x 3 runs)",
-    "| Prompt | Plain TG (tok/s) | MTP2 TG (tok/s) | MTP2 Acc (%) |",
-    "| --- | ---: | ---: | ---: |",
+    "| Prompt | Plain TG (tok/s) | MTP2 TG (tok/s) | MTP2 ms/round | MTP2 Acc (%) |",
+    "| --- | ---: | ---: | ---: | ---: |",
 ]
-sp, sm, sa = [], [], []
+sp, sm, sr, sa = [], [], [], []
 for p in ("prose", "code", "reason", "json"):
     r = tg_short[p]
-    sp.append(r["plain_tps"]); sm.append(r["mtp2_tps"]); sa.append(r["mtp2_acc_pct"])
-    lines.append(f"| {p} | {r['plain_tps']:.1f} | **{r['mtp2_tps']:.1f}** | {r['mtp2_acc_pct']:.1f}% |")
-lines.append(f"| **Mean (4 prompts)** | **{sum(sp)/4:.1f}** | **{sum(sm)/4:.1f}** | **{sum(sa)/4:.1f}%** |")
+    sp.append(r["plain_tps"]); sm.append(r["mtp2_tps"]); sr.append(r["mtp2_ms_per_round"]); sa.append(r["mtp2_acc_pct"])
+    lines.append(f"| {p} | {r['plain_tps']:.1f} | **{r['mtp2_tps']:.1f}** | {r['mtp2_ms_per_round']:.2f} | {r['mtp2_acc_pct']:.1f}% |")
+lines.append(f"| **Mean (4 prompts)** | **{sum(sp)/4:.1f}** | **{sum(sm)/4:.1f}** | **{sum(sr)/4:.2f}** | **{sum(sa)/4:.1f}%** |")
 
 lines += [
     "",
     "## 3. Long-Context Decode (unique prefix + fresh unseen question, 128 tok x 2 runs)",
-    "| Depth | Plain TG (tok/s) | MTP2 TG (tok/s) | MTP2 Acc (%) |",
-    "| --- | ---: | ---: | ---: |",
+    "| Depth | Plain TG (tok/s) | MTP2 TG (tok/s) | MTP2 ms/round | MTP2 Acc (%) |",
+    "| --- | ---: | ---: | ---: | ---: |",
 ]
 for d in ("32768", "98304"):
     r = tg_long[d]
-    lines.append(f"| {int(d)//1024}k ({d}) | {r['plain_tps']:.1f} | **{r['mtp2_tps']:.1f}** | {r['mtp2_acc_pct']:.1f}% |")
+    lines.append(f"| {int(d)//1024}k ({d}) | {r['plain_tps']:.1f} | **{r['mtp2_tps']:.1f}** | {r['mtp2_ms_per_round']:.2f} | {r['mtp2_acc_pct']:.1f}% |")
 
 if multiturn:
+    turns = multiturn.get("turns", [])
+    sum_ttft = sum(t.get("ttft_ms", 0.0) for t in turns)
+    mean_ttft = sum_ttft / len(turns) if turns else 0.0
     lines += [
         "",
         "## 4. Multi-Turn Live Coding Session (6 sequential turns, `xtx serve` default hybrid KV + MTPa3 + SuffixDecoding)",
         f"- **Aggregate TG**: **{multiturn.get('agg_tg_tps', 0):.1f} tok/s** ({multiturn.get('total_gen_n', 0)} tok in {multiturn.get('total_gen_ms', 0):.0f} ms)",
+        f"- **TTFT (6 turns)**: total **{sum_ttft:.1f} ms** (mean {mean_ttft:.1f} ms/turn)",
         f"- **Prompt cache reuse**: {multiturn.get('total_cache_n', 0)}/{multiturn.get('total_prompt_n', 0) + multiturn.get('total_cache_n', 0)} tokens",
         f"- **Draft acceptance**: {multiturn.get('total_draft_acc', 0)}/{multiturn.get('total_draft_n', 0)} ({multiturn.get('agg_draft_acc_pct', 0):.1f}%)",
     ]
