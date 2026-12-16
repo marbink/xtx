@@ -334,7 +334,11 @@ struct Bufs {
 }
 
 /// prefill buffers (layer-major): per token residual streams, token ids and positions; x: the batched path's scratch
-struct PBufs { r: DevBuf, tok: DevBuf, pos: DevBuf, rows: DevBuf, n: usize, x: Option<PX> }
+struct PBufs {
+    r: DevBuf, tok: DevBuf, pos: DevBuf, rows: DevBuf,
+    hrows: Option<[DevBuf; 2]>, rows_ev: [crate::hip::Event; 2],
+    n: usize, x: Option<PX>,
+}
 
 /// raw indexer key ring: 16 slots per attention layer (3 prior tail cells + up to BMAX=8 verify tokens are disjoint mod 16)
 pub(crate) const IDXR_RING: usize = 16;
@@ -787,8 +791,13 @@ impl<'g> Q4<'g> {
             qidx: a(sz(512))?, scores: a(sz(ctx / 4))?, sel: a(4 * 520)?, gh: a(SCSEL_CNT + 64)?,
             ks: a(if need_dec_scr { 2 * kv.hsk(QSA_SCR) } else { 4 })?, vs: a(if need_dec_scr { 2 * kv.hsv(QSA_SCR) } else { 4 })?,
         };
-        let pb = if ub > 0 { Some(PBufs { r: a(ub * r_row_b)?, tok: a(ub * 4)?, pos: a(ub * 4)?, rows: a(ub * 16 * PLE_ROW)?, n: ub,
-                                         x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx, px_cfg)?) } }) } else { None };
+        let pb = if ub > 0 { Some(PBufs {
+            r: a(ub * r_row_b)?, tok: a(ub * 4)?, pos: a(ub * 4)?, rows: a(ub * 16 * PLE_ROW)?,
+            hrows: if ple_on { Some([h.host_alloc(ub * 16 * PLE_ROW)?, h.host_alloc(ub * 16 * PLE_ROW)?]) } else { None },
+            rows_ev: [h.event()?, h.event()?],
+            n: ub,
+            x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx, px_cfg)?) },
+        }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp { if !fuse_on() { bail!("--mtp needs the fused kernels (XTX_Q4_FUSE=1)"); } Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?) } else { None };
         let smp = {
@@ -1419,28 +1428,44 @@ impl<'g> Q4<'g> {
         let pk = &self.pk;
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
         let mut done = 0;
+        let ple_pf = self.ple.is_some() && crate::q4ple::ple_pf_on();
         let chunks: Vec<&[i32]> = toks.chunks(pb.n).collect();
         // PLE rows of the next chunk are gathered on the host while the GPU runs the current one
-        let gather = |seq: &[i32], start: usize, n: usize| -> Result<Vec<u8>> {
-            let mut rows = vec![0u8; n * 16 * PLE_ROW];
+        let gather_into = |seq: &[i32], start: usize, n: usize, dst: &mut [u8]| -> Result<()> {
             if let Some(gt) = &self.ple {
                 let t0 = std::time::Instant::now();
-                gt.gather_many(&self.hp, seq, start, n, &mut rows)?;
+                gt.gather_many_fast(&self.hp, seq, start, n, dst)?;
                 prof::host_ms("ple_gather_prefill", t0.elapsed().as_secs_f64() * 1e3);
             }
+            Ok(())
+        };
+        let gather = |seq: &[i32], start: usize, n: usize| -> Result<Vec<u8>> {
+            let mut rows = vec![0u8; n * 16 * PLE_ROW];
+            gather_into(seq, start, n, &mut rows)?;
             Ok(rows)
         };
+        let np_ple = self.hp.ple_ngram.saturating_sub(1);
         let mut next_rows: Option<Vec<u8>> = None;
+        let mut next_pinned = false;
+        let mut pinned_used = [false; 2];
         for (ci, chunk) in chunks.iter().enumerate() {
             let u = chunk.len();
             if prof::on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
             let start = seq.len();
             seq.extend_from_slice(chunk);
-            let rows = match next_rows.take() { Some(r) => r, None => gather(&seq, start, u)? };
-            h.sync()?;
-            h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
-            h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
-            if self.ple.is_some() { h.h2d(&pb.rows, &rows)?; }
+            let slot = ci & 1;
+            let use_pinned_ple = ple_pf && pb.hrows.is_some();
+            if !use_pinned_ple {
+                let rows = match next_rows.take() { Some(r) => r, None => gather(&seq, start, u)? };
+                h.sync()?;
+                h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
+                h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
+                if self.ple.is_some() { h.h2d(&pb.rows, &rows)?; }
+            } else {
+                h.sync()?;
+                h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
+                h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
+            }
             let has_dump = dump.is_some();
             let mut d = |name: &str, ptr: *mut c_void, n: usize| -> Result<()> {
                 if let Some(f) = dump.as_mut() { h.sync()?; for i in 0..u { f(name, done + i, p(ptr, i * n * 4), n)?; } }
@@ -1575,6 +1600,19 @@ impl<'g> Q4<'g> {
                 if let Some(pl) = &ly.ple {
                     hc_pre(mode, x.li_f, p(base, ly.mix_a.norm), false)?;
                     if ri > 0 { d(&format!("l_last-{}", self.run_layers[ri - 1]), r_buf.ptr, HD)?; }
+                    if use_pinned_ple {
+                        let hr = &pb.hrows.as_ref().unwrap()[slot];
+                        let nbytes = u * 16 * PLE_ROW;
+                        if !next_pinned {
+                            // Chunk 0: gather PLE rows now while embed + layer 0 execute on the GPU
+                            let dst = unsafe { std::slice::from_raw_parts_mut(hr.ptr as *mut u8, nbytes) };
+                            gather_into(&seq, start, u, dst)?;
+                        }
+                        next_pinned = false;
+                        h.h2d_async(pb.rows.ptr, hr.ptr, nbytes)?;
+                        h.record(&pb.rows_ev[slot])?;
+                        pinned_used[slot] = true;
+                    }
                     let _o = prof::op(|| Op::new("ple_deq").lt("ple").tok(u));
                     self.run(h, &self.k.b_ple_deq, (u as u32, 1, 1), 64, &mut Args::new().buf(&pb.rows).ptr(x.e))?;
                     let _o = prof::op(|| wop("ple_kv", &pl.kv).lt("ple").tok(u));
@@ -1886,9 +1924,20 @@ impl<'g> Q4<'g> {
             // overlap: gather the next chunk's PLE rows while the GPU works on this one
             if ci + 1 < chunks.len() && self.ple.is_some() {
                 let nxt = chunks[ci + 1];
-                let mut s2 = seq.clone();
+                let tail = &seq[seq.len().saturating_sub(np_ple)..];
+                let mut s2 = Vec::with_capacity(tail.len() + nxt.len());
+                s2.extend_from_slice(tail);
                 s2.extend_from_slice(nxt);
-                next_rows = Some(gather(&s2, seq.len(), nxt.len())?);
+                if use_pinned_ple {
+                    let nslot = (ci + 1) & 1;
+                    if pinned_used[nslot] { h.event_sync(&pb.rows_ev[nslot])?; }
+                    let hr = &pb.hrows.as_ref().unwrap()[nslot];
+                    let dst = unsafe { std::slice::from_raw_parts_mut(hr.ptr as *mut u8, nxt.len() * 16 * PLE_ROW) };
+                    gather_into(&s2, tail.len(), nxt.len(), dst)?;
+                    next_pinned = true;
+                } else {
+                    next_rows = Some(gather(&s2, tail.len(), nxt.len())?);
+                }
             }
             for i in 0..u {
                 let lastt = done + i + 1 == toks.len();

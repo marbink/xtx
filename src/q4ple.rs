@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[repr(C)]
 struct IoVec { base: *mut u8, len: usize }
@@ -21,7 +21,22 @@ extern "C" {
 const RWF_NOWAIT: i32 = 0x8;
 const POSIX_FADV_DONTNEED: i32 = 4;
 
-struct Job { off: i64, dst: usize, len: usize }
+/// XTX_Q4_PLE_PF (default on, 0 = off): parallel + within-chunk deduplicated + offset-sorted
+/// work-stealing prefill PLE gather with Layer-0 overlap and pinned async H2D.
+pub fn ple_pf_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XTX_Q4_PLE_PF").map(|v| v != "0").unwrap_or(true))
+}
+
+struct StealWork {
+    items: Vec<(i64, usize)>,
+    next: AtomicUsize,
+}
+
+enum Job {
+    One { off: i64, dst: usize, len: usize },
+    Steal { work: Arc<StealWork>, len: usize },
+}
 
 pub struct Gather {
     file: std::fs::File,
@@ -55,8 +70,28 @@ impl Gather {
             let dtx = dtx.clone();
             std::thread::spawn(move || {
                 for j in rx {
-                    let r = unsafe { pread(fd, j.dst as *mut u8, j.len, j.off) };
-                    let _ = dtx.send(if r == j.len as isize { Ok(()) } else { Err(format!("PLE pread at {} returned {r}", j.off)) });
+                    match j {
+                        Job::One { off, dst, len } => {
+                            let r = unsafe { pread(fd, dst as *mut u8, len, off) };
+                            let _ = dtx.send(if r == len as isize { Ok(()) } else { Err(format!("PLE pread at {} returned {r}", off)) });
+                        }
+                        Job::Steal { work, len } => {
+                            let n = work.items.len();
+                            let mut err = None;
+                            loop {
+                                let i0 = work.next.fetch_add(32, Ordering::Relaxed);
+                                if i0 >= n { break; }
+                                let i1 = (i0 + 32).min(n);
+                                for &(off, dst) in &work.items[i0..i1] {
+                                    let r = unsafe { pread(fd, dst as *mut u8, len, off) };
+                                    if r != len as isize && err.is_none() {
+                                        err = Some(format!("PLE pread at {off} returned {r}"));
+                                    }
+                                }
+                            }
+                            let _ = dtx.send(match err { Some(e) => Err(e), None => Ok(()) });
+                        }
+                    }
                 }
             });
             jobs.push(tx);
@@ -99,7 +134,7 @@ impl Gather {
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             let slot = self.rr.fetch_add(1, Ordering::Relaxed) % self.jobs.len();
-            if self.jobs[slot].send(Job { off, dst: d.as_mut_ptr() as usize, len: rb }).is_err() {
+            if self.jobs[slot].send(Job::One { off, dst: d.as_mut_ptr() as usize, len: rb }).is_err() {
                 let _ = self.wait_submitted(pending);
                 bail!("PLE reader gone");
             }
@@ -143,6 +178,69 @@ impl Gather {
             }
         }
         self.wait_submitted(pending)
+    }
+
+    /// Parallel + within-chunk deduplicated + offset-sorted work-stealing gather for prefill chunks (bit-identical to `gather_many`).
+    pub fn gather_many_fast(&self, hp: &Hp, seq: &[i32], start: usize, n: usize, dst: &mut [u8]) -> Result<()> {
+        if n < 32 || !ple_pf_on() {
+            return self.gather_many(hp, seq, start, n, dst);
+        }
+        let rb = self.row_bytes;
+        let nh = hp.ple_heads();
+        let per = 16 * rb;
+        if dst.len() < n * per { bail!("PLE gather buffer too small"); }
+        let np = hp.ple_ngram - 1;
+        let total = n * nh;
+        let cap = (total * 2).next_power_of_two();
+        let mask = cap - 1;
+        let mut tab = vec![(u32::MAX, 0u32); cap];
+        let mut items: Vec<(i64, usize)> = Vec::with_capacity(total);
+        let mut dups: Vec<(u32, u32)> = Vec::new();
+        let dst_base = dst.as_mut_ptr() as usize;
+        let (mut prev, mut rbuf) = ([0i64; 8], [0u32; 64]);
+        for i in 0..n {
+            let e = start + i + 1;
+            for k in 0..np { let j = e as i64 - 1 - np as i64 + k as i64; prev[k] = if j < 0 { -1 } else { seq[j as usize] as i64 }; }
+            let rows = &mut rbuf[..nh];
+            hp.ple_rows_into(seq[e - 1] as i64, &prev[..np], rows);
+            let tok_off = i * per;
+            for (hh, &r) in rows.iter().enumerate() {
+                if r as u64 >= self.nrows { bail!("PLE row {r} out of range"); }
+                let dst_off = (tok_off + hh * rb) as u32;
+                let mut hidx = (r.wrapping_mul(0x9e37_79b1) as usize) & mask;
+                loop {
+                    let (k, first_off) = tab[hidx];
+                    if k == u32::MAX {
+                        tab[hidx] = (r, dst_off);
+                        let off = (self.base + r as u64 * rb as u64) as i64;
+                        items.push((off, dst_base + dst_off as usize));
+                        break;
+                    }
+                    if k == r {
+                        dups.push((dst_off, first_off));
+                        break;
+                    }
+                    hidx = (hidx + 1) & mask;
+                }
+            }
+        }
+        items.sort_unstable_by_key(|x| x.0);
+        let nt = self.jobs.len().min(items.len().div_ceil(32));
+        let work = Arc::new(StealWork { items, next: AtomicUsize::new(0) });
+        let mut sent = 0usize;
+        for wi in 0..nt {
+            if self.jobs[wi].send(Job::Steal { work: Arc::clone(&work), len: rb }).is_err() {
+                let _ = self.wait_submitted(sent);
+                bail!("PLE reader gone");
+            }
+            sent += 1;
+        }
+        self.wait_submitted(sent)?;
+        for (dst_off, src_off) in dups {
+            let (d, s) = (dst_off as usize, src_off as usize);
+            dst.copy_within(s..s + rb, d);
+        }
+        Ok(())
     }
 
     /// drop the table's pages from the page cache (POSIX_FADV_DONTNEED; read-only file, no privileges needed) so the next

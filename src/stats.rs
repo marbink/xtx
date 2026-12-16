@@ -335,6 +335,7 @@ pub fn switches() -> Value {
     eff.push(("XTX_Q4_QSAFUSE", flag_s(crate::q4model::qsafuse_on())));
     eff.push(("XTX_Q4_INGEST_TRIM", onoff("XTX_Q4_INGEST_TRIM")));
     eff.push(("XTX_Q4_PLE_PIPE", onoff("XTX_Q4_PLE_PIPE")));
+    eff.push(("XTX_Q4_PLE_PF", flag_s(crate::q4ple::ple_pf_on())));
     eff.push(("XTX_Q4_LAST_DEC", onoff("XTX_Q4_LAST_DEC")));
     eff.push(("XTX_Q4_IC", onoff("XTX_Q4_IC")));
     // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
@@ -420,7 +421,7 @@ mod tests {
         assert_eq!(find("XTX_Q4_F16EPI")["default"], json!("all"));
         assert_eq!(find("XTX_Q4_IDX_WMMA")["default"], json!("1"));
         assert_eq!(find("XTX_Q4_SUFFIX_MINEXT")["default"], json!("8"));
-        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
+        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_PLE_PF", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
             assert_eq!(find(k)["default"], json!("on"));
         }
     }
