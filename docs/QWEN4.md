@@ -106,7 +106,7 @@ Each VRAM snapshot and host-RAM cache entry stores this `44 KB` ring inside `sta
 For each token, the host hashes the 2-gram and 3-gram token history (`ctx[0..2]`, cut at EOS `248044`) into 16 row indices in the 160M-row `IQ4_NL` table on SSD (`16 × 72 B = 1152 B` per token).
 A 16-thread `preadv2(RWF_NOWAIT)` pool gathers rows in parallel with GPU kernels.
 In speculative decode (`XTX_Q4_PLE_PIPE=1`), the host streams per-draft `hipGraph` steps so `pending` overlaps `draft_0` and each draft token overlaps subsequent draft steps and GPU part A (embedding + layer 0).
-In prefill, the host gathers rows for chunk `k + 1` while the GPU runs chunk `k`.
+In prefill (`XTX_Q4_PLE_PF=1`), the host deduplicates repeated row IDs within each chunk, sorts unique reads by file offset across 16 work-stealing threads into double-buffered pinned memory (`h2d_async`), overlaps chunk 0 with layer 0, and gathers chunk `k + 1` while the GPU runs chunk `k`.
 
 On the GPU, layer 1 dequantises the 16 rows into `e` (`[2048]`), projects `ple_key . e` and `ple_value . e` (`BF16`), gates each stream against `R`, runs a 4-tap dilation-3 depthwise conv (`F16`, 9-token recurrent history ring), and adds the result to `R`.
 `--ple off` skips the block (zero-table fallback for debugging only; model quality drops sharply without PLE).
