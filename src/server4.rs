@@ -27,6 +27,56 @@ fn last_dec_on() -> bool {
     *B.get_or_init(|| std::env::var("XTX_Q4_LAST_DEC").map(|v| v != "0").unwrap_or(true))
 }
 
+/// XTX_Q4_ADMIT_GUARD (default on, =0 off): require estimated KV pool room before admitting a concurrent slot.
+pub(super) fn admit_guard_on() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("XTX_Q4_ADMIT_GUARD").map(|v| v != "0").unwrap_or(true))
+}
+
+/// XTX_Q4_DEC_PER_CHUNK (default 4, clamped 1..=32): decode steps executed between concurrent prefill chunks.
+pub(super) fn decode_per_chunk() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("XTX_Q4_DEC_PER_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 32)
+    })
+}
+
+fn admission_pick_index(
+    pending_needs: &[usize],
+    any_resident: bool,
+    effective_avail: usize,
+    head_skips: usize,
+    max_head_skips: usize,
+    guard_on: bool,
+    raw_avail: usize,
+) -> Option<(usize, bool)> {
+    if pending_needs.is_empty() {
+        return None;
+    }
+    if !any_resident {
+        return Some((0, false));
+    }
+    if !guard_on {
+        return if raw_avail >= 16 { Some((0, false)) } else { None };
+    }
+    const MARGIN_PAGES: usize = 4;
+    if pending_needs[0].saturating_add(MARGIN_PAGES) <= effective_avail {
+        return Some((0, false));
+    }
+    if head_skips < max_head_skips {
+        for (i, &need) in pending_needs.iter().enumerate().skip(1) {
+            if need.saturating_add(MARGIN_PAGES) <= effective_avail {
+                return Some((i, true));
+            }
+        }
+    }
+    None
+}
+
 /// a device snapshot slot (allocated once at load): the recurrent state (Q4::state_regions) after the prefix `toks`
 /// (pos tokens), usable while the device caches hold that prefix (toks a prefix of `cur`: live). kind: Opt 10 reason
 struct Snap4 { pos: usize, valid: bool, buf: DevBuf, tail_kv: Option<DevBuf>, toks: Vec<i32>, used: u64, kind: SnapKind }
@@ -45,11 +95,88 @@ pub(super) fn rss_anon_mb() -> u64 {
         .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())).unwrap_or(0) >> 10
 }
 
+fn fnv_bytes2(a: &[u8], b: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for &x in a { h ^= x as u64; h = h.wrapping_mul(1099511628211); }
+    h ^= 0xff;
+    h = h.wrapping_mul(1099511628211);
+    for &x in b { h ^= x as u64; h = h.wrapping_mul(1099511628211); }
+    h
+}
+
+pub(super) struct Q4PrepCtx {
+    pub(super) k: Toks4,
+    pub(super) gv: GVocab,
+    pub(super) protect: crate::chat::Protect,
+    gbnf_cache: crate::chat4::GbnfCache,
+    gram_cache: Mutex<VecDeque<(u64, String, String, ToolGrammar)>>,
+}
+
+impl Q4PrepCtx {
+    pub(super) fn new(k: Toks4, gv: GVocab, protect: crate::chat::Protect) -> Self {
+        Self {
+            k,
+            gv,
+            protect,
+            gbnf_cache: Mutex::new(VecDeque::new()),
+            gram_cache: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(super) fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
+        // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
+        // the first token forced to <tool_call> (generate)
+        let forced;
+        let mut ftc = false;
+        let b = if b.get("xtx_test_grammar_active").and_then(|v| v.as_bool()).unwrap_or(false) && b.get("tools").is_some() {
+            ftc = true;
+            let mut c = b.clone(); c["tool_choice"] = json!("required"); forced = c; &forced
+        } else { b };
+        // tool-text protection (as the Qwen3.6 path): special-token strings inside tool results / assistant text / history
+        // tool calls stay ordinary text
+        let ap = crate::chat4::apply_protected_cached(b, &self.k, Some(&self.protect), &self.gbnf_cache).map_err(|x| bad(format!("{x:#}")))?;
+        let prompt = self.protect.encode(tk, &ap.marked);
+        let info = if ap.choice_none { None } else { ToolsInfo::from_request_q4(b).map(|i| i.retain(&ap.allowed)) };
+        let grammar = match &ap.grammar {
+            Some(gb) => {
+                let h = fnv_bytes2(gb.as_bytes(), ap.gen_prompt.as_bytes());
+                let hit = {
+                    let mut guard = self.gram_cache.lock().unwrap();
+                    if let Some(pos) = guard.iter().position(|e| e.0 == h && e.1 == *gb && e.2 == ap.gen_prompt) {
+                        let entry = guard.remove(pos).unwrap();
+                        let res = entry.3.clone();
+                        guard.push_front(entry);
+                        Some(res)
+                    } else {
+                        None
+                    }
+                };
+                match hit {
+                    Some(g) => Some(g),
+                    None => {
+                        let mut g = ToolGrammar::new(gb, -1).map_err(|x| bad(format!("{x:#}")))?;
+                        g.awaiting = false;
+                        for t in crate::chat4::prefill_tokens(tk, &ap.gen_prompt) { g.accept(&self.gv, t)?; }
+                        let mut guard = self.gram_cache.lock().unwrap();
+                        if !guard.iter().any(|e| e.0 == h && e.1 == *gb && e.2 == ap.gen_prompt) {
+                            if guard.len() >= 16 { guard.pop_back(); }
+                            guard.push_front((h, gb.clone(), ap.gen_prompt.clone(), g.clone()));
+                        }
+                        Some(g)
+                    }
+                }
+            }
+            None => None,
+        };
+        Ok((ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix) }, ftc))
+    }
+}
+
 pub(super) struct Engine4<'a, 'g> {
-    m: &'a Q4<'g>, h: &'a Hip, tk: &'a Tokenizer, k: Toks4, gv: GVocab, spec: Option<Spec4>, dec: Decoder, ub: usize,
+    m: &'a Q4<'g>, h: &'a Hip, tk: &'a Tokenizer, k: Toks4, prep: Arc<Q4PrepCtx>, spec: Option<Spec4>, dec: Decoder, ub: usize,
     cur: Vec<i32>, snaps: Vec<Snap4>, clock: u64, eog: Vec<i32>, sh: Arc<Shared>, log: bool,
     vram_base: usize, vram_peak: usize, total: usize,
-    force_tc: bool, protect: crate::chat::Protect, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
+    force_tc: bool, n_req: u64, n_fixups: u64, n_rollbacks: u64, n_cancel: u64, n_err: u64,
     /// host-RAM prompt cache: entries, hard cap (bytes), the pinned pages (allocated <= host_pages_max) and the free ones
     host: Vec<HostE4>, host_budget: usize, hpages: Vec<DevBuf>, hfree: Vec<usize>, host_pages_max: usize,
     /// Opt 10 anchors (as Qwen3.6): policy, <|im_start|> id, counters, device MB per snapshot
@@ -432,7 +559,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
     /// device chain on the masked row (dev: None = decode / prefill logits, Some(r) = verify row r; pos = the token's
     /// position, its RNG position)
     fn fix(&mut self, g: &ToolGrammar, samp: bool, row: &dyn Fn() -> Result<Vec<f32>>, dev: Option<usize>, pos: usize) -> Result<i32> {
-        let bits = g.mask(&self.gv);
+        let bits = g.mask(&self.prep.gv);
         self.n_fixups += 1;
         if samp {
             if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
@@ -493,18 +620,18 @@ impl<'a, 'g> Engine4<'a, 'g> {
         if let Some(g) = grammar.as_mut() {
             // test hook: the first token forced to <tool_call> (a partial model never emits it; upstream's required-mode
             // grammar allows content before the call)
-            if std::mem::take(&mut self.force_tc) && first != self.k.tc as i32 && g.allows(&self.gv, self.k.tc as i32) {
+            if std::mem::take(&mut self.force_tc) && first != self.k.tc as i32 && g.allows(&self.prep.gv, self.k.tc as i32) {
                 first = self.k.tc as i32;
                 m.set_token(h, first)?;
                 self.n_fixups += 1;
             }
-            if !g.allows(&self.gv, first) {
+            if !g.allows(&self.prep.gv, first) {
                 if row0.is_none() && !samp { row0 = Some(m.logits(h)?); }
                 let r0 = row0.clone();
                 first = self.fix(g, samp, &|| Ok(r0.clone().unwrap()), None, p)?;
                 m.set_token(h, first)?;
             }
-            g.accept(&self.gv, first)?;
+            g.accept(&self.prep.gv, first)?;
         }
         if r.n_probs > 0 { probs.push(row_probs(row0.as_ref().unwrap(), first, r.n_probs)); }
         if self.dv_prompt {
@@ -562,8 +689,8 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 let mut done = false;
                 if let Some(g) = grammar.as_mut() {
                     for k in 1..=n {
-                        if g.allows(&self.gv, em[k]) {
-                            g.accept(&self.gv, em[k])?;
+                        if g.allows(&self.prep.gv, em[k]) {
+                            g.accept(&self.prep.gv, em[k])?;
                             new_emit.push(em[k]);
                             if g.g.finished() { committed = k + 1; done = true; break; }
                             continue;
@@ -571,26 +698,26 @@ impl<'a, 'g> Engine4<'a, 'g> {
                         // draft k rejected by the grammar: commit em[..k] (pending + k - 1 drafts), the masked choice
                         // of verify row k - 1 becomes the pending token
                         let t = if samp {
-                            let bits = g.mask(&self.gv);
+                            let bits = g.mask(&self.prep.gv);
                             self.n_fixups += 1;
                             if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
                             m.masked_sample(h, Some(k - 1), &bits, seq.len() + k)?
                         } else {
                             let rk = row(k - 1, &rows)?;
-                            let bits = g.mask(&self.gv);
+                            let bits = g.mask(&self.prep.gv);
                             self.n_fixups += 1;
                             masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?
                         };
                         m.spec_fixup(h, nd, n, k - 1, t)?;
                         self.n_rollbacks += 1;
-                        g.accept(&self.gv, t)?;
+                        g.accept(&self.prep.gv, t)?;
                         new_emit.push(t);
                         committed = k; nx = t; done = true;
                         break;
                     }
                     if !done {
-                        if !g.allows(&self.gv, nx) {
-                            let bits = g.mask(&self.gv);
+                        if !g.allows(&self.prep.gv, nx) {
+                            let bits = g.mask(&self.prep.gv);
                             self.n_fixups += 1;
                             nx = if samp {
                                 if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
@@ -601,7 +728,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                             };
                             m.spec_fixup(h, nd, n, n, nx)?;
                         }
-                        g.accept(&self.gv, nx)?;
+                        g.accept(&self.prep.gv, nx)?;
                         new_emit.push(nx);
                     }
                 } else {
@@ -623,13 +750,13 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 let mut t = m.host_tok();
                 let mut row: Option<Vec<f32>> = if r.n_probs > 0 { Some(m.logits(h)?) } else { None };
                 if let Some(g) = grammar.as_mut() {
-                    if !g.allows(&self.gv, t) {
+                    if !g.allows(&self.prep.gv, t) {
                         if row.is_none() && !samp { row = Some(m.logits(h)?); }
                         let r1 = row.clone();
                         t = self.fix(g, samp, &|| Ok(r1.clone().unwrap()), None, seq.len())?;
                         m.set_token(h, t)?;
                     }
-                    g.accept(&self.gv, t)?;
+                    g.accept(&self.prep.gv, t)?;
                 }
                 if r.n_probs > 0 { probs.push(row_probs(row.as_ref().unwrap(), t, r.n_probs)); }
                 pending = t;
@@ -716,29 +843,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
     }
     fn chat_setup_slot(&self, b: &Value) -> Result<(ChatSetup, bool)> {
-        // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
-        // the first token forced to <tool_call> (generate)
-        let forced;
-        let mut ftc = false;
-        let b = if b.get("xtx_test_grammar_active").and_then(|v| v.as_bool()).unwrap_or(false) && b.get("tools").is_some() {
-            ftc = true;
-            let mut c = b.clone(); c["tool_choice"] = json!("required"); forced = c; &forced
-        } else { b };
-        // tool-text protection (as the Qwen3.6 path): special-token strings inside tool results / assistant text / history
-        // tool calls stay ordinary text (docs/QWEN4.md section 22)
-        let ap = crate::chat4::apply_protected(b, &self.k, Some(&self.protect)).map_err(|x| bad(format!("{x:#}")))?;
-        let prompt = self.protect.encode(self.tk, &ap.marked);
-        let info = if ap.choice_none { None } else { ToolsInfo::from_request_q4(b).map(|i| i.retain(&ap.allowed)) };
-        let grammar = match &ap.grammar {
-            Some(gb) => {
-                let mut g = ToolGrammar::new(gb, -1).map_err(|x| bad(format!("{x:#}")))?;
-                g.awaiting = false;
-                for t in crate::chat4::prefill_tokens(self.tk, &ap.gen_prompt) { g.accept(&self.gv, t)?; }
-                Some(g)
-            }
-            None => None,
-        };
-        Ok((ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix) }, ftc))
+        self.prep.chat_setup(self.tk, b)
     }
 }
 
@@ -1033,6 +1138,19 @@ impl<'a, 'g> Engine4<'a, 'g> {
         Ok(())
     }
 
+    fn live_shared_prefix_pages(&self, prompt: &[i32]) -> usize {
+        let p = prompt.len();
+        let best = (0..self.snaps.len())
+            .filter(|&i| {
+                let sp = self.snaps[i].pos;
+                sp > 0 && sp < p && prompt[..sp] == self.snaps[i].toks[..] && self.live(i)
+            })
+            .map(|i| self.snaps[i].pos)
+            .max()
+            .unwrap_or(0);
+        best / crate::kvpool::PAGE_TOKENS
+    }
+
     fn prepare_active_slot(&mut self, slots: &mut [Option<ActiveSlot>], s: usize) -> Result<()> {
         if slots[s].as_ref().map(|sl| sl.prepared).unwrap_or(true) { return Ok(()); }
         let prompt = slots[s].as_ref().unwrap().resp.req.prompt.clone();
@@ -1300,6 +1418,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let mut slot0_in_spec = false;
         let mut batch_hist = [0u64; 5];
         let (mut swap_out_count, mut swap_in_count, mut recompute_count) = (0u64, 0u64, 0u64);
+        let mut head_skips: usize = 0;
+        const MAX_HEAD_SKIPS: usize = 2;
+        let mut dec_burst_rem: usize = 0;
+        let dec_per_chunk = decode_per_chunk();
         let mut last_pub = Instant::now();
         publish_telemetry(self, &slots, slot0_in_spec, swap_out_count, swap_in_count, recompute_count, &batch_hist);
 
@@ -1308,16 +1430,12 @@ impl<'a, 'g> Engine4<'a, 'g> {
             let idle = slots.iter().all(|s| s.is_none()) && pending.is_empty();
             if idle {
                 match jrx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(j) => {
-                        self.sh.queued.fetch_sub(1, Ordering::SeqCst);
-                        pending.push_back(j);
-                    }
+                    Ok(j) => pending.push_back(j),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
             while let Ok(j) = jrx.try_recv() {
-                self.sh.queued.fetch_sub(1, Ordering::SeqCst);
                 pending.push_back(j);
             }
 
@@ -1325,10 +1443,12 @@ impl<'a, 'g> Engine4<'a, 'g> {
             let mut deferred = VecDeque::new();
             while let Some(job) = pending.pop_front() {
                 if job.kind == Kind::Prof {
+                    self.sh.queued.fetch_sub(1, Ordering::SeqCst);
                     job.tx.send(Out::Done(501, err_of(501, "live /profile is not supported for Qwen4"))).ok();
                     continue;
                 }
                 if matches!(job.kind, Kind::DvReload | Kind::DvReset) {
+                    self.sh.queued.fetch_sub(1, Ordering::SeqCst);
                     if slot0_in_spec {
                         let _ = self.exit_slot0_spec(&mut slots, &mut slot0_in_spec);
                     }
@@ -1337,6 +1457,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     continue;
                 }
                 if job.cancel.load(Ordering::SeqCst) {
+                    self.sh.queued.fetch_sub(1, Ordering::SeqCst);
                     let queue_ms = job.t_in.elapsed().as_secs_f64() * 1e3;
                     self.n_cancel += 1;
                     self.sh.stats.push(stats::Rec::new(kind_name(job.kind), 200, true, queue_ms, queue_ms, "", stats::GenRec::default()));
@@ -1380,78 +1501,102 @@ impl<'a, 'g> Engine4<'a, 'g> {
 
             // Admit pending jobs into lowest idle slot (do not admit while any slot is SwappedOut)
             let any_swapped = slots.iter().any(|x| x.as_ref().map(|sl| sl.is_swapped()).unwrap_or(false));
-            while !any_swapped {
-                let Some(s) = (0..np).find(|&i| slots[i].is_none()) else { break; };
-                let Some(job) = pending.pop_front() else { break; };
-                let cancel = job.cancel.clone();
-                let t_in = job.t_in;
-                let kind = job.kind;
-                let tx = job.tx.clone();
-                let mut slot_ftc = false;
-                let prep = SlotResponder::prepare(kind, &job.body, &self.sh, self.tk, job.tx, &mut |b| {
-                    let (cs, ftc) = self.chat_setup_slot(b)?;
-                    slot_ftc = ftc;
-                    Ok(cs)
-                });
-                let resp = match prep {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let (code, body) = match err.downcast_ref::<ReqError>() {
-                            Some(re) => {
-                                let mut v = json!({"error": {"code": re.code, "message": re.msg, "type": re.ty}});
-                                if let Value::Object(x) = &re.extra { for (k, val) in x { v["error"][k] = val.clone(); } }
-                                (re.code, v.to_string())
+            if !any_swapped && (0..np).any(|i| slots[i].is_none()) && !pending.is_empty() {
+                let mut i = 0usize;
+                while i < pending.len() {
+                    if pending[i].prepared.is_none() {
+                        let job = &mut pending[i];
+                        let mut slot_ftc = false;
+                        let prep_res = SlotResponder::prepare(job.kind, &job.body, &self.sh, self.tk, job.tx.clone(), &mut |b| {
+                            let (cs, ftc) = self.prep.chat_setup(self.tk, b)?;
+                            slot_ftc = ftc;
+                            Ok(cs)
+                        });
+                        match prep_res {
+                            Ok(resp) => {
+                                job.body = Value::Null;
+                                job.prepared = Some(PreparedJob { resp, force_tc: slot_ftc });
                             }
-                            None => (500, err_of(500, &format!("{err:#}"))),
-                        };
-                        tx.send(Out::Done(code, body)).ok();
-                        let ms = t_in.elapsed().as_secs_f64() * 1e3;
-                        self.sh.stats.push(stats::Rec::new(kind_name(kind), code, false, ms, ms, "", stats::GenRec::default()));
+                            Err(err) => {
+                                let bad_job = pending.remove(i).unwrap();
+                                self.sh.queued.fetch_sub(1, Ordering::SeqCst);
+                                let (code, body) = error_response(&err);
+                                bad_job.tx.send(Out::Done(code, body)).ok();
+                                let ms = bad_job.t_in.elapsed().as_secs_f64() * 1e3;
+                                self.sh.stats.push(stats::Rec::new(kind_name(bad_job.kind), code, false, ms, ms, "", stats::GenRec::default()));
+                                continue;
+                            }
+                        }
+                    }
+                    let p = pending[i].prepared.as_ref().unwrap().resp.req.prompt.len();
+                    let err_msg: Option<(u16, String)> = if p == 0 {
+                        Some((400, err_of(400, "empty prompt")))
+                    } else if p >= self.m.ctx {
+                        let msg = format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", self.m.ctx);
+                        let v = json!({"error": {"code": 400, "message": msg, "type": "exceed_context_size_error", "n_prompt_tokens": p, "n_ctx": self.m.ctx}});
+                        Some((400, v.to_string()))
+                    } else if let Some(&bad_id) = pending[i].prepared.as_ref().unwrap().resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) {
+                        Some((400, err_of(400, &format!("invalid token id {bad_id} in prompt"))))
+                    } else if (p + 1).div_ceil(crate::kvpool::PAGE_TOKENS) > self.m.total_pages() {
+                        Some((503, err_of(503, "insufficient KV pool capacity")))
+                    } else {
+                        None
+                    };
+                    if let Some((code, body)) = err_msg {
+                        let bad_job = pending.remove(i).unwrap();
+                        self.sh.queued.fetch_sub(1, Ordering::SeqCst);
+                        bad_job.tx.send(Out::Done(code, body)).ok();
+                        let ms = bad_job.t_in.elapsed().as_secs_f64() * 1e3;
+                        self.sh.stats.push(stats::Rec::new(kind_name(bad_job.kind), code, false, ms, ms, "", stats::GenRec::default()));
                         continue;
                     }
-                };
-                let p = resp.req.prompt.len();
-                if p == 0 {
-                    tx.send(Out::Done(400, err_of(400, "empty prompt"))).ok();
-                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
-                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
-                    continue;
+                    i += 1;
                 }
-                if p >= self.m.ctx {
-                    let msg = format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", self.m.ctx);
-                    let mut v = json!({"error": {"code": 400, "message": msg, "type": "exceed_context_size_error", "n_prompt_tokens": p, "n_ctx": self.m.ctx}});
-                    tx.send(Out::Done(400, v.to_string())).ok();
-                    let _ = &mut v;
-                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
-                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
-                    continue;
-                }
-                if let Some(&bad_id) = resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) {
-                    tx.send(Out::Done(400, err_of(400, &format!("invalid token id {bad_id} in prompt")))).ok();
-                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
-                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
-                    continue;
-                }
-                if (p + 1).div_ceil(crate::kvpool::PAGE_TOKENS) > self.m.total_pages() {
-                    tx.send(Out::Done(503, err_of(503, "insufficient KV pool capacity"))).ok();
-                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
-                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 503, false, ms, ms, "", stats::GenRec::default()));
-                    continue;
-                }
+            }
+            while !any_swapped {
+                let Some(s) = (0..np).find(|&i| slots[i].is_none()) else { break; };
+                if pending.is_empty() { break; }
                 let any_resident = slots.iter().any(|x| x.as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
-                if any_resident && self.m.available_pages() < 16 {
-                    self.sh.queued.fetch_add(1, Ordering::SeqCst);
-                    pending.push_front(Job { kind, body: job.body, tx, cancel, t_in });
-                    break;
-                }
+                let committed_future_pages: usize = slots.iter().enumerate().filter_map(|(i, opt)| {
+                    let sl = opt.as_ref()?;
+                    if sl.is_swapped() { return None; }
+                    let held = self.m.slot_page_counts(i).0;
+                    let target_toks = if !sl.prepared {
+                        sl.resp.req.prompt.len()
+                    } else {
+                        match sl.phase {
+                            SlotPhase::Prefilling { .. } | SlotPhase::EvalLast => sl.resp.req.prompt.len(),
+                            SlotPhase::Recomputing { .. } => sl.seq.len().max(sl.resp.req.prompt.len()),
+                            SlotPhase::Decoding { .. } => sl.seq.len() + 256,
+                            SlotPhase::SwappedOut { .. } => return None,
+                        }
+                    };
+                    let target_pages = target_toks.min(self.m.ctx).div_ceil(crate::kvpool::PAGE_TOKENS);
+                    Some(target_pages.saturating_sub(held))
+                }).sum();
+                let raw_avail = self.m.available_pages();
+                let effective_avail = raw_avail.saturating_sub(committed_future_pages);
+                let pending_needs: Vec<usize> = pending.iter().map(|j| {
+                    let prompt = &j.prepared.as_ref().unwrap().resp.req.prompt;
+                    let p = prompt.len();
+                    (p + 1).div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.live_shared_prefix_pages(prompt))
+                }).collect();
+                let Some((pick_idx, skipped)) = admission_pick_index(
+                    &pending_needs, any_resident, effective_avail, head_skips, MAX_HEAD_SKIPS, admit_guard_on(), raw_avail
+                ) else { break; };
+                let job = pending.remove(pick_idx).unwrap();
+                self.sh.queued.fetch_sub(1, Ordering::SeqCst);
+                if skipped { head_skips += 1; } else { head_skips = 0; }
+                let pj = job.prepared.unwrap();
+                let p = pj.resp.req.prompt.len();
                 if s > 0 && slot0_in_spec {
                     self.exit_slot0_spec(&mut slots, &mut slot0_in_spec)?;
                 }
                 self.n_req += 1;
                 slots[s] = Some(ActiveSlot {
-                    kind, resp, cancel, t_in, t_req: t_in, t_gen: None, prep_ms: 0.0,
+                    kind: job.kind, resp: pj.resp, cancel: job.cancel, t_in: job.t_in, t_req: job.t_in, t_gen: None, prep_ms: 0.0,
                     save0: 0.0, snap0: 0.0, rest0: 0.0, hits0: [0; 4],
-                    prepared: false, reused: 0, samp: false, mtp_valid: false, force_tc: slot_ftc,
+                    prepared: false, reused: 0, samp: false, mtp_valid: false, force_tc: pj.force_tc,
                     seq: Vec::with_capacity(p + 16), out: Vec::new(), bytes: Vec::new(), probs: Vec::new(),
                     n_probs_sent: 0, utf8: Utf8Inc::default(), stop_word: String::new(), stop_cut: None,
                     rec: stats::GenRec::default(), draft_n: 0, draft_acc: 0,
@@ -1474,6 +1619,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
 
             let step_res = (|| -> Result<()> {
                 if solo_slot0 {
+                    dec_burst_rem = 0;
                     if let Some(bs) = bspec.as_mut() { bs.sync_slot_bank0(self.m, self.h, 0)?; }
                     if !slots[0].as_ref().unwrap().prepared {
                         self.prepare_active_slot(&mut slots, 0)?;
@@ -1572,7 +1718,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                 sl.t_gen = Some(Instant::now());
                                 if std::mem::take(&mut sl.force_tc) {
                                     if let Some(g) = sl.resp.grammar.as_ref() {
-                                        if first != self.k.tc as i32 && g.allows(&self.gv, self.k.tc as i32) {
+                                        if first != self.k.tc as i32 && g.allows(&self.prep.gv, self.k.tc as i32) {
                                             first = self.k.tc as i32;
                                             self.m.set_token(self.h, first)?;
                                             self.n_fixups += 1;
@@ -1580,10 +1726,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                     }
                                 }
                                 if let Some(g) = sl.resp.grammar.as_mut() {
-                                    if !g.allows(&self.gv, first) {
+                                    if !g.allows(&self.prep.gv, first) {
                                         if row0.is_none() && !samp { row0 = Some(self.m.logits(self.h)?); }
                                         let r0 = row0.clone();
-                                        let bits = g.mask(&self.gv);
+                                        let bits = g.mask(&self.prep.gv);
                                         self.n_fixups += 1;
                                         first = if samp {
                                             if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
@@ -1593,7 +1739,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                         };
                                         self.m.set_token(self.h, first)?;
                                     }
-                                    g.accept(&self.gv, first)?;
+                                    g.accept(&self.prep.gv, first)?;
                                 }
                                 if n_probs > 0 { sl.probs.push(row_probs(row0.as_ref().unwrap(), first, n_probs)); }
                             }
@@ -1656,33 +1802,33 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                 let mut done_gram = false;
                                 if let Some(g) = sl.resp.grammar.as_mut() {
                                     for k in 1..=n {
-                                        if g.allows(&self.gv, em[k]) {
-                                            g.accept(&self.gv, em[k])?;
+                                        if g.allows(&self.prep.gv, em[k]) {
+                                            g.accept(&self.prep.gv, em[k])?;
                                             new_emit.push(em[k]);
                                             if g.g.finished() { committed = k + 1; done_gram = true; break; }
                                             continue;
                                         }
                                         let t = if samp {
-                                            let bits = g.mask(&self.gv);
+                                            let bits = g.mask(&self.prep.gv);
                                             fixups += 1;
                                             if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
                                             self.m.masked_sample_slot(self.h, 0, Some(k - 1), &bits, sl.seq.len() + k)?
                                         } else {
                                             let rk = row(k - 1, &rows)?;
-                                            let bits = g.mask(&self.gv);
+                                            let bits = g.mask(&self.prep.gv);
                                             fixups += 1;
                                             masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?
                                         };
                                         self.m.spec_fixup(self.h, nd, n, k - 1, t)?;
                                         rollbacks += 1;
-                                        g.accept(&self.gv, t)?;
+                                        g.accept(&self.prep.gv, t)?;
                                         new_emit.push(t);
                                         committed = k; nx = t; done_gram = true;
                                         break;
                                     }
                                     if !done_gram {
-                                        if !g.allows(&self.gv, nx) {
-                                            let bits = g.mask(&self.gv);
+                                        if !g.allows(&self.prep.gv, nx) {
+                                            let bits = g.mask(&self.prep.gv);
                                             fixups += 1;
                                             nx = if samp {
                                                 if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
@@ -1693,7 +1839,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                             };
                                             self.m.spec_fixup(self.h, nd, n, n, nx)?;
                                         }
-                                        g.accept(&self.gv, nx)?;
+                                        g.accept(&self.prep.gv, nx)?;
                                         new_emit.push(nx);
                                     }
                                 } else {
@@ -1742,19 +1888,19 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                 let sl = slots[0].as_mut().unwrap();
                                 if sl.seq.len().is_multiple_of(64) { self.m.register_full_pages(0, &sl.seq); }
                                 if let Some(g) = sl.resp.grammar.as_mut() {
-                                    if !g.allows(&self.gv, tok) {
+                                    if !g.allows(&self.prep.gv, tok) {
                                         fixups += 1;
                                         tok = if req_samp {
-                                            let bits = g.mask(&self.gv);
+                                            let bits = g.mask(&self.prep.gv);
                                             if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
                                             self.m.masked_sample_slot(self.h, 0, Some(0), &bits, sl.seq.len())?
                                         } else {
                                             let r1 = if let Some(ref rw) = row { rw.clone() } else { self.m.verify_logits(self.h, 0)? };
-                                            let bits = g.mask(&self.gv);
+                                            let bits = g.mask(&self.prep.gv);
                                             masked_argmax(&r1, &bits).context("tool-call grammar allows no token")?
                                         };
                                     }
-                                    g.accept(&self.gv, tok)?;
+                                    g.accept(&self.prep.gv, tok)?;
                                 }
                                 if let Some(ref rw) = row { sl.probs.push(row_probs(rw, tok, n_probs)); }
                                 process_emitted(sl, &[tok], self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, 0)
@@ -1777,133 +1923,144 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     let any_dec = slots.iter().flatten().any(|sl| {
                         sl.prepared && !sl.is_swapped() && matches!(sl.phase, SlotPhase::EvalLast | SlotPhase::Decoding {..})
                     });
-                    let prefill_s = (0..np).filter_map(|s| {
-                        let sl = slots[s].as_ref()?;
-                        if sl.is_swapped() { return None; }
-                        let rem = if !sl.prepared {
-                            sl.resp.req.prompt.len()
-                        } else {
-                            match &sl.phase {
-                                SlotPhase::Prefilling { at, .. } => sl.resp.req.prompt.len().saturating_sub(1).saturating_sub(*at),
-                                SlotPhase::Recomputing { at, .. } => sl.seq.len().saturating_sub(*at),
-                                _ => return None,
-                            }
-                        };
-                        Some((rem, s))
-                    }).min().map(|x| x.1);
+                    if !any_dec {
+                        dec_burst_rem = 0;
+                    }
+                    let mut ran_pf_gpu = false;
+                    if dec_burst_rem == 0 {
+                        let prefill_s = (0..np).filter_map(|s| {
+                            let sl = slots[s].as_ref()?;
+                            if sl.is_swapped() { return None; }
+                            let rem = if !sl.prepared {
+                                sl.resp.req.prompt.len()
+                            } else {
+                                match &sl.phase {
+                                    SlotPhase::Prefilling { at, .. } => sl.resp.req.prompt.len().saturating_sub(1).saturating_sub(*at),
+                                    SlotPhase::Recomputing { at, .. } => sl.seq.len().saturating_sub(*at),
+                                    _ => return None,
+                                }
+                            };
+                            Some((rem, s))
+                        }).min().map(|x| x.1);
 
-                    if let Some(ps) = prefill_s {
-                        if !slots[ps].as_ref().unwrap().prepared {
-                            let any_other_resident = (0..np).any(|i| i != ps && slots[i].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
-                            if self.m.available_pages() < 16 && any_other_resident && !any_dec {
-                                while self.m.available_pages() < 16 {
-                                    let Some(v) = self.pick_victim_slot(&slots, Some(ps)) else { break; };
-                                    self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                        if let Some(ps) = prefill_s {
+                            if !slots[ps].as_ref().unwrap().prepared {
+                                let any_other_resident = (0..np).any(|i| i != ps && slots[i].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+                                if self.m.available_pages() < 16 && any_other_resident && !any_dec {
+                                    while self.m.available_pages() < 16 {
+                                        let Some(v) = self.pick_victim_slot(&slots, Some(ps)) else { break; };
+                                        self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                        state_changed = true;
+                                    }
+                                }
+                                if self.m.available_pages() >= 16 || !any_other_resident {
+                                    self.prepare_active_slot(&mut slots, ps)?;
                                     state_changed = true;
                                 }
                             }
-                            if self.m.available_pages() >= 16 || !any_other_resident {
-                                self.prepare_active_slot(&mut slots, ps)?;
-                                state_changed = true;
-                            }
-                        }
-                        if slots[ps].as_ref().map(|sl| sl.prepared && !sl.is_swapped()).unwrap_or(false) {
-                            enum PfKind {
-                                Prefill { prompt: Vec<i32>, at: usize, cuts: Vec<(usize, SnapKind)>, cut_idx: usize },
-                                Recompute { seq: Vec<i32>, at: usize, resume: Box<ResumePhase> },
-                            }
-                            let work = match &slots[ps].as_ref().unwrap().phase {
-                                SlotPhase::Prefilling { at, cuts, cut_idx } => Some(PfKind::Prefill {
-                                    prompt: slots[ps].as_ref().unwrap().resp.req.prompt.clone(),
-                                    at: *at,
-                                    cuts: cuts.clone(),
-                                    cut_idx: *cut_idx,
-                                }),
-                                SlotPhase::Recomputing { at, resume } => Some(PfKind::Recompute {
-                                    seq: slots[ps].as_ref().unwrap().seq.clone(),
-                                    at: *at,
-                                    resume: resume.clone(),
-                                }),
-                                _ => None,
-                            };
-                            if let Some(w) = work {
-                                let chunk = if any_dec { prefill_chunk } else { self.ub.max(1) };
-                                let (end, need) = match &w {
-                                    PfKind::Prefill { prompt, at, cuts, cut_idx } => {
-                                        let p = prompt.len();
-                                        let target = if *cut_idx < cuts.len() { cuts[*cut_idx].0 } else { p - 1 };
-                                        let end = (*at + chunk).min(target);
-                                        let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
-                                        (end, need)
-                                    }
-                                    PfKind::Recompute { seq, at, .. } => {
-                                        let end = (*at + chunk).min(seq.len());
-                                        let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
-                                        (end, need)
-                                    }
-                                };
-                                if need > self.m.available_pages() {
-                                    let any_other_resident = (0..np).any(|i| i != ps && slots[i].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
-                                    if self.m.slot_page_counts(ps).0 > 0 && any_other_resident {
-                                        self.swap_out_slot(&mut slots, ps, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
-                                        state_changed = true;
-                                    } else {
-                                        while need > self.m.available_pages() {
-                                            let Some(v) = self.pick_victim_slot(&slots, Some(ps)) else { break; };
-                                            self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
-                                            state_changed = true;
-                                        }
-                                    }
+                            if slots[ps].as_ref().map(|sl| sl.prepared && !sl.is_swapped()).unwrap_or(false) {
+                                enum PfKind {
+                                    Prefill { prompt: Vec<i32>, at: usize, cuts: Vec<(usize, SnapKind)>, cut_idx: usize },
+                                    Recompute { seq: Vec<i32>, at: usize, resume: Box<ResumePhase> },
                                 }
-                                if slots[ps].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false) && need <= self.m.available_pages() {
-                                    match w {
+                                let work = match &slots[ps].as_ref().unwrap().phase {
+                                    SlotPhase::Prefilling { at, cuts, cut_idx } => Some(PfKind::Prefill {
+                                        prompt: slots[ps].as_ref().unwrap().resp.req.prompt.clone(),
+                                        at: *at,
+                                        cuts: cuts.clone(),
+                                        cut_idx: *cut_idx,
+                                    }),
+                                    SlotPhase::Recomputing { at, resume } => Some(PfKind::Recompute {
+                                        seq: slots[ps].as_ref().unwrap().seq.clone(),
+                                        at: *at,
+                                        resume: resume.clone(),
+                                    }),
+                                    _ => None,
+                                };
+                                if let Some(w) = work {
+                                    let chunk = if any_dec { prefill_chunk } else { self.ub.max(1) };
+                                    let (end, need) = match &w {
                                         PfKind::Prefill { prompt, at, cuts, cut_idx } => {
                                             let p = prompt.len();
-                                            let (target, kind_opt) = if cut_idx < cuts.len() { (cuts[cut_idx].0, Some(cuts[cut_idx].1)) } else { (p - 1, None) };
-                                            if end > at {
-                                                self.m.prefill_b_slot(self.h, ps, at, &prompt[..at], &prompt[at..end], false, None, None)?;
-                                            }
-                                            {
-                                                let sl = slots[ps].as_mut().unwrap();
-                                                sl.seq.extend_from_slice(&prompt[at..end]);
-                                                self.m.register_full_pages(ps, &sl.seq);
-                                                let next_idx = if end == target && kind_opt.is_some() { cut_idx + 1 } else { cut_idx };
-                                                sl.phase = if end >= p - 1 {
-                                                    SlotPhase::EvalLast
-                                                } else {
-                                                    SlotPhase::Prefilling { at: end, cuts, cut_idx: next_idx }
-                                                };
-                                            }
-                                            if end == target {
-                                                let kind = kind_opt.unwrap_or(SnapKind::End);
-                                                self.take_snapshot_slot(ps, &prompt[..end], kind)?;
-                                                self.cur = prompt[..end].to_vec();
+                                            let target = if *cut_idx < cuts.len() { cuts[*cut_idx].0 } else { p - 1 };
+                                            let end = (*at + chunk).min(target);
+                                            let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
+                                            (end, need)
+                                        }
+                                        PfKind::Recompute { seq, at, .. } => {
+                                            let end = (*at + chunk).min(seq.len());
+                                            let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
+                                            (end, need)
+                                        }
+                                    };
+                                    if need > self.m.available_pages() {
+                                        let any_other_resident = (0..np).any(|i| i != ps && slots[i].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+                                        if self.m.slot_page_counts(ps).0 > 0 && any_other_resident {
+                                            self.swap_out_slot(&mut slots, ps, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                            state_changed = true;
+                                        } else {
+                                            while need > self.m.available_pages() {
+                                                let Some(v) = self.pick_victim_slot(&slots, Some(ps)) else { break; };
+                                                self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                                state_changed = true;
                                             }
                                         }
-                                        PfKind::Recompute { seq, at, resume } => {
-                                            let target = seq.len();
-                                            if end > at {
-                                                self.m.prefill_b_slot(self.h, ps, at, &seq[..at], &seq[at..end], false, None, None)?;
-                                                self.m.register_full_pages(ps, &seq[..end]);
-                                            }
-                                            if end >= target {
-                                                let samp_cfg = slots[ps].as_ref().unwrap().resp.req.samp;
-                                                let samp_on = self.m.set_sampling_slot(self.h, ps, &samp_cfg)?;
-                                                if samp_on && matches!(*resume, ResumePhase::Decoding { .. }) {
-                                                    self.m.set_hist_slot(self.h, ps, &seq)?;
+                                    }
+                                    if slots[ps].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false) && need <= self.m.available_pages() {
+                                        match w {
+                                            PfKind::Prefill { prompt, at, cuts, cut_idx } => {
+                                                let p = prompt.len();
+                                                let (target, kind_opt) = if cut_idx < cuts.len() { (cuts[cut_idx].0, Some(cuts[cut_idx].1)) } else { (p - 1, None) };
+                                                if end > at {
+                                                    self.m.prefill_b_slot(self.h, ps, at, &prompt[..at], &prompt[at..end], false, None, None)?;
+                                                    ran_pf_gpu = true;
                                                 }
-                                                let sl = slots[ps].as_mut().unwrap();
-                                                sl.samp = samp_on;
-                                                sl.mtp_valid = self.m.has_mtp();
-                                                sl.phase = resume.into_phase();
-                                            } else {
-                                                slots[ps].as_mut().unwrap().phase = SlotPhase::Recomputing { at: end, resume };
+                                                {
+                                                    let sl = slots[ps].as_mut().unwrap();
+                                                    sl.seq.extend_from_slice(&prompt[at..end]);
+                                                    self.m.register_full_pages(ps, &sl.seq);
+                                                    let next_idx = if end == target && kind_opt.is_some() { cut_idx + 1 } else { cut_idx };
+                                                    sl.phase = if end >= p - 1 {
+                                                        SlotPhase::EvalLast
+                                                    } else {
+                                                        SlotPhase::Prefilling { at: end, cuts, cut_idx: next_idx }
+                                                    };
+                                                }
+                                                if end == target {
+                                                    let kind = kind_opt.unwrap_or(SnapKind::End);
+                                                    self.take_snapshot_slot(ps, &prompt[..end], kind)?;
+                                                    self.cur = prompt[..end].to_vec();
+                                                }
+                                            }
+                                            PfKind::Recompute { seq, at, resume } => {
+                                                let target = seq.len();
+                                                if end > at {
+                                                    self.m.prefill_b_slot(self.h, ps, at, &seq[..at], &seq[at..end], false, None, None)?;
+                                                    self.m.register_full_pages(ps, &seq[..end]);
+                                                    ran_pf_gpu = true;
+                                                }
+                                                if end >= target {
+                                                    let samp_cfg = slots[ps].as_ref().unwrap().resp.req.samp;
+                                                    let samp_on = self.m.set_sampling_slot(self.h, ps, &samp_cfg)?;
+                                                    if samp_on && matches!(*resume, ResumePhase::Decoding { .. }) {
+                                                        self.m.set_hist_slot(self.h, ps, &seq)?;
+                                                    }
+                                                    let sl = slots[ps].as_mut().unwrap();
+                                                    sl.samp = samp_on;
+                                                    sl.mtp_valid = self.m.has_mtp();
+                                                    sl.phase = resume.into_phase();
+                                                } else {
+                                                    slots[ps].as_mut().unwrap().phase = SlotPhase::Recomputing { at: end, resume };
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                    if ran_pf_gpu && any_dec {
+                        dec_burst_rem = dec_per_chunk;
                     }
 
                     // 2) Simultaneous batched decode / speculative verify across ALL prepared EvalLast + Decoding slots
@@ -1921,9 +2078,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     });
                     let max_cli = self.spec.as_ref().map(|s| s.nd).unwrap_or(0).min(2);
                     let mut ran_bspec = false;
-                    if bspec.is_some() && plain_slots.is_empty() && spec_slots.len() >= 2 && max_cli >= 1 {
+                    if bspec.is_some() && plain_slots.is_empty() && !spec_slots.is_empty() && max_cli >= 1 {
                         let max_bmax = (Spec4::BMAX / spec_slots.len()).saturating_sub(1).min(2);
-                        let def_nd = if spec_slots.len() == 2 { 2 } else { 1 };
+                        let def_nd = if spec_slots.len() <= 2 { 2 } else { 1 };
                         let mut nd_batch = batch_mtp_nd().unwrap_or(def_nd).min(max_bmax).min(max_cli);
                         for &s in &spec_slots {
                             let avail = self.m.ctx.saturating_sub(slots[s].as_ref().unwrap().seq.len() + 1);
@@ -1948,7 +2105,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                 dec_slots.retain(|&s| s != v);
                                 state_changed = true;
                             }
-                            if spec_slots.len() >= 2 && calc_spec_need(&spec_slots, &slots, nd_batch) <= self.m.available_pages() {
+                            if !spec_slots.is_empty() && calc_spec_need(&spec_slots, &slots, nd_batch) <= self.m.available_pages() {
                                 let max_d = spec_slots.iter().map(|&s| slots[s].as_ref().unwrap().resp.req.test_delay_ms).max().unwrap_or(0);
                                 if max_d > 0 { std::thread::sleep(Duration::from_millis(max_d)); }
                                 let outs = {
@@ -1990,26 +2147,26 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                         let mut done_gram = false;
                                         if let Some(g) = sl.resp.grammar.as_mut() {
                                             for k in 1..=n {
-                                                if g.allows(&self.gv, out.emitted[k]) {
-                                                    g.accept(&self.gv, out.emitted[k])?;
+                                                if g.allows(&self.prep.gv, out.emitted[k]) {
+                                                    g.accept(&self.prep.gv, out.emitted[k])?;
                                                     new_emit.push(out.emitted[k]);
                                                     if g.g.finished() { committed = k + 1; done_gram = true; break; }
                                                     continue;
                                                 }
                                                 let t = if samp {
-                                                    let bits = g.mask(&self.gv);
+                                                    let bits = g.mask(&self.prep.gv);
                                                     fixups += 1;
                                                     if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
                                                     self.m.masked_sample_slot(self.h, s, Some(tok_off + k - 1), &bits, sl.seq.len() + k)?
                                                 } else {
                                                     let rk = row(k - 1, &rows)?;
-                                                    let bits = g.mask(&self.gv);
+                                                    let bits = g.mask(&self.prep.gv);
                                                     fixups += 1;
                                                     masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?
                                                 };
                                                 pending_fixup = Some((n, k - 1));
                                                 rollbacks += 1;
-                                                g.accept(&self.gv, t)?;
+                                                g.accept(&self.prep.gv, t)?;
                                                 new_emit.push(t);
                                                 committed = k;
                                                 nx = t;
@@ -2017,8 +2174,8 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                                 break;
                                             }
                                             if !done_gram {
-                                                if !g.allows(&self.gv, nx) {
-                                                    let bits = g.mask(&self.gv);
+                                                if !g.allows(&self.prep.gv, nx) {
+                                                    let bits = g.mask(&self.prep.gv);
                                                     fixups += 1;
                                                     nx = if samp {
                                                         if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
@@ -2028,7 +2185,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                                         masked_argmax(&rn, &bits).context("tool-call grammar allows no token")?
                                                     };
                                                 }
-                                                g.accept(&self.gv, nx)?;
+                                                g.accept(&self.prep.gv, nx)?;
                                                 new_emit.push(nx);
                                             }
                                         } else {
@@ -2134,7 +2291,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                         self.cur = sl.seq.clone();
                                         if std::mem::take(&mut sl.force_tc) {
                                             if let Some(g) = sl.resp.grammar.as_ref() {
-                                                if tok != self.k.tc as i32 && g.allows(&self.gv, self.k.tc as i32) {
+                                                if tok != self.k.tc as i32 && g.allows(&self.prep.gv, self.k.tc as i32) {
                                                     tok = self.k.tc as i32;
                                                     fixups += 1;
                                                 }
@@ -2143,19 +2300,19 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                         state_changed = true;
                                     }
                                     if let Some(g) = sl.resp.grammar.as_mut() {
-                                        if !g.allows(&self.gv, tok) {
+                                        if !g.allows(&self.prep.gv, tok) {
                                             fixups += 1;
                                             tok = if samp {
-                                                let bits = g.mask(&self.gv);
+                                                let bits = g.mask(&self.prep.gv);
                                                 if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
                                                 self.m.masked_sample_slot(self.h, s, Some(row_idx), &bits, sl.seq.len())?
                                             } else {
                                                 let rw = if let Some(ref r1) = row { r1.clone() } else { self.m.verify_logits(self.h, row_idx)? };
-                                                let bits = g.mask(&self.gv);
+                                                let bits = g.mask(&self.prep.gv);
                                                 masked_argmax(&rw, &bits).context("tool-call grammar allows no token")?
                                             };
                                         }
-                                        g.accept(&self.gv, tok)?;
+                                        g.accept(&self.prep.gv, tok)?;
                                     }
                                     if let Some(ref rw) = row { sl.probs.push(row_probs(rw, tok, n_probs)); }
                                     process_emitted(sl, &[tok], self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, s)
@@ -2169,6 +2326,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                 }
                             }
                         }
+                    }
+                    if ran_bspec || !dec_slots.is_empty() {
+                        dec_burst_rem = dec_burst_rem.saturating_sub(1);
                     }
                 }
                 Ok(())
@@ -2220,7 +2380,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let defaults = sampling_defaults(a, &g);
     println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
-    let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
+    let sh = Arc::new(Shared { tk: OnceLock::new(), q4_prep: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), active_slots: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, slots_info: Mutex::new(json!([])),
         dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new() });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
@@ -2356,7 +2516,9 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         "kv": m.kv.describe(),
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let protect = crate::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
-    let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, gv, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false, protect,
+    let prep = Arc::new(Q4PrepCtx::new(k, gv, protect));
+    let _ = sh.q4_prep.set(prep.clone());
+    let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, prep, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
         host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,
         test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX), rec: stats::GenRec::default(),
@@ -2405,12 +2567,20 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         sh.busy.store(true, Ordering::SeqCst);
         e.n_req += 1;
         e.rec = stats::GenRec::default();
+        let prepared = job.prepared;
         let (hits0, mut status) = (e.cs.hits(), 200u16);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.kind {
-            Kind::Chat => chat_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel),
-            Kind::Native => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, false),
-            Kind::OaiText => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, true),
-            _ => Ok(()),
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(pj) = prepared {
+                e.force_tc = pj.force_tc;
+                run_prepared_job(&mut e as &mut dyn Eng, pj.resp, &job.cancel)
+            } else {
+                match job.kind {
+                    Kind::Chat => chat_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel),
+                    Kind::Native => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, false),
+                    Kind::OaiText => completion_job(&mut e as &mut dyn Eng, &job.body, &job.tx, &job.cancel, true),
+                    _ => Ok(()),
+                }
+            }
         }));
         let r = match r { Ok(r) => r, Err(p) => Err(anyhow::anyhow!("internal error: {}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())) };
         if let Err(err) = r {
@@ -2459,4 +2629,80 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             "host_pages_used": e.hpages.len() - e.hfree.len(), "host_pages_free": e.hfree.len(), "host_pages_max": e.host_pages_max});
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_pick_index_respects_kv_capacity_and_starvation_cap() {
+        assert_eq!(admission_pick_index(&[], false, 100, 0, 2, true, 100), None);
+        assert_eq!(admission_pick_index(&[2000], false, 50, 2, 2, true, 50), Some((0, false)));
+        assert_eq!(admission_pick_index(&[100, 200], true, 104, 0, 2, true, 200), Some((0, false)));
+        assert_eq!(admission_pick_index(&[100, 200], true, 103, 0, 2, true, 200), None);
+        // Giant head blocks queue: allow up to 2 smaller jobs to overtake
+        assert_eq!(admission_pick_index(&[1500, 50, 600], true, 600, 0, 2, true, 2000), Some((1, true)));
+        assert_eq!(admission_pick_index(&[1500, 600, 80], true, 600, 1, 2, true, 2000), Some((2, true)));
+        // At max_head_skips (2), stop skipping so the giant request cannot starve forever
+        assert_eq!(admission_pick_index(&[1500, 50], true, 600, 2, 2, true, 2000), None);
+        // Guard disabled falls back to legacy raw_avail >= 16 check
+        assert_eq!(admission_pick_index(&[1500], true, 0, 0, 2, false, 16), Some((0, false)));
+        assert_eq!(admission_pick_index(&[1], true, 500, 0, 2, false, 15), None);
+    }
+
+    #[test]
+    fn cached_gbnf_and_tool_grammar_match_fresh_build() {
+        let k = Toks4 { tc: 0, tce: 1, think: 2, think_end: 3 };
+        let body = json!({
+            "messages": [{"role": "user", "content": "read file"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            }]
+        });
+        let cache = crate::chat4::GbnfCache::default();
+        let fresh = crate::chat4::apply_protected(&body, &k, None).unwrap();
+        let hit1 = crate::chat4::apply_protected_cached(&body, &k, None, &cache).unwrap();
+        let hit2 = crate::chat4::apply_protected_cached(&body, &k, None, &cache).unwrap();
+        assert_eq!(hit1.grammar, fresh.grammar);
+        assert_eq!(hit2.grammar, fresh.grammar);
+
+        let gb = fresh.grammar.unwrap();
+        let mut pieces: Vec<Vec<u8>> = vec![
+            b"<tool_call>".to_vec(),
+            b"</tool_call>".to_vec(),
+            b"<think>".to_vec(),
+            b"</think>".to_vec(),
+            b"\n".to_vec(),
+            b"<function=read_file>".to_vec(),
+            b"<parameter=path>".to_vec(),
+            b"hi".to_vec(),
+            b"<|im_end|>".to_vec(),
+        ];
+        while pieces.len() < 32 {
+            pieces.push(format!("t{}", pieces.len()).into_bytes());
+        }
+        let gv = GVocab::new(pieces, &[8]);
+        let mut g_fresh = ToolGrammar::new(&gb, -1).unwrap();
+        g_fresh.awaiting = false;
+        for &tok in &[4, 0, 4] {
+            if g_fresh.allows(&gv, tok) {
+                g_fresh.accept(&gv, tok).unwrap();
+            }
+        }
+        let g_cloned = g_fresh.clone();
+        assert_eq!(g_fresh.mask(&gv), g_cloned.mask(&gv));
+        for tok in 0..gv.n() as i32 {
+            assert_eq!(g_fresh.allows(&gv, tok), g_cloned.allows(&gv, tok));
+        }
+    }
 }

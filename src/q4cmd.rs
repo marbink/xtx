@@ -1402,6 +1402,50 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
         if run_sampled {
             run_spec_test("Test E (BatchSpec mixed sampled+penalties)", &mixed_cfgs[..np], &ref_mixed)?;
         }
+
+        let mut run_solo_spec = |label: &str, solo_s: usize, cfg: &crate::model::spec::Sampling, expected: &[i32]| -> Result<()> {
+            m.reset(&h)?;
+            bspec.reset_slot_par(solo_s);
+            let on_s = m.set_sampling_slot(&h, solo_s, cfg)?;
+            let g0 = m.prefill_b_slot(&h, solo_s, 0, &[], &prompts[solo_s], true, None, None)?
+                .with_context(|| format!("{label} prefill slot {solo_s} returned None"))?;
+            let t0 = if on_s { m.sample_first_slot(&h, solo_s, &prompts[solo_s])? } else { g0 };
+            let mut cur_s = t0;
+            let mut hist_s = prompts[solo_s].clone();
+            let mut got_s = vec![t0];
+            h.sync()?;
+            let mut drafted = 0usize;
+            let mut accepted = 0usize;
+            let nd_cur = mtp_nd.min(2);
+            let t_start = Instant::now();
+            while got_s.len() < n {
+                let req = [BatchSpecReq {
+                    slot: solo_s, pending: cur_s, pos: hist_s.len(), hist: &hist_s, sampled: on_s,
+                }];
+                let outs = bspec.round(&m, &h, &req, nd_cur, None)?;
+                let out = outs.into_iter().next().unwrap();
+                drafted += nd_cur;
+                accepted += out.nacc;
+                hist_s.extend_from_slice(&out.emitted);
+                got_s.extend_from_slice(&out.emitted[1..]);
+                got_s.push(out.next);
+                cur_s = out.next;
+            }
+            let dt = t_start.elapsed().as_secs_f64();
+            let solo_tps = got_s.len().saturating_sub(1) as f64 / dt;
+            let acc_pct = if drafted > 0 { 100.0 * accepted as f64 / drafted as f64 } else { 0.0 };
+            if got_s[..n] != expected[..n] {
+                let mm = got_s[..n].iter().zip(expected[..n].iter()).position(|(a, b)| a != b).unwrap();
+                bail!("{label} MISMATCH slot {solo_s} (sampled={on_s}) at step {mm}: got {} != ref {}", got_s[mm], expected[mm]);
+            }
+            println!("  [PASS] {label} (slot={solo_s}, nd={nd_cur}): BIT-EXACT | {solo_tps:.1} tok/s | accept {accepted}/{drafted} ({acc_pct:.1}%)");
+            Ok(())
+        };
+        let solo_s = np - 1;
+        run_solo_spec("Test F (BatchSpec solo non-zero slot greedy)", solo_s, &greedy_cfgs[solo_s], &ref_greedy[solo_s])?;
+        if run_sampled {
+            run_solo_spec("Test F (BatchSpec solo non-zero slot sampled)", solo_s, &mixed_cfgs[solo_s], &ref_mixed[solo_s])?;
+        }
         bspec.destroy(&h)?;
     }
 

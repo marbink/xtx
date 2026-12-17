@@ -351,6 +351,8 @@ pub fn switches() -> Value {
         format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
     eff.push(("XTX_Q4_PAGED_KV", (if crate::kvpool::paged_kv_on() { "on" } else { "off" }.to_string(), "off")));
     eff.push(("XTX_Q4_BATCH_MTP", flag_s(crate::q4model::batch_mtp_on())));
+    eff.push(("XTX_Q4_ADMIT_GUARD", flag_s(super::q4srv::admit_guard_on())));
+    eff.push(("XTX_Q4_DEC_PER_CHUNK", (super::q4srv::decode_per_chunk().to_string(), "4")));
     let eff: Vec<Value> = eff.into_iter().map(|(k, (v, d))| json!({"name": k, "value": v, "default": d, "set": env(k).is_some()})).collect();
     json!({"set": set.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(), "effective": eff})
 }

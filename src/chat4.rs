@@ -20,6 +20,19 @@ use crate::chat::{tojson, unmark, Protect};
 use crate::grammar4::{parse_tool_choice, tool_call_gbnf4, Choice, Toks4};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+pub type GbnfCache = Mutex<VecDeque<(u64, String, String)>>;
+
+fn fnv_str(s: &str) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
+}
 
 pub struct Applied {
     pub prompt: String,
@@ -248,6 +261,15 @@ pub fn apply(body: &Value, k: &Toks4) -> Result<Applied> { apply_protected(body,
 /// first, then Applied::marked holds the protected strings of the untrusted content marked (Protect::encode tokenizes
 /// them as text); prompt, gen_prompt and parse_prefix are the unmarked texts, those of `apply` on the stripped body
 pub fn apply_protected(body: &Value, k: &Toks4, prot: Option<&Protect>) -> Result<Applied> {
+    apply_protected_inner(body, k, prot, None)
+}
+
+/// Same as `apply_protected`, using an LRU cache keyed by tool schema / choice / parallel flags to skip rebuilding GBNF.
+pub fn apply_protected_cached(body: &Value, k: &Toks4, prot: Option<&Protect>, cache: &GbnfCache) -> Result<Applied> {
+    apply_protected_inner(body, k, prot, Some(cache))
+}
+
+fn apply_protected_inner(body: &Value, k: &Toks4, prot: Option<&Protect>, cache: Option<&GbnfCache>) -> Result<Applied> {
     let stripped;
     let body = match prot {
         Some(_) => {
@@ -340,7 +362,36 @@ pub fn apply_protected(body: &Value, k: &Toks4, prot: Option<&Protect>) -> Resul
         None => if thinking { String::new() } else { te.to_string() },
     };
     let grammar = if !tools.is_empty() && !choice.none {
-        Some(tool_call_gbnf4(&Value::Array(tools_in.clone()), &choice, parallel, k)?)
+        match cache {
+            Some(c) => {
+                let key = serde_json::to_string(&(&tools_in, choice.required, &choice.allowed, parallel)).unwrap_or_default();
+                let h = fnv_str(&key);
+                let hit = {
+                    let mut guard = c.lock().unwrap();
+                    if let Some(pos) = guard.iter().position(|e| e.0 == h && e.1 == key) {
+                        let entry = guard.remove(pos).unwrap();
+                        let res = entry.2.clone();
+                        guard.push_front(entry);
+                        Some(res)
+                    } else {
+                        None
+                    }
+                };
+                match hit {
+                    Some(gb) => Some(gb),
+                    None => {
+                        let gb = tool_call_gbnf4(&Value::Array(tools_in.clone()), &choice, parallel, k)?;
+                        let mut guard = c.lock().unwrap();
+                        if !guard.iter().any(|e| e.0 == h && e.1 == key) {
+                            if guard.len() >= 16 { guard.pop_back(); }
+                            guard.push_front((h, key, gb.clone()));
+                        }
+                        Some(gb)
+                    }
+                }
+            }
+            None => Some(tool_call_gbnf4(&Value::Array(tools_in.clone()), &choice, parallel, k)?),
+        }
     } else { None };
     let (prompt, marked) = if prot.is_some() { (unmark(&prompt), prompt) } else { (prompt.clone(), prompt) };
     Ok(Applied { prompt, marked, gen_prompt, thinking, parse_prefix, grammar, choice_none: choice.none, allowed: choice.allowed, parallel })

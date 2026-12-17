@@ -10,7 +10,7 @@ use crate::kvpool::MAX_SLOTS;
 use std::collections::HashMap;
 use std::mem::offset_of;
 
-/// XTX_Q4_BATCH_MTP (default on): enable concurrent multi-slot batched MTP speculative decoding (`BatchSpec`, `S=2..=4`).
+/// XTX_Q4_BATCH_MTP (default on): enable concurrent multi-slot batched MTP speculative decoding (`BatchSpec`, `S=1..=4`).
 pub fn batch_mtp_on() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("XTX_Q4_BATCH_MTP").map(|v| v != "0").unwrap_or(true))
@@ -755,7 +755,7 @@ impl BatchDecoder {
     }
 }
 
-/// Concurrent multi-slot speculative decode driver (`S = 2..=4`, `B <= 8`, zero VRAM overhead).
+/// Batched speculative decode driver (`S = 1..=4`, `B <= 8`, zero VRAM overhead).
 pub struct BatchSpec {
     meta: BatchMeta,
     ev: Event,
@@ -837,12 +837,12 @@ impl BatchSpec {
         Ok(())
     }
 
-    /// Pre-capture `hipGraph`s for valid `(ns, nd)` pairs (`ns = 2..=cap`, `nd in 1..=2`, `ns*(1+nd) <= BMAX`).
+    /// Pre-capture `hipGraph`s for valid `(ns, nd)` pairs (`ns = 1..=cap`, `nd in 1..=2`, `ns*(1+nd) <= BMAX`).
     pub fn warmup(&mut self, m: &Q4, h: &Hip, dh: Option<&q4spec::DHead>) -> Result<usize> {
         if !self.graphs { return Ok(0); }
         let mut n = 0usize;
         let cap = m.max_slots.min(MAX_SLOTS);
-        for ns in 2..=cap {
+        for ns in 1..=cap {
             for nd in 1..=2 {
                 if ns * (1 + nd) > q4spec::BMAX { continue; }
                 for &sampled in &[false, true] {
@@ -1063,6 +1063,29 @@ mod tests {
         assert_eq!(&m2.slot_of[..6], &[2, 2, 2, 0, 0, 0]);
         assert_eq!(&m2.dpos[0][..2], &[200, 300]);
         assert_eq!(&m2.dpos[1][..2], &[201, 301]);
+
+        let r1_nd2 = [BatchSpecReq { slot: 2, pending: 42, pos: 200, hist: &h200, sampled: false }];
+        let (m1_2, nb1_2) = BatchMetaHost::from_spec(&r1_nd2, 2, &par, 3, 131072, 248320).unwrap();
+        assert_eq!(nb1_2, 3);
+        assert_eq!(m1_2.slot_ids[0], 2);
+        assert_eq!(m1_2.tok_off[0], 0);
+        assert_eq!(m1_2.tok_cnt[0], 3);
+        assert_eq!(m1_2.par[0], 1);
+        assert_eq!(m1_2.tok[0], 42);
+        assert_eq!(&m1_2.pos_of[..3], &[200, 201, 202]);
+        assert_eq!(&m1_2.rng_pos[..3], &[201, 202, 203]);
+        assert_eq!(&m1_2.slot_of[..3], &[2, 2, 2]);
+        assert_eq!(m1_2.dpos[0][0], 200);
+        assert_eq!(m1_2.dpos[1][0], 201);
+
+        let r1_nd1 = [BatchSpecReq { slot: 2, pending: 42, pos: 200, hist: &h200, sampled: true }];
+        let (m1_1, nb1_1) = BatchMetaHost::from_spec(&r1_nd1, 1, &par, 3, 131072, 248320).unwrap();
+        assert_eq!(nb1_1, 2);
+        assert_eq!(m1_1.slot_ids[0], 2);
+        assert_eq!(m1_1.tok_cnt[0], 2);
+        assert_eq!(&m1_1.pos_of[..2], &[200, 201]);
+        assert_eq!(&m1_1.slot_of[..2], &[2, 2]);
+        assert_eq!(m1_1.dpos[0][0], 200);
 
         let r3 = [
             BatchSpecReq { slot: 0, pending: 10, pos: 200, hist: &h200, sampled: false },

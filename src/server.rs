@@ -35,12 +35,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 enum Out { Chunk(String), Done(u16, String) }
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Chat, Native, OaiText, DvReload, DvReset, Prof }
+struct PreparedJob { resp: SlotResponder, force_tc: bool }
 /// t_in: when the HTTP thread queued it (queue wait of /stats)
-struct Job { kind: Kind, body: Value, tx: Sender<Out>, cancel: Arc<AtomicBool>, t_in: Instant }
+struct Job { kind: Kind, body: Value, prepared: Option<PreparedJob>, tx: Sender<Out>, cancel: Arc<AtomicBool>, t_in: Instant }
 
 const LOADING: u8 = 0; const READY: u8 = 1; const FATAL: u8 = 2;
 struct Shared {
-    tk: OnceLock<Tokenizer>, model_name: String, ctx: usize, np: usize, info: Mutex<Value>, state: AtomicU8,
+    tk: OnceLock<Tokenizer>, q4_prep: OnceLock<Arc<q4srv::Q4PrepCtx>>, model_name: String, ctx: usize, np: usize, info: Mutex<Value>, state: AtomicU8,
     queued: AtomicUsize, active_slots: AtomicUsize, busy: AtomicBool, defaults: Sampling,
     /// Per-slot state snapshot for GET /slots
     slots_info: Mutex<Value>,
@@ -185,7 +186,7 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
             let b = match parse() { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             sh.queued.fetch_add(1, Ordering::SeqCst);
-            if tx.send(Job { kind: Kind::Prof, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            if tx.send(Job { kind: Kind::Prof, body: b, prepared: None, tx: otx, cancel: Arc::new(AtomicBool::new(false)), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
             loop {
                 match orx.recv() { Ok(Out::Done(code, body)) => return respond(&mut st, code, &body), Ok(_) => continue, Err(_) => return Ok(()) }
             }
@@ -196,7 +197,7 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             sh.queued.fetch_add(1, Ordering::SeqCst);
             let kind = if path.ends_with("reload") { Kind::DvReload } else { Kind::DvReset };
-            if tx.send(Job { kind, body: b, tx: otx, cancel: Arc::new(AtomicBool::new(false)), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            if tx.send(Job { kind, body: b, prepared: None, tx: otx, cancel: Arc::new(AtomicBool::new(false)), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
             loop {
                 match orx.recv() { Ok(Out::Done(code, body)) => return respond(&mut st, code, &body), Ok(_) => continue, Err(_) => return Ok(()) }
             }
@@ -224,13 +225,60 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") | ("POST", "/completion") | ("POST", "/completions") | ("POST", "/v1/completions") => {
             if state == LOADING { return respond(&mut st, 503, &err_json(503, "Loading model", "unavailable_error")); }
             if state == FATAL { return respond(&mut st, 500, &err_json(500, "GPU error: the server must be restarted", "server_error")); }
+            let t_in = Instant::now();
             let b = match parse() { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
             let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let kind = if path.contains("chat") { Kind::Chat } else if path == "/v1/completions" || path == "/completions" { Kind::OaiText } else { Kind::Native };
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
+            let job = if let (Some(tk), Some(prep_ctx)) = (sh.tk.get(), sh.q4_prep.get()) {
+                let mut force_tc = false;
+                let prep = SlotResponder::prepare(kind, &b, &sh, tk, otx.clone(), &mut |v| {
+                    let (cs, ftc) = prep_ctx.chat_setup(tk, v)?;
+                    force_tc = ftc;
+                    Ok(cs)
+                });
+                let resp = match prep {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let (code, err_body) = error_response(&err);
+                        let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                        sh.stats.push(stats::Rec::new(kind_name(kind), code, false, ms, ms, "", stats::GenRec::default()));
+                        return respond(&mut st, code, &err_body);
+                    }
+                };
+                let p = resp.req.prompt.len();
+                if p == 0 {
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
+                    return respond(&mut st, 400, &err_of(400, "empty prompt"));
+                }
+                if p >= sh.ctx {
+                    let msg = format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", sh.ctx);
+                    let v = json!({"error": {"code": 400, "message": msg, "type": "exceed_context_size_error", "n_prompt_tokens": p, "n_ctx": sh.ctx}});
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
+                    return respond(&mut st, 400, &v.to_string());
+                }
+                if let Some(&bad_id) = resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= tk.n_vocab()) {
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
+                    return respond(&mut st, 400, &err_of(400, &format!("invalid token id {bad_id} in prompt")));
+                }
+                if client_gone(&st) {
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    sh.stats.push(stats::Rec::new(kind_name(kind), 200, true, ms, ms, "", stats::GenRec::default()));
+                    return Ok(());
+                }
+                Job { kind, body: Value::Null, prepared: Some(PreparedJob { resp, force_tc }), tx: otx, cancel: cancel.clone(), t_in }
+            } else {
+                Job { kind, body: b, prepared: None, tx: otx, cancel: cancel.clone(), t_in }
+            };
             sh.queued.fetch_add(1, Ordering::SeqCst);
-            if tx.send(Job { kind, body: b, tx: otx, cancel: cancel.clone(), t_in: Instant::now() }).is_err() { return respond(&mut st, 503, &err_of(503, "server is shutting down")); }
+            if tx.send(job).is_err() {
+                sh.queued.fetch_sub(1, Ordering::SeqCst);
+                return respond(&mut st, 503, &err_of(503, "server is shutting down"));
+            }
             let mut started = false;
             loop {
                 match orx.recv_timeout(Duration::from_millis(250)) {
@@ -658,6 +706,30 @@ impl SlotResponder {
             }
         }
     }
+}
+
+fn error_response(err: &anyhow::Error) -> (u16, String) {
+    match err.downcast_ref::<ReqError>() {
+        Some(re) => {
+            let mut v = json!({"error": {"code": re.code, "message": re.msg, "type": re.ty}});
+            if let Value::Object(x) = &re.extra {
+                for (k, val) in x { v["error"][k] = val.clone(); }
+            }
+            (re.code, v.to_string())
+        }
+        None => (500, err_of(500, &format!("{err:#}"))),
+    }
+}
+
+fn run_prepared_job<'a>(e: &mut dyn Eng<'a>, mut resp: SlotResponder, cancel: &AtomicBool) -> Result<()> {
+    let tk = e.tk();
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let grammar = resp.grammar.take();
+    let res = e.gen(&req, grammar, cancel, &mut |s| resp.on_step(tk, 0, s))?;
+    resp.req.prompt = req.prompt;
+    if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
+    resp.on_finish(tk, 0, &res);
+    Ok(())
 }
 
 fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
