@@ -93,6 +93,19 @@ fn is_snap_dominated(snaps: &[SnapMeta<'_>], i: usize) -> bool {
     snaps.iter().enumerate().any(|(j, o)| j != i && o.live && o.pos > s.pos && o.toks[..s.pos] == s.toks[..])
 }
 
+fn branch_lcp<'a>(prompt: &[i32], candidates: impl IntoIterator<Item = &'a [i32]>) -> usize {
+    let end = prompt.len().saturating_sub(1);
+    if end == 0 { return 0; }
+    let mut best = 0usize;
+    for other in candidates {
+        let l = lcp(prompt, other);
+        if l < other.len() && l < end {
+            best = best.max(l);
+        }
+    }
+    best
+}
+
 fn find_superseded_end(snaps: &[SnapMeta<'_>], toks: &[i32]) -> Option<usize> {
     let pos = toks.len();
     snaps.iter().enumerate()
@@ -101,23 +114,31 @@ fn find_superseded_end(snaps: &[SnapMeta<'_>], toks: &[i32]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn pick_snap_slot(snaps: &[SnapMeta<'_>], incoming: SnapKind) -> usize {
+fn snap_slot_tier(snaps: &[SnapMeta<'_>], i: usize, over_anchor_cap: bool, small_end_min: usize) -> u8 {
+    let s = &snaps[i];
+    if !s.valid { return 0; }
+    if !s.live { return if s.kind.anchor() { 2 } else { 1 }; }
+    let dom = is_snap_dominated(snaps, i);
+    match s.kind {
+        SnapKind::Interval => if dom { 3 } else { 7 },
+        SnapKind::End => if dom { 4 } else if s.pos < small_end_min { 6 } else { 8 },
+        SnapKind::Head | SnapKind::Branch => if over_anchor_cap { 5 } else { 9 },
+    }
+}
+
+fn pick_snap_slot(snaps: &[SnapMeta<'_>], incoming: SnapKind, small_end_min: usize) -> (usize, u8) {
     let n = snaps.len();
     let max_anchors = if n <= 4 { (n / 2).max(1) } else { (n * 3 / 8).max(2) };
     let n_anchor = snaps.iter().filter(|s| s.live && s.kind.anchor()).count();
     let over_anchor_cap = n_anchor + usize::from(incoming.anchor()) > max_anchors;
-    let tier = |i: usize| -> u8 {
-        let s = &snaps[i];
-        if !s.valid { return 0; }
-        if !s.live { return if s.kind.anchor() { 2 } else { 1 }; }
-        let dom = is_snap_dominated(snaps, i);
-        match s.kind {
-            SnapKind::Interval => if dom { 3 } else { 6 },
-            SnapKind::End => if dom { 4 } else { 7 },
-            SnapKind::Head | SnapKind::Branch => if over_anchor_cap { 5 } else { 8 },
-        }
-    };
-    (0..n).min_by_key(|&i| (tier(i), snaps[i].used, snaps[i].pos)).unwrap()
+    let best = (0..n)
+        .min_by_key(|&i| (snap_slot_tier(snaps, i, over_anchor_cap, small_end_min), snaps[i].used, snaps[i].pos))
+        .unwrap();
+    (best, snap_slot_tier(snaps, best, over_anchor_cap, small_end_min))
+}
+
+fn should_skip_small_end(kind: SnapKind, pos: usize, replaced_in_place: bool, victim_tier: u8, small_end_min: usize) -> bool {
+    kind == SnapKind::End && !replaced_in_place && pos < small_end_min && victim_tier >= 7
 }
 
 struct HostMeta {
@@ -300,7 +321,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
     /// the pool slot to overwrite (caps anchors to reserve End slots, avoids cross-conversation dominance)
     fn snap_slot_for(&self, incoming: SnapKind) -> usize {
         let metas = self.snap_metas();
-        pick_snap_slot(&metas, incoming)
+        pick_snap_slot(&metas, incoming, self.ac.save_min).0
     }
     /// snapshot the recurrent state of `slot` after `toks` (`pos = toks.len()` tokens, all prefilled)
     fn take_snapshot_slot(&mut self, slot: usize, toks_src: &[i32], kind: SnapKind) -> Result<()> {
@@ -313,20 +334,32 @@ impl<'a, 'g> Engine4<'a, 'g> {
             return Ok(());
         }
         let t0 = Instant::now();
-        let (i, spill_victim, was_live) = {
+        let Some((i, spill_victim, was_live)) = ({
             let metas = self.snap_metas();
-            let (i, replaced_in_place) = if kind == SnapKind::End {
+            let (i, replaced_in_place, victim_tier) = if kind == SnapKind::End {
                 if let Some(prev_i) = find_superseded_end(&metas, toks_src) {
-                    (prev_i, true)
+                    (prev_i, true, 0u8)
                 } else {
-                    (pick_snap_slot(&metas, kind), false)
+                    let (vi, vt) = pick_snap_slot(&metas, kind, self.ac.save_min);
+                    (vi, false, vt)
                 }
             } else {
-                (pick_snap_slot(&metas, kind), false)
+                let (vi, vt) = pick_snap_slot(&metas, kind, self.ac.save_min);
+                (vi, false, vt)
             };
-            let spill = !replaced_in_place && metas[i].live && metas[i].kind == SnapKind::End && !is_snap_dominated(&metas, i);
-            let live = !replaced_in_place && metas[i].live;
-            (i, spill, live)
+            if should_skip_small_end(kind, pos, replaced_in_place, victim_tier, self.ac.save_min) {
+                None
+            } else {
+                let spill = !replaced_in_place
+                    && metas[i].live
+                    && metas[i].kind == SnapKind::End
+                    && metas[i].pos >= self.ac.save_min
+                    && !is_snap_dominated(&metas, i);
+                let live = !replaced_in_place && metas[i].live;
+                Some((i, spill, live))
+            }
+        }) else {
+            return Ok(());
         };
         if spill_victim { let _ = self.save_snap_to_host(i, None, true); }
         if was_live { self.cs.evicted_live += 1; }
@@ -617,6 +650,11 @@ impl<'a, 'g> Engine4<'a, 'g> {
     fn prepare(&mut self, prompt: &[i32]) -> Result<(usize, usize)> {
         let p = prompt.len();
         let l = lcp(prompt, &self.cur).min(p - 1);
+        let branch_l0 = branch_lcp(
+            prompt,
+            self.snaps.iter().filter(|s| s.valid).map(|s| s.toks.as_slice())
+                .chain(self.host.iter().map(|e| e.toks.as_slice())),
+        );
         self.clock += 1;
         for i in 0..self.snaps.len() { if self.snaps[i].pos <= l && self.live(i) { self.snaps[i].used = self.clock; } }
         let dev = (0..self.snaps.len()).filter(|&i| self.snaps[i].pos > 0 && self.snaps[i].pos <= l && self.live(i)).max_by_key(|&i| self.snaps[i].pos)
@@ -655,7 +693,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     s.pos = hpos; s.used = self.clock; s.valid = true; s.toks = toks; s.kind = SnapKind::End;
                     self.cs.hit_host += 1; self.cs.host_restores += 1; self.cs.restore_ms += t0.elapsed().as_secs_f64() * 1e3;
                     if self.log { println!("prompt cache: restored {hpos} tokens from host RAM in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3); }
-                    return Ok((hpos, l));
+                    return Ok((hpos, branch_l0));
                 }
             }
         }
@@ -667,14 +705,14 @@ impl<'a, 'g> Engine4<'a, 'g> {
             if self.snaps[i].kind == SnapKind::End { self.cs.hit_end += 1; } else { self.cs.hit_anchor += 1; self.cs.anchor_tokens += pos as u64; }
             if self.log && self.snaps[i].kind != SnapKind::End { println!("prompt cache: resumed at a {} anchor, {pos} tokens (common prefix {l})", self.snaps[i].kind.name()); }
             self.cur.truncate(pos);
-            return Ok((pos, l));
+            return Ok((pos, branch_l0));
         }
         if l < 512 { self.save_to_host(None)?; }
         self.m.reset(self.h)?;
         for s in self.snaps.iter_mut() { s.valid = false; }
         self.cur.clear();
         self.cs.miss += 1;
-        Ok((0, l))
+        Ok((0, branch_l0))
     }
     fn reset_all(&mut self) -> Result<()> { for s in self.snaps.iter_mut() { s.valid = false; } self.cur.clear(); self.m.reset(self.h) }
     /// the grammar's choice for a row whose own choice it rejects: greedy = masked argmax of the host row; sampled = the
@@ -1277,13 +1315,14 @@ impl<'a, 'g> Engine4<'a, 'g> {
         if slots[s].as_ref().map(|sl| sl.prepared).unwrap_or(true) { return Ok(()); }
         let prompt = slots[s].as_ref().unwrap().resp.req.prompt.clone();
         let p = prompt.len();
-        let mut l0 = lcp(&prompt, &self.cur);
-        for (oi, o) in slots.iter().enumerate() {
-            if oi != s {
-                if let Some(os) = o { l0 = l0.max(lcp(&prompt, &os.resp.req.prompt)); }
-            }
-        }
-        l0 = l0.min(p - 1);
+        let l0 = branch_lcp(
+            &prompt,
+            slots.iter().enumerate()
+                .filter(|&(oi, _)| oi != s)
+                .filter_map(|(_, o)| o.as_ref().map(|os| os.resp.req.prompt.as_slice()))
+                .chain(self.snaps.iter().filter(|sn| sn.valid).map(|sn| sn.toks.as_slice()))
+                .chain(self.host.iter().map(|e| e.toks.as_slice())),
+        );
         let hits0 = self.cs.hits();
         let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
         let t_req = Instant::now();
@@ -2857,20 +2896,103 @@ mod tests {
             mk(&end_seqs[4], true, true, 70, SnapKind::End),
         ];
         // A 4th anchor exceeds max_anchors=3 -> evicts oldest anchor (slot 0), not an End
-        assert_eq!(pick_snap_slot(&snaps, SnapKind::Branch), 0);
+        assert_eq!(pick_snap_slot(&snaps, SnapKind::Branch, 2048).0, 0);
         // A 6th End leaves anchors at 3 <= max_anchors -> evicts LRU End (slot 5)
-        assert_eq!(pick_snap_slot(&snaps, SnapKind::End), 5);
+        assert_eq!(pick_snap_slot(&snaps, SnapKind::End, 2048).0, 5);
 
         // Truly dominated End (strict prefix of another live End) is evicted before non-dominated Ends
         let prefix_of_4 = (5000..5050).collect::<Vec<i32>>();
         let mut dom_snaps = snaps.clone();
         dom_snaps[4] = mk(&prefix_of_4, true, true, 99, SnapKind::End);
-        assert_eq!(pick_snap_slot(&dom_snaps, SnapKind::End), 4);
+        assert_eq!(pick_snap_slot(&dom_snaps, SnapKind::End, 2048).0, 4);
 
         // Dead (!live) slot always wins over live slots
         let mut dead_snaps = snaps;
         dead_snaps[6] = mk(&end_seqs[3], true, false, 999, SnapKind::End);
-        assert_eq!(pick_snap_slot(&dead_snaps, SnapKind::End), 6);
+        assert_eq!(pick_snap_slot(&dead_snaps, SnapKind::End, 2048).0, 6);
+    }
+
+    #[test]
+    fn branch_lcp_finds_cross_snap_and_host_branches_without_linear_false_positives() {
+        // Agent A turned at 32k, then unrelated agent B replaced `cur`, then Agent A subagent #2 diverges at 28_266
+        let prompt_a1: Vec<i32> = (0..31_400).collect();
+        let prompt_b_host: Vec<i32> = (500_000..524_000).collect();
+        let host_fork_base: Vec<i32> = (600_000..615_000).collect();
+        let prompt_a2: Vec<i32> = (0..28_266).chain(100_000..104_000).collect();
+
+        // Cross-snapshot divergence works even without matching `cur`
+        assert_eq!(
+            branch_lcp(&prompt_a2, [prompt_b_host.as_slice(), prompt_a1.as_slice()]),
+            28_266
+        );
+
+        // Host entry divergence also creates branch cut
+        let prompt_fork_host: Vec<i32> = (600_000..612_000).chain(700_000..703_000).collect();
+        assert_eq!(
+            branch_lcp(&prompt_fork_host, [prompt_a1.as_slice(), host_fork_base.as_slice()]),
+            12_000
+        );
+
+        // Linear multi-turn continuation (prompt strictly extends snap: l == other.len()) must NOT create Branch
+        let linear_next: Vec<i32> = (0..32_100).collect();
+        assert_eq!(branch_lcp(&linear_next, [prompt_a1.as_slice()]), 0);
+
+        // Exact-match prompt (l == prompt.len() - 1) must NOT create Branch
+        let exact_p1: Vec<i32> = (0..31_401).collect();
+        assert_eq!(branch_lcp(&exact_p1, [exact_p1.as_slice()]), 0);
+
+        // Deepest true divergence wins across multiple candidates (e.g., snaps + host + active slot prompt)
+        let active_peer: Vec<i32> = (0..30_000).chain(200_000..202_000).collect();
+        assert_eq!(
+            branch_lcp(&prompt_a2, [prompt_a1.as_slice(), active_peer.as_slice()]),
+            28_266
+        );
+        let prompt_peer_fork: Vec<i32> = (0..30_000).chain(300_000..302_000).collect();
+        assert_eq!(
+            branch_lcp(&prompt_peer_fork, [prompt_a1.as_slice(), active_peer.as_slice()]),
+            30_000
+        );
+    }
+
+    #[test]
+    fn small_end_snapshots_evict_before_large_and_skip_when_pool_full() {
+        let anch0: Vec<i32> = (1000..1010).collect();
+        let anch1: Vec<i32> = (2000..2012).collect();
+        let anch2: Vec<i32> = (3000..3015).collect();
+        let large0: Vec<i32> = (10_000..14_000).collect();
+        let large1: Vec<i32> = (20_000..25_000).collect();
+        let large2: Vec<i32> = (30_000..36_000).collect();
+        let large3: Vec<i32> = (40_000..47_000).collect();
+        let large4: Vec<i32> = (50_000..58_000).collect();
+        let tiny_end: Vec<i32> = (90_000..91_031).collect();
+        fn mk(toks: &[i32], used: u64, kind: SnapKind) -> SnapMeta<'_> {
+            SnapMeta { pos: toks.len(), valid: true, live: true, toks, used, kind }
+        }
+
+        // 3 anchors + 4 large Ends + 1 newer tiny End (pos 1031)
+        let pool_with_tiny = vec![
+            mk(&anch0, 10, SnapKind::Head),
+            mk(&anch1, 20, SnapKind::Branch),
+            mk(&anch2, 30, SnapKind::Branch),
+            mk(&large0, 1, SnapKind::End),
+            mk(&large1, 2, SnapKind::End),
+            mk(&large2, 3, SnapKind::End),
+            mk(&large3, 4, SnapKind::End),
+            mk(&tiny_end, 999, SnapKind::End),
+        ];
+        // Incoming End picks tiny End (tier 6, slot 7) over older large End (tier 8, slot 3)
+        assert_eq!(pick_snap_slot(&pool_with_tiny, SnapKind::End, 2048), (7, 6));
+        // Incoming 4th anchor still respects max_anchors=3 and evicts oldest anchor (tier 5, slot 0)
+        assert_eq!(pick_snap_slot(&pool_with_tiny, SnapKind::Branch, 2048), (0, 5));
+
+        // Full pool of 3 anchors + 5 large Ends (all >= 2048)
+        let mut full_large_pool = pool_with_tiny;
+        full_large_pool[7] = mk(&large4, 5, SnapKind::End);
+        let (victim_idx, victim_tier) = pick_snap_slot(&full_large_pool, SnapKind::End, 2048);
+        assert_eq!((victim_idx, victim_tier), (3, 8));
+        assert!(should_skip_small_end(SnapKind::End, 1031, false, victim_tier, 2048));
+        assert!(!should_skip_small_end(SnapKind::End, 1031, true, 0, 2048));
+        assert!(!should_skip_small_end(SnapKind::End, 4096, false, victim_tier, 2048));
     }
 
     #[test]
