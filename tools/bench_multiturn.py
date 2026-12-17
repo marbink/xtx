@@ -167,6 +167,7 @@ def main():
         "total_draft_acc": tot_draft_acc,
         "agg_draft_acc_pct": round(agg_acc, 1),
         "stats_spec": stats.get("spec") if isinstance(stats, dict) else None,
+        "stats_memory": stats.get("memory") if isinstance(stats, dict) else None,
     }
     print(
         f"MULTITURN AGGREGATE: gen={tot_gen_n} tok in {tot_gen_ms:.1f}ms -> {agg_tg:.1f} tok/s | "

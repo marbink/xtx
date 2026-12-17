@@ -19,6 +19,7 @@ mod ndpol;
 mod prof;
 mod qwen4;
 mod q4model;
+mod kvpool;
 mod q4ple;
 mod q4cmd;
 mod big4;
@@ -37,6 +38,7 @@ const USAGE: &str = "usage:
   xtx q4-sample-test <gguf> [--samples N] [--mtp N] [--temp T --top-k K ...] [model opts]   (Qwen4 sampled-serving distribution check)
   xtx spec-tf <gguf> --tokens-file F (--depths D1,D2,.. | --prompt-len P) [--n 256] [--mtp 2[,a3,..]] [--runs 3] [--no-plain] [--make-text OUT]
                   [--json OUT] [--ctx C] [--ub 2048] [--budget-mb MB] [DRAFT] [--ngram]   (Qwen4: teacher-forced speculative decoding)
+  xtx batch-test <gguf> [--np 3] [--depths 256,32768,65536] [--tokens-file F] [--n 32] [--ctx 131072] [--kv-pool-tokens P] [--ub 2048] [--no-sampled]
   xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
   xtx decode-bench <gguf> [--prompt id0,id1,.. | --tokens-file F] [--n N] [--runs R] [--pp-reps R] [--ctx C] [--ub 2048] [--mtp N] [DRAFT]
   xtx generate <gguf> --prompt-file F [--chat|--json] [--no-think] --n N [--ctx C] [--ub U] [--ignore-eos] [--mtp N] [DRAFT] [--ngram]
@@ -74,6 +76,7 @@ fn main() -> Result<()> {
         Some("prof-calib") => prof::calib_cmd(&a),
         Some("prof-summary") => prof::summary_cmd(&a),
         Some("decode-bench") => q4cmd::decode_bench(&a, &a[2]),
+        Some("batch-test") => if pos.len() > 2 { q4cmd::batch_test(&a, pos[2]) } else { anyhow::bail!("usage: xtx batch-test <gguf> ...") },
         Some("tokenize") => tokenize_cmd(&a, &a[2]),
         Some("generate") => q4cmd::generate(&a, &a[2]),
         Some("mtp-sim") => ndpol::mtp_sim(&a),
@@ -94,7 +97,7 @@ fn main() -> Result<()> {
 fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
-        if a[i].starts_with("--") || ["-ctk", "-ctv"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap", "--decode", "--ple-evict"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
+        if a[i].starts_with("--") || ["-ctk", "-ctv", "-np"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap", "--decode", "--ple-evict", "--no-sampled", "--sampled"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
         v.push(a[i].as_str()); i += 1;
     }
     v

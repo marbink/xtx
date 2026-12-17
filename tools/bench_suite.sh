@@ -113,6 +113,7 @@ for d in ("4096", "32768", "98304"):
 def parse_tg(txt):
     pl = re.search(r"^decode \d+ tokens.*-> ([\d.]+) tok/s", txt, re.M)
     mtp = re.search(r"^MTP2 decode \d+ tokens.*median of \d+ runs ([\d.]+) ms/token wall -> ([\d.]+) tok/s;\s+acceptance \d+/\d+ = ([\d.]+) %,\s+([\d.]+) tokens per round", txt, re.M)
+    gen_pfx = re.search(r"^generated:\s+(\[[^\]]*\])", txt, re.M)
     ident = "identity vs plain greedy" in txt and "IDENTICAL" in txt
     ms_tok = float(mtp.group(1)) if mtp else 0.0
     tpr = float(mtp.group(4)) if mtp else 0.0
@@ -123,6 +124,7 @@ def parse_tg(txt):
         "mtp2_tpr": tpr,
         "mtp2_ms_per_round": round(ms_tok * tpr, 3) if mtp else 0.0,
         "identical": ident,
+        "generated_prefix": gen_pfx.group(1) if gen_pfx else "",
     }
 
 tg_short = {p: parse_tg(read_log(f"tg_short_{p}.log")) for p in ("prose", "code", "reason", "json")}
@@ -138,6 +140,7 @@ summary = {
     "tg_short": tg_short,
     "tg_long": tg_long,
     "multiturn": multiturn,
+    "vram_peak_mb": (multiturn.get("stats_memory") or {}).get("xtx_vram_peak_mb", 0),
 }
 with open(os.path.join(out_dir, "summary.json"), "w") as fh:
     json.dump(summary, fh, indent=2)

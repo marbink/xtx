@@ -17,7 +17,8 @@
 //! reserved at load (DMA both ways, no staging copy; section 19).
 use super::*;
 use crate::grammar4::Toks4;
-use crate::q4model::{Decoder, Spec as Spec4, Q4};
+use crate::q4model::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq, Decoder, Spec as Spec4, Q4};
+use std::collections::VecDeque;
 
 /// XTX_Q4_LAST_DEC (default on, =0 off): evaluate the single trailing prompt token (u = 1) with the captured
 /// decode hipGraph + single-token MTP ingest (~6 ms) instead of the batched WMMA prefill path (~48 ms).
@@ -28,7 +29,7 @@ fn last_dec_on() -> bool {
 
 /// a device snapshot slot (allocated once at load): the recurrent state (Q4::state_regions) after the prefix `toks`
 /// (pos tokens), usable while the device caches hold that prefix (toks a prefix of `cur`: live). kind: Opt 10 reason
-struct Snap4 { pos: usize, valid: bool, buf: DevBuf, toks: Vec<i32>, used: u64, kind: SnapKind }
+struct Snap4 { pos: usize, valid: bool, buf: DevBuf, tail_kv: Option<DevBuf>, toks: Vec<i32>, used: u64, kind: SnapKind }
 /// a host-RAM prompt-cache entry (section 17): the prefix and, in its pinned pages (in order), the position-indexed
 /// caches of [0, pos) (Q4::kv_regions bytes, kv of them) followed by its recurrent state (state_regions bytes)
 struct HostE4 { toks: Vec<i32>, pages: Vec<usize>, kv: usize, state: usize, used: u64 }
@@ -71,18 +72,27 @@ fn masked_argmax(row: &[f32], bits: &[u32]) -> Option<i32> {
 }
 
 impl<'a, 'g> Engine4<'a, 'g> {
-    fn live(&self, i: usize) -> bool { let s = &self.snaps[i]; s.valid && s.pos <= self.cur.len() && s.toks[..] == self.cur[..s.pos] }
+    fn live(&self, i: usize) -> bool {
+        let s = &self.snaps[i];
+        if !s.valid { return false; }
+        if self.m.paged.is_some() {
+            s.pos > 0 && self.m.has_prefix(&s.toks[..(s.pos / 64) * 64])
+        } else {
+            s.pos <= self.cur.len() && s.toks[..] == self.cur[..s.pos]
+        }
+    }
     /// device state regions <-> snapshot slot i
-    fn snap_copy(&self, i: usize, save: bool) -> Result<()> {
+    fn snap_copy_slot(&self, i: usize, slot: usize, save: bool) -> Result<()> {
         let mut off = 0;
         let b = &self.snaps[i].buf;
-        for (ptr, len) in self.m.state_regions() {
+        for (ptr, len) in self.m.state_regions_slot(slot) {
             if off + len > b.bytes { bail!("snapshot buffer too small"); }
-            if save { self.h.d2d_raw(pa(b.ptr, off), ptr, len)?; } else { self.h.d2d_raw(ptr, pa(b.ptr, off), len)?; }
+            if save { self.h.d2d_async(pa(b.ptr, off), ptr, len)?; } else { self.h.d2d_async(ptr, pa(b.ptr, off), len)?; }
             off += len;
         }
         self.h.sync()
     }
+    fn snap_copy(&self, i: usize, save: bool) -> Result<()> { self.snap_copy_slot(i, 0, save) }
     /// the pool slot to overwrite: Qwen3.6 Opt 10 eviction order (server.rs Engine::snap_slot)
     fn snap_slot(&self) -> usize {
         let n = self.snaps.len();
@@ -102,11 +112,12 @@ impl<'a, 'g> Engine4<'a, 'g> {
         };
         (0..n).min_by_key(|&i| (tier(i), self.snaps[i].used, self.snaps[i].pos)).unwrap()
     }
-    /// snapshot the recurrent state after `cur` (= the first pos prompt tokens, all prefilled)
-    fn take_snapshot(&mut self, pos: usize, kind: SnapKind) -> Result<()> {
+    /// snapshot the recurrent state of `slot` after `toks` (`pos = toks.len()` tokens, all prefilled)
+    fn take_snapshot_slot(&mut self, slot: usize, toks_src: &[i32], kind: SnapKind) -> Result<()> {
         if self.snaps.is_empty() { return Ok(()); }
+        let pos = toks_src.len();
         self.clock += 1;
-        if let Some(i) = (0..self.snaps.len()).find(|&i| self.snaps[i].pos == pos && self.live(i)) {
+        if let Some(i) = (0..self.snaps.len()).find(|&i| self.snaps[i].pos == pos && self.snaps[i].toks[..] == *toks_src && self.live(i)) {
             if kind.rank() > self.snaps[i].kind.rank() { self.snaps[i].kind = kind; }
             self.snaps[i].used = self.clock;
             return Ok(());
@@ -114,13 +125,25 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let t0 = Instant::now();
         let i = self.snap_slot();
         if self.live(i) { self.cs.evicted_live += 1; }
-        self.snap_copy(i, true)?;
-        let toks = self.cur[..pos].to_vec();
+        if self.m.paged.is_some() && pos > 0 {
+            self.m.register_full_pages(slot, toks_src);
+            if !pos.is_multiple_of(64) {
+                let tail_pg = *self.m.slot_pages_snapshot(slot).get(pos / 64).context("missing snapshot tail page")?;
+                let tb = self.snaps[i].tail_kv.as_ref().context("missing snapshot tail buffer")?.ptr;
+                self.m.copy_page_buf(self.h, tail_pg, tb, true)?;
+            }
+        }
+        self.snap_copy_slot(i, slot, true)?;
+        let toks = toks_src.to_vec();
         let s = &mut self.snaps[i];
         s.pos = pos; s.valid = true; s.toks = toks; s.used = self.clock; s.kind = kind;
         if kind != SnapKind::End { self.cs.taken[kind.rank() as usize] += 1; }
         self.cs.snap_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
+    }
+    fn take_snapshot(&mut self, pos: usize, kind: SnapKind) -> Result<()> {
+        let toks = self.cur[..pos].to_vec();
+        self.take_snapshot_slot(0, &toks, kind)
     }
     /// Opt 10 anchor positions inside the prefill of prompt[reused..p-1] (as Qwen3.6 Engine::anchor_cuts)
     fn anchor_cuts(&self, prompt: &[i32], reused: usize, l0: usize) -> Vec<(usize, SnapKind)> {
@@ -148,23 +171,32 @@ impl<'a, 'g> Engine4<'a, 'g> {
     fn entry_pages(&self, pos: usize) -> usize {
         (self.m.kv_regions(pos).iter().map(|r| r.1).sum::<usize>() + self.snaps.first().map(|s| s.buf.bytes).unwrap_or(0)).div_ceil(HPAGE)
     }
-    /// the copy pieces of entry e: device regions (kv_regions(pos) then the state, laid out in that order) split at the
-    /// page boundaries -> (device address, host address, bytes)
-    fn entry_pieces(&self, e: &HostE4, regions: &[(*mut c_void, usize)]) -> Result<Vec<(*mut c_void, *mut c_void, usize)>> {
+    /// the copy pieces of a host buffer backed by `pages`: device regions split at page boundaries -> (device, host, bytes)
+    fn pages_pieces(&self, pages: &[usize], regions: &[(*mut c_void, usize)]) -> Result<Vec<(*mut c_void, *mut c_void, usize)>> {
         let mut v = vec![];
         let mut ho = 0usize;
         for &(dp, len) in regions {
             let mut d = 0;
             while d < len {
                 let (pg, off) = ((ho + d) / HPAGE, (ho + d) % HPAGE);
-                if pg >= e.pages.len() { bail!("host prompt cache: entry of {} pages too small", e.pages.len()); }
+                if pg >= pages.len() { bail!("host prompt cache: entry of {} pages too small", pages.len()); }
                 let n = (len - d).min(HPAGE - off);
-                v.push((pa(dp, d), pa(self.hpages[e.pages[pg]].ptr, off), n));
+                v.push((pa(dp, d), pa(self.hpages[pages[pg]].ptr, off), n));
                 d += n;
             }
             ho += len;
         }
         Ok(v)
+    }
+    /// the copy pieces of entry e: device regions (kv_regions(pos) then the state, laid out in that order) split at the
+    /// page boundaries -> (device address, host address, bytes)
+    fn entry_pieces(&self, e: &HostE4, regions: &[(*mut c_void, usize)]) -> Result<Vec<(*mut c_void, *mut c_void, usize)>> {
+        self.pages_pieces(&e.pages, regions)
+    }
+    /// Pinned host pages currently free or reclaimable by evicting passive `self.host` prefix-cache entries.
+    /// Never counts pinned pages held by active `SwappedOut` slots.
+    fn reclaimable_host_pages(&self) -> usize {
+        self.hfree.len() + self.host.iter().map(|e| e.pages.len()).sum::<usize>()
     }
     /// n free pinned pages for a new entry (LRU evictions until there are n)
     fn take_pages(&mut self, n: usize) -> Result<Vec<usize>> {
@@ -176,24 +208,33 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         Ok(self.hfree.split_off(self.hfree.len() - n))
     }
-    /// keep the device sequence in host RAM: the longest live snapshot (>= 512 tokens) with the caches of its prefix.
-    /// LRU eviction keeps the total <= --cache-ram (allocated bytes; entries are allocated with exact capacity)
-    fn save_to_host(&mut self) -> Result<()> {
+    /// keep a snapshot `si` (or longest live snapshot in `-np 1`) in host RAM within --cache-ram
+    fn save_snap_to_host(&mut self, si: usize) -> Result<()> {
         if self.host_pages_max == 0 { return Ok(()); }
-        let Some(si) = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
         let pos = self.snaps[si].pos;
-        if pos < 512 || pos > self.cur.len() || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.cur[..pos]) { return Ok(()); }
-        let need = self.entry_pages(pos);
-        if need > self.host_pages_max { if self.log { println!("prompt cache: {pos} tokens need {} MB > --cache-ram", need * HPAGE >> 20); } return Ok(()); }
+        if pos < 512 || !self.live(si) || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.snaps[si].toks[..]) {
+            return Ok(());
+        }
+        let mut regions = if self.m.paged.is_some() {
+            let full = (pos / 64) * 64;
+            let Some(fp) = self.m.lookup_prefix(&self.snaps[si].toks[..full]) else { return Ok(()); };
+            let tail = if !pos.is_multiple_of(64) { self.snaps[si].tail_kv.as_ref().map(|b| b.ptr) } else { None };
+            self.m.kv_regions_with_tail(&fp, tail)
+        } else {
+            self.m.kv_regions(pos)
+        };
+        let kv: usize = regions.iter().map(|r| r.1).sum();
+        let (sb_ptr, sb_bytes) = (self.snaps[si].buf.ptr, self.snaps[si].buf.bytes);
+        let need = (kv + sb_bytes).div_ceil(HPAGE);
+        if need > self.reclaimable_host_pages() {
+            if self.log { println!("prompt cache: {pos} tokens need {} MB > reclaimable host RAM", need * HPAGE >> 20); }
+            return Ok(());
+        }
         let t0 = Instant::now();
         let pages = self.take_pages(need)?;
-        // DMA straight into the pinned pages (no staging copy, no page faults): ~22 GB/s (section 17.1)
-        let mut regions = self.m.kv_regions(pos);
-        let kv: usize = regions.iter().map(|r| r.1).sum();
-        let sb = &self.snaps[si].buf;
-        regions.push((sb.ptr, sb.bytes));
+        regions.push((sb_ptr, sb_bytes));
         self.clock += 1;
-        let e = HostE4 { toks: self.cur[..pos].to_vec(), pages, kv, state: sb.bytes, used: self.clock };
+        let e = HostE4 { toks: self.snaps[si].toks.clone(), pages, kv, state: sb_bytes, used: self.clock };
         let r = (|| -> Result<()> {
             for (dp, hp, n) in self.entry_pieces(&e, &regions)? { self.h.d2h_async(hp, dp, n)?; }
             self.h.stream_sync()
@@ -201,9 +242,111 @@ impl<'a, 'g> Engine4<'a, 'g> {
         if let Err(x) = r { self.hfree.extend(e.pages); return Err(x); }
         self.host.push(e);
         self.cs.host_saves += 1; self.cs.save_ms += t0.elapsed().as_secs_f64() * 1e3;
-        if self.log { println!("prompt cache: saved {pos} tokens to host RAM ({} MB; {} entries, {} MB of {} MB) in {:.1} ms", need * HPAGE >> 20, self.host.len(),
-                               self.host_bytes() >> 20, self.host_budget >> 20, t0.elapsed().as_secs_f64() * 1e3); }
+        if self.log {
+            println!("prompt cache: saved {pos} tokens to host RAM ({} MB; {} entries, {} MB of {} MB) in {:.1} ms",
+                need * HPAGE >> 20, self.host.len(), self.host_bytes() >> 20, self.host_budget >> 20, t0.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(())
+    }
+    /// keep the device sequence in host RAM: the longest live snapshot (>= 512 tokens) with the caches of its prefix.
+    /// LRU eviction keeps the total <= --cache-ram (allocated bytes; entries are allocated with exact capacity)
+    fn save_to_host(&mut self) -> Result<()> {
+        if self.host_pages_max == 0 { return Ok(()); }
+        let Some(si) = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
+        self.save_snap_to_host(si)
+    }
+    /// Paged multi-slot prepare for `slot` with `prompt`: restores longest live `Snap4` or `HostE4` prefix.
+    /// Caller sets `l0` (longest common prefix with known sequences) and ensures `slot` is freshly reset.
+    fn prepare_slot(&mut self, slot: usize, prompt: &[i32], l0: usize) -> Result<usize> {
+        let p = prompt.len();
+        self.clock += 1;
+        for i in 0..self.snaps.len() {
+            let sp = self.snaps[i].pos;
+            if sp > 0 && sp < p && prompt[..sp] == self.snaps[i].toks[..] && self.live(i) {
+                self.snaps[i].used = self.clock;
+            }
+        }
+        let dev = (0..self.snaps.len())
+            .filter(|&i| {
+                let sp = self.snaps[i].pos;
+                sp > 0 && sp < p && prompt[..sp] == self.snaps[i].toks[..] && self.live(i)
+            })
+            .max_by_key(|&i| self.snaps[i].pos)
+            .map(|i| (i, self.snaps[i].pos));
+        let dpos = dev.map(|d| d.1).unwrap_or(0);
+        if self.ac.on {
+            let best_live = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos);
+            if let Some(bi) = best_live {
+                let tip = self.snaps[bi].pos;
+                if tip > l0 && tip - l0 >= self.ac.save_min { let _ = self.save_snap_to_host(bi); }
+            }
+        }
+        let hostc = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max();
+        if let Some(hpos) = hostc.filter(|&hp| hp > dpos + 256) {
+            if !self.snaps.is_empty() && self.m.available_pages() >= hpos.div_ceil(64) + 1 {
+                let t0 = Instant::now();
+                if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
+                    self.m.reset_slot(self.h, slot)?;
+                    self.m.ensure_pages(self.h, slot, hpos)?;
+                    let si = self.snap_slot();
+                    let e = &self.host[hi];
+                    let mut regions = self.m.kv_regions_slot(slot, hpos);
+                    let kvb: usize = regions.iter().map(|r| r.1).sum();
+                    if kvb != e.kv || e.state != self.snaps[si].buf.bytes {
+                        bail!("host entry {} + {} bytes != {kvb} + {}", e.kv, e.state, self.snaps[si].buf.bytes);
+                    }
+                    regions.push((self.snaps[si].buf.ptr, e.state));
+                    for (dp, hp, n) in self.entry_pieces(e, &regions)? { self.h.h2d_async(dp, hp, n)?; }
+                    self.h.stream_sync()?;
+                    self.snap_copy_slot(si, slot, false)?;
+                    self.m.register_full_pages(slot, &prompt[..hpos]);
+                    if !hpos.is_multiple_of(64) {
+                        let tail_pg = *self.m.slot_pages_snapshot(slot).get(hpos / 64).context("host restore missing tail page")?;
+                        let tb = self.snaps[si].tail_kv.as_ref().context("missing snapshot tail buffer")?.ptr;
+                        self.m.copy_page_buf(self.h, tail_pg, tb, true)?;
+                    }
+                    self.clock += 1;
+                    self.host[hi].used = self.clock;
+                    let s = &mut self.snaps[si];
+                    s.pos = hpos; s.used = self.clock; s.valid = true; s.toks = prompt[..hpos].to_vec(); s.kind = SnapKind::End;
+                    self.cs.hit_host += 1; self.cs.host_restores += 1; self.cs.restore_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    if self.log { println!("prompt cache: restored {hpos} tokens to slot {slot} from host RAM in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3); }
+                    return Ok(hpos);
+                }
+            }
+        }
+        if let Some((i, pos)) = dev {
+            let full = (pos / 64) * 64;
+            if full > 0 {
+                let got = self.m.match_prefix(self.h, slot, &prompt[..full])?;
+                if got != full {
+                    self.m.reset_slot(self.h, slot)?;
+                    self.cs.miss += 1;
+                    return Ok(0);
+                }
+            }
+            if !pos.is_multiple_of(64) {
+                if self.m.available_pages() < 1 {
+                    self.m.reset_slot(self.h, slot)?;
+                    self.cs.miss += 1;
+                    return Ok(0);
+                }
+                self.m.ensure_pages(self.h, slot, pos)?;
+                let tail_pg = *self.m.slot_pages_snapshot(slot).get(pos / 64).context("snap restore missing tail page")?;
+                let tb = self.snaps[i].tail_kv.as_ref().context("missing snapshot tail buffer")?.ptr;
+                self.m.copy_page_buf(self.h, tail_pg, tb, false)?;
+            }
+            self.snap_copy_slot(i, slot, false)?;
+            self.clock += 1;
+            self.snaps[i].used = self.clock;
+            if self.snaps[i].kind == SnapKind::End { self.cs.hit_end += 1; } else { self.cs.hit_anchor += 1; self.cs.anchor_tokens += pos as u64; }
+            if self.log && self.snaps[i].kind != SnapKind::End {
+                println!("prompt cache: slot {slot} resumed at a {} anchor, {pos} tokens (common prefix {l0})", self.snaps[i].kind.name());
+            }
+            return Ok(pos);
+        }
+        self.cs.miss += 1;
+        Ok(0)
     }
     fn cache_info(&self) -> Value {
         let c = &self.cs;
@@ -241,6 +384,8 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 let t0 = Instant::now();
                 if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
                     self.m.reset(self.h)?;
+                    for s in self.snaps.iter_mut() { s.valid = false; }
+                    self.m.ensure_pages(self.h, 0, hpos)?;
                     self.cur = prompt[..hpos].to_vec();
                     // the recurrent state through a pool slot (no allocation), which then is a valid snapshot at hpos
                     let si = self.snap_slot();
@@ -277,7 +422,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         }
         if l < 512 { self.save_to_host()?; }
         self.m.reset(self.h)?;
-        if !self.ac.on { for s in self.snaps.iter_mut() { s.valid = false; } }
+        for s in self.snaps.iter_mut() { s.valid = false; }
         self.cur.clear();
         self.cs.miss += 1;
         Ok((0, l))
@@ -570,19 +715,13 @@ impl<'a, 'g> Engine4<'a, 'g> {
             Err(e) => match e.downcast_ref::<ReqError>() { Some(re) => (re.code, err_of(re.code, &re.msg)), None => (500, err_of(500, &format!("{e:#}"))) },
         }
     }
-}
-
-impl<'a, 'g> Eng<'a> for Engine4<'a, 'g> {
-    fn tk(&self) -> &'a Tokenizer { self.tk }
-    fn sh(&self) -> &Arc<Shared> { &self.sh }
-    fn count_cancel(&mut self) { self.n_cancel += 1; }
-    fn chat_setup(&mut self, b: &Value) -> Result<ChatSetup> {
+    fn chat_setup_slot(&self, b: &Value) -> Result<(ChatSetup, bool)> {
         // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
         // the first token forced to <tool_call> (generate)
         let forced;
-        self.force_tc = false;
+        let mut ftc = false;
         let b = if b.get("xtx_test_grammar_active").and_then(|v| v.as_bool()).unwrap_or(false) && b.get("tools").is_some() {
-            self.force_tc = true;
+            ftc = true;
             let mut c = b.clone(); c["tool_choice"] = json!("required"); forced = c; &forced
         } else { b };
         // tool-text protection (as the Qwen3.6 path): special-token strings inside tool results / assistant text / history
@@ -599,16 +738,1476 @@ impl<'a, 'g> Eng<'a> for Engine4<'a, 'g> {
             }
             None => None,
         };
-        Ok(ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix) })
+        Ok((ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix) }, ftc))
+    }
+}
+
+impl<'a, 'g> Eng<'a> for Engine4<'a, 'g> {
+    fn tk(&self) -> &'a Tokenizer { self.tk }
+    fn sh(&self) -> &Arc<Shared> { &self.sh }
+    fn count_cancel(&mut self) { self.n_cancel += 1; }
+    fn chat_setup(&mut self, b: &Value) -> Result<ChatSetup> {
+        let (cs, ftc) = self.chat_setup_slot(b)?;
+        self.force_tc = ftc;
+        Ok(cs)
     }
     fn gen(&mut self, r: &GenReq, g: Option<ToolGrammar>, cancel: &AtomicBool, on_step: &mut dyn FnMut(Step) -> bool) -> Result<GenOut> {
         self.generate(r, g, cancel, on_step)
     }
 }
 
+#[derive(Clone)]
+enum ResumePhase {
+    Prefilling { at: usize, cuts: Vec<(usize, SnapKind)>, cut_idx: usize },
+    EvalLast,
+    Decoding { pending: i32 },
+}
+
+impl ResumePhase {
+    fn into_phase(self) -> SlotPhase {
+        match self {
+            ResumePhase::Prefilling { at, cuts, cut_idx } => SlotPhase::Prefilling { at, cuts, cut_idx },
+            ResumePhase::EvalLast => SlotPhase::EvalLast,
+            ResumePhase::Decoding { pending } => SlotPhase::Decoding { pending },
+        }
+    }
+}
+
+enum SwapBacking {
+    HostRam { pages: Vec<usize>, kv_bytes: usize, state_bytes: usize, mtp_valid: bool },
+    Recompute,
+}
+
+enum SlotPhase {
+    Prefilling { at: usize, cuts: Vec<(usize, SnapKind)>, cut_idx: usize },
+    EvalLast,
+    Decoding { pending: i32 },
+    Recomputing { at: usize, resume: Box<ResumePhase> },
+    SwappedOut {
+        backing: SwapBacking,
+        resume: Box<ResumePhase>,
+        min_resume_pages: usize,
+        swapped_at: u64,
+    },
+}
+
+struct ActiveSlot {
+    kind: Kind,
+    resp: SlotResponder,
+    cancel: Arc<AtomicBool>,
+    t_in: Instant,
+    t_req: Instant,
+    t_gen: Option<Instant>,
+    prep_ms: f64,
+    save0: f64,
+    snap0: f64,
+    rest0: f64,
+    hits0: [u64; 4],
+    prepared: bool,
+    reused: usize,
+    samp: bool,
+    mtp_valid: bool,
+    force_tc: bool,
+    seq: Vec<i32>,
+    out: Vec<i32>,
+    bytes: Vec<u8>,
+    probs: Vec<TokProb>,
+    n_probs_sent: usize,
+    utf8: Utf8Inc,
+    stop_word: String,
+    stop_cut: Option<usize>,
+    rec: stats::GenRec,
+    draft_n: u64,
+    draft_acc: u64,
+    phase: SlotPhase,
+}
+
+impl ActiveSlot {
+    fn is_swapped(&self) -> bool {
+        matches!(self.phase, SlotPhase::SwappedOut { .. })
+    }
+    fn swapped_mb(&self) -> usize {
+        match &self.phase {
+            SlotPhase::SwappedOut { backing: SwapBacking::HostRam { pages, .. }, .. } => (pages.len() * HPAGE) >> 20,
+            _ => 0,
+        }
+    }
+    fn take_swap_hpages(&mut self) -> Vec<usize> {
+        match &mut self.phase {
+            SlotPhase::SwappedOut { backing: SwapBacking::HostRam { pages, .. }, .. } => std::mem::take(pages),
+            _ => vec![],
+        }
+    }
+}
+
+fn process_emitted(slot: &mut ActiveSlot, new_toks: &[i32], tk: &Tokenizer, k: &Toks4, eog: &[i32],
+                   ctx: usize, test_max_new: usize, slot_id: usize) -> Option<&'static str> {
+    let stops: &[i32] = if slot.resp.req.ignore_eos { &[] } else { eog };
+    let max_new = slot.resp.req.max_new.min(test_max_new);
+    let mut eog_hit = false;
+    for &t in new_toks {
+        if stops.contains(&t) { eog_hit = true; break; }
+        slot.out.push(t);
+        if slot.resp.req.q4text { crate::toolparse::q4_push(tk, k, t, &mut slot.bytes); } else { slot.bytes.extend(tk.token_bytes(t)); }
+        if slot.out.len() >= max_new { break; }
+    }
+    let old_len = slot.utf8.text.len();
+    slot.utf8.feed(&slot.bytes);
+    if eog_hit { return Some("stop"); }
+    let text_now = slot.utf8.text.as_str();
+    if let Some((cut, w)) = first_stop(text_now, old_len, &slot.resp.req.stops) {
+        slot.stop_cut = Some(cut);
+        slot.stop_word = w.clone();
+        return Some("stop");
+    }
+    if slot.out.len() >= max_new { return Some("length"); }
+    if slot.resp.grammar.as_ref().map(|g| g.g.finished()).unwrap_or(false) { return Some("stop"); }
+    let hold = slot.resp.req.stops.iter().map(|s| partial_stop(text_now, s)).max().unwrap_or(0);
+    let ok = slot.resp.on_step(tk, slot_id, Step {
+        text: &text_now[..text_now.len() - hold],
+        probs: &slot.probs[slot.n_probs_sent..],
+        n_tokens: slot.out.len(),
+    });
+    slot.n_probs_sent = slot.probs.len();
+    if !ok || slot.cancel.load(Ordering::SeqCst) { return Some("cancelled"); }
+    if slot.seq.len() + 1 >= ctx { return Some("length"); }
+    None
+}
+
+fn check_stop_sig(dv: &mut Option<crate::adapt::Adapt>) {
+    if STOP.load(Ordering::SeqCst) {
+        if let Some(dv) = dv.as_mut() {
+            if dv.cfg.state.is_some() {
+                match dv.save() { Ok(()) => println!("draft vocab: state saved"), Err(x) => println!("draft vocab: state not saved: {x:#}") }
+            }
+        }
+        println!("xtx serve: stopping (signal)");
+        std::process::exit(0);
+    }
+}
+
+fn publish_telemetry<'a, 'g>(e: &mut Engine4<'a, 'g>, slots: &[Option<ActiveSlot>], slot0_in_spec: bool,
+                             swap_out_count: u64, swap_in_count: u64, recompute_count: u64, batch_hist: &[u64; 5]) {
+    let active_cnt = slots.iter().filter(|s| s.is_some()).count();
+    let swapped_cnt = slots.iter().filter(|s| s.as_ref().map(|sl| sl.is_swapped()).unwrap_or(false)).count();
+    e.sh.active_slots.store(active_cnt, Ordering::SeqCst);
+    e.sh.busy.store(active_cnt > 0, Ordering::SeqCst);
+    let mut sl_arr = Vec::with_capacity(slots.len());
+    let mut ctx_used = 0usize;
+    let q = e.sh.queued.load(Ordering::SeqCst);
+    for (s, sl_opt) in slots.iter().enumerate() {
+        let (pv, ps) = e.m.slot_page_counts(s);
+        if let Some(sl) = sl_opt {
+            ctx_used = ctx_used.max(sl.seq.len());
+            let tg_tps = sl.t_gen.map(|tg| {
+                let dt = tg.elapsed().as_secs_f64();
+                if dt > 0.0 && !sl.out.is_empty() { (10.0 * sl.out.len() as f64 / dt).round() / 10.0 } else { 0.0 }
+            }).unwrap_or(0.0);
+            let st_str = match &sl.phase {
+                SlotPhase::Prefilling {..} | SlotPhase::EvalLast => "prefilling",
+                SlotPhase::Recomputing {..} => "recomputing",
+                SlotPhase::Decoding {..} => "decoding",
+                SlotPhase::SwappedOut {..} => "swapped_out",
+            };
+            let is_sw = sl.is_swapped();
+            sl_arr.push(json!({"id": s, "n_ctx": e.m.ctx, "state": st_str, "is_processing": !is_sw, "n_ctx_used": sl.seq.len(),
+                "pages_vram": pv, "pages_shared": ps, "swapped_mb": sl.swapped_mb(), "tg_tps": tg_tps,
+                "speculative": s == 0 && slot0_in_spec && !is_sw, "n_queued": if s == 0 { q } else { 0 }}));
+        } else {
+            sl_arr.push(json!({"id": s, "n_ctx": e.m.ctx, "state": "idle", "is_processing": false, "n_ctx_used": 0,
+                "pages_vram": pv, "pages_shared": ps, "swapped_mb": 0, "tg_tps": 0.0,
+                "speculative": false, "n_queued": if s == 0 { q } else { 0 }}));
+        }
+    }
+    *e.sh.slots_info.lock().unwrap() = Value::Array(sl_arr);
+    let now = e.total - e.h.mem_info().map(|x| x.0).unwrap_or(0);
+    e.vram_peak = e.vram_peak.max(now);
+    let mut info = e.sh.info.lock().unwrap();
+    info["vram_now_mb"] = json!(now >> 20);
+    info["vram_peak_mb"] = json!(e.vram_peak >> 20);
+    info["xtx_vram_now_mb"] = json!(now.saturating_sub(e.vram_base) >> 20);
+    info["xtx_vram_peak_mb"] = json!(e.vram_peak.saturating_sub(e.vram_base) >> 20);
+    info["host_cache_mb"] = json!(e.host_bytes() >> 20);
+    let rss = rss_anon_mb();
+    info["rss_anon_mb"] = json!(rss);
+    info["rss_anon_growth_mb"] = json!(rss as i64 - e.rss_base as i64);
+    info["prompt_cache"] = e.cache_info();
+    info["requests"] = json!(e.n_req); info["cancelled"] = json!(e.n_cancel); info["errors"] = json!(e.n_err);
+    info["grammar_fixups"] = json!(e.n_fixups); info["grammar_rollbacks"] = json!(e.n_rollbacks);
+    if let Some(n) = e.spec.as_ref().and_then(|s| s.ng.as_ref()) {
+        info["ngram"] = json!({"ng_rounds": n.tot[0], "mtp_rounds": n.tot[1], "ng_tokens": n.tot[2], "mtp_tokens": n.tot[3]});
+    }
+    drop(info);
+    let mut eng_v = json!({"ctx_used": if active_cnt > 0 { ctx_used } else { e.cur.len() }, "host_entries": e.host.len(),
+        "host_evicted": e.cs.host_evicted, "host_pages_used": e.hpages.len() - e.hfree.len(),
+        "host_pages_free": e.hfree.len(), "host_pages_max": e.host_pages_max});
+    if let Some(st) = e.m.paged_stats() {
+        eng_v["kv_pool"] = json!({
+            "total_pages": st.total_pages,
+            "active_pages": st.active_pages,
+            "used_pages": st.active_pages,
+            "shared_pages": st.shared_pages,
+            "cached_pages": st.cached_pages,
+            "free_pages": st.free_pages,
+            "page_tokens": crate::kvpool::PAGE_TOKENS,
+            "active_slots": active_cnt,
+            "swapped_slots": swapped_cnt,
+            "max_slots": slots.len(),
+            "swap_out_count": swap_out_count,
+            "swap_in_count": swap_in_count,
+            "recompute_count": recompute_count,
+            "batch_hist": &batch_hist[1..=slots.len().min(4)],
+        });
+    }
+    *e.sh.stats.eng.lock().unwrap() = eng_v;
+}
+
+impl<'a, 'g> Engine4<'a, 'g> {
+    fn exit_slot0_spec(&mut self, slots: &mut [Option<ActiveSlot>], slot0_in_spec: &mut bool) -> Result<()> {
+        if *slot0_in_spec {
+            if let Some(s0) = slots[0].as_mut() {
+                if let Ok((dr, ac)) = self.m.spec_stats(self.h) {
+                    s0.draft_n += dr;
+                    s0.draft_acc += ac;
+                }
+                s0.mtp_valid = self.m.has_mtp();
+            }
+            self.m.spec_end(self.h)?;
+            *slot0_in_spec = false;
+        }
+        Ok(())
+    }
+
+    fn finish_slot(&mut self, slots: &mut [Option<ActiveSlot>], s: usize, finish: &'static str,
+                   slot0_in_spec: &mut bool, bspec: Option<&mut BatchSpec>) -> Result<()> {
+        if s == 0 && *slot0_in_spec {
+            self.exit_slot0_spec(slots, slot0_in_spec)?;
+        }
+        if let Some(bs) = bspec {
+            bs.reset_slot_par(s);
+        }
+        let Some(mut slot) = slots[s].take() else { return Ok(()); };
+        let freed_hp = slot.take_swap_hpages();
+        if !freed_hp.is_empty() {
+            self.hfree.extend(freed_hp);
+        }
+        let queue_ms = slot.t_req.saturating_duration_since(slot.t_in).as_secs_f64() * 1e3;
+        let total_ms = slot.t_in.elapsed().as_secs_f64() * 1e3;
+        if finish == "cancelled" {
+            self.n_cancel += 1;
+            self.sh.stats.push(stats::Rec::new(kind_name(slot.kind), 200, true, queue_ms, total_ms, "", slot.rec));
+        } else {
+            let p = slot.resp.req.prompt.len();
+            let gen_ms = slot.t_gen.map(|tg| tg.elapsed().as_secs_f64() * 1e3).unwrap_or(0.0);
+            let mut text = String::from_utf8_lossy(&slot.bytes).into_owned();
+            if let Some(c) = slot.stop_cut { text.truncate(c); }
+            slot.probs.truncate(slot.out.len());
+            if let Some(sp) = self.spec.as_mut() {
+                if let Some(ng) = sp.ng.as_mut() { ng.record_response(&slot.out); }
+            }
+            if let Some(dv) = self.dv.as_mut() {
+                dv.observe_prompt(&slot.resp.req.prompt[slot.reused..], slot.resp.req.learn);
+                dv.observe_gen(&slot.out, slot.resp.req.learn);
+            }
+            if self.log {
+                println!("request(slot {s}): prompt {p} tokens (reused {}), generated {} tokens, finish {finish}, drafted {} accepted {}, grammar {}, {}; \
+                          prompt {:.1} ms (save {:.1}, restore {:.1}; snapshots {:.1})",
+                         slot.reused, slot.out.len(), slot.draft_n, slot.draft_acc,
+                         if slot.resp.grammar.is_some() { "on" } else { "off" },
+                         if slot.samp { "sampled" } else { "greedy" },
+                         slot.prep_ms, self.cs.save_ms - slot.save0, self.cs.restore_ms - slot.rest0, self.cs.snap_ms - slot.snap0);
+            }
+            let t = Timing { prompt_n: p - slot.reused, cache_n: slot.reused, prompt_ms: slot.prep_ms,
+                gen_n: slot.out.len(), gen_ms, draft_n: slot.draft_n, draft_acc: slot.draft_acc };
+            slot.rec.fin(p, &t, finish);
+            slot.resp.on_finish(self.tk, s, &GenOut { toks: slot.out.clone(), text, finish, stop_word: slot.stop_word.clone(), t, probs: slot.probs.clone() });
+            let src = if slot.prepared { self.cs.src_since(slot.hits0) } else { "" };
+            self.sh.stats.push(stats::Rec::new(kind_name(slot.kind), 200, false, queue_ms, total_ms, src, slot.rec));
+            if slot.seq.len() >= 64 { self.m.register_full_pages(s, &slot.seq); }
+            if !slot.seq.is_empty() { self.cur = slot.seq; }
+        }
+        self.m.reset_slot(self.h, s)?;
+        if !*slot0_in_spec && slots.iter().all(|x| x.is_none()) {
+            self.dv_maintain();
+        }
+        Ok(())
+    }
+
+    fn prepare_active_slot(&mut self, slots: &mut [Option<ActiveSlot>], s: usize) -> Result<()> {
+        if slots[s].as_ref().map(|sl| sl.prepared).unwrap_or(true) { return Ok(()); }
+        let prompt = slots[s].as_ref().unwrap().resp.req.prompt.clone();
+        let p = prompt.len();
+        let mut l0 = lcp(&prompt, &self.cur);
+        for (oi, o) in slots.iter().enumerate() {
+            if oi != s {
+                if let Some(os) = o { l0 = l0.max(lcp(&prompt, &os.resp.req.prompt)); }
+            }
+        }
+        l0 = l0.min(p - 1);
+        let hits0 = self.cs.hits();
+        let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
+        let t_req = Instant::now();
+        let reused = self.prepare_slot(s, &prompt, l0)?;
+        self.cs.requests += 1;
+        self.cs.prompt_tokens += p as u64;
+        self.cs.cache_tokens += reused as u64;
+        self.cs.prefill_tokens += (p - reused) as u64;
+        let samp_cfg = slots[s].as_ref().unwrap().resp.req.samp;
+        let samp = self.m.set_sampling_slot(self.h, s, &samp_cfg)?;
+        let cuts = if reused < p - 1 { self.anchor_cuts(&prompt, reused, l0) } else { vec![] };
+        let sl = slots[s].as_mut().unwrap();
+        sl.t_req = t_req;
+        sl.hits0 = hits0;
+        sl.save0 = save0;
+        sl.snap0 = snap0;
+        sl.rest0 = rest0;
+        sl.reused = reused;
+        sl.samp = samp;
+        sl.seq = prompt[..reused].to_vec();
+        sl.prepared = true;
+        sl.phase = if reused < p - 1 {
+            SlotPhase::Prefilling { at: reused, cuts, cut_idx: 0 }
+        } else {
+            SlotPhase::EvalLast
+        };
+        Ok(())
+    }
+
+    fn pick_victim_slot(&self, slots: &[Option<ActiveSlot>], exclude: Option<usize>) -> Option<usize> {
+        let candidate = |require_reclaimable: bool| -> Option<usize> {
+            (0..slots.len())
+                .filter_map(|s| {
+                    if Some(s) == exclude { return None; }
+                    let sl = slots[s].as_ref()?;
+                    if !sl.prepared || sl.is_swapped() { return None; }
+                    let has_pages = if require_reclaimable {
+                        self.m.slot_reclaimable_pages(s) > 0
+                    } else {
+                        self.m.slot_page_counts(s).0 > 0
+                    };
+                    if !has_pages { return None; }
+                    let tier = match &sl.phase {
+                        SlotPhase::Prefilling { .. } | SlotPhase::Recomputing { .. } => if s > 0 { 0u8 } else { 1 },
+                        SlotPhase::EvalLast | SlotPhase::Decoding { .. } => {
+                            if s > 0 && sl.out.len() >= 4 { 2 } else if s > 0 { 3 } else { 4 }
+                        }
+                        SlotPhase::SwappedOut { .. } => return None,
+                    };
+                    Some((tier, std::cmp::Reverse(s)))
+                })
+                .min()
+                .map(|(_, std::cmp::Reverse(s))| s)
+        };
+        candidate(true).or_else(|| candidate(false))
+    }
+
+    fn restore_prefix_recompute(&mut self, slot: usize, seq: &[i32]) -> Result<usize> {
+        self.clock += 1;
+        let best = (0..self.snaps.len())
+            .filter(|&i| {
+                let sp = self.snaps[i].pos;
+                sp > 0 && sp <= seq.len() && seq[..sp] == self.snaps[i].toks[..] && self.live(i)
+            })
+            .max_by_key(|&i| self.snaps[i].pos);
+        let Some(i) = best else { return Ok(0); };
+        let sp = self.snaps[i].pos;
+        let full = (sp / crate::kvpool::PAGE_TOKENS) * crate::kvpool::PAGE_TOKENS;
+        if !sp.is_multiple_of(crate::kvpool::PAGE_TOKENS) && self.m.available_pages() < 1 {
+            return Ok(0);
+        }
+        if full > 0 {
+            let got = self.m.match_prefix(self.h, slot, &seq[..full])?;
+            if got != full {
+                self.m.reset_slot(self.h, slot)?;
+                return Ok(0);
+            }
+        }
+        if !sp.is_multiple_of(crate::kvpool::PAGE_TOKENS) {
+            self.m.ensure_pages(self.h, slot, sp)?;
+            let tail_pg = *self.m.slot_pages_snapshot(slot).get(sp / crate::kvpool::PAGE_TOKENS).context("recompute snap missing tail page")?;
+            let tb = self.snaps[i].tail_kv.as_ref().context("missing snapshot tail buffer")?.ptr;
+            self.m.copy_page_buf(self.h, tail_pg, tb, false)?;
+        }
+        self.snap_copy_slot(i, slot, false)?;
+        self.snaps[i].used = self.clock;
+        Ok(sp)
+    }
+
+    fn swap_out_slot(&mut self, slots: &mut [Option<ActiveSlot>], v: usize, slot0_in_spec: &mut bool,
+                     swap_out_count: &mut u64, recompute_count: &mut u64, bspec: Option<&mut BatchSpec>) -> Result<()> {
+        if v == 0 && *slot0_in_spec {
+            self.exit_slot0_spec(slots, slot0_in_spec)?;
+        }
+        if let Some(bs) = bspec {
+            bs.sync_slot_bank0(self.m, self.h, v)?;
+        }
+        let (seq, prompt_len, prev_phase, was_mtp_valid) = match slots[v].as_mut() {
+            Some(sl) if sl.prepared && !sl.is_swapped() => {
+                let prev = std::mem::replace(&mut sl.phase, SlotPhase::EvalLast);
+                (sl.seq.clone(), sl.resp.req.prompt.len(), prev, sl.mtp_valid)
+            }
+            _ => return Ok(()),
+        };
+        let (resume, is_recomputing, valid_vram_len) = match prev_phase {
+            SlotPhase::Prefilling { at, cuts, cut_idx } => (ResumePhase::Prefilling { at, cuts, cut_idx }, false, seq.len()),
+            SlotPhase::EvalLast => (ResumePhase::EvalLast, false, seq.len()),
+            SlotPhase::Decoding { pending } => (ResumePhase::Decoding { pending }, false, seq.len()),
+            SlotPhase::Recomputing { at, resume } => (*resume, true, at),
+            SlotPhase::SwappedOut { .. } => unreachable!(),
+        };
+        let seq_len = seq.len();
+        let min_resume_pages = prompt_len.max(seq_len + 1).min(self.m.ctx).div_ceil(crate::kvpool::PAGE_TOKENS);
+        let kv_regions = if !is_recomputing && seq_len > 0 { self.m.kv_regions_slot(v, seq_len) } else { vec![] };
+        let state_regions = if !is_recomputing && seq_len > 0 { self.m.state_regions_slot(v) } else { vec![] };
+        let kv_bytes: usize = kv_regions.iter().map(|r| r.1).sum();
+        let state_bytes: usize = state_regions.iter().map(|r| r.1).sum();
+        let need_hpages = (kv_bytes + state_bytes).div_ceil(HPAGE);
+        let use_host_ram = !is_recomputing && seq_len > 0 && need_hpages > 0 && need_hpages <= self.reclaimable_host_pages();
+        if use_host_ram {
+            let t0 = Instant::now();
+            let pages = self.take_pages(need_hpages)?;
+            let mut regions = kv_regions;
+            regions.extend(state_regions);
+            let copy_res = (|| -> Result<()> {
+                for (dp, hp, n) in self.pages_pieces(&pages, &regions)? {
+                    self.h.d2h_async(hp, dp, n)?;
+                }
+                self.h.stream_sync()
+            })();
+            if let Err(err) = copy_res {
+                self.hfree.extend(pages);
+                return Err(err);
+            }
+            self.m.register_full_pages(v, &seq);
+            self.m.reset_slot(self.h, v)?;
+            self.clock += 1;
+            let sl = slots[v].as_mut().unwrap();
+            sl.mtp_valid = false;
+            sl.phase = SlotPhase::SwappedOut {
+                backing: SwapBacking::HostRam { pages, kv_bytes, state_bytes, mtp_valid: was_mtp_valid },
+                resume: Box::new(resume),
+                min_resume_pages,
+                swapped_at: self.clock,
+            };
+            *swap_out_count += 1;
+            if self.log {
+                println!("swap out(slot {v}): {seq_len} tokens -> host RAM ({} MB, {need_hpages} pages) in {:.1} ms",
+                         need_hpages * HPAGE >> 20, t0.elapsed().as_secs_f64() * 1e3);
+            }
+        } else {
+            if valid_vram_len >= crate::kvpool::PAGE_TOKENS {
+                self.m.register_full_pages(v, &seq[..valid_vram_len]);
+            }
+            self.m.reset_slot(self.h, v)?;
+            self.clock += 1;
+            let sl = slots[v].as_mut().unwrap();
+            sl.mtp_valid = false;
+            sl.phase = SlotPhase::SwappedOut {
+                backing: SwapBacking::Recompute,
+                resume: Box::new(resume),
+                min_resume_pages,
+                swapped_at: self.clock,
+            };
+            *swap_out_count += 1;
+            *recompute_count += 1;
+            if self.log {
+                println!("swap out(slot {v}): {seq_len} tokens -> recompute fallback");
+            }
+        }
+        Ok(())
+    }
+
+    fn swap_in_slot(&mut self, slots: &mut [Option<ActiveSlot>], s: usize, swap_in_count: &mut u64) -> Result<()> {
+        let (backing, resume, seq, samp_cfg) = match slots[s].as_mut() {
+            Some(sl) if sl.is_swapped() => {
+                let ph = std::mem::replace(&mut sl.phase, SlotPhase::EvalLast);
+                match ph {
+                    SlotPhase::SwappedOut { backing, resume, .. } => (backing, resume, sl.seq.clone(), sl.resp.req.samp),
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Ok(()),
+        };
+        let seq_len = seq.len();
+        match backing {
+            SwapBacking::HostRam { pages, kv_bytes, state_bytes, mtp_valid } => {
+                let t0 = Instant::now();
+                let restore_res = (|| -> Result<()> {
+                    self.m.reset_slot(self.h, s)?;
+                    if seq_len > 0 {
+                        self.m.ensure_pages(self.h, s, seq_len)?;
+                    }
+                    let mut regions = if seq_len > 0 { self.m.kv_regions_slot(s, seq_len) } else { vec![] };
+                    let sregs = if seq_len > 0 { self.m.state_regions_slot(s) } else { vec![] };
+                    let kvb: usize = regions.iter().map(|r| r.1).sum();
+                    let stb: usize = sregs.iter().map(|r| r.1).sum();
+                    if kvb != kv_bytes || stb != state_bytes {
+                        bail!("swap in(slot {s}): mismatch {kvb} + {stb} != {kv_bytes} + {state_bytes}");
+                    }
+                    regions.extend(sregs);
+                    for (dp, hp, n) in self.pages_pieces(&pages, &regions)? {
+                        self.h.h2d_async(dp, hp, n)?;
+                    }
+                    self.h.stream_sync()
+                })();
+                self.hfree.extend(pages);
+                restore_res?;
+                if seq_len >= crate::kvpool::PAGE_TOKENS {
+                    self.m.register_full_pages(s, &seq);
+                }
+                let samp_on = self.m.set_sampling_slot(self.h, s, &samp_cfg)?;
+                if samp_on && matches!(*resume, ResumePhase::Decoding { .. }) {
+                    self.m.set_hist_slot(self.h, s, &seq)?;
+                }
+                let sl = slots[s].as_mut().unwrap();
+                sl.samp = samp_on;
+                sl.mtp_valid = mtp_valid && self.m.has_mtp();
+                sl.phase = resume.into_phase();
+                *swap_in_count += 1;
+                if self.log {
+                    println!("swap in(slot {s}): restored {seq_len} tokens from host RAM in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            SwapBacking::Recompute => {
+                self.m.reset_slot(self.h, s)?;
+                let reused = if seq_len > 0 { self.restore_prefix_recompute(s, &seq)? } else { 0 };
+                if reused >= seq_len {
+                    let samp_on = self.m.set_sampling_slot(self.h, s, &samp_cfg)?;
+                    if samp_on && matches!(*resume, ResumePhase::Decoding { .. }) {
+                        self.m.set_hist_slot(self.h, s, &seq)?;
+                    }
+                    let sl = slots[s].as_mut().unwrap();
+                    sl.samp = samp_on;
+                    sl.mtp_valid = self.m.has_mtp();
+                    sl.phase = resume.into_phase();
+                } else {
+                    let sl = slots[s].as_mut().unwrap();
+                    sl.mtp_valid = false;
+                    sl.phase = SlotPhase::Recomputing { at: reused, resume };
+                }
+                *swap_in_count += 1;
+                if self.log {
+                    println!("swap in(slot {s}): recompute from {reused}/{seq_len} tokens");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_multi(&mut self, jrx: &Receiver<Job>, np: usize, prefill_chunk: usize, mut bdec: BatchDecoder, mut bspec: Option<BatchSpec>) -> Result<()> {
+        let mut slots: Vec<Option<ActiveSlot>> = (0..np).map(|_| None).collect();
+        let mut pending: VecDeque<Job> = VecDeque::new();
+        let mut slot0_in_spec = false;
+        let mut batch_hist = [0u64; 5];
+        let (mut swap_out_count, mut swap_in_count, mut recompute_count) = (0u64, 0u64, 0u64);
+        let mut last_pub = Instant::now();
+        publish_telemetry(self, &slots, slot0_in_spec, swap_out_count, swap_in_count, recompute_count, &batch_hist);
+
+        loop {
+            check_stop_sig(&mut self.dv);
+            let idle = slots.iter().all(|s| s.is_none()) && pending.is_empty();
+            if idle {
+                match jrx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(j) => {
+                        self.sh.queued.fetch_sub(1, Ordering::SeqCst);
+                        pending.push_back(j);
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            while let Ok(j) = jrx.try_recv() {
+                self.sh.queued.fetch_sub(1, Ordering::SeqCst);
+                pending.push_back(j);
+            }
+
+            // Handle admin jobs & cancellations first
+            let mut deferred = VecDeque::new();
+            while let Some(job) = pending.pop_front() {
+                if job.kind == Kind::Prof {
+                    job.tx.send(Out::Done(501, err_of(501, "live /profile is not supported for Qwen4"))).ok();
+                    continue;
+                }
+                if matches!(job.kind, Kind::DvReload | Kind::DvReset) {
+                    if slot0_in_spec {
+                        let _ = self.exit_slot0_spec(&mut slots, &mut slot0_in_spec);
+                    }
+                    let (code, body) = self.dv_admin(job.kind, &job.body);
+                    job.tx.send(Out::Done(code, body)).ok();
+                    continue;
+                }
+                if job.cancel.load(Ordering::SeqCst) {
+                    let queue_ms = job.t_in.elapsed().as_secs_f64() * 1e3;
+                    self.n_cancel += 1;
+                    self.sh.stats.push(stats::Rec::new(kind_name(job.kind), 200, true, queue_ms, queue_ms, "", stats::GenRec::default()));
+                    continue;
+                }
+                deferred.push_back(job);
+            }
+            pending = deferred;
+
+            // Check cancellations of active slots
+            let mut state_changed = false;
+            for s in 0..np {
+                if slots[s].as_ref().map(|sl| sl.cancel.load(Ordering::SeqCst)).unwrap_or(false) {
+                    self.finish_slot(&mut slots, s, "cancelled", &mut slot0_in_spec, bspec.as_mut())?;
+                    state_changed = true;
+                }
+            }
+
+            // Resume SwappedOut slots BEFORE admitting new pending jobs
+            loop {
+                let any_resident = slots.iter().any(|x| x.as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+                let headroom = if any_resident { 4 } else { 0 };
+                let next_swapped = (0..np).filter_map(|s| {
+                    let sl = slots[s].as_ref()?;
+                    match &sl.phase {
+                        SlotPhase::SwappedOut { min_resume_pages, swapped_at, .. } => Some((*swapped_at, *min_resume_pages, s)),
+                        _ => None,
+                    }
+                }).min();
+                let Some((_, min_p, s)) = next_swapped else { break; };
+                if self.m.available_pages() >= min_p + headroom {
+                    if slot0_in_spec {
+                        self.exit_slot0_spec(&mut slots, &mut slot0_in_spec)?;
+                    }
+                    self.swap_in_slot(&mut slots, s, &mut swap_in_count)?;
+                    state_changed = true;
+                } else {
+                    break;
+                }
+            }
+
+            // Admit pending jobs into lowest idle slot (do not admit while any slot is SwappedOut)
+            let any_swapped = slots.iter().any(|x| x.as_ref().map(|sl| sl.is_swapped()).unwrap_or(false));
+            while !any_swapped {
+                let Some(s) = (0..np).find(|&i| slots[i].is_none()) else { break; };
+                let Some(job) = pending.pop_front() else { break; };
+                let cancel = job.cancel.clone();
+                let t_in = job.t_in;
+                let kind = job.kind;
+                let tx = job.tx.clone();
+                let mut slot_ftc = false;
+                let prep = SlotResponder::prepare(kind, &job.body, &self.sh, self.tk, job.tx, &mut |b| {
+                    let (cs, ftc) = self.chat_setup_slot(b)?;
+                    slot_ftc = ftc;
+                    Ok(cs)
+                });
+                let resp = match prep {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let (code, body) = match err.downcast_ref::<ReqError>() {
+                            Some(re) => {
+                                let mut v = json!({"error": {"code": re.code, "message": re.msg, "type": re.ty}});
+                                if let Value::Object(x) = &re.extra { for (k, val) in x { v["error"][k] = val.clone(); } }
+                                (re.code, v.to_string())
+                            }
+                            None => (500, err_of(500, &format!("{err:#}"))),
+                        };
+                        tx.send(Out::Done(code, body)).ok();
+                        let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                        self.sh.stats.push(stats::Rec::new(kind_name(kind), code, false, ms, ms, "", stats::GenRec::default()));
+                        continue;
+                    }
+                };
+                let p = resp.req.prompt.len();
+                if p == 0 {
+                    tx.send(Out::Done(400, err_of(400, "empty prompt"))).ok();
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
+                    continue;
+                }
+                if p >= self.m.ctx {
+                    let msg = format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", self.m.ctx);
+                    let mut v = json!({"error": {"code": 400, "message": msg, "type": "exceed_context_size_error", "n_prompt_tokens": p, "n_ctx": self.m.ctx}});
+                    tx.send(Out::Done(400, v.to_string())).ok();
+                    let _ = &mut v;
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
+                    continue;
+                }
+                if let Some(&bad_id) = resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) {
+                    tx.send(Out::Done(400, err_of(400, &format!("invalid token id {bad_id} in prompt")))).ok();
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
+                    continue;
+                }
+                if (p + 1).div_ceil(crate::kvpool::PAGE_TOKENS) > self.m.total_pages() {
+                    tx.send(Out::Done(503, err_of(503, "insufficient KV pool capacity"))).ok();
+                    let ms = t_in.elapsed().as_secs_f64() * 1e3;
+                    self.sh.stats.push(stats::Rec::new(kind_name(kind), 503, false, ms, ms, "", stats::GenRec::default()));
+                    continue;
+                }
+                let any_resident = slots.iter().any(|x| x.as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+                if any_resident && self.m.available_pages() < 16 {
+                    self.sh.queued.fetch_add(1, Ordering::SeqCst);
+                    pending.push_front(Job { kind, body: job.body, tx, cancel, t_in });
+                    break;
+                }
+                if s > 0 && slot0_in_spec {
+                    self.exit_slot0_spec(&mut slots, &mut slot0_in_spec)?;
+                }
+                self.n_req += 1;
+                slots[s] = Some(ActiveSlot {
+                    kind, resp, cancel, t_in, t_req: t_in, t_gen: None, prep_ms: 0.0,
+                    save0: 0.0, snap0: 0.0, rest0: 0.0, hits0: [0; 4],
+                    prepared: false, reused: 0, samp: false, mtp_valid: false, force_tc: slot_ftc,
+                    seq: Vec::with_capacity(p + 16), out: Vec::new(), bytes: Vec::new(), probs: Vec::new(),
+                    n_probs_sent: 0, utf8: Utf8Inc::default(), stop_word: String::new(), stop_cut: None,
+                    rec: stats::GenRec::default(), draft_n: 0, draft_acc: 0,
+                    phase: SlotPhase::EvalLast,
+                });
+                state_changed = true;
+            }
+
+            if slots.iter().all(|s| s.is_none()) {
+                if state_changed || last_pub.elapsed() >= Duration::from_millis(100) {
+                    publish_telemetry(self, &slots, slot0_in_spec, swap_out_count, swap_in_count, recompute_count, &batch_hist);
+                    last_pub = Instant::now();
+                }
+                continue;
+            }
+
+            let other_resident = slots[1..].iter().any(|x| x.as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+            let solo_slot0 = slots[0].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false) && !other_resident;
+            let mut fatal_step: Option<anyhow::Error> = None;
+
+            let step_res = (|| -> Result<()> {
+                if solo_slot0 {
+                    if let Some(bs) = bspec.as_mut() { bs.sync_slot_bank0(self.m, self.h, 0)?; }
+                    if !slots[0].as_ref().unwrap().prepared {
+                        self.prepare_active_slot(&mut slots, 0)?;
+                        state_changed = true;
+                    }
+                    enum SoloAct { Prefill, Recompute, EvalLast, SpecDecode, PlainDecode }
+                    let act = match &slots[0].as_ref().unwrap().phase {
+                        SlotPhase::Prefilling {..} => SoloAct::Prefill,
+                        SlotPhase::Recomputing {..} => SoloAct::Recompute,
+                        SlotPhase::EvalLast => SoloAct::EvalLast,
+                        SlotPhase::Decoding {..} => if self.spec.is_some() && slots[0].as_ref().unwrap().mtp_valid {
+                            SoloAct::SpecDecode
+                        } else {
+                            SoloAct::PlainDecode
+                        },
+                        SlotPhase::SwappedOut {..} => unreachable!(),
+                    };
+                    match act {
+                        SoloAct::Prefill => {
+                            let (prompt, at, cuts, cut_idx) = {
+                                let sl = slots[0].as_ref().unwrap();
+                                match &sl.phase {
+                                    SlotPhase::Prefilling { at, cuts, cut_idx } => (sl.resp.req.prompt.clone(), *at, cuts.clone(), *cut_idx),
+                                    _ => unreachable!(),
+                                }
+                            };
+                            let p = prompt.len();
+                            let (target, kind_opt) = if cut_idx < cuts.len() { (cuts[cut_idx].0, Some(cuts[cut_idx].1)) } else { (p - 1, None) };
+                            let end = (at + 4 * self.ub.max(1)).min(target);
+                            self.m.prefill_b_slot(self.h, 0, at, &prompt[..at], &prompt[at..end], false, None, None)?;
+                            {
+                                let sl = slots[0].as_mut().unwrap();
+                                sl.seq.extend_from_slice(&prompt[at..end]);
+                                self.m.register_full_pages(0, &sl.seq);
+                                let next_idx = if end == target && kind_opt.is_some() { cut_idx + 1 } else { cut_idx };
+                                sl.phase = if end >= p - 1 {
+                                    SlotPhase::EvalLast
+                                } else {
+                                    SlotPhase::Prefilling { at: end, cuts, cut_idx: next_idx }
+                                };
+                            }
+                            if end == target {
+                                let kind = kind_opt.unwrap_or(SnapKind::End);
+                                self.take_snapshot_slot(0, &prompt[..end], kind)?;
+                                self.cur = prompt[..end].to_vec();
+                            }
+                        }
+                        SoloAct::Recompute => {
+                            let (seq, at, resume) = {
+                                let sl = slots[0].as_ref().unwrap();
+                                match &sl.phase {
+                                    SlotPhase::Recomputing { at, resume } => (sl.seq.clone(), *at, resume.clone()),
+                                    _ => unreachable!(),
+                                }
+                            };
+                            let target = seq.len();
+                            let end = (at + 4 * self.ub.max(1)).min(target);
+                            if end > at {
+                                self.m.prefill_b_slot(self.h, 0, at, &seq[..at], &seq[at..end], false, None, None)?;
+                                self.m.register_full_pages(0, &seq[..end]);
+                            }
+                            let samp_cfg = slots[0].as_ref().unwrap().resp.req.samp;
+                            if end >= target {
+                                let samp_on = self.m.set_sampling_slot(self.h, 0, &samp_cfg)?;
+                                if samp_on && matches!(*resume, ResumePhase::Decoding { .. }) {
+                                    self.m.set_hist_slot(self.h, 0, &seq)?;
+                                }
+                                let sl = slots[0].as_mut().unwrap();
+                                sl.samp = samp_on;
+                                sl.mtp_valid = false;
+                                sl.phase = resume.into_phase();
+                            } else {
+                                slots[0].as_mut().unwrap().phase = SlotPhase::Recomputing { at: end, resume };
+                            }
+                        }
+                        SoloAct::EvalLast => {
+                            let prompt = slots[0].as_ref().unwrap().resp.req.prompt.clone();
+                            let p = prompt.len();
+                            let samp = slots[0].as_ref().unwrap().samp;
+                            let n_probs = slots[0].as_ref().unwrap().resp.req.n_probs;
+                            if last_dec_on() {
+                                self.m.set_pos(self.h, p - 1)?;
+                                self.m.set_token(self.h, prompt[p - 1])?;
+                                self.dec.step(self.m, self.h, &prompt)?;
+                                if self.m.has_mtp() { self.m.ingest_last_tok(self.h, prompt[p - 1], p - 1)?; } else { self.h.stream_sync()?; }
+                            } else {
+                                self.m.prefill_b_slot(self.h, 0, p - 1, &prompt[..p - 1], &prompt[p - 1..], true, None, None)?;
+                            }
+                            let mut first = if samp { self.m.sample_first_slot(self.h, 0, &prompt)? } else { self.m.read_i32(self.h, "tok")? };
+                            let mut row0: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.logits(self.h)?) } else { None };
+                            {
+                                let sl = slots[0].as_mut().unwrap();
+                                sl.seq = prompt.clone();
+                                self.m.register_full_pages(0, &sl.seq);
+                                sl.prep_ms = sl.t_req.elapsed().as_secs_f64() * 1e3;
+                                sl.t_gen = Some(Instant::now());
+                                if std::mem::take(&mut sl.force_tc) {
+                                    if let Some(g) = sl.resp.grammar.as_ref() {
+                                        if first != self.k.tc as i32 && g.allows(&self.gv, self.k.tc as i32) {
+                                            first = self.k.tc as i32;
+                                            self.m.set_token(self.h, first)?;
+                                            self.n_fixups += 1;
+                                        }
+                                    }
+                                }
+                                if let Some(g) = sl.resp.grammar.as_mut() {
+                                    if !g.allows(&self.gv, first) {
+                                        if row0.is_none() && !samp { row0 = Some(self.m.logits(self.h)?); }
+                                        let r0 = row0.clone();
+                                        let bits = g.mask(&self.gv);
+                                        self.n_fixups += 1;
+                                        first = if samp {
+                                            if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                            self.m.masked_sample_slot(self.h, 0, None, &bits, p)?
+                                        } else {
+                                            masked_argmax(r0.as_ref().unwrap(), &bits).context("tool-call grammar allows no token")?
+                                        };
+                                        self.m.set_token(self.h, first)?;
+                                    }
+                                    g.accept(&self.gv, first)?;
+                                }
+                                if n_probs > 0 { sl.probs.push(row_probs(row0.as_ref().unwrap(), first, n_probs)); }
+                            }
+                            if self.dv_prompt {
+                                if let Some(sp) = self.spec.as_mut() { self.m.draft_head_prompt(self.h, sp.dh.as_mut(), &prompt)?; }
+                            }
+                            self.cur = prompt;
+                            let sl = slots[0].as_mut().unwrap();
+                            let fin = process_emitted(sl, &[first], self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, 0);
+                            if let Some(f) = fin {
+                                self.finish_slot(&mut slots, 0, f, &mut slot0_in_spec, bspec.as_mut())?;
+                                state_changed = true;
+                            } else {
+                                sl.phase = SlotPhase::Decoding { pending: first };
+                                sl.mtp_valid = self.spec.is_some();
+                                state_changed = true;
+                            }
+                        }
+                        SoloAct::SpecDecode => {
+                            let (pending_tok, n_probs, seq_snap, delay_ms) = {
+                                let sl = slots[0].as_ref().unwrap();
+                                match sl.phase {
+                                    SlotPhase::Decoding { pending } => (pending, sl.resp.req.n_probs, sl.seq.clone(), sl.resp.req.test_delay_ms),
+                                    _ => unreachable!(),
+                                }
+                            };
+                            if delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+                            if !slot0_in_spec {
+                                self.m.set_token(self.h, pending_tok)?;
+                                self.m.set_pos(self.h, seq_snap.len())?;
+                                self.m.spec_start(self.h)?;
+                                if let Some(sp) = self.spec.as_mut() {
+                                    sp.reset();
+                                    sp.pol.reset_stats();
+                                    sp.gather_us.clear();
+                                }
+                                self.dec.clear();
+                                slot0_in_spec = true;
+                            }
+                            let (em, mut nx, nd, last_ng) = {
+                                let sp = self.spec.as_mut().unwrap();
+                                let (em, nx) = sp.round(self.m, self.h, &seq_snap, pending_tok, None)?;
+                                (em, nx, sp.last_nd, sp.last_ng)
+                            };
+                            let n = em.len() - 1;
+                            let mut new_emit = vec![];
+                            let mut committed = em.len();
+                            let mut rows: Vec<Vec<f32>> = vec![];
+                            if n_probs > 0 { for k in 0..=n { rows.push(self.m.verify_logits(self.h, k)?); } }
+                            let row = |k: usize, rows: &Vec<Vec<f32>>| -> Result<Vec<f32>> {
+                                if k < rows.len() { Ok(rows[k].clone()) } else { self.m.verify_logits(self.h, k) }
+                            };
+                            let samp = slots[0].as_ref().unwrap().samp;
+                            let mut fixups = 0u64;
+                            let mut rollbacks = 0u64;
+                            let mut fin = None;
+                            {
+                                let sl = slots[0].as_mut().unwrap();
+                                sl.rec.sp.round(last_ng, nd, n);
+                                let mut done_gram = false;
+                                if let Some(g) = sl.resp.grammar.as_mut() {
+                                    for k in 1..=n {
+                                        if g.allows(&self.gv, em[k]) {
+                                            g.accept(&self.gv, em[k])?;
+                                            new_emit.push(em[k]);
+                                            if g.g.finished() { committed = k + 1; done_gram = true; break; }
+                                            continue;
+                                        }
+                                        let t = if samp {
+                                            let bits = g.mask(&self.gv);
+                                            fixups += 1;
+                                            if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                            self.m.masked_sample_slot(self.h, 0, Some(k - 1), &bits, sl.seq.len() + k)?
+                                        } else {
+                                            let rk = row(k - 1, &rows)?;
+                                            let bits = g.mask(&self.gv);
+                                            fixups += 1;
+                                            masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?
+                                        };
+                                        self.m.spec_fixup(self.h, nd, n, k - 1, t)?;
+                                        rollbacks += 1;
+                                        g.accept(&self.gv, t)?;
+                                        new_emit.push(t);
+                                        committed = k; nx = t; done_gram = true;
+                                        break;
+                                    }
+                                    if !done_gram {
+                                        if !g.allows(&self.gv, nx) {
+                                            let bits = g.mask(&self.gv);
+                                            fixups += 1;
+                                            nx = if samp {
+                                                if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                                self.m.masked_sample_slot(self.h, 0, Some(n), &bits, sl.seq.len() + n + 1)?
+                                            } else {
+                                                let rn = row(n, &rows)?;
+                                                masked_argmax(&rn, &bits).context("tool-call grammar allows no token")?
+                                            };
+                                            self.m.spec_fixup(self.h, nd, n, n, nx)?;
+                                        }
+                                        g.accept(&self.gv, nx)?;
+                                        new_emit.push(nx);
+                                    }
+                                } else {
+                                    new_emit.extend_from_slice(&em[1..]);
+                                    new_emit.push(nx);
+                                }
+                                if n_probs > 0 {
+                                    for (j, &t) in new_emit.iter().enumerate() { sl.probs.push(row_probs(&rows[j.min(n)], t, n_probs)); }
+                                }
+                                sl.seq.extend_from_slice(&em[..committed]);
+                                self.m.register_full_pages(0, &sl.seq);
+                                fin = process_emitted(sl, &new_emit, self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, 0).or(fin);
+                            }
+                            self.n_fixups += fixups;
+                            self.n_rollbacks += rollbacks;
+                            if let Some(f) = fin {
+                                self.finish_slot(&mut slots, 0, f, &mut slot0_in_spec, bspec.as_mut())?;
+                                state_changed = true;
+                            } else {
+                                slots[0].as_mut().unwrap().phase = SlotPhase::Decoding { pending: nx };
+                            }
+                        }
+                        SoloAct::PlainDecode => {
+                            // Single slot whose MTP cache is invalid (returned from S>=2) -> step via BatchDecoder(B=1)
+                            let mut req_tok = 0i32;
+                            let mut req_pos = 0usize;
+                            let mut req_samp = false;
+                            {
+                                let sl = slots[0].as_mut().unwrap();
+                                if sl.resp.req.test_delay_ms > 0 { std::thread::sleep(Duration::from_millis(sl.resp.req.test_delay_ms)); }
+                                if let SlotPhase::Decoding { pending } = sl.phase {
+                                    sl.seq.push(pending);
+                                    req_tok = pending;
+                                    req_pos = sl.seq.len() - 1;
+                                    req_samp = sl.samp;
+                                }
+                            }
+                            let seq_ref = &slots[0].as_ref().unwrap().seq;
+                            let mut nxt = bdec.step(self.m, self.h, &[BatchSlotReq { slot: 0, tok: req_tok, pos: req_pos, seq: seq_ref, sampled: req_samp }])?;
+                            batch_hist[1] += 1;
+                            let mut tok = nxt.pop().unwrap();
+                            let n_probs = slots[0].as_ref().unwrap().resp.req.n_probs;
+                            let mut row: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.verify_logits(self.h, 0)?) } else { None };
+                            let mut fixups = 0u64;
+                            let fin = {
+                                let sl = slots[0].as_mut().unwrap();
+                                if sl.seq.len().is_multiple_of(64) { self.m.register_full_pages(0, &sl.seq); }
+                                if let Some(g) = sl.resp.grammar.as_mut() {
+                                    if !g.allows(&self.gv, tok) {
+                                        fixups += 1;
+                                        tok = if req_samp {
+                                            let bits = g.mask(&self.gv);
+                                            if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                            self.m.masked_sample_slot(self.h, 0, Some(0), &bits, sl.seq.len())?
+                                        } else {
+                                            let r1 = if let Some(ref rw) = row { rw.clone() } else { self.m.verify_logits(self.h, 0)? };
+                                            let bits = g.mask(&self.gv);
+                                            masked_argmax(&r1, &bits).context("tool-call grammar allows no token")?
+                                        };
+                                    }
+                                    g.accept(&self.gv, tok)?;
+                                }
+                                if let Some(ref rw) = row { sl.probs.push(row_probs(rw, tok, n_probs)); }
+                                process_emitted(sl, &[tok], self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, 0)
+                            };
+                            self.n_fixups += fixups;
+                            if let Some(f) = fin {
+                                self.finish_slot(&mut slots, 0, f, &mut slot0_in_spec, bspec.as_mut())?;
+                                state_changed = true;
+                            } else {
+                                slots[0].as_mut().unwrap().phase = SlotPhase::Decoding { pending: tok };
+                            }
+                        }
+                    }
+                } else {
+                    // Multi-slot path
+                    if slot0_in_spec {
+                        self.exit_slot0_spec(&mut slots, &mut slot0_in_spec)?;
+                    }
+                    // 1) Pick Prefilling, Recomputing, or unprepared slot with smallest remaining tokens (SRPF)
+                    let any_dec = slots.iter().flatten().any(|sl| {
+                        sl.prepared && !sl.is_swapped() && matches!(sl.phase, SlotPhase::EvalLast | SlotPhase::Decoding {..})
+                    });
+                    let prefill_s = (0..np).filter_map(|s| {
+                        let sl = slots[s].as_ref()?;
+                        if sl.is_swapped() { return None; }
+                        let rem = if !sl.prepared {
+                            sl.resp.req.prompt.len()
+                        } else {
+                            match &sl.phase {
+                                SlotPhase::Prefilling { at, .. } => sl.resp.req.prompt.len().saturating_sub(1).saturating_sub(*at),
+                                SlotPhase::Recomputing { at, .. } => sl.seq.len().saturating_sub(*at),
+                                _ => return None,
+                            }
+                        };
+                        Some((rem, s))
+                    }).min().map(|x| x.1);
+
+                    if let Some(ps) = prefill_s {
+                        if !slots[ps].as_ref().unwrap().prepared {
+                            let any_other_resident = (0..np).any(|i| i != ps && slots[i].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+                            if self.m.available_pages() < 16 && any_other_resident && !any_dec {
+                                while self.m.available_pages() < 16 {
+                                    let Some(v) = self.pick_victim_slot(&slots, Some(ps)) else { break; };
+                                    self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                    state_changed = true;
+                                }
+                            }
+                            if self.m.available_pages() >= 16 || !any_other_resident {
+                                self.prepare_active_slot(&mut slots, ps)?;
+                                state_changed = true;
+                            }
+                        }
+                        if slots[ps].as_ref().map(|sl| sl.prepared && !sl.is_swapped()).unwrap_or(false) {
+                            enum PfKind {
+                                Prefill { prompt: Vec<i32>, at: usize, cuts: Vec<(usize, SnapKind)>, cut_idx: usize },
+                                Recompute { seq: Vec<i32>, at: usize, resume: Box<ResumePhase> },
+                            }
+                            let work = match &slots[ps].as_ref().unwrap().phase {
+                                SlotPhase::Prefilling { at, cuts, cut_idx } => Some(PfKind::Prefill {
+                                    prompt: slots[ps].as_ref().unwrap().resp.req.prompt.clone(),
+                                    at: *at,
+                                    cuts: cuts.clone(),
+                                    cut_idx: *cut_idx,
+                                }),
+                                SlotPhase::Recomputing { at, resume } => Some(PfKind::Recompute {
+                                    seq: slots[ps].as_ref().unwrap().seq.clone(),
+                                    at: *at,
+                                    resume: resume.clone(),
+                                }),
+                                _ => None,
+                            };
+                            if let Some(w) = work {
+                                let chunk = if any_dec { prefill_chunk } else { self.ub.max(1) };
+                                let (end, need) = match &w {
+                                    PfKind::Prefill { prompt, at, cuts, cut_idx } => {
+                                        let p = prompt.len();
+                                        let target = if *cut_idx < cuts.len() { cuts[*cut_idx].0 } else { p - 1 };
+                                        let end = (*at + chunk).min(target);
+                                        let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
+                                        (end, need)
+                                    }
+                                    PfKind::Recompute { seq, at, .. } => {
+                                        let end = (*at + chunk).min(seq.len());
+                                        let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
+                                        (end, need)
+                                    }
+                                };
+                                if need > self.m.available_pages() {
+                                    let any_other_resident = (0..np).any(|i| i != ps && slots[i].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false));
+                                    if self.m.slot_page_counts(ps).0 > 0 && any_other_resident {
+                                        self.swap_out_slot(&mut slots, ps, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                        state_changed = true;
+                                    } else {
+                                        while need > self.m.available_pages() {
+                                            let Some(v) = self.pick_victim_slot(&slots, Some(ps)) else { break; };
+                                            self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                            state_changed = true;
+                                        }
+                                    }
+                                }
+                                if slots[ps].as_ref().map(|sl| !sl.is_swapped()).unwrap_or(false) && need <= self.m.available_pages() {
+                                    match w {
+                                        PfKind::Prefill { prompt, at, cuts, cut_idx } => {
+                                            let p = prompt.len();
+                                            let (target, kind_opt) = if cut_idx < cuts.len() { (cuts[cut_idx].0, Some(cuts[cut_idx].1)) } else { (p - 1, None) };
+                                            if end > at {
+                                                self.m.prefill_b_slot(self.h, ps, at, &prompt[..at], &prompt[at..end], false, None, None)?;
+                                            }
+                                            {
+                                                let sl = slots[ps].as_mut().unwrap();
+                                                sl.seq.extend_from_slice(&prompt[at..end]);
+                                                self.m.register_full_pages(ps, &sl.seq);
+                                                let next_idx = if end == target && kind_opt.is_some() { cut_idx + 1 } else { cut_idx };
+                                                sl.phase = if end >= p - 1 {
+                                                    SlotPhase::EvalLast
+                                                } else {
+                                                    SlotPhase::Prefilling { at: end, cuts, cut_idx: next_idx }
+                                                };
+                                            }
+                                            if end == target {
+                                                let kind = kind_opt.unwrap_or(SnapKind::End);
+                                                self.take_snapshot_slot(ps, &prompt[..end], kind)?;
+                                                self.cur = prompt[..end].to_vec();
+                                            }
+                                        }
+                                        PfKind::Recompute { seq, at, resume } => {
+                                            let target = seq.len();
+                                            if end > at {
+                                                self.m.prefill_b_slot(self.h, ps, at, &seq[..at], &seq[at..end], false, None, None)?;
+                                                self.m.register_full_pages(ps, &seq[..end]);
+                                            }
+                                            if end >= target {
+                                                let samp_cfg = slots[ps].as_ref().unwrap().resp.req.samp;
+                                                let samp_on = self.m.set_sampling_slot(self.h, ps, &samp_cfg)?;
+                                                if samp_on && matches!(*resume, ResumePhase::Decoding { .. }) {
+                                                    self.m.set_hist_slot(self.h, ps, &seq)?;
+                                                }
+                                                let sl = slots[ps].as_mut().unwrap();
+                                                sl.samp = samp_on;
+                                                sl.mtp_valid = self.m.has_mtp();
+                                                sl.phase = resume.into_phase();
+                                            } else {
+                                                slots[ps].as_mut().unwrap().phase = SlotPhase::Recomputing { at: end, resume };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) Simultaneous batched decode / speculative verify across ALL prepared EvalLast + Decoding slots
+                    let mut dec_slots: Vec<usize> = Vec::with_capacity(np);
+                    for s in 0..np {
+                        let Some(sl) = slots[s].as_ref() else { continue; };
+                        if !sl.prepared || sl.is_swapped() { continue; }
+                        if matches!(sl.phase, SlotPhase::EvalLast | SlotPhase::Decoding {..}) {
+                            dec_slots.push(s);
+                        }
+                    }
+                    let (mut spec_slots, plain_slots): (Vec<usize>, Vec<usize>) = dec_slots.iter().copied().partition(|&s| {
+                        let sl = slots[s].as_ref().unwrap();
+                        matches!(sl.phase, SlotPhase::Decoding { .. }) && sl.mtp_valid
+                    });
+                    let max_cli = self.spec.as_ref().map(|s| s.nd).unwrap_or(0).min(2);
+                    let mut ran_bspec = false;
+                    if bspec.is_some() && plain_slots.is_empty() && spec_slots.len() >= 2 && max_cli >= 1 {
+                        let max_bmax = (Spec4::BMAX / spec_slots.len()).saturating_sub(1).min(2);
+                        let def_nd = if spec_slots.len() == 2 { 2 } else { 1 };
+                        let mut nd_batch = batch_mtp_nd().unwrap_or(def_nd).min(max_bmax).min(max_cli);
+                        for &s in &spec_slots {
+                            let avail = self.m.ctx.saturating_sub(slots[s].as_ref().unwrap().seq.len() + 1);
+                            nd_batch = nd_batch.min(avail);
+                        }
+                        if nd_batch >= 1 {
+                            let calc_spec_need = |ss: &[usize], sls: &[Option<ActiveSlot>], nd_v: usize| -> usize {
+                                ss.iter().map(|&s| {
+                                    let sl = sls[s].as_ref().unwrap();
+                                    (sl.seq.len() + 1 + nd_v).div_ceil(crate::kvpool::PAGE_TOKENS)
+                                        .saturating_sub(self.m.slot_page_counts(s).0)
+                                }).sum()
+                            };
+                            while !spec_slots.is_empty() && calc_spec_need(&spec_slots, &slots, nd_batch) > self.m.available_pages() {
+                                if nd_batch > 1 {
+                                    nd_batch = 1;
+                                    continue;
+                                }
+                                let Some(v) = self.pick_victim_slot(&slots, None) else { break; };
+                                self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                                spec_slots.retain(|&s| s != v);
+                                dec_slots.retain(|&s| s != v);
+                                state_changed = true;
+                            }
+                            if spec_slots.len() >= 2 && calc_spec_need(&spec_slots, &slots, nd_batch) <= self.m.available_pages() {
+                                let max_d = spec_slots.iter().map(|&s| slots[s].as_ref().unwrap().resp.req.test_delay_ms).max().unwrap_or(0);
+                                if max_d > 0 { std::thread::sleep(Duration::from_millis(max_d)); }
+                                let outs = {
+                                    let spec_reqs: Vec<BatchSpecReq> = spec_slots.iter().map(|&s| {
+                                        let sl = slots[s].as_ref().unwrap();
+                                        let SlotPhase::Decoding { pending } = sl.phase else { unreachable!() };
+                                        BatchSpecReq { slot: s, pending, pos: sl.seq.len(), hist: &sl.seq, sampled: sl.samp }
+                                    }).collect();
+                                    let dh = self.spec.as_ref().and_then(|s| s.dh.as_ref());
+                                    bspec.as_mut().unwrap().round(self.m, self.h, &spec_reqs, nd_batch, dh)?
+                                };
+                                batch_hist[spec_slots.len().min(4)] += 1;
+                                ran_bspec = true;
+                                for (&s, out) in spec_slots.iter().zip(outs.into_iter()) {
+                                    let n = out.nacc;
+                                    let tok_off = out.tok_off;
+                                    let mut nx = out.next;
+                                    let (n_probs, samp) = {
+                                        let sl = slots[s].as_ref().unwrap();
+                                        (sl.resp.req.n_probs, sl.samp)
+                                    };
+                                    let mut rows: Vec<Vec<f32>> = Vec::new();
+                                    if n_probs > 0 {
+                                        for k in 0..=n { rows.push(self.m.verify_logits(self.h, tok_off + k)?); }
+                                    }
+                                    let row = |k: usize, rows: &Vec<Vec<f32>>| -> Result<Vec<f32>> {
+                                        if k < rows.len() { Ok(rows[k].clone()) } else { self.m.verify_logits(self.h, tok_off + k) }
+                                    };
+                                    let mut new_emit = Vec::with_capacity(n + 1);
+                                    let mut committed = out.emitted.len();
+                                    let mut fixups = 0u64;
+                                    let mut rollbacks = 0u64;
+                                    let mut pending_fixup: Option<(usize, usize)> = None;
+                                    let fin = {
+                                        let sl = slots[s].as_mut().unwrap();
+                                        sl.rec.sp.round(false, nd_batch, n);
+                                        sl.draft_n += nd_batch as u64;
+                                        sl.draft_acc += n as u64;
+                                        let mut done_gram = false;
+                                        if let Some(g) = sl.resp.grammar.as_mut() {
+                                            for k in 1..=n {
+                                                if g.allows(&self.gv, out.emitted[k]) {
+                                                    g.accept(&self.gv, out.emitted[k])?;
+                                                    new_emit.push(out.emitted[k]);
+                                                    if g.g.finished() { committed = k + 1; done_gram = true; break; }
+                                                    continue;
+                                                }
+                                                let t = if samp {
+                                                    let bits = g.mask(&self.gv);
+                                                    fixups += 1;
+                                                    if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                                    self.m.masked_sample_slot(self.h, s, Some(tok_off + k - 1), &bits, sl.seq.len() + k)?
+                                                } else {
+                                                    let rk = row(k - 1, &rows)?;
+                                                    let bits = g.mask(&self.gv);
+                                                    fixups += 1;
+                                                    masked_argmax(&rk, &bits).context("tool-call grammar allows no token")?
+                                                };
+                                                pending_fixup = Some((n, k - 1));
+                                                rollbacks += 1;
+                                                g.accept(&self.gv, t)?;
+                                                new_emit.push(t);
+                                                committed = k;
+                                                nx = t;
+                                                done_gram = true;
+                                                break;
+                                            }
+                                            if !done_gram {
+                                                if !g.allows(&self.gv, nx) {
+                                                    let bits = g.mask(&self.gv);
+                                                    fixups += 1;
+                                                    nx = if samp {
+                                                        if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                                        self.m.masked_sample_slot(self.h, s, Some(tok_off + n), &bits, sl.seq.len() + n + 1)?
+                                                    } else {
+                                                        let rn = row(n, &rows)?;
+                                                        masked_argmax(&rn, &bits).context("tool-call grammar allows no token")?
+                                                    };
+                                                }
+                                                g.accept(&self.gv, nx)?;
+                                                new_emit.push(nx);
+                                            }
+                                        } else {
+                                            new_emit.extend_from_slice(&out.emitted[1..]);
+                                            new_emit.push(nx);
+                                        }
+                                        if n_probs > 0 {
+                                            for (j, &t) in new_emit.iter().enumerate() {
+                                                sl.probs.push(row_probs(&rows[j.min(n)], t, n_probs));
+                                            }
+                                        }
+                                        sl.seq.extend_from_slice(&out.emitted[..committed]);
+                                        self.m.register_full_pages(s, &sl.seq);
+                                        process_emitted(sl, &new_emit, self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, s)
+                                    };
+                                    self.n_fixups += fixups;
+                                    self.n_rollbacks += rollbacks;
+                                    if let Some((n_a, k_k)) = pending_fixup {
+                                        bspec.as_mut().unwrap().fixup_slot(self.m, self.h, s, n_a, k_k, samp)?;
+                                    }
+                                    if let Some(f) = fin {
+                                        self.finish_slot(&mut slots, s, f, &mut slot0_in_spec, bspec.as_mut())?;
+                                        state_changed = true;
+                                    } else {
+                                        slots[s].as_mut().unwrap().phase = SlotPhase::Decoding { pending: nx };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !ran_bspec {
+                        let calc_need = |ds: &[usize], sls: &[Option<ActiveSlot>]| -> usize {
+                            ds.iter().map(|&s| {
+                                let sl = sls[s].as_ref().unwrap();
+                                let next_len = match sl.phase {
+                                    SlotPhase::EvalLast => sl.resp.req.prompt.len(),
+                                    SlotPhase::Decoding { .. } => sl.seq.len() + 1,
+                                    _ => 0,
+                                };
+                                next_len.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(s).0)
+                            }).sum()
+                        };
+                        while !dec_slots.is_empty() && calc_need(&dec_slots, &slots) > self.m.available_pages() {
+                            let Some(v) = self.pick_victim_slot(&slots, None) else { break; };
+                            self.swap_out_slot(&mut slots, v, &mut slot0_in_spec, &mut swap_out_count, &mut recompute_count, bspec.as_mut())?;
+                            dec_slots.retain(|&s| s != v);
+                            state_changed = true;
+                        }
+                        if let Some(bs) = bspec.as_mut() {
+                            for &s in &dec_slots { bs.sync_slot_bank0(self.m, self.h, s)?; }
+                        }
+                        let mut was_eval: Vec<bool> = Vec::with_capacity(dec_slots.len());
+                        for &s in &dec_slots {
+                            let sl = slots[s].as_mut().unwrap();
+                            match sl.phase {
+                                SlotPhase::EvalLast => {
+                                    let p = sl.resp.req.prompt.len();
+                                    if sl.samp { self.m.set_hist_slot(self.h, s, &sl.resp.req.prompt[..p - 1])?; }
+                                    sl.seq.push(sl.resp.req.prompt[p - 1]);
+                                    was_eval.push(true);
+                                }
+                                SlotPhase::Decoding { pending } => {
+                                    sl.seq.push(pending);
+                                    was_eval.push(false);
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        if !dec_slots.is_empty() {
+                            let max_d = dec_slots.iter().map(|&s| slots[s].as_ref().unwrap().resp.req.test_delay_ms).max().unwrap_or(0);
+                            if max_d > 0 { std::thread::sleep(Duration::from_millis(max_d)); }
+                            let ingest_mtp = bspec.is_some();
+                            let nxt = {
+                                let reqs: Vec<BatchSlotReq> = dec_slots.iter().map(|&s| {
+                                    let sl = slots[s].as_ref().unwrap();
+                                    BatchSlotReq {
+                                        slot: s,
+                                        tok: *sl.seq.last().unwrap(),
+                                        pos: sl.seq.len() - 1,
+                                        seq: &sl.seq,
+                                        sampled: sl.samp,
+                                    }
+                                }).collect();
+                                bdec.step_opt(self.m, self.h, &reqs, ingest_mtp)?
+                            };
+                            batch_hist[dec_slots.len().min(4)] += 1;
+                            for (row_idx, &s) in dec_slots.iter().enumerate() {
+                                let is_ev = was_eval[row_idx];
+                                let mut tok = nxt[row_idx];
+                                let (n_probs, samp) = {
+                                    let sl = slots[s].as_ref().unwrap();
+                                    (sl.resp.req.n_probs, sl.samp)
+                                };
+                                let mut row: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.verify_logits(self.h, row_idx)?) } else { None };
+                                let mut fixups = 0u64;
+                                let fin = {
+                                    let sl = slots[s].as_mut().unwrap();
+                                    sl.mtp_valid = ingest_mtp && (is_ev || sl.mtp_valid);
+                                    if sl.seq.len().is_multiple_of(64) { self.m.register_full_pages(s, &sl.seq); }
+                                    if is_ev {
+                                        sl.prep_ms = sl.t_req.elapsed().as_secs_f64() * 1e3;
+                                        sl.t_gen = Some(Instant::now());
+                                        self.cur = sl.seq.clone();
+                                        if std::mem::take(&mut sl.force_tc) {
+                                            if let Some(g) = sl.resp.grammar.as_ref() {
+                                                if tok != self.k.tc as i32 && g.allows(&self.gv, self.k.tc as i32) {
+                                                    tok = self.k.tc as i32;
+                                                    fixups += 1;
+                                                }
+                                            }
+                                        }
+                                        state_changed = true;
+                                    }
+                                    if let Some(g) = sl.resp.grammar.as_mut() {
+                                        if !g.allows(&self.gv, tok) {
+                                            fixups += 1;
+                                            tok = if samp {
+                                                let bits = g.mask(&self.gv);
+                                                if !bits.iter().any(|&b| b != 0) { bail!("tool-call grammar allows no token"); }
+                                                self.m.masked_sample_slot(self.h, s, Some(row_idx), &bits, sl.seq.len())?
+                                            } else {
+                                                let rw = if let Some(ref r1) = row { r1.clone() } else { self.m.verify_logits(self.h, row_idx)? };
+                                                let bits = g.mask(&self.gv);
+                                                masked_argmax(&rw, &bits).context("tool-call grammar allows no token")?
+                                            };
+                                        }
+                                        g.accept(&self.gv, tok)?;
+                                    }
+                                    if let Some(ref rw) = row { sl.probs.push(row_probs(rw, tok, n_probs)); }
+                                    process_emitted(sl, &[tok], self.tk, &self.k, &self.eog, self.m.ctx, self.test_max_new, s)
+                                };
+                                self.n_fixups += fixups;
+                                if let Some(f) = fin {
+                                    self.finish_slot(&mut slots, s, f, &mut slot0_in_spec, bspec.as_mut())?;
+                                    state_changed = true;
+                                } else {
+                                    slots[s].as_mut().unwrap().phase = SlotPhase::Decoding { pending: tok };
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = step_res {
+                fatal_step = Some(err);
+            }
+            if let Some(err) = fatal_step {
+                self.n_err += 1;
+                println!("request error (multi-slot): {err:#}");
+                let body = err_of(500, &format!("{err:#}"));
+                for sl_opt in &mut slots {
+                    if let Some(mut sl) = sl_opt.take() {
+                        let freed_hp = sl.take_swap_hpages();
+                        if !freed_hp.is_empty() { self.hfree.extend(freed_hp); }
+                        sl.resp.tx.send(Out::Done(500, body.clone())).ok();
+                    }
+                }
+                self.sh.state.store(FATAL, Ordering::SeqCst);
+                println!("xtx serve: GPU unusable after the error, exiting (restart the container)");
+                std::thread::sleep(Duration::from_millis(500));
+                std::process::exit(3);
+            }
+
+            if state_changed || slots.iter().all(|s| s.is_none()) || last_pub.elapsed() >= Duration::from_millis(100) {
+                publish_telemetry(self, &slots, slot0_in_spec, swap_out_count, swap_in_count, recompute_count, &batch_hist);
+                last_pub = Instant::now();
+            }
+        }
+        bdec.destroy(self.h)?;
+        if let Some(bs) = bspec { bs.destroy(self.h)?; }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usize, ub: usize, cache_ram: usize, nsnap: usize, budget: usize,
-                    vram_limit: usize, nd: usize, log: bool, ac: AnchorCfg) -> Result<()> {
+                    vram_limit: usize, nd: usize, log: bool, ac: AnchorCfg, np: usize, kv_pool: usize, prefill_chunk: usize) -> Result<()> {
     // host prompt cache: large blocks always mmapped (no dynamic threshold), so a freed entry goes back to the OS and the
     // resident host memory follows the cache's own accounting (glibc M_MMAP_THRESHOLD = -3)
     extern "C" { fn mallopt(param: i32, value: i32) -> i32; }
@@ -621,9 +2220,9 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let defaults = sampling_defaults(a, &g);
     println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
-    let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
-        queued: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})),
-        stats: stats::Stats::new() });
+    let sh = Arc::new(Shared { tk: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
+        queued: AtomicUsize::new(0), active_slots: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, slots_info: Mutex::new(json!([])),
+        dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new() });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
     let listener = TcpListener::bind((host.as_str(), port)).with_context(|| format!("bind {host}:{port}"))?;
@@ -641,7 +2240,12 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let layers = opt(a, "--layers").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
-    let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0)?;
+    let multi_mode = !(np == 1 && kv_pool == ctx);
+    let m = if !multi_mode {
+        Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0)?
+    } else {
+        Q4::new_with_slots(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0, np, kv_pool)?
+    };
     let graphs = !m.stream && !flag(a, "--no-graph");
     let mut dec = Decoder::new(&m, &h, graphs)?;
     if last_dec_on() {
@@ -649,6 +2253,13 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         let ndg = dec.warmup(&m, &h)?;
         if ndg > 0 { println!("decode: pre-captured {ndg} hipGraphs in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
     }
+    let bdec = if multi_mode {
+        let mut bd = BatchDecoder::new(&m, &h, graphs)?;
+        let tw = Instant::now();
+        let nbg = bd.warmup(&m, &h)?;
+        if nbg > 0 { println!("batch decode: pre-captured {nbg} hipGraphs (np={np}) in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
+        Some(bd)
+    } else { None };
     let dv_prompt = crate::q4model::draft_prompt(a)?;
     let dvn: usize = match argv(a, &["--draft-vocab"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB").ok().filter(|s| !s.is_empty())) {
         Some(v) => v.parse().context("--draft-vocab / XTX_ARG_DRAFT_VOCAB")?,
@@ -704,11 +2315,23 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         println!("mtp: {nd} drafts per round ({}), pre-captured {ngr} hipGraphs in {:.0} ms", sp.pol.describe(), tw.elapsed().as_secs_f64() * 1e3);
         Some(sp)
     } else { None };
+    let bspec = if multi_mode && np >= 2 && nd > 0 && m.has_mtp() && batch_mtp_on() {
+        let mut bs = BatchSpec::new(&m, &h, graphs)?;
+        let tw = Instant::now();
+        let nbsg = bs.warmup(&m, &h, spec.as_ref().and_then(|s| s.dh.as_ref()))?;
+        if nbsg > 0 { println!("batch mtp: pre-captured {nbsg} hipGraphs (np={np}) in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
+        Some(bs)
+    } else { None };
+    let page_b = m.page_bytes();
     let snap_bytes: usize = m.state_regions().iter().map(|r| r.1).sum();
+    let snap_total_bytes = snap_bytes + page_b;
     let room = budget.saturating_sub(m.plan_mb) << 20;
-    let nsnap = if nsnap * snap_bytes > room { let k = room / snap_bytes.max(1); println!("prompt cache: --snapshots {nsnap} does not fit --budget-mb {budget}: {k}"); k } else { nsnap };
+    let nsnap = if nsnap * snap_total_bytes > room { let k = room / snap_total_bytes.max(1); println!("prompt cache: --snapshots {nsnap} does not fit --budget-mb {budget}: {k}"); k } else { nsnap };
     let mut snaps = vec![];
-    for _ in 0..nsnap { snaps.push(Snap4 { pos: 0, valid: false, buf: h.alloc(snap_bytes)?, toks: vec![], used: 0, kind: SnapKind::End }); }
+    for _ in 0..nsnap {
+        let tail_kv = if page_b > 0 { Some(h.alloc(page_b)?) } else { None };
+        snaps.push(Snap4 { pos: 0, valid: false, buf: h.alloc(snap_bytes)?, tail_kv, toks: vec![], used: 0, kind: SnapKind::End });
+    }
     let snap_mb = snap_bytes as f64 / 1048576.0;
     let kv_tok = m.kv_regions(1024).iter().map(|r| r.1).sum::<usize>() as f64 / 1024.0;
     println!("prompt cache: {nsnap} device snapshots x {snap_mb:.1} MB = {:.1} MB VRAM (GDN conv + state, PLE ring, MTP row); host RAM cache {cache_ram} MB \
@@ -726,7 +2349,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
     *sh.info.lock().unwrap() = json!({"model": "qwen4", "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
-        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "ub": ub, "snapshots": nsnap,
+        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "np": np, "kv_pool": kv_pool, "prefill_chunk": prefill_chunk, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "draft_vocab": spec.as_ref().and_then(|s| s.dh.as_ref()).map(|d| d.n).unwrap_or(0), "draft_vocab_adaptive": dv.is_some(),
         "draft_vocab_prompt": dv_prompt, "mtp_adaptive": spec.as_ref().map(|s| s.pol.describe()),
@@ -741,12 +2364,16 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
-    *sh.stats.cfg.lock().unwrap() = json!({"arch": "qwen4exp", "ctx": ctx, "ub": ub, "mtp": nd, "mtp_policy": e.spec.as_ref().map(|s| s.pol.describe()),
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": "qwen4exp", "ctx": ctx, "np": np, "kv_pool": kv_pool, "prefill_chunk": prefill_chunk,
+        "ub": ub, "mtp": nd, "mtp_policy": e.spec.as_ref().map(|s| s.pol.describe()),
         "kv": m.kv.describe(), "cache_ram_mb": cache_ram, "snapshots": nsnap, "anchors": e.ac.on, "ngram": e.spec.as_ref().map(|s| s.ng.is_some()).unwrap_or(false),
         "ngram_desc": e.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| n.describe()), "host_page_mb": HPAGE >> 20});
     sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);
-    println!("xtx serve (Qwen4): ready (ctx {ctx}, ub {ub}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
+    println!("xtx serve (Qwen4): ready (ctx {ctx}, np {np}, kv_pool {kv_pool}, ub {ub}, chunk {prefill_chunk}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
+    if let Some(bd) = bdec {
+        return e.run_multi(&jrx, np, prefill_chunk, bd, bspec);
+    }
     loop {
         if STOP.load(Ordering::SeqCst) {
             if let Some(dv) = e.dv.as_mut() {
@@ -774,6 +2401,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             sh.stats.push(stats::Rec::new(kind_name(job.kind), 200, true, queue_ms, queue_ms, "", stats::GenRec::default()));
             continue;
         }
+        sh.active_slots.store(1, Ordering::SeqCst);
         sh.busy.store(true, Ordering::SeqCst);
         e.n_req += 1;
         e.rec = stats::GenRec::default();
@@ -807,6 +2435,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         }
         sh.stats.push(stats::Rec::new(kind_name(job.kind), status, false, queue_ms, job.t_in.elapsed().as_secs_f64() * 1e3, e.cs.src_since(hits0), e.rec));
         e.dv_maintain();
+        sh.active_slots.store(0, Ordering::SeqCst);
         sh.busy.store(false, Ordering::SeqCst);
         let now = total - h.mem_info().map(|x| x.0).unwrap_or(0);
         e.vram_peak = e.vram_peak.max(now);

@@ -6,29 +6,44 @@ It includes an OpenAI-compatible HTTP server (`llama-server` CLI style) and a li
 
 ## Supported Model
 
-`xtx` runs **Qwen4-35B-A3B** (`qwen4exp`) in mixed-quantisation GGUF `UD-IQ3_XXS` format at batch size 1.
+`xtx` runs **Qwen4-35B-A3B** (`qwen4exp`) in mixed-quantisation GGUF `UD-IQ3_XXS` format with continuous batching for 1 to 4 concurrent sequences (`-np 1..=4`, default `-np 1`).
 The model uses Gated DeltaNet layers, sparse attention (QSA), 256-expert MoE, 4 hyper-connection streams, an SSD PLE table, and one MTP draft layer.
-
-For the full technical specification, read [docs/QWEN4.md](docs/QWEN4.md).
-For the optimization roadmap and A/B evaluation log, read [docs/OPTIMIZATION_IDEAS.md](docs/OPTIMIZATION_IDEAS.md).
 
 ## Current Performance (`Qwen4-35B-A3B-UD-IQ3_XXS`)
 
 We measured all values on one RX 7900 XTX with ROCm 10.2.0.
 The tests use the default hybrid KV cache (`-ctk f16 -ctv q8_0`), `--ple on`, `--ub 2048`, and `--mtp 2`.
-At `ctx 131072`, the engine uses about 19.4 GB of VRAM in `decode-bench` and about 19.7 GB in `xtx serve`.
+With a single slot (`-np 1`, `ctx 131072`), `xtx` uses `~19.4 GiB` of VRAM in `decode-bench` and `19,756 MiB` in `xtx serve`.
+With three concurrent slots (`-np 3`, `--kv-pool-tokens 163840`, `--cache-ram 2048`), `xtx serve` uses `20,602 MiB` of VRAM (`20,609 MiB` peak).
 The benchmark suite (`./tools/bench_suite.sh`) uses a 110k-token stream with zero duplicate 32-grams.
 Every speculative decode run produces the exact same tokens as plain greedy decode.
 
 | Workload | Warm PP (tok/s) | Plain TG (tok/s) | MTP2 TG (tok/s) | MTP2 ms/round | Draft acc |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Short — 4 fresh prompts (`prose`, `code`, `reason`, `json`, 256 tok × 3) | — | **193.1** | **329.3** *(280–359)* | **7.21** *(7.17–7.25)* | **69.0%** |
-| 4k (`4096`, `ctx 8192`) | **7985** | — | — | — | — |
-| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7509** | **164.4** | **261.8** | **8.10** | **56.7%** |
-| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7202–7293** | **164.2** | **274.1** | **8.24** | **64.0%** |
-| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding `D=7`) | — | — | **408.0** *(346–518; warm pass 560+)* | *(TTFT 115 ms/turn)* | **84.8%** |
+| Short — 4 fresh prompts (`prose`, `code`, `reason`, `json`, 256 tok × 3) | — | **193.7** | **329.4** *(280.1–359.0)* | **7.20** *(7.17–7.25)* | **69.0%** |
+| 4k (`4096`, `ctx 8192`) | **8031.4** | — | — | — | — |
+| 32k (`32768`, `ctx 40960`, unique prefix + fresh question, 128 tok × 2) | **7566.5** | **167.6** | **267.6** | **7.92** | **56.7%** |
+| 96k (`98304`, `ctx 131072`, unique prefix + fresh question, 128 tok × 2) | **7296.4** | **165.1** | **274.4** | **8.24** | **64.0%** |
+| Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding `D=7`) | — | — | **411.8** *(353.7–520.2)* | *(TTFT 109.4 ms/turn)* | **84.8%** |
 
 `MTP2 ms/round` measures pure engine latency per speculative round, independent of per-prompt greedy acceptance variance.
+
+### Concurrent Serving (`-np 3`, Batched MTP, `160k` KV Pool)
+
+Measured live against `xtx serve` (`-np 3 --kv-pool-tokens 163840 --prefill-chunk 1024 --cache-ram 2048`):
+
+| Scenario | Concurrency (`S`) | Aggregate TG (tok/s) | Mean Stream TG (tok/s) | Max TTFT (ms) | Max ITL p95 (ms) | Parity vs `-np 1` |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `c1_s2_short` | 2 | **317.7** | **181.4** | 127.1 | 13.23 | PASS |
+| `c2_s3_short` | 3 | **423.6** | **150.3** | 89.3 | 12.68 | PASS |
+| `c3_s3_shared_prefix` | 3 | **401.6** | **145.1** | 127.4 | 12.91 | PASS |
+| `c4_s3_mixed_long_short` | 3 | **274.4** | **165.2** | 140.2 | 13.05 | PASS |
+| `c5_s3_tools_cancel` | 3 | **226.0** | **190.9** | 237.3 | 42.65 | PASS |
+
+- All concurrent slots produce **100%** bit-exact greedy and seeded-sampled outputs compared to `-np 1`.
+- When only one slot is active (`S == 1`), `xtx serve` switches to the single-slot `MTPa3 + SuffixDecoding` fast path (`321.1 tok/s` mean TG, `456.8 ms` mean TTFT across the 11 deterministic streaming probes).
+- `BatchSpec` schedules `nd = 2` drafts per active slot at `S = 2` and `nd = 1` at `S = 3..4` within `BMAX = 8`.
+- Host-RAM swap offload passes `--stress-swap` (`3 × 64k` tokens inside a `131072`-token pool, `swap_out=2`, `swap_in=2`, `recompute=1`, `0` errors).
 
 ### KV Cache Formats (`ctx 131072`)
 
@@ -70,9 +85,17 @@ Measured hardware limits on `gfx1100`:
 - Sparse prefill attention uses a single-pass fused selection-list kernel with wave-local `expf`, double-buffered LDS, and pool-contiguous KV tiles (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
 - A 16-slot per-layer raw indexer ring (`44 KB` total) and default-aware FP16 prefill scratch (`453 MB` at `ub 2048`) keep memory use low.
 
+### Continuous Batching and Paged KV (`kernels/paged.hip`, `src/kvpool.rs`, `src/q4batch.rs`)
+
+- A dynamic 64-token physical page pool (`KvPool`) manages shared KV and QSA indexer caches across `1..=4` slots with automatic 64-token Copy-on-Write (`CoW`) prefix sharing.
+- `BatchDecoder` and `BatchSpec` pre-capture multi-slot `hipGraph` objects indexed by fixed `BatchMeta` pointers to run concurrent plain decode or batched speculative decode across active slots.
+- Dedicated multi-slot HIP kernels in `kernels/paged.hip` execute parallel GDN state scans `(32, S)` and replays, per-slot PLE rings, per-slot sampling/penalty histories, and batched MTP draft/ingest steps.
+- An iteration-level scheduler in `src/server4.rs` interleaves `--prefill-chunk` prefill steps with active decode steps, and evicts idle or victim slot state to pinned host RAM (`--cache-ram`) or recomputes on demand when VRAM pages are exhausted.
+
 ### Server (`xtx serve`)
 
 - Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/completion`, `/tokenize`, `/detokenize`, `/apply-template`, `/health`, `/stats`, `/stats.json`, `/v1/models`, `/props`, and `/slots`.
+- `/slots` and `/stats` expose per-slot active states, KV pool allocation, shared CoW pages, host-RAM swap counts, and batch-size histograms.
 - The server includes VRAM anchor snapshots, a pinned host-RAM prompt cache (`--cache-ram`, `17.5 KB/tok`), a `llama.cpp`-compatible sampler, a BPE tokenizer, a GBNF tool-call grammar, and tool-text control-token protection.
 - A built-in GPU profiler writes JSON traces (`--profile F.json`) and prints summaries (`xtx prof-summary`).
 
@@ -87,7 +110,7 @@ The [Dockerfile](Dockerfile) compiles all HIP kernels (`gfx1100`, ROCm 10.2.0) a
    ```sh
    docker build -t xtx:latest .
    ```
-3. Start the server container:
+3. Start the server container (CLI default is `-np 1`; pass `-np 3` for concurrent serving):
    ```sh
    docker run -d --name qwen4 \
      --device /dev/kfd --device /dev/dri --group-add video --group-add render \
@@ -96,10 +119,10 @@ The [Dockerfile](Dockerfile) compiles all HIP kernels (`gfx1100`, ROCm 10.2.0) a
      xtx:latest serve \
      -m /models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
      --alias Qwen4-35B-A3B-UD-IQ3_XXS --host 0.0.0.0 --port 8080 \
-     -c 131072 -ub 2048 -b 2048 -np 1 --jinja \
+     -c 131072 -np 3 --kv-pool-tokens 163840 --prefill-chunk 1024 -ub 2048 -b 2048 --jinja \
      --spec-type draft-mtp --spec-draft-n-max 3 --mtp-adaptive on \
      -ctk f16 -ctv q8_0 \
-     --cache-ram 1024 --budget-mb 23500
+     --cache-ram 2048 --budget-mb 23500
    ```
 4. Check `/health` for readiness and open `/stats` for live telemetry.
 
@@ -142,17 +165,20 @@ Set an environment variable to change or disable a feature:
 | `XTX_Q4_F16EPI` | `all` | Write FP16 GEMM outputs for GDN `qkvz`, HC gate, and MoE down (`0` = FP32) |
 | `XTX_GDN_CHUNK` | `on` | Use 32-token WMMA chunked GDN prefill scan (`0` = exact sequential scan) |
 | `XTX_Q4_WMMAF` | `2` | Use BF16 WMMA for router, `ple_kv`, and `idx_proj` (`0` = scalar FP32) |
+| `XTX_Q4_PAGED_KV` | `off` (`on` if `-np >= 2`) | Enable dynamic 64-token Paged KV pool (`1` = on, `0` = contiguous fallback) |
+| `XTX_Q4_BATCH_MTP` | `1` | Enable concurrent multi-slot batched MTP speculative decoding (`0` = plain `BatchDecoder`) |
+| `XTX_Q4_BATCH_MTP_ND` | *(auto)* | Override concurrent `BatchSpec` draft count (`1` or `2`; default `2` at `S=2`, `1` at `S=3..4`) |
 
 ## Limitations
 
 - `xtx` targets `gfx1100` only and supports only **Qwen4-35B-A3B** (`qwen4exp`, `UD-IQ3_XXS` GGUF).
-- The server uses one active slot (`-np 1`) and queues concurrent requests.
+- The server supports up to 4 concurrent slots (`-np 1..=4`, default `-np 1`).
 - The server handles `tool_choice: required` as `auto` and does not support `response_format` JSON-schema output.
-- At `ctx 131072` with default hybrid KV, Qwen4 uses about 19.4 GB of VRAM in `decode-bench`, about 19.7 GB in `xtx serve`, and 10.7 GiB of SSD storage for the PLE shard.
+- At `ctx 131072` with default hybrid KV, Qwen4 uses `19,756 MiB` of VRAM at `-np 1` (`20,602 MiB` at `-np 3` with a `160k` KV pool) and `10.7 GiB` of SSD storage for the PLE shard.
 
 ## Repository Layout and Acknowledgements
 
-- `src/` contains the Rust host runtime, GGUF reader, HIP loader, model and speculative drivers, HTTP server, `/stats` UI, tokenizer, chat template, grammar, and profiler.
-- `kernels/` contains the HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `dequant.hip`, `prof.hip`).
+- `src/` contains the Rust host runtime, GGUF reader, HIP loader, Paged KV allocator, model and multi-slot speculative drivers, HTTP server, `/stats` UI, tokenizer, chat template, grammar, and profiler.
+- `kernels/` contains the HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `paged.hip`, `dequant.hip`, `prof.hip`).
 - `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
 - AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.

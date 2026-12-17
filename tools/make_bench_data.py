@@ -64,8 +64,8 @@ PROMPTS = {
 
 def gather_unique_sources() -> str:
     patterns = [
-        "docs/QWEN4.md",
-        "DESIGN.md",
+        "README.md",
+        "kernels/paged.hip",
         "src/*.rs",
         "kernels/q4.hip",
         "kernels/prefill.hip",

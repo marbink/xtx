@@ -1038,3 +1038,373 @@ pub fn spec_tf(a: &[String], path: &str) -> Result<()> {
     dec.destroy(&h)?;
     Ok(())
 }
+
+/// Multi-slot batched decode concurrency & parity gate (M2).
+pub fn batch_test(a: &[String], path: &str) -> Result<()> {
+    use crate::q4model::{BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq};
+    use std::time::Instant;
+    let np: usize = opt(a, "--np").or_else(|| opt(a, "-np")).map(|v| v.parse().unwrap()).unwrap_or(3);
+    if np == 0 || np > 4 { bail!("--np must be in 1..=4, got {np}"); }
+    let n: usize = opt(a, "--n").map(|v| v.parse().unwrap()).unwrap_or(32);
+    if n < 2 { bail!("--n must be >= 2"); }
+    let mtp_nd: usize = opt(a, "--mtp").map(|v| v.parse().unwrap()).unwrap_or(0);
+    if mtp_nd > 2 { bail!("--mtp for batch-test must be in 0..=2, got {mtp_nd}"); }
+    let mut depths: Vec<usize> = opt(a, "--depths")
+        .map(|v| v.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect())
+        .unwrap_or_else(|| vec![256, 32768, 65536]);
+    if depths.is_empty() { depths.push(256); }
+    while depths.len() < np { depths.push(*depths.last().unwrap()); }
+    depths.truncate(np);
+    let max_depth = *depths.iter().max().unwrap();
+
+    let (layers, mut ctx, budget) = crate::model_opts(a);
+    if opt(a, "--ctx").is_none() { ctx = 131072.max(max_depth + n + 64); }
+    if max_depth + n > ctx { bail!("max depth ({max_depth}) + n ({n}) exceeds ctx ({ctx})"); }
+    let sum_depths: usize = depths.iter().sum();
+    let min_pool = (sum_depths + np * (n + 64)).div_ceil(64) * 64;
+    let kv_pool: usize = opt(a, "--kv-pool-tokens").map(|v| v.parse().unwrap()).unwrap_or_else(|| ctx.max(min_pool));
+    if kv_pool < min_pool { bail!("--kv-pool-tokens {kv_pool} < required minimum {min_pool}"); }
+    let ub: usize = opt(a, "--ub").map(|v| v.parse().unwrap()).unwrap_or(2048);
+    let use_graph = !flag(a, "--no-graph");
+    let run_sampled = !flag(a, "--no-sampled");
+
+    let file_ids: Option<Vec<i32>> = if let Some(tf) = opt(a, "--tokens-file") {
+        let raw = std::fs::read_to_string(tf).with_context(|| format!("read {tf}"))?;
+        let ids: Vec<i32> = raw.split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<i32>().with_context(|| format!("bad token id `{s}` in {tf}")))
+            .collect::<Result<Vec<_>>>()?;
+        if ids.is_empty() { bail!("{tf} contains no token IDs"); }
+        Some(ids)
+    } else {
+        None
+    };
+
+    let mut prompts: Vec<Vec<i32>> = Vec::with_capacity(np);
+    if let Some(ref ids) = file_ids {
+        if sum_depths <= ids.len() {
+            let mut off = 0usize;
+            for &d in &depths {
+                prompts.push(ids[off..off + d].to_vec());
+                off += d;
+            }
+        } else {
+            for (s, &d) in depths.iter().enumerate() {
+                let start = (s * 7919) % ids.len();
+                prompts.push((0..d).map(|i| ids[(start + i) % ids.len()]).collect());
+            }
+        }
+    } else {
+        for (s, &d) in depths.iter().enumerate() {
+            prompts.push((0..d).map(|i| ((i * 131 + s * 997 + 100) % 50000 + 100) as i32).collect());
+        }
+    }
+
+    let h = Hip::new()?;
+    let g = open(a, path)?;
+    let (_, vram_total) = h.mem_info()?;
+    let m = Q4::new_with_slots(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, ple_mode(a)?, mtp_nd > 0, np, kv_pool)?;
+    let (vram_free, _) = h.mem_info()?;
+    let vram_used_mb = (vram_total.saturating_sub(vram_free)) >> 20;
+    println!("batch-test: np={np} depths={depths:?} n={n} ctx={ctx} kv_pool={kv_pool} ub={ub} graphs={use_graph} vram_used={vram_used_mb} MB");
+
+    let mut dec = Decoder::new(&m, &h, use_graph)?;
+    let run_single_ref = |s: usize, cfg: Option<crate::model::spec::Sampling>, dec: &mut Decoder| -> Result<(Vec<i32>, f64)> {
+        m.reset(&h)?;
+        let on = if let Some(c) = cfg { m.set_sampling_slot(&h, 0, &c)? } else { m.set_sampling_slot(&h, 0, &crate::model::spec::Sampling::default())? };
+        let g0 = m.prefill_b_slot(&h, 0, 0, &[], &prompts[s], true, None, None)?
+            .with_context(|| format!("ref prefill slot {s} returned None"))?;
+        let t0 = if on { m.sample_first_slot(&h, 0, &prompts[s])? } else { g0 };
+        let mut out = Vec::with_capacity(n);
+        out.push(t0);
+        let mut seq = prompts[s].clone();
+        seq.push(t0);
+        h.sync()?;
+        let t_start = Instant::now();
+        for _ in 0..(n - 1) {
+            if on { m.sample_pre(&h)?; }
+            dec.step(&m, &h, &seq)?;
+            if on { m.sample_tok(&h)?; }
+            h.stream_sync()?;
+            let tok = m.host_tok();
+            out.push(tok);
+            seq.push(tok);
+        }
+        let elapsed = t_start.elapsed().as_secs_f64();
+        Ok((out, elapsed))
+    };
+
+    let mut ref_greedy = Vec::with_capacity(np);
+    let mut ref_tps = Vec::with_capacity(np);
+    for s in 0..np {
+        let (seq, dt) = run_single_ref(s, None, &mut dec)?;
+        let tps = (n - 1) as f64 / dt;
+        println!("  ref -np 1 slot={s} depth={}: {:.1} tok/s (first 4: {:?})", depths[s], tps, &seq[..seq.len().min(4)]);
+        ref_greedy.push(seq);
+        ref_tps.push(tps);
+    }
+
+    let mixed_cfgs = [
+        crate::model::spec::Sampling::default(),
+        crate::model::spec::Sampling { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, rep: 1.0, freq: 0.0, pres: 0.0, last_n: 64, seed: 1001 },
+        crate::model::spec::Sampling { temp: 0.7, top_k: 50, top_p: 0.90, min_p: 0.0, rep: 1.15, freq: 0.1, pres: 0.1, last_n: 64, seed: 2002 },
+        crate::model::spec::Sampling { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rep: 1.1, freq: 0.0, pres: 0.0, last_n: 64, seed: 3003 },
+    ];
+    let mut ref_mixed = Vec::new();
+    if run_sampled {
+        for s in 0..np {
+            let (seq, _) = run_single_ref(s, Some(mixed_cfgs[s]), &mut dec)?;
+            ref_mixed.push(seq);
+        }
+    }
+    dec.destroy(&h)?;
+
+    let mut bdec = BatchDecoder::new(&m, &h, use_graph)?;
+    let ngraphs = bdec.warmup(&m, &h)?;
+    println!("  BatchDecoder warmed up {ngraphs} graphs (max_slots={np})");
+
+    // Test A: Pure Greedy B = np
+    {
+        m.reset(&h)?;
+        let mut seqs: Vec<Vec<i32>> = Vec::with_capacity(np);
+        let mut got: Vec<Vec<i32>> = Vec::with_capacity(np);
+        let mut cur = vec![0i32; np];
+        let mut pos = vec![0usize; np];
+        for s in 0..np {
+            m.set_sampling_slot(&h, s, &crate::model::spec::Sampling::default())?;
+            let t0 = m.prefill_b_slot(&h, s, 0, &[], &prompts[s], true, None, None)?
+                .with_context(|| format!("Test A prefill slot {s} returned None"))?;
+            cur[s] = t0;
+            pos[s] = prompts[s].len();
+            let mut hseq = prompts[s].clone();
+            hseq.push(t0);
+            seqs.push(hseq);
+            got.push(vec![t0]);
+        }
+        h.sync()?;
+        let t_start = Instant::now();
+        for _ in 0..(n - 1) {
+            let reqs: Vec<BatchSlotReq> = (0..np).map(|s| BatchSlotReq {
+                slot: s, tok: cur[s], pos: pos[s], seq: &seqs[s], sampled: false,
+            }).collect();
+            let nxt = bdec.step(&m, &h, &reqs)?;
+            for s in 0..np {
+                cur[s] = nxt[s];
+                pos[s] += 1;
+                seqs[s].push(nxt[s]);
+                got[s].push(nxt[s]);
+            }
+        }
+        let dt = t_start.elapsed().as_secs_f64();
+        let agg_tps = ((n - 1) * np) as f64 / dt;
+        let stream_tps = (n - 1) as f64 / dt;
+        for s in 0..np {
+            if got[s] != ref_greedy[s] {
+                let mm = got[s].iter().zip(ref_greedy[s].iter()).position(|(a, b)| a != b).unwrap();
+                bail!("Test A (greedy) MISMATCH slot {s} at step {mm}: got {} != ref {} (got={:?} ref={:?})",
+                    got[s][mm], ref_greedy[s][mm], &got[s][..got[s].len().min(8)], &ref_greedy[s][..ref_greedy[s].len().min(8)]);
+            }
+        }
+        println!("  [PASS] Test A (pure greedy B={np}): ALL BIT-EXACT | {:.1} tok/s/stream | {:.1} agg tok/s | VRAM={vram_used_mb} MB",
+            stream_tps, agg_tps);
+    }
+
+    // Test B: Mixed Greedy + Seeded Sampled + Penalties B = np
+    if run_sampled {
+        m.reset(&h)?;
+        let mut on = vec![false; np];
+        let mut seqs: Vec<Vec<i32>> = Vec::with_capacity(np);
+        let mut got: Vec<Vec<i32>> = Vec::with_capacity(np);
+        let mut cur = vec![0i32; np];
+        let mut pos = vec![0usize; np];
+        for s in 0..np {
+            on[s] = m.set_sampling_slot(&h, s, &mixed_cfgs[s])?;
+            let g0 = m.prefill_b_slot(&h, s, 0, &[], &prompts[s], true, None, None)?
+                .with_context(|| format!("Test B prefill slot {s} returned None"))?;
+            let t0 = if on[s] { m.sample_first_slot(&h, s, &prompts[s])? } else { g0 };
+            cur[s] = t0;
+            pos[s] = prompts[s].len();
+            let mut hseq = prompts[s].clone();
+            hseq.push(t0);
+            seqs.push(hseq);
+            got.push(vec![t0]);
+        }
+        h.sync()?;
+        let t_start = Instant::now();
+        for _ in 0..(n - 1) {
+            let reqs: Vec<BatchSlotReq> = (0..np).map(|s| BatchSlotReq {
+                slot: s, tok: cur[s], pos: pos[s], seq: &seqs[s], sampled: on[s],
+            }).collect();
+            let nxt = bdec.step(&m, &h, &reqs)?;
+            for s in 0..np {
+                cur[s] = nxt[s];
+                pos[s] += 1;
+                seqs[s].push(nxt[s]);
+                got[s].push(nxt[s]);
+            }
+        }
+        let dt = t_start.elapsed().as_secs_f64();
+        let agg_tps = ((n - 1) * np) as f64 / dt;
+        for s in 0..np {
+            if got[s] != ref_mixed[s] {
+                let mm = got[s].iter().zip(ref_mixed[s].iter()).position(|(a, b)| a != b).unwrap();
+                bail!("Test B (mixed sampled) MISMATCH slot {s} (sampled={}) at step {mm}: got {} != ref {}",
+                    on[s], got[s][mm], ref_mixed[s][mm]);
+            }
+        }
+        println!("  [PASS] Test B (mixed greedy+sampled+penalties B={np}): ALL BIT-EXACT | {:.1} agg tok/s", agg_tps);
+    }
+
+    // Test C: Dynamic Shrink B = np -> drop slot 1 -> single tail slot
+    if np >= 2 {
+        m.reset(&h)?;
+        let mut seqs: Vec<Vec<i32>> = Vec::with_capacity(np);
+        let mut got: Vec<Vec<i32>> = Vec::with_capacity(np);
+        let mut cur = vec![0i32; np];
+        let mut pos = vec![0usize; np];
+        for s in 0..np {
+            m.set_sampling_slot(&h, s, &crate::model::spec::Sampling::default())?;
+            let t0 = m.prefill_b_slot(&h, s, 0, &[], &prompts[s], true, None, None)?
+                .with_context(|| format!("Test C prefill slot {s} returned None"))?;
+            cur[s] = t0;
+            pos[s] = prompts[s].len();
+            let mut hseq = prompts[s].clone();
+            hseq.push(t0);
+            seqs.push(hseq);
+            got.push(vec![t0]);
+        }
+        let s1 = (n - 1) / 3;
+        let s2 = (n - 1) / 3;
+        let s3 = (n - 1) - s1 - s2;
+        let mut run_active = |active: &[usize], steps: usize| -> Result<()> {
+            for _ in 0..steps {
+                let reqs: Vec<BatchSlotReq> = active.iter().map(|&s| BatchSlotReq {
+                    slot: s, tok: cur[s], pos: pos[s], seq: &seqs[s], sampled: false,
+                }).collect();
+                let nxt = bdec.step(&m, &h, &reqs)?;
+                for (&s, &tok) in active.iter().zip(nxt.iter()) {
+                    cur[s] = tok;
+                    pos[s] += 1;
+                    seqs[s].push(tok);
+                    got[s].push(tok);
+                }
+            }
+            Ok(())
+        };
+        let all_slots: Vec<usize> = (0..np).collect();
+        run_active(&all_slots, s1)?;
+        m.reset_slot(&h, 1)?;
+        let mid_slots: Vec<usize> = (0..np).filter(|&s| s != 1).collect();
+        run_active(&mid_slots, s2)?;
+        if np >= 3 {
+            for s in 0..(np - 1) {
+                if s != 1 { m.reset_slot(&h, s)?; }
+            }
+            let tail = [np - 1];
+            run_active(&tail, s3)?;
+            let tail_s = np - 1;
+            if got[tail_s] != ref_greedy[tail_s] {
+                let mm = got[tail_s].iter().zip(ref_greedy[tail_s].iter()).position(|(a, b)| a != b).unwrap();
+                bail!("Test C (shrink) MISMATCH slot {tail_s} at step {mm}: got {} != ref {}", got[tail_s][mm], ref_greedy[tail_s][mm]);
+            }
+            for &s in &mid_slots {
+                let expected = &ref_greedy[s][..got[s].len()];
+                if got[s].as_slice() != expected {
+                    bail!("Test C (shrink) mid-slot {s} diverged before reset");
+                }
+            }
+        } else {
+            run_active(&mid_slots, s3)?;
+            if got[0] != ref_greedy[0] {
+                bail!("Test C (shrink B=2) MISMATCH slot 0");
+            }
+        }
+        println!("  [PASS] Test C (dynamic shrink {:?} -> {:?} -> [{}]): BIT-EXACT",
+            all_slots, mid_slots, np - 1);
+    }
+
+    if mtp_nd > 0 && np >= 2 {
+        let mut bspec = BatchSpec::new(&m, &h, use_graph)?;
+        let nmg = bspec.warmup(&m, &h, None)?;
+        println!("  BatchSpec warmed up {nmg} graphs (max_slots={np}, mtp_nd={mtp_nd})");
+
+        let mut run_spec_test = |label: &str, cfgs: &[crate::model::spec::Sampling], refs: &[Vec<i32>]| -> Result<()> {
+            m.reset(&h)?;
+            for s in 0..np { bspec.reset_slot_par(s); }
+            let mut on = vec![false; np];
+            let mut hist: Vec<Vec<i32>> = Vec::with_capacity(np);
+            let mut got: Vec<Vec<i32>> = Vec::with_capacity(np);
+            let mut cur = vec![0i32; np];
+            for s in 0..np {
+                on[s] = m.set_sampling_slot(&h, s, &cfgs[s])?;
+                let g0 = m.prefill_b_slot(&h, s, 0, &[], &prompts[s], true, None, None)?
+                    .with_context(|| format!("{label} prefill slot {s} returned None"))?;
+                let t0 = if on[s] { m.sample_first_slot(&h, s, &prompts[s])? } else { g0 };
+                cur[s] = t0;
+                hist.push(prompts[s].clone());
+                got.push(vec![t0]);
+            }
+            h.sync()?;
+            let mut drafted = 0usize;
+            let mut accepted = 0usize;
+            let mut active: Vec<usize> = (0..np).collect();
+            let mut tail_pushed = vec![false; np];
+            let t_start = Instant::now();
+            while !active.is_empty() {
+                if active.len() >= 2 {
+                    let nd_cur = mtp_nd.min((crate::q4model::Spec::BMAX / active.len()).saturating_sub(1)).min(2);
+                    let reqs: Vec<BatchSpecReq> = active.iter().map(|&s| BatchSpecReq {
+                        slot: s, pending: cur[s], pos: hist[s].len(), hist: &hist[s], sampled: on[s],
+                    }).collect();
+                    let outs = bspec.round(&m, &h, &reqs, nd_cur, None)?;
+                    for (&s, out) in active.iter().zip(outs.into_iter()) {
+                        drafted += nd_cur;
+                        accepted += out.nacc;
+                        hist[s].extend_from_slice(&out.emitted);
+                        got[s].extend_from_slice(&out.emitted[1..]);
+                        got[s].push(out.next);
+                        cur[s] = out.next;
+                    }
+                } else {
+                    let s = active[0];
+                    bspec.sync_slot_bank0(&m, &h, s)?;
+                    if !tail_pushed[s] {
+                        hist[s].push(cur[s]);
+                        tail_pushed[s] = true;
+                    }
+                    let req = [BatchSlotReq {
+                        slot: s, tok: cur[s], pos: hist[s].len() - 1, seq: &hist[s], sampled: on[s],
+                    }];
+                    let nxt = bdec.step(&m, &h, &req)?;
+                    cur[s] = nxt[0];
+                    hist[s].push(nxt[0]);
+                    got[s].push(nxt[0]);
+                }
+                active.retain(|&s| got[s].len() < n);
+            }
+            let dt = t_start.elapsed().as_secs_f64();
+            let gen_toks: usize = got.iter().map(|g| g.len().saturating_sub(1)).sum();
+            let agg_tps = gen_toks as f64 / dt;
+            let acc_pct = if drafted > 0 { 100.0 * accepted as f64 / drafted as f64 } else { 0.0 };
+            for s in 0..np {
+                if got[s][..n] != refs[s][..n] {
+                    let mm = got[s][..n].iter().zip(refs[s][..n].iter()).position(|(a, b)| a != b).unwrap();
+                    bail!("{label} MISMATCH slot {s} (sampled={}) at step {mm}: got {} != ref {} (got={:?} ref={:?})",
+                        on[s], got[s][mm], refs[s][mm], &got[s][..got[s].len().min(8)], &refs[s][..refs[s].len().min(8)]);
+                }
+            }
+            println!("  [PASS] {label} (B={np}, mtp_nd={mtp_nd}): ALL BIT-EXACT | {:.1} agg tok/s | accept {accepted}/{drafted} ({acc_pct:.1}%)", agg_tps);
+            Ok(())
+        };
+
+        let greedy_cfgs = vec![crate::model::spec::Sampling::default(); np];
+        run_spec_test("Test D (BatchSpec greedy)", &greedy_cfgs, &ref_greedy)?;
+        if run_sampled {
+            run_spec_test("Test E (BatchSpec mixed sampled+penalties)", &mixed_cfgs[..np], &ref_mixed)?;
+        }
+        bspec.destroy(&h)?;
+    }
+
+    bdec.destroy(&h)?;
+    Ok(())
+}

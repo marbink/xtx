@@ -447,6 +447,9 @@ pub struct Q4<'g> {
     head: Mat, head_mix: Mixer, embd: Mat,
     b: Bufs,
     pb: Option<PBufs>,
+    pub max_slots: usize,
+    /// physical KV pool capacity in tokens (>= ctx when --kv-pool-tokens > ctx; == ctx otherwise)
+    pub kv_ctx: usize,
     pub ctx: usize,
     pub nsplit: usize,
     pub kv: KvFmt,
@@ -482,6 +485,7 @@ pub struct Q4<'g> {
     /// sampled serving: the sampler buffers and whether the current request samples (a captured round graph is keyed by it)
     pub smp: Smp,
     pub smp_on: Cell<bool>,
+    pub(crate) paged: Option<crate::kvpool::PagedKv>,
 }
 
 /// Sampled serving (docs/QWEN4.md section 16): the Qwen3.6 device sampler chain (kernels/model.hip sample_b: penalties ->
@@ -558,6 +562,10 @@ pub fn gdnpre8_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::O
 #[path = "q4spec.rs"]
 mod q4spec;
 pub use q4spec::{draft_prompt, Spec};
+#[path = "q4batch.rs"]
+mod q4batch;
+#[allow(unused_imports)]
+pub use q4batch::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchMeta, BatchMetaHost, BatchSlotReq, BatchSpec, BatchSpecOut, BatchSpecReq};
 /// default MTP draft head: the first 32768 rows of the LM head (--draft-vocab N, 0 = the full head; --draft-vocab-file
 /// takes the top N of a ranked id list instead). Window 2026-12-05: fastest head at 2k / 32k / 128k for MTP1/2/3 and
 /// adaptive; outputs never change (the verify uses the full head). On Qwen4's own outputs the first 32768 ids cover
@@ -581,6 +589,17 @@ impl<'g> Q4<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(h: &Hip, g: &'g Gguf, path: &str, run_layers: Option<Vec<usize>>, ctx: usize, stream: bool, budget_mb: usize,
                ub: usize, ple: Option<bool>, mtp: bool) -> Result<Self> {
+        Self::new_with_slots(h, g, path, run_layers, ctx, stream, budget_mb, ub, ple, mtp, 1, ctx)
+    }
+    /// Multi-slot constructor supporting up to `max_slots` (`1..=MAX_SLOTS`) concurrent slots in a shared
+    /// `kv_pool_tokens`-capacity physical paged KV pool. When `max_slots == 1` and `kv_pool_tokens == ctx`,
+    /// memory layout and behavior match `Q4::new` identically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_slots(h: &Hip, g: &'g Gguf, path: &str, run_layers: Option<Vec<usize>>, ctx: usize, stream: bool, budget_mb: usize,
+                          ub: usize, ple: Option<bool>, mtp: bool, max_slots: usize, kv_pool_tokens: usize) -> Result<Self> {
+        if max_slots == 0 || max_slots > crate::kvpool::MAX_SLOTS {
+            bail!("max_slots {max_slots} must be in 1..={}", crate::kvpool::MAX_SLOTS);
+        }
         let hp = Hp::from_gguf(g)?;
         let nl = hp.n_layer();
         let ok = hp.n_embd == D && hp.hc == HC && hp.hc_rank == 256 && hp.n_head == 16 && hp.n_head_kv == 2 && hp.head_dim == 256
@@ -730,12 +749,24 @@ impl<'g> Q4<'g> {
             used.iter().filter(|&&i| !(pin_embd && i == nl + 1)).map(|&i| plans[i].bytes).max().unwrap() + if pin_embd { plans[nl + 1].bytes } else { 0 }
         } else { used.iter().map(|&i| plans[i].bytes).sum() };
         let kv = crate::prefill::kv_fmt();
-        let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(ctx) + kv.hsv(ctx));
+        let kv_pool = if kv_pool_tokens == 0 { ctx } else { kv_pool_tokens };
+        let paged_on = crate::kvpool::paged_kv_on() || max_slots > 1 || kv_pool != ctx;
+        if paged_on {
+            if !ctx.is_multiple_of(crate::kvpool::PAGE_TOKENS) { bail!("XTX_Q4_PAGED_KV: ctx {ctx} must be a multiple of {}", crate::kvpool::PAGE_TOKENS); }
+            if !kv_pool.is_multiple_of(crate::kvpool::PAGE_TOKENS) { bail!("kv_pool_tokens {kv_pool} must be a multiple of {}", crate::kvpool::PAGE_TOKENS); }
+            if kv.vq4 { bail!("XTX_Q4_PAGED_KV does not support q4 V cache"); }
+            if qsa && crate::big4::idx_wmma_mode() == 0 { bail!("XTX_Q4_PAGED_KV with QSA requires XTX_Q4_IDX_WMMA=1 or 2"); }
+            if qsa && !(selatt_dec() && q4spec::selatt_enabled()) {
+                bail!("XTX_Q4_PAGED_KV with QSA requires direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)");
+            }
+        }
+        let kv_ctx = if paged_on { kv_pool } else { ctx };
+        let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(kv_ctx) + kv.hsv(kv_ctx));
         if qsa && (kv.kq8 || kv.vq8 || kv.vq4) && !(selatt_dec() && q4spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
         let need_dec_scr = qsa && !selatt_dec();
-        let idx_bytes = if qsa { n_attn * (IDXR_RING * 256 + ctx / 4 * 256) + ctx + if need_dec_scr { 2 * (kv.hsk(QSA_SCR) + kv.hsv(QSA_SCR)) } else { 0 } } else { 0 };
+        let idx_bytes = if qsa { n_attn * (max_slots * IDXR_RING * 256 + kv_ctx / 4 * 256) + ctx + if need_dec_scr { 2 * (kv.hsk(QSA_SCR) + kv.hsv(QSA_SCR)) } else { 0 } } else { 0 };
         let gstride = if mtp { 2 * GSTATE } else { GSTATE };
-        let state_b = n_gdn * (RING * 8192 * 4 + gstride * 4) + kv_bytes + PRING * HD * 4 + idx_bytes;
+        let state_b = max_slots * (n_gdn * (RING * 8192 * 4 + gstride * 4) + PRING * HD * 4) + kv_bytes + idx_bytes;
         let (hcpf, hcpf_f) = (hcpf_on(), hcpf_fused());
         let defer = hcpf && !hcpf_f && hcdefer_on();
         let fe = crate::prefill::f16epi_mask();
@@ -752,9 +783,10 @@ impl<'g> Q4<'g> {
         let r_f16 = crate::big4::hc_f16_on() && hcpf && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on() && !layer_prefill();
         let r_row_b = HD * if r_f16 { 2 } else { 4 };
         let pbytes = if ub > 0 { ub * (r_row_b + 8 + 16 * PLE_ROW) + if layer_prefill() { 0 } else { let (a, b2, c2) = PX::sizes(ub, ctx, px_cfg); a + b2 + c2 } } else { 0 };
-        let total_mb = (weights + state_b + pbytes + (12 << 20) + nsplit * 16 * 258 * 4 + hp.n_vocab * 4) >> 20;
+        let extra_b = if max_slots > 1 && !mtp { 16 << 20 } else { 0 } + (max_slots - 1) * (ctx.next_power_of_two() + 1) * 4;
+        let total_mb = (weights + state_b + pbytes + (12 << 20) + nsplit * 16 * 258 * 4 + hp.n_vocab * 4 + extra_b) >> 20;
         let (free, _) = h.mem_info()?;
-        println!("q4: KV cache {}, {} MB ({} attention layers, ctx {ctx}, {})", kv.describe(), kv_bytes >> 20, n_attn,
+        println!("q4: KV cache {}, {} MB ({} attention layers, ctx {ctx}, pool {kv_ctx}, slots {max_slots}, {})", kv.describe(), kv_bytes >> 20, n_attn,
                  if qsa { format!("QSA sparse attention, indexer cache {} MB", idx_bytes >> 20) } else { "dense attention".into() });
         println!("q4: {} layers run ({}), weights {} MB, state+KV {} MB, prefill buffers {} MB (ub {ub}), total ~{total_mb} MB; VRAM free {} MB, budget {budget_mb} MB; PLE {}",
                  run_layers.len(), if stream { "streamed" } else { "resident" }, weights >> 20, state_b >> 20, pbytes >> 20, free >> 20,
@@ -783,11 +815,11 @@ impl<'g> Q4<'g> {
             q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit.max(qsa_nsp()) * 256))?, pml: a(sz(16 * nsplit.max(qsa_nsp()) * 2))?,
             logits: a(sz(hp.n_vocab))?,
             tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?, err: a(16)?,
-            conv: a(n_gdn.max(1) * sz(RING * 8192))?, state: a(n_gdn.max(1) * sz(gstride))?,
-            kc: a(n_attn.max(1) * hp.n_head_kv * kv.hsk(ctx))?, vc: a(n_attn.max(1) * hp.n_head_kv * kv.hsv(ctx))?,
-            e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
+            conv: a(max_slots * n_gdn.max(1) * sz(RING * 8192))?, state: a(max_slots * n_gdn.max(1) * sz(gstride))?,
+            kc: a(n_attn.max(1) * hp.n_head_kv * kv.hsk(kv_ctx))?, vc: a(n_attn.max(1) * hp.n_head_kv * kv.hsv(kv_ctx))?,
+            e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(max_slots * sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
             hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, bar: a(128)?, part: a(sz(256))?,
-            idxr: a(if qsa { n_attn * IDXR_RING * 256 } else { 4 })?, idxp: a(if qsa { n_attn * ctx / 4 * 256 } else { 4 })?, iproj: a(sz(640))?,
+            idxr: a(if qsa { max_slots * n_attn * IDXR_RING * 256 } else { 4 })?, idxp: a(if qsa { n_attn * kv_ctx / 4 * 256 } else { 4 })?, iproj: a(sz(640))?,
             qidx: a(sz(512))?, scores: a(sz(ctx / 4))?, sel: a(4 * 520)?, gh: a(SCSEL_CNT + 64)?,
             ks: a(if need_dec_scr { 2 * kv.hsk(QSA_SCR) } else { 4 })?, vs: a(if need_dec_scr { 2 * kv.hsv(QSA_SCR) } else { 4 })?,
         };
@@ -799,7 +831,10 @@ impl<'g> Q4<'g> {
             x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx, px_cfg)?) },
         }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
-        let vb = if mtp { if !fuse_on() { bail!("--mtp needs the fused kernels (XTX_Q4_FUSE=1)"); } Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?) } else { None };
+        let vb = if mtp || max_slots > 1 {
+            if mtp && !fuse_on() { bail!("--mtp needs the fused kernels (XTX_Q4_FUSE=1)"); }
+            Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
+        } else { None };
         let smp = {
             // bounds: sample_b reads / writes rows r < rows of `vocab` floats (logits: vb.logits holds BMAX x n_vocab, b.logits
             // n_vocab; vocab = head.nrows <= n_vocab), pcnt r * vocab + tok (tok < vocab checked in the kernel), gpart
@@ -809,7 +844,7 @@ impl<'g> Q4<'g> {
             let ring = ctx.next_power_of_two();
             let z = |n: usize| -> Result<DevBuf> { let x = h.alloc(n)?; h.memset(&x, 0)?; Ok(x) };
             Smp { sample_b: kk("sample_b")?, mask: kk("mask_logits")?, push: kk("q4_hist_push")?,
-                  sp: z(64)?, spfix: z(64)?, hist: z((ring + 1) * 4)?, hmask: ring - 1, pcnt: z(rows * hp.n_vocab * 4)?,
+                  sp: z(max_slots * 64)?, spfix: z(max_slots * 64)?, hist: z(max_slots * (ring + 1) * 4)?, hmask: ring - 1, pcnt: z(rows * hp.n_vocab * 4)?,
                   gpart: z(rows * g as usize * (2 * 1024 + 1) * 4)?, gcnt: z(rows * 4)?, mbits: z(hp.n_vocab.div_ceil(32) * 4)?,
                   fpos: z(16)?, fout: z(16)?, vt1: z(64)?, g }
         };
@@ -817,11 +852,16 @@ impl<'g> Q4<'g> {
                  crate::big4::hc_f16_on() as u8, crate::big4::moe_persist_on() as u8, crate::big4::moe_lpt_on() as u8,
                  crate::big4::idx_wmma_mode(), crate::big4::fdxfuse_on() as u8, pfsel_min(),
                  crate::big4::gdn_pre8h_on() as u8, crate::ngdraft::suffix_on() as u8);
+        let paged = if paged_on {
+            let pg = crate::kvpool::PagedKv::new(h, ctx, kv_ctx)?;
+            println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::kvpool::PAGE_TOKENS, crate::kvpool::PAGE_TOKENS, crate::kvpool::paged_perm_on() as u8);
+            Some(pg)
+        } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
-                      head, head_mix, embd, b, pb, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
+                      head, head_mix, embd, b, pb, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
                       ple: gather, ple_layer, fuse: fuse_on(), hcpf: hcpf_on(), hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
-                      smp, smp_on: Cell::new(false) };
+                      smp, smp_on: Cell::new(false), paged };
         h.memset(&md.b.err, 0)?;
         md.reset(h)?;
         Ok(md)
@@ -831,14 +871,148 @@ impl<'g> Q4<'g> {
     /// LM-head rows = logits per token (the vocabulary, or XTX_Q4_TEST_VOCAB)
     pub fn vocab(&self) -> usize { self.head.nrows }
 
-    /// zero the recurrent state, KV cache, PLE history and position (new sequence)
+    pub(crate) fn conv_slot_floats(&self) -> usize { self.n_gdn.max(1) * RING * 8192 }
+    pub(crate) fn state_slot_floats(&self) -> usize { self.n_gdn.max(1) * self.gstride }
+    pub(crate) fn idxr_slot_elems(&self) -> usize { self.n_attn * IDXR_RING * 128 }
+    pub(crate) fn hist_slot_i32s(&self) -> usize { self.smp.hmask + 2 }
+    pub(crate) fn slot_conv(&self, slot: usize, gi: usize) -> *mut c_void { p(self.b.conv.ptr, (slot * self.n_gdn.max(1) + gi) * sz(RING * 8192)) }
+    pub(crate) fn slot_state(&self, slot: usize, gi: usize) -> *mut c_void { p(self.b.state.ptr, (slot * self.n_gdn.max(1) + gi) * sz(self.gstride)) }
+    pub(crate) fn slot_pring(&self, slot: usize) -> *mut c_void { p(self.b.pring.ptr, slot * sz(PRING * HD)) }
+    pub(crate) fn slot_idxr(&self, slot: usize, kvl: usize) -> *mut c_void { p(self.b.idxr.ptr, (slot * self.n_attn + kvl) * IDXR_RING * 256) }
+    pub(crate) fn slot_pend(&self, slot: usize) -> *mut c_void { p(self.vb().pend.ptr, slot * sz(HD)) }
+
+    fn init_default_sp_slot(&self, h: &Hip, slot: usize) -> Result<()> {
+        let mut v = [0f32; 16];
+        v[0] = 1.0; // greedy
+        v[5] = 1.0; // rep = 1.0 (disabled)
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        h.h2d_at(&self.smp.sp, slot * 64, &bytes)?;
+        let mut vf = v;
+        vf[11] = f32::from_bits(1);
+        let fbytes: Vec<u8> = vf.iter().flat_map(|x| x.to_le_bytes()).collect();
+        h.h2d_at(&self.smp.spfix, slot * 64, &fbytes)
+    }
+
+    /// zero the recurrent state, KV cache, PLE history and position (new sequence across all slots)
     pub fn reset(&self, h: &Hip) -> Result<()> {
         h.sync()?;
         let b = &self.b;
         for bf in [&b.conv, &b.state, &b.kc, &b.vc, &b.pos, &b.tok, &b.zero, &b.amx, &b.pring, &b.e, &b.cnt, &b.bar, &b.idxr, &b.idxp, &b.ks, &b.vs, &b.sel, &b.gh] { h.memset(bf, 0)?; }
+        h.memset(&self.smp.hist, 0)?;
         if let Some(vb) = &self.vb { h.memset(&vb.pend, 0)?; h.memset(&vb.par, 0)?; }
+        if let Some(pg) = &self.paged {
+            for sl in 0..self.max_slots { pg.reset_slot(h, sl)?; }
+        }
+        for sl in 0..self.max_slots { self.init_default_sp_slot(h, sl)?; }
+        self.smp_on.set(false);
         self.pos_shift.set(0);
         h.sync()
+    }
+    /// zero ONLY `slot`'s private recurrent state, sampling state, and paged KV pages without touching other slots
+    pub fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()> {
+        if slot >= self.max_slots { bail!("reset_slot: slot {slot} >= {}", self.max_slots); }
+        h.sync()?;
+        let b = &self.b;
+        h.memset_ptr(self.slot_conv(slot, 0), 0, self.conv_slot_floats() * 4)?;
+        h.memset_ptr(self.slot_state(slot, 0), 0, self.state_slot_floats() * 4)?;
+        h.memset_ptr(self.slot_pring(slot), 0, PRING * HD * 4)?;
+        if self.qsa { h.memset_ptr(self.slot_idxr(slot, 0), 0, self.idxr_slot_elems() * 2)?; }
+        if self.mtp.is_some() { h.memset_ptr(self.slot_pend(slot), 0, sz(HD))?; }
+        let hbytes = self.hist_slot_i32s() * 4;
+        h.memset_ptr(p(self.smp.hist.ptr, slot * hbytes), 0, hbytes)?;
+        self.init_default_sp_slot(h, slot)?;
+        if let Some(pg) = &self.paged { pg.reset_slot(h, slot)?; }
+        if slot == 0 {
+            for bf in [&b.pos, &b.tok, &b.zero, &b.e] { h.memset(bf, 0)?; }
+            if let Some(vb) = &self.vb { h.memset(&vb.par, 0)?; }
+            self.smp_on.set(false);
+            self.pos_shift.set(0);
+        }
+        h.sync()
+    }
+    pub fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()> {
+        if let Some(pg) = &self.paged { pg.ensure_pages(h, slot, up_to_tokens)?; }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attn_prep_slot(&self, h: &Hip, qkv: *mut c_void, ld: usize, qn: *mut c_void, kn: *mut c_void, kc: *mut c_void, vc: *mut c_void,
+                                   posp: *mut c_void, t: usize, q16: *mut c_void, qscale: f32, theta_scale: f32, slot: usize) -> Result<()> {
+        if let Some(pg) = &self.paged {
+            return h.run(&pg.k.attn_prep_b, (18, t as u32, 1), 256, &mut Args::new().ptr(qkv).i32(ld as i32).ptr(qn).ptr(kn).ptr(kc).ptr(vc).ptr(posp)
+                .i32(self.kv_ctx as i32).ptr(q16).i64(fb(qscale)).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
+                .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(slot)));
+        }
+        self.pk.prep(h, self.kv, qkv, ld, qn, kn, kc, vc, posp, self.kv_ctx, t, q16, qscale, self.eps, theta_scale, self.hp.n_rot)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attn_prep(&self, h: &Hip, qkv: *mut c_void, ld: usize, qn: *mut c_void, kn: *mut c_void, kc: *mut c_void, vc: *mut c_void,
+                              posp: *mut c_void, t: usize, q16: *mut c_void, qscale: f32, theta_scale: f32) -> Result<()> {
+        self.attn_prep_slot(h, qkv, ld, qn, kn, kc, vc, posp, t, q16, qscale, theta_scale, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fdq_pf_paged(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
+                                 nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: crate::prefill::Pf) -> Result<()> {
+        if let Some(pg) = &self.paged {
+            if nt == 0 || nt > q4spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", q4spec::BMAX); }
+            return h.run(&pg.k.fdx[self.kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
+                .ptr(kc).ptr(vc).i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp)
+                .i32(nsplit as i32).ptr(po).ptr(pml).ptr(pf.0).i64(pf.1).ptr(pg.bt_slot_ptr(0)));
+        }
+        self.pk.fdq_pf(h, self.kv, q16, kc, vc, ctx, nt, posp, nsplit, po, pml, pf)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fattn_paged_or_slot(&self, h: &Hip, slot: usize, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, u: usize, posp: *mut c_void, nsplit: usize,
+                           po: *mut c_void, pml: *mut c_void) -> Result<()> {
+        if let Some(pg) = &self.paged {
+            let tag = self.kv.tag();
+            let nct = u.div_ceil(2);
+            let cw: usize = if nsplit >= 4 { 1 } else { 4 };
+            let (gx, gz) = if cw == 4 { (nct.div_ceil(4), nsplit) } else { (nct, nsplit.div_ceil(4)) };
+            let plh = unsafe { (pml as *mut f32).add(nsplit * u * 16 * 2) } as *mut c_void;
+            let bt = pg.bt_slot_ptr(slot);
+            for k in [&pg.k.fattn[tag], &pg.k.fattn_t[tag]] {
+                h.run(k, (gx as u32, 2, gz as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(self.kv.hsk(self.kv_ctx) as i64)
+                    .i64(self.kv.hsv(self.kv_ctx) as i64).i32(self.kv_ctx as i32).i32(u as i32).ptr(posp).i32(cw as i32).i32(nsplit as i32).ptr(po).ptr(pml)
+                    .i32(0).i32(i32::MAX).i32(0).ptr(plh).ptr(bt))?;
+            }
+            return Ok(());
+        }
+        self.pk.fattn(h, self.kv, q16, kc, vc, self.kv_ctx, u, posp, nsplit, po, pml)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fattn_qsa_paged_or_slot(&self, h: &Hip, slot: usize, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, u: usize, posp: *mut c_void,
+                               po: *mut c_void, pml: *mut c_void, qmask: *mut c_void, qnw: usize) -> Result<()> {
+        if let Some(pg) = &self.paged {
+            let tag = self.kv.tag();
+            let nct = u.div_ceil(2);
+            let plh = unsafe { (pml as *mut f32).add(u * 16 * 2) } as *mut c_void;
+            let bt = pg.bt_slot_ptr(slot);
+            for k in [&pg.k.fattn_qsa[tag], &pg.k.fattn_qsa_t[tag]] {
+                h.run(k, (nct.div_ceil(4) as u32, 2, 1), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(self.kv.hsk(self.kv_ctx) as i64)
+                    .i64(self.kv.hsv(self.kv_ctx) as i64).i32(self.kv_ctx as i32).i32(u as i32).ptr(posp).i32(4).i32(1).ptr(po).ptr(pml)
+                    .i32(0).i32(i32::MAX).i32(0).ptr(plh).ptr(qmask).i32(qnw as i32).ptr(bt))?;
+            }
+            return Ok(());
+        }
+        self.pk.fattn_qsa(h, self.kv, q16, kc, vc, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx), self.kv_ctx, u, posp, po, pml, qmask, qnw)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn b_idx_score_run_slot(&self, h: &Hip, slot: usize, pool: *mut c_void, qidx: *mut c_void, t0: usize, nt: usize, npool: usize, lds: usize, scores: *mut c_void) -> Result<()> {
+        let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
+        if let Some(pg) = &self.paged {
+            let ks = if crate::big4::idx_wmma_mode() == 2 { &pg.k.q4b_idx_score_wmma2 } else { &pg.k.q4b_idx_score_wmma1 };
+            return self.run(h, ks, (npool.div_ceil(128) as u32, nt.div_ceil(32) as u32, 1), 256, &mut Args::new().ptr(pool)
+                .ptr(qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(scores).ptr(pg.bt_slot_ptr(slot)));
+        }
+        let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
+            1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
+            2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
+            _ if idxt_on() => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
+            _ => (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)),
+        };
+        self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
+            .ptr(qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(scores))
     }
     /// device regions of the per-sequence state that is not position-indexed: GDN conv rings, the delta-rule states (slot
     /// 0 only), the PLE conv history ring and, with MTP, the pending hidden row. Saved after a prefill and restored with
@@ -846,49 +1020,218 @@ impl<'g> Q4<'g> {
     /// Slot 0 only: outside speculative decoding the live state is in slot 0 (prefill and decode use it, spec_end moves
     /// it back); slot 1 (MTP) is written by a verify before it is read (spec_start sets par = 0), so it is not state.
     /// Full model with MTP: 68 MB instead of 128 MB per snapshot.
-    pub fn state_regions(&self) -> Vec<(*mut c_void, usize)> {
-        let b = &self.b;
-        let mut v = vec![(b.conv.ptr, b.conv.bytes)];
-        if self.gstride == GSTATE { v.push((b.state.ptr, b.state.bytes)); }
-        else { for gi in 0..self.n_gdn.max(1) { v.push((p(b.state.ptr, gi * sz(self.gstride)), sz(GSTATE))); } }
-        v.push((b.pring.ptr, b.pring.bytes));
-        if self.qsa { v.push((b.idxr.ptr, b.idxr.bytes)); }
-        if let Some(vb) = &self.vb { v.push((vb.pend.ptr, vb.pend.bytes)); }
+    pub fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v = vec![(self.slot_conv(slot, 0), self.conv_slot_floats() * 4)];
+        if self.gstride == GSTATE { v.push((self.slot_state(slot, 0), self.state_slot_floats() * 4)); }
+        else { for gi in 0..self.n_gdn.max(1) { v.push((self.slot_state(slot, gi), sz(GSTATE))); } }
+        v.push((self.slot_pring(slot), PRING * HD * 4));
+        if self.qsa { v.push((self.slot_idxr(slot, 0), self.idxr_slot_elems() * 2)); }
+        if self.mtp.is_some() { v.push((self.slot_pend(slot), sz(HD))); }
         v
     }
+    pub fn sync_slot_gdn_bank0(&self, h: &Hip, slot: usize) -> Result<()> {
+        if self.gstride <= GSTATE || self.n_gdn == 0 { return Ok(()); }
+        for gi in 0..self.n_gdn {
+            let bank0 = self.slot_state(slot, gi);
+            let bank1 = p(bank0, sz(GSTATE));
+            h.d2d_async(bank0, bank1, sz(GSTATE))?;
+        }
+        Ok(())
+    }
+    pub fn state_regions(&self) -> Vec<(*mut c_void, usize)> { self.state_regions_slot(0) }
     /// host prompt cache (docs/QWEN4.md section 17): the position-indexed caches of positions [0, pos) as device regions
     /// (address, bytes): per KV layer (trunk attention layers + the MTP layer) and kv head the K and V prefixes (16-key
     /// tiles, contiguous per head; f16: 512 bytes per key, q8_0: values + scales), with QSA the pooled indexer keys of the
     /// first ceil(pos / 4) pools (the 8-slot raw tail ring is saved in state_regions). Together with state_regions they are
     /// the whole per-sequence state of a prefix.
     /// Bounds: tiles <= ctx (pos <= ctx, ctx a multiple of 256), pools <= ctx / 4.
-    pub fn kv_regions(&self, pos: usize) -> Vec<(*mut c_void, usize)> {
+    pub fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
         let b = &self.b;
         let pos = pos.min(self.ctx);
         let tiles = (pos.div_ceil(16) * 16).min(self.ctx);
-        let (hk, hv) = (self.kv.hsk(self.ctx), self.kv.hsv(self.ctx));
+        let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
         let mut v = vec![];
+        if let Some(pg) = &self.paged {
+            let pages_n = pos.div_ceil(crate::kvpool::PAGE_TOKENS).min(self.ctx / crate::kvpool::PAGE_TOKENS);
+            let runs = {
+                let pool = pg.pool.borrow();
+                let pages = pool.slot_pages(slot);
+                if pages.len() >= pages_n {
+                    crate::kvpool::KvPool::coalesce_runs(&pages[..pages_n])
+                } else if pages_n > 0 {
+                    // Startup telemetry probes `kv_regions(1024)` before slot 0 has any allocated pages.
+                    vec![(0u32, pages_n as u32)]
+                } else {
+                    vec![]
+                }
+            };
+            let push_runs = |v: &mut Vec<(*mut c_void, usize)>, base: *mut c_void, per_page: usize| {
+                for &(sp, np) in &runs {
+                    v.push((p(base, sp as usize * per_page), np as usize * per_page));
+                }
+            };
+            for l in 0..self.n_attn {
+                for kv in 0..self.hp.n_head_kv {
+                    let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                    let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                    if self.kv.kq8 {
+                        push_runs(&mut v, kh, 64 * 256);
+                        push_runs(&mut v, p(kh, self.kv_ctx * 256), 64 * 16);
+                    } else {
+                        push_runs(&mut v, kh, 64 * 512);
+                    }
+                    if self.kv.vq8 {
+                        push_runs(&mut v, vh, 64 * 256);
+                        push_runs(&mut v, p(vh, self.kv_ctx * 256), 64 * 16);
+                    } else {
+                        push_runs(&mut v, vh, 64 * 512);
+                    }
+                }
+                if self.qsa {
+                    push_runs(&mut v, p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), 16 * 256);
+                }
+            }
+            return v;
+        }
         for l in 0..self.n_attn {
             for kv in 0..self.hp.n_head_kv {
                 let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
                 let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
-                if self.kv.kq8 { v.push((kh, tiles * 256)); v.push((p(kh, self.ctx * 256), tiles * 16)); } else { v.push((kh, tiles * 512)); }
+                if self.kv.kq8 { v.push((kh, tiles * 256)); v.push((p(kh, self.kv_ctx * 256), tiles * 16)); } else { v.push((kh, tiles * 512)); }
                 if self.kv.vq4 {
                     v.push((vh, tiles * 128));
-                    for blk in 0..8 { v.push((p(vh, self.ctx * 128 + blk * self.ctx * 2), tiles * 2)); }
+                    for blk in 0..8 { v.push((p(vh, self.kv_ctx * 128 + blk * self.kv_ctx * 2), tiles * 2)); }
                 } else if self.kv.vq8 {
                     v.push((vh, tiles * 256));
-                    v.push((p(vh, self.ctx * 256), tiles * 16));
+                    v.push((p(vh, self.kv_ctx * 256), tiles * 16));
                 } else { v.push((vh, tiles * 512)); }
             }
             if self.qsa {
-                v.push((p(b.idxp.ptr, l * self.ctx / 4 * 256), pos.div_ceil(4).min(self.ctx / 4) * 256));
+                v.push((p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), pos.div_ceil(4).min(self.ctx / 4) * 256));
             }
         }
         v
     }
+    pub fn kv_regions(&self, pos: usize) -> Vec<(*mut c_void, usize)> { self.kv_regions_slot(0, pos) }
+    pub fn page_bytes(&self) -> usize {
+        if self.paged.is_none() { return 0; }
+        let k_ph = if self.kv.kq8 { 64 * 256 + 64 * 16 } else { 64 * 512 };
+        let v_ph = if self.kv.vq8 { 64 * 256 + 64 * 16 } else { 64 * 512 };
+        let idx_pl = if self.qsa { 16 * 256 } else { 0 };
+        self.n_attn * (self.hp.n_head_kv * (k_ph + v_ph) + idx_pl)
+    }
+    pub fn page_regions(&self, pg: u32) -> Vec<(*mut c_void, usize)> {
+        let mut v = vec![];
+        if self.paged.is_none() { return v; }
+        let b = &self.b;
+        let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
+        let pg = pg as usize;
+        for l in 0..self.n_attn {
+            for kv in 0..self.hp.n_head_kv {
+                let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                if self.kv.kq8 {
+                    v.push((p(kh, pg * 64 * 256), 64 * 256));
+                    v.push((p(p(kh, self.kv_ctx * 256), pg * 64 * 16), 64 * 16));
+                } else {
+                    v.push((p(kh, pg * 64 * 512), 64 * 512));
+                }
+                if self.kv.vq8 {
+                    v.push((p(vh, pg * 64 * 256), 64 * 256));
+                    v.push((p(p(vh, self.kv_ctx * 256), pg * 64 * 16), 64 * 16));
+                } else {
+                    v.push((p(vh, pg * 64 * 512), 64 * 512));
+                }
+            }
+            if self.qsa {
+                v.push((p(p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), pg * 16 * 256), 16 * 256));
+            }
+        }
+        v
+    }
+    pub fn copy_page_buf(&self, h: &Hip, pg: u32, buf: *mut c_void, save: bool) -> Result<()> {
+        let mut off = 0usize;
+        for (dp, len) in self.page_regions(pg) {
+            if save { h.d2d_async(p(buf, off), dp, len)?; } else { h.d2d_async(dp, p(buf, off), len)?; }
+            off += len;
+        }
+        h.stream_sync()
+    }
+    pub fn kv_regions_with_tail(&self, full_pages: &[u32], tail_buf: Option<*mut c_void>) -> Vec<(*mut c_void, usize)> {
+        let mut v = vec![];
+        if self.paged.is_none() { return v; }
+        let b = &self.b;
+        let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
+        let runs = crate::kvpool::KvPool::coalesce_runs(full_pages);
+        let mut tail_off = 0usize;
+        let mut push_sub = |base: *mut c_void, per_page: usize| {
+            for &(sp, np) in &runs {
+                v.push((p(base, sp as usize * per_page), np as usize * per_page));
+            }
+            if let Some(tb) = tail_buf {
+                v.push((p(tb, tail_off), per_page));
+                tail_off += per_page;
+            }
+        };
+        for l in 0..self.n_attn {
+            for kv in 0..self.hp.n_head_kv {
+                let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                if self.kv.kq8 {
+                    push_sub(kh, 64 * 256);
+                    push_sub(p(kh, self.kv_ctx * 256), 64 * 16);
+                } else {
+                    push_sub(kh, 64 * 512);
+                }
+                if self.kv.vq8 {
+                    push_sub(vh, 64 * 256);
+                    push_sub(p(vh, self.kv_ctx * 256), 64 * 16);
+                } else {
+                    push_sub(vh, 64 * 512);
+                }
+            }
+            if self.qsa {
+                push_sub(p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), 16 * 256);
+            }
+        }
+        v
+    }
+    pub fn paged_stats(&self) -> Option<crate::kvpool::KvPoolStats> {
+        self.paged.as_ref().map(|pg| pg.stats())
+    }
+    pub fn slot_page_counts(&self, slot: usize) -> (usize, usize) {
+        self.paged.as_ref().map(|pg| pg.slot_page_counts(slot)).unwrap_or((0, 0))
+    }
+    pub fn slot_pages_snapshot(&self, slot: usize) -> Vec<u32> {
+        self.paged.as_ref().map(|pg| pg.pool.borrow().slot_pages(slot).to_vec()).unwrap_or_default()
+    }
+    pub fn has_prefix(&self, tokens: &[i32]) -> bool {
+        self.paged.as_ref().map(|pg| pg.has_prefix(tokens)).unwrap_or(false)
+    }
+    pub fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>> {
+        self.paged.as_ref().and_then(|pg| pg.lookup_prefix(tokens))
+    }
+    pub fn register_full_pages(&self, slot: usize, tokens: &[i32]) {
+        if let Some(pg) = &self.paged { pg.register_full_pages(slot, tokens); }
+    }
+    pub fn match_prefix(&self, h: &Hip, slot: usize, tokens: &[i32]) -> Result<usize> {
+        match &self.paged { Some(pg) => pg.match_prefix(h, slot, tokens), None => Ok(0) }
+    }
+    pub fn available_pages(&self) -> usize {
+        self.paged.as_ref().map(|pg| pg.available_pages()).unwrap_or(0)
+    }
+    pub fn slot_reclaimable_pages(&self, slot: usize) -> usize {
+        self.paged.as_ref().map(|pg| pg.slot_reclaimable_pages(slot)).unwrap_or(0)
+    }
+    pub fn total_pages(&self) -> usize {
+        self.paged.as_ref().map(|pg| pg.total_pages()).unwrap_or(0)
+    }
     pub fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
-    pub fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> { h.sync()?; h.h2d(&self.b.pos, &(pos as i32).to_le_bytes()) }
+    pub fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> {
+        self.ensure_pages(h, 0, (pos + 1).min(self.ctx))?;
+        h.sync()?;
+        h.h2d(&self.b.pos, &(pos as i32).to_le_bytes())
+    }
     pub fn read_i32(&self, h: &Hip, which: &str) -> Result<i32> {
         let mut v = [0u8; 4];
         h.d2h(&mut v, if which == "pos" { &self.b.pos } else { &self.b.tok })?;
@@ -1037,7 +1380,7 @@ impl<'g> Q4<'g> {
     fn qsa_select(&self, h: &Hip, base: *mut c_void, ly: &Layer, pos: *mut c_void, theta_scale: f32, kcl: *mut c_void, vcl: *mut c_void,
                   mf: *mut c_void, pre: bool) -> Result<()> {
         let b = &self.b;
-        let (ctx, kvl) = (self.ctx, ly.kv_idx);
+        let (ctx, kvl) = (self.kv_ctx, ly.kv_idx);
         let (raw, pool) = (p(b.idxr.ptr, kvl * IDXR_RING * 256), p(b.idxp.ptr, kvl * ctx / 4 * 256));
         // pre: the indexer projection and idx_prep already ran (q4_attn_idx_prep, fused with attn_prep)
         if !pre {
@@ -1046,25 +1389,43 @@ impl<'g> Q4<'g> {
                 self.gemv_f32(h, base, &ly.idx, mf, b.iproj.ptr)?;
             }
             let _o = prof::op(|| Op::new("idx_prep").lt("qsa"));
-            self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-                .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4_idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .ptr(pos).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            }
         }
         // short context: the indexer caches are maintained, the selection (every pool + the tail) is the whole prefix
         if self.qsa_short.get() { return Ok(()); }
         let topk = self.hp.idx_top_k / self.hp.kpool;
         if scsel_on() {
             let _o = prof::op(|| Op::new("idx_scsel").lt("qsa").bytes(256 * 64));
-            self.run(h, &self.k.scsel[0], (scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(topk as i32)
-                .buf(&b.sel).i32(0).buf(&b.gh).ptr(p(b.gh.ptr, SCSEL_CNT)).buf(&b.err))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_idx_scsel[0], (scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(topk as i32)
+                    .buf(&b.sel).i32(0).buf(&b.gh).ptr(p(b.gh.ptr, SCSEL_CNT)).buf(&b.err).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &self.k.scsel[0], (scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(topk as i32)
+                    .buf(&b.sel).i32(0).buf(&b.gh).ptr(p(b.gh.ptr, SCSEL_CNT)).buf(&b.err))?;
+            }
         } else {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64));
-            if q4spec::vscore_enabled() {
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_idx_score_bn[0], (q4spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores)
+                    .i32(0).i32(1).ptr(pg.bt_slot_ptr(0)))?;
+            } else if q4spec::vscore_enabled() {
                 self.run(h, &self.k.idx_score_b1, (q4spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(1))?;
             } else {
                 self.run(h, &self.k.idx_score, ((ctx / 4).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores))?;
             }
             let _o = prof::op(|| Op::new("idx_select").lt("qsa"));
-            self.run(h, &self.k.idx_select, (1, 1, 1), 1024, &mut Args::new().buf(&b.scores).ptr(pos).i32(topk as i32).buf(&b.sel))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4_idx_select3, (1, 1, 1), 1024, &mut Args::new().buf(&b.scores).ptr(pos).i32(topk as i32)
+                    .buf(&b.sel).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &self.k.idx_select, (1, 1, 1), 1024, &mut Args::new().buf(&b.scores).ptr(pos).i32(topk as i32).buf(&b.sel))?;
+            }
         }
         if self.selatt_direct() { return Ok(()); }
         let _o = prof::op(|| Op::new("kv_gather").lt("qsa"));
@@ -1086,15 +1447,15 @@ impl<'g> Q4<'g> {
         // the same split count as the scratch, the token position = the selection's last cell: bit-identical
         let (akc, avc, actx, apos, ansplit) = if self.qsa {
             self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl, mf, pre)?;
-            if self.qsa_short.get() { (kcl, vcl, self.ctx, pos, qsa_nsp()) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), qsa_nsp()) }
-        } else { (kcl, vcl, self.ctx, pos, self.nsplit) };
+            if self.qsa_short.get() { (kcl, vcl, self.kv_ctx, pos, qsa_nsp()) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), qsa_nsp()) }
+        } else { (kcl, vcl, self.kv_ctx, pos, self.nsplit) };
         let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
         self.launches.set(self.launches.get() + 1);
         if self.qsa && !self.qsa_short.get() && self.selatt_direct() {
-            self.pk.fdxs_sel(h, self.kv, q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, 1, apos, 0, b.sel.ptr, 0, ansplit, b.po.ptr, b.pml.ptr,
+            self.pk.fdxs_sel(h, self.kv, q16, kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx), self.kv_ctx, 1, apos, 0, b.sel.ptr, 0, ansplit, b.po.ptr, b.pml.ptr,
                              att_pf(base, &ly.wo, ansplit))?;
         } else {
-            self.pk.fdq_pf(h, self.kv, q16, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr, att_pf(base, &ly.wo, ansplit))?;
+            self.fdq_pf_paged(h, q16, akc, avc, actx, 1, apos, ansplit, b.po.ptr, b.pml.ptr, att_pf(base, &ly.wo, ansplit))?;
         }
         let _o = prof::op(|| Op::new("attn_merge"));
         self.run(h, &self.pk.merge, (16, 1, 1), 256, &mut Args::new().buf(&b.po).buf(&b.pml).i32(ansplit as i32).i32(1).ptr(apos)
@@ -1163,7 +1524,7 @@ impl<'g> Q4<'g> {
             let _o = prof::op(|| wop("attn_qkv", &ly.qkv));
             self.gemv(h, base, &ly.qkv, b.mq.ptr, b.md.ptr, b.proj.ptr)?;
             let kvl = ly.kv_idx;
-            let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
+            let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
             let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
             let fused = self.qsa && qsafuse_on() && !self.kv.vq4;
             if fused {
@@ -1172,19 +1533,27 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa"));
                     self.gemv_f32(h, base, &ly.idx, b.mf.ptr, b.iproj.ptr)?;
                 }
-                let (raw, pool) = (p(b.idxr.ptr, ly.kv_idx * IDXR_RING * 256), p(b.idxp.ptr, ly.kv_idx * self.ctx / 4 * 256));
+                let (raw, pool) = (p(b.idxr.ptr, ly.kv_idx * IDXR_RING * 256), p(b.idxp.ptr, ly.kv_idx * self.kv_ctx / 4 * 256));
                 let _o = prof::op(|| Op::new("attn_prep"));
                 self.launches.set(self.launches.get() + 1);
-                self.run(h, &self.k.attn_idx_prep, (19, 1, 1), 512, &mut Args::new().buf(&b.proj).i32(9216).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
-                    .ptr(pos).buf(&b.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
-                    .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64).buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-                    .ptr(pos).buf(&b.qidx)
-                    .i32(self.ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
+                if let Some(pg) = &self.paged {
+                    self.run(h, &pg.k.q4_attn_idx_prep, (19, 1, 1), 512, &mut Args::new().buf(&b.proj).i32(9216).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
+                        .ptr(pos).buf(&b.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                        .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                        .ptr(pos).buf(&b.qidx)
+                        .i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)))?;
+                } else {
+                    self.run(h, &self.k.attn_idx_prep, (19, 1, 1), 512, &mut Args::new().buf(&b.proj).i32(9216).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
+                        .ptr(pos).buf(&b.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                        .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&b.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                        .ptr(pos).buf(&b.qidx)
+                        .i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
+                }
             } else {
                 let _o = prof::op(|| Op::new("attn_prep"));
                 self.launches.set(self.launches.get() + 1);
-                self.pk.prep(h, self.kv, b.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, pos, self.ctx, 1, b.q16.ptr,
-                             1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+                self.attn_prep(h, b.proj.ptr, 9216, p(base, ly.qn), p(base, ly.kn), kcl, vcl, pos, 1, b.q16.ptr,
+                               1.0 / (self.hp.head_dim as f32).sqrt(), theta_scale)?;
             }
             self.attn_tok(h, base, ly, pos, theta_scale, kcl, vcl, b.mf.ptr, b.q16.ptr, b.proj.ptr, b.of.ptr, b.oq.ptr, b.od.ptr, fused)?;
             let _o = prof::op(|| wop("attn_out", &ly.wo));
@@ -1348,6 +1717,7 @@ impl<'g> Q4<'g> {
         for chunk in toks.chunks(pb.n) {
             let u = chunk.len();
             if prof::on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
+            self.ensure_pages(h, 0, pos0 + u)?;
             h.sync()?;
             h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
             h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
@@ -1414,13 +1784,22 @@ impl<'g> Q4<'g> {
     /// projections, flash prefill attention; QSA beyond the short context: batched indexer scores, per-token top-k pool
     /// bitmasks, the flash kernel with the exact per-token pool mask), MoE (router, grouped expert GEMMs). The head runs
     /// with the decode kernels on the tokens that need logits. Same interface as `prefill`.
-    pub fn prefill_b(&self, h: &Hip, hist: &[i32], toks: &[i32], mut dump: Option<&mut dyn FnMut(&str, usize, *mut c_void, usize) -> Result<()>>,
-                     mut on_logits: Option<&mut dyn FnMut(usize, &[f32]) -> Result<()>>) -> Result<()> {
+    pub fn prefill_b(&self, h: &Hip, hist: &[i32], toks: &[i32], dump: Option<&mut dyn FnMut(&str, usize, *mut c_void, usize) -> Result<()>>,
+                     on_logits: Option<&mut dyn FnMut(usize, &[f32]) -> Result<()>>) -> Result<()> {
+        let pos0 = self.pos(h)?;
+        self.prefill_b_slot(h, 0, pos0, hist, toks, true, dump, on_logits)?;
+        Ok(())
+    }
+    /// Slot-targeted batched (GEMM) prefill of `toks` starting at logical `pos0` into KV/state slot `slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_b_slot(&self, h: &Hip, slot: usize, mut pos0: usize, hist: &[i32], toks: &[i32], want_last_logits: bool,
+                          mut dump: Option<&mut dyn FnMut(&str, usize, *mut c_void, usize) -> Result<()>>,
+                          mut on_logits: Option<&mut dyn FnMut(usize, &[f32]) -> Result<()>>) -> Result<Option<i32>> {
+        if slot >= self.max_slots { bail!("prefill_b_slot: slot {slot} >= {}", self.max_slots); }
         let pb = self.pb.as_ref().context("model built without prefill buffers (ub = 0)")?;
         let x = pb.x.as_ref().context("batched prefill buffers missing")?;
         if toks.is_empty() { bail!("empty prompt"); }
         let b = &self.b;
-        let mut pos0 = self.pos(h)?;
         if pos0 + toks.len() > self.ctx { bail!("prompt of {} tokens at position {pos0} exceeds ctx {}", toks.len(), self.ctx); }
         let _ph = prof::phase("prefill");
         let mut seq: Vec<i32> = hist.to_vec();
@@ -1451,9 +1830,10 @@ impl<'g> Q4<'g> {
         for (ci, chunk) in chunks.iter().enumerate() {
             let u = chunk.len();
             if prof::on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
+            self.ensure_pages(h, slot, pos0 + u)?;
             let start = seq.len();
             seq.extend_from_slice(chunk);
-            let slot = ci & 1;
+            let ple_slot = ci & 1;
             let use_pinned_ple = ple_pf && pb.hrows.is_some();
             if !use_pinned_ple {
                 let rows = match next_rows.take() { Some(r) => r, None => gather(&seq, start, u)? };
@@ -1601,7 +1981,7 @@ impl<'g> Q4<'g> {
                     hc_pre(mode, x.li_f, p(base, ly.mix_a.norm), false)?;
                     if ri > 0 { d(&format!("l_last-{}", self.run_layers[ri - 1]), r_buf.ptr, HD)?; }
                     if use_pinned_ple {
-                        let hr = &pb.hrows.as_ref().unwrap()[slot];
+                        let hr = &pb.hrows.as_ref().unwrap()[ple_slot];
                         let nbytes = u * 16 * PLE_ROW;
                         if !next_pinned {
                             // Chunk 0: gather PLE rows now while embed + layer 0 execute on the GPU
@@ -1610,8 +1990,8 @@ impl<'g> Q4<'g> {
                         }
                         next_pinned = false;
                         h.h2d_async(pb.rows.ptr, hr.ptr, nbytes)?;
-                        h.record(&pb.rows_ev[slot])?;
-                        pinned_used[slot] = true;
+                        h.record(&pb.rows_ev[ple_slot])?;
+                        pinned_used[ple_slot] = true;
                     }
                     let _o = prof::op(|| Op::new("ple_deq").lt("ple").tok(u));
                     self.run(h, &self.k.b_ple_deq, (u as u32, 1, 1), 64, &mut Args::new().buf(&pb.rows).ptr(x.e))?;
@@ -1620,11 +2000,12 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("ple_block").lt("ple").tok(u));
                     let kpa = if hc_f16 { &self.b4.b_ple_a_rh } else { &self.k.b_ple_a };
                     let kpc = if hc_f16 { &self.b4.b_ple_conv_rh } else { &self.k.b_ple_conv };
+                    let s_pring = self.slot_pring(slot);
                     self.run(h, kpa, (u as u32, HC as u32, 1), 256, &mut Args::new().buf(r_buf).ptr(x.pkv).ptr(p(base, pl.nk))
                         .ptr(p(base, pl.nq)).ptr(p(base, pl.nc)).ptr(x.xs).i64(fb(self.eps)))?;
-                    self.run(h, kpc, (u as u32, (HD / 256) as u32, 1), 256, &mut Args::new().buf(r_buf).ptr(x.xs).buf(&b.pring)
+                    self.run(h, kpc, (u as u32, (HD / 256) as u32, 1), 256, &mut Args::new().buf(r_buf).ptr(x.xs).ptr(s_pring)
                         .ptr(p(base, pl.cw)).ptr(posp))?;
-                    self.run(h, &self.k.b_ple_ring, ((HD / 256) as u32, 1, 1), 256, &mut Args::new().ptr(x.xs).buf(&b.pring).ptr(posp).i32(u as i32))?;
+                    self.run(h, &self.k.b_ple_ring, ((HD / 256) as u32, 1, 1), 256, &mut Args::new().ptr(x.xs).ptr(s_pring).ptr(posp).i32(u as i32))?;
                     d(&format!("ple_out-{il}"), r_buf.ptr, HD)?;
                     mode = 0;
                     mixer(base, &ly.mix_a, x.li_a, 0, null())?;
@@ -1641,20 +2022,25 @@ impl<'g> Q4<'g> {
                         gemm8(base, &ly.qkv, ly.qkv.nrows, x.proj, ly.qkv.nrows, bm, false)?;
                     } else { gemm(base, &ly.qkv, ly.qkv.nrows, x.m16, D, x.proj, ly.qkv.nrows)?; }
                     let kvl = ly.kv_idx;
-                    let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
+                    let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
                     let _o = prof::op(|| Op::new("attn_prep").tok(u));
                     self.launches.set(self.launches.get() + 1);
-                    pk.prep(h, self.kv, x.proj, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, posp, self.ctx, u, x.q16,
-                            1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+                    self.attn_prep_slot(h, x.proj, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, posp, u, x.q16,
+                                        1.0 / (self.hp.head_dim as f32).sqrt(), theta_scale, slot)?;
                     let mut masked = false;
                     let mut sel_att = false;
                     if self.qsa {
-                        let (raw, pool) = (p(b.idxr.ptr, kvl * IDXR_RING * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
+                        let (raw, pool) = (self.slot_idxr(slot, kvl), p(b.idxp.ptr, kvl * self.kv_ctx / 4 * 256));
                         let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa").tok(u));
                         gemmf(2, base, &ly.idx, x.mf, D, x.iproj, 640)?;
                         let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(u));
-                        self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(x.iproj).i32(640).ptr(p(base, ly.ikn)).ptr(raw).ptr(pool)
-                            .ptr(posp).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                        if let Some(pg) = &self.paged {
+                            self.run(h, &pg.k.q4b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(x.iproj).i32(640).ptr(p(base, ly.ikn)).ptr(raw).ptr(pool)
+                                .ptr(posp).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(slot)))?;
+                        } else {
+                            self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(x.iproj).i32(640).ptr(p(base, ly.ikn)).ptr(raw).ptr(pool)
+                                .ptr(posp).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                        }
                         self.run(h, &self.k.b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(x.iproj).i32(640).ptr(p(base, ly.iqn)).ptr(raw)
                             .ptr(posp).ptr(x.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
                         if (pos0 + u - 1 > QSA_SHORT_MAX || no_short()) && pos0 >= pfsel_min() {
@@ -1669,20 +2055,17 @@ impl<'g> Q4<'g> {
                                 let nt = (u - t0).min(sbx);
                                 let npool = (pos0 + t0 + nt) >> 2;
                                 if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
-                                    let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
-                                    let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
-                                        1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
-                                        2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
-                                        _ if idxt_on() => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
-                                        _ => (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)),
-                                    };
-                                    self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
-                                        .ptr(x.qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(x.scores))?;
+                                    self.b_idx_score_run_slot(h, slot, pool, x.qidx, t0, nt, npool, lds, x.scores)?;
                                 }
                                 {
                                     let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
-                                    self.run(h, &self.k.b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
-                                        .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(SELS as i32))?;
+                                    if let Some(pg) = &self.paged {
+                                        self.run(h, &pg.k.q4b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
+                                            .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(SELS as i32).ptr(pg.bt_slot_ptr(slot)))?;
+                                    } else {
+                                        self.run(h, &self.k.b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
+                                            .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(SELS as i32))?;
+                                    }
                                 }
                                 let selp = p(x.mask, 4);
                                 let fused_k = if crate::big4::fdxfuse_on() && !self.kv.vq4 {
@@ -1697,8 +2080,8 @@ impl<'g> Q4<'g> {
                                     let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
                                     self.run(h, fk, (nt as u32, 2, 1), 128, &mut Args::new()
                                         .ptr(p(x.q16, t0 * 16 * 256 * 2)).ptr(kcl).ptr(vcl)
-                                        .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64)
-                                        .i32(self.ctx as i32).i32(nt as i32).ptr(x.mask).i32(SELS as i32)
+                                        .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
+                                        .i32(self.kv_ctx as i32).i32(nt as i32).ptr(x.mask).i32(SELS as i32)
                                         .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32)
                                         .i32(self.kv.vrot as i32).ptr(p(x.o16, t0 * 4096 * 2)))?;
                                 } else {
@@ -1706,7 +2089,7 @@ impl<'g> Q4<'g> {
                                     {
                                         let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
                                         self.launches.set(self.launches.get() + 1);
-                                        pk.fdxs_sel(h, self.kv, p(x.q16, t0 * 16 * 256 * 2), kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, nt, selp, SELS, x.mask, SELS, nsp,
+                                        pk.fdxs_sel(h, self.kv, p(x.q16, t0 * 16 * 256 * 2), kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx), self.kv_ctx, nt, selp, SELS, x.mask, SELS, nsp,
                                                     x.po, x.pml, crate::prefill::PF_NONE)?;
                                     }
                                     let _o = prof::op(|| Op::new("attn_merge").tok(nt));
@@ -1725,15 +2108,7 @@ impl<'g> Q4<'g> {
                                 let nt = (u - t0).min(x.sb);
                                 let npool = (pos0 + t0 + nt) >> 2;
                                 if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
-                                    let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
-                                    let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
-                                        1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
-                                        2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
-                                        _ if idxt_on() => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
-                                        _ => (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)),
-                                    };
-                                    self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
-                                        .ptr(x.qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(x.scores))?;
+                                    self.b_idx_score_run_slot(h, slot, pool, x.qidx, t0, nt, npool, lds, x.scores)?;
                                 }
                                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
                                 self.run(h, &self.k.b_idx_select, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
@@ -1770,9 +2145,9 @@ impl<'g> Q4<'g> {
                     self.launches.set(self.launches.get() + 2);
                     if sel_att {
                     } else if masked {
-                        pk.fattn_qsa(h, self.kv, x.q16, kcl, vcl, self.kv.hsk(self.ctx), self.kv.hsv(self.ctx), self.ctx, u, posp, x.po, x.pml, x.mask, self.ctx / 128)?;
+                        self.fattn_qsa_paged_or_slot(h, slot, x.q16, kcl, vcl, u, posp, x.po, x.pml, x.mask, self.ctx / 128)?;
                     } else {
-                        pk.fattn(h, self.kv, x.q16, kcl, vcl, self.ctx, u, posp, 1, x.po, x.pml)?;
+                        self.fattn_paged_or_slot(h, slot, x.q16, kcl, vcl, u, posp, 1, x.po, x.pml)?;
                     }
                     if !sel_att {
                     let _o = prof::op(|| Op::new("attn_merge").tok(u));
@@ -1795,7 +2170,8 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| wop("gdn_ab", &ly.ab).tok(u));
                     gemm(base, &ly.ab_pf, 128, x.m16, D, x.ab, 128)?;
                     let gi = ly.gdn_idx;
-                    let ring = p(b.conv.ptr, gi * sz(RING * 8192));
+                    let ring = self.slot_conv(slot, gi);
+                    let gdn_state = self.slot_state(slot, gi);
                     let _o = prof::op(|| Op::new("gdn_pre").tok(u));
                     // XTX_Q4_GDNPRE8: q4b_gdn_pre8 (f32); XTX_Q4_GDN_PRE8H: q4b_gdn_pre8_rh (balanced 8-tok/WG on f16 qkvz)
                     let use_pre8h = f16p && crate::big4::gdn_pre8h_on();
@@ -1819,10 +2195,10 @@ impl<'g> Q4<'g> {
                         self.run(h, &self.b4.gdn_wy_prep, (nc as u32, 32, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v)
                             .ptr(x.eg).ptr(x.beta).i32(u as i32).ptr(wy_w).ptr(wy_u).ptr(wy_m).ptr(wy_sc))?;
                         self.run(h, &self.b4.gdn_scan_wy, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(wy_w).ptr(wy_u).ptr(wy_m)
-                            .ptr(wy_sc).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
+                            .ptr(wy_sc).ptr(gdn_state).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
                     } else {
                         self.run(h, if u >= pk.gdn_chunk_min { &pk.gscan_c } else { &pk.gscan }, (32, 4, 1), 256, &mut Args::new().ptr(x.qn).ptr(x.kn).ptr(x.kq).ptr(x.v).ptr(x.eg)
-                            .ptr(x.beta).ptr(p(b.state.ptr, gi * sz(self.gstride))).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
+                            .ptr(x.beta).ptr(gdn_state).buf(&b.zero).i64(GSTATE as i64).i32(u as i32).ptr(x.o))?;
                     }
                     let _o = prof::op(|| Op::new("gdn_norm").tok(u));
                     self.run(h, if f16p { &pk.gdn_out_h } else { &self.k.b_gdn_out }, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.o).ptr(x.proj).i32(12288)
@@ -1941,7 +2317,11 @@ impl<'g> Q4<'g> {
             }
             for i in 0..u {
                 let lastt = done + i + 1 == toks.len();
-                if !lastt && ((on_logits.is_none() && dump.is_none()) || done + i < self.logits_from.get()) { continue; }
+                if lastt {
+                    if !want_last_logits && on_logits.is_none() && dump.is_none() { continue; }
+                } else if (on_logits.is_none() && dump.is_none()) || done + i < self.logits_from.get() {
+                    continue;
+                }
                 if hc_f16 {
                     self.run(h, &self.b4.b_h2f, ((HD / 2048) as u32, 1, 1), 256, &mut Args::new().ptr(p(r_buf.ptr, i * HD * 2)).buf(&b.r).i32(HD as i32))?;
                 } else {
@@ -1952,7 +2332,7 @@ impl<'g> Q4<'g> {
                 let mut dh = |name: String, ptr: *mut c_void, n: usize| -> Result<()> { if name == "result_norm" { dd(name, ptr, n) } else { Ok(()) } };
                 self.head(h, b.r.ptr, false, &mut dh)?;
                 if let Some(f) = on_logits.as_mut() { h.sync()?; f(done + i, &self.logits(h)?)?; }
-                if lastt {
+                if lastt && want_last_logits {
                     h.sync()?;
                     h.h2d(&b.pos, &((pos0 + i) as i32).to_le_bytes())?;
                     self.sample(h)?;
@@ -1961,13 +2341,13 @@ impl<'g> Q4<'g> {
             // MTP: the MTP block's K / V + indexer keys of the chunk (its h rows: pend, then the chunk's residual rows)
             if self.mtp.is_some() {
                 let mx = |r: *mut c_void, base: *mut c_void, mxr: &Mixer| -> Result<()> { mixer_r(r, base, mxr, x.li_a, 0, null()) };
-                self.ingest_prefill(h, u, r_buf, x.mtp_x16, x.mtp_rr, &mx, x.mf, x.m16, x.proj, x.q16, x.iproj, x.qidx, hc_f16)?;
+                self.ingest_prefill_slot(h, slot, u, r_buf, x.mtp_x16, x.mtp_rr, &mx, x.mf, x.m16, x.proj, x.q16, x.iproj, x.qidx, hc_f16)?;
             }
             pos0 += u;
             done += u;
         }
         h.sync()?;
-        Ok(())
+        if want_last_logits { Ok(Some(self.host_tok())) } else { Ok(None) }
     }
 
     fn save_pending(&self, h: &Hip, dst: *mut c_void) -> Result<()> {
@@ -1996,24 +2376,50 @@ impl<'g> Q4<'g> {
         if d > self.ctx || d < p0 { bail!("--fill-depth {d}: must be within [prompt, ctx]"); }
         if self.kv.kq8 || self.kv.v_quant() { bail!("--fill-depth: f16 KV only"); }
         let b = &self.b;
-        let (hk, hv) = (self.kv.hsk(self.ctx), self.kv.hsv(self.ctx));
-        for l in 0..self.n_attn {
-            let mut c = p0;
-            while c < d {
-                let n = p0.min(d - c) / 16 * 16;
-                if n == 0 { break; }
-                for kv in 0..self.hp.n_head_kv {
-                    let kb = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
-                    let vb = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
-                    // 16-cell tiles are contiguous 8 KB blocks (16 dim chunks x 16 cells x f16) in both layouts
-                    h.d2d_raw(p(kb, c / 16 * 8192), kb, n / 16 * 8192)?;
-                    h.d2d_raw(p(vb, c / 16 * 8192), vb, n / 16 * 8192)?;
+        let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
+        if let Some(pg) = &self.paged {
+            if p0 % crate::kvpool::PAGE_TOKENS != 0 {
+                bail!("--fill-depth with XTX_Q4_PAGED_KV: prompt length must be a multiple of {} (is {p0})", crate::kvpool::PAGE_TOKENS);
+            }
+            self.ensure_pages(h, 0, d)?;
+            h.sync()?;
+            let src_pages = p0 / crate::kvpool::PAGE_TOKENS;
+            let dst_pages = d.div_ceil(crate::kvpool::PAGE_TOKENS);
+            let pages: Vec<u32> = pg.pool.borrow().slot_pages(0).to_vec();
+            for lp in src_pages..dst_pages {
+                let (sp, dp) = (pages[lp % src_pages] as usize, pages[lp] as usize);
+                for l in 0..self.n_attn {
+                    for kv in 0..self.hp.n_head_kv {
+                        let kb = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                        let vb = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                        h.d2d_raw(p(kb, dp * 32768), p(kb, sp * 32768), 32768)?;
+                        h.d2d_raw(p(vb, dp * 32768), p(vb, sp * 32768), 32768)?;
+                    }
+                    if self.qsa {
+                        let pool = p(b.idxp.ptr, l * self.kv_ctx / 4 * 256);
+                        h.d2d_raw(p(pool, dp * 4096), p(pool, sp * 4096), 4096)?;
+                    }
                 }
-                if self.qsa {
-                    let pool = p(b.idxp.ptr, l * self.ctx / 4 * 256);
-                    h.d2d_raw(p(pool, c / 4 * 256), pool, n / 4 * 256)?;
+            }
+        } else {
+            for l in 0..self.n_attn {
+                let mut c = p0;
+                while c < d {
+                    let n = p0.min(d - c) / 16 * 16;
+                    if n == 0 { break; }
+                    for kv in 0..self.hp.n_head_kv {
+                        let kb = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                        let vb = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                        // 16-cell tiles are contiguous 8 KB blocks (16 dim chunks x 16 cells x f16) in both layouts
+                        h.d2d_raw(p(kb, c / 16 * 8192), kb, n / 16 * 8192)?;
+                        h.d2d_raw(p(vb, c / 16 * 8192), vb, n / 16 * 8192)?;
+                    }
+                    if self.qsa {
+                        let pool = p(b.idxp.ptr, l * self.kv_ctx / 4 * 256);
+                        h.d2d_raw(p(pool, c / 4 * 256), pool, n / 4 * 256)?;
+                    }
+                    c += n;
                 }
-                c += n;
             }
         }
         h.sync()?;
@@ -2107,6 +2513,7 @@ impl Decoder {
     /// step's work is enqueued (PLE off) or with the host gather done and part B enqueued (PLE on). PLE on: the caller
     /// synchronises before the next step (the next gather needs the sampled token).
     pub fn step(&mut self, m: &Q4, h: &Hip, seq: &[i32]) -> Result<()> {
+        m.ensure_pages(h, 0, (seq.len() + m.pos_shift.get()).min(m.ctx))?;
         let mode = m.set_short_for(seq.len().saturating_sub(1)) as usize;
         self.ensure(m, h, mode)?;
         if !m.ple_on() {

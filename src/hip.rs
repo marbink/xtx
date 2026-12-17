@@ -387,6 +387,10 @@ impl Hip {
     pub fn memset(&self, b: &DevBuf, v: u8) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipMemset\0", unsafe extern "C" fn(*mut c_void, c_int, usize) -> Err))(b.ptr, v as c_int, b.bytes) }, "hipMemset")
     }
+    pub fn memset_ptr(&self, ptr: *mut c_void, v: u8, bytes: usize) -> Result<()> {
+        if bytes == 0 { return Ok(()); }
+        self.check(unsafe { (sym!(self, b"hipMemset\0", unsafe extern "C" fn(*mut c_void, c_int, usize) -> Err))(ptr, v as c_int, bytes) }, "hipMemset")
+    }
     pub fn timed<F: FnOnce() -> Result<()>>(&self, f: F) -> Result<f32> {
         let (a, b) = (self.event()?, self.event()?);
         self.record(&a)?; f()?; self.record(&b)?;

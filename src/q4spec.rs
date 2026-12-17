@@ -19,32 +19,33 @@
 use super::*;
 use std::collections::HashMap;
 
-pub const BMAX: usize = 8;
-const SAV: usize = 32 * 258;              // gdn_bw saved operands per token per layer (floats)
+pub(crate) const BMAX: usize = 8;
+pub(super) const SAV: usize = 32 * 258;              // gdn_bw saved operands per token per layer (floats)
 const AMXV: usize = (8 * BMAX + 1) * 16 * 4;
 
-pub struct SK { posv: Kernel, ab: Kernel, gdn_abv: Kernel, gdn_abvo: Kernel, finish_h: Kernel, start: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
-                copy_n: Kernel, argmax_rows: Kernel, argmax_rows_mb: Kernel, act_b: Kernel }
+pub(super) struct SK { pub(super) posv: Kernel, ab: Kernel, gdn_abv: Kernel, gdn_abvo: Kernel, finish_h: Kernel, start: Kernel, accept: Kernel, replay: Kernel, finish: Kernel, mtp_in: Kernel, b_mtp_in: Kernel,
+                pub(super) copy_n: Kernel, pub(super) argmax_rows: Kernel, pub(super) argmax_rows_mb: Kernel, act_b: Kernel }
 
-pub struct VBufs {
-    k: SK,
-    pub vt: DevBuf, st: DevBuf, nacc: DevBuf, res: DevBuf, stats: DevBuf, posv: DevBuf, dpos: DevBuf, pub par: DevBuf,
-    r: DevBuf, pub pend: DevBuf, mr: DevBuf, mrv: DevBuf, xnq: DevBuf, xnd: DevBuf, part: DevBuf, li_a: DevBuf, li_f: DevBuf,
-    mf: DevBuf, mq: DevBuf, md: DevBuf, proj: DevBuf, ab: DevBuf, q16: DevBuf, of: DevBuf, oq: DevBuf, od: DevBuf,
-    y: DevBuf, ysh: DevBuf, ya: DevBuf, router: DevBuf, ids: DevBuf, wts: DevBuf, cnt: DevBuf, bar: DevBuf, gu: DevBuf, gus: DevBuf,
-    aq: DevBuf, ad: DevBuf, aqs: DevBuf, ads: DevBuf, amx: DevBuf, sav: DevBuf, logits: DevBuf, cq: DevBuf, cd: DevBuf,
-    /// batched MTP ingest: indexer projections [B][640] and roped indexer queries [B][512] (unused)
-    iproj: DevBuf, qidx: DevBuf,
+pub(super) struct VBufs {
+    pub(super) k: SK,
+    pub(super) vt: DevBuf, pub(super) st: DevBuf, nacc: DevBuf, res: DevBuf, stats: DevBuf, posv: DevBuf, dpos: DevBuf, pub par: DevBuf,
+    pub(super) r: DevBuf, pub pend: DevBuf, mr: DevBuf, pub(super) mrv: DevBuf, pub(super) xnq: DevBuf, pub(super) xnd: DevBuf,
+    pub(super) part: DevBuf, pub(super) li_a: DevBuf, pub(super) li_f: DevBuf,
+    pub(super) mf: DevBuf, pub(super) mq: DevBuf, pub(super) md: DevBuf, pub(super) proj: DevBuf, ab: DevBuf, pub(super) q16: DevBuf, pub(super) of: DevBuf, pub(super) oq: DevBuf, pub(super) od: DevBuf,
+    pub(super) y: DevBuf, pub(super) ysh: DevBuf, pub(super) ya: DevBuf, pub(super) router: DevBuf, pub(super) ids: DevBuf, pub(super) wts: DevBuf, pub(super) cnt: DevBuf, pub(super) bar: DevBuf, pub(super) gu: DevBuf, pub(super) gus: DevBuf,
+    pub(super) aq: DevBuf, pub(super) ad: DevBuf, pub(super) aqs: DevBuf, pub(super) ads: DevBuf, pub(super) amx: DevBuf, pub(super) sav: DevBuf, pub(super) logits: DevBuf, pub(super) cq: DevBuf, pub(super) cd: DevBuf,
+    /// batched MTP ingest / multi-slot QSA decode: indexer projections [B][640] and roped indexer queries [B][512]
+    pub(super) iproj: DevBuf, pub(super) qidx: DevBuf,
     /// OPT audit A1: PLE embeddings [B][D] and projections [B][HD + D] of the batched ple_kv GEMV
-    pe: DevBuf, pkv: DevBuf,
+    pub(super) pe: DevBuf, pub(super) pkv: DevBuf,
     /// OPT-08 q4_argmax_rows_mb: per-workgroup partials (BMAX x 64 floats + ints) and one ticket counter per row (zero between launches)
-    apart: DevBuf, acnt: DevBuf,
+    pub(super) apart: DevBuf, pub(super) acnt: DevBuf,
     /// host-mapped: PLE rows of the B tokens, vt copy after the drafts, round result [n, st[0..B)]
-    hrows: DevBuf, hvt: DevBuf, hres: DevBuf,
+    pub(super) hrows: DevBuf, hvt: DevBuf, hres: DevBuf,
     /// XTX_Q4_MARGIN: top-2 logit margin of every draft step (host-mapped, written by argmax_mb_m) and the workgroup second-best scratch
     hmar: DevBuf, mp2: DevBuf,
     /// batched verify attention (XTX_Q4_VATT, docs/QWEN4.md 22); None: the per-token path
-    va: Option<VAtt>,
+    pub(super) va: Option<VAtt>,
 }
 
 /// XTX_Q4_MARGIN: how many of the MTP drafts a round verifies, from the top-2 logit margin of the drafts (idea 1 of the study of
@@ -62,7 +63,7 @@ pub fn margin_mode() -> Margin {
     })
 }
 /// XTX_Q4_ARGMAX_MB=0: the verify argmax as one workgroup per row (q4_argmax_rows) instead of 64 per row (default 1, OPT-08)
-fn argmax_mb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ARGMAX_MB").map(|v| v != "0").unwrap_or(true)) }
+pub(super) fn argmax_mb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ARGMAX_MB").map(|v| v != "0").unwrap_or(true)) }
 /// XTX_Q4_VATT: the verify's attention (indexer, top-k, gather, attention, merge) as one launch per op for the B tokens
 /// (bit-identical per token to the decode step; docs/QWEN4.md 22). Default on since the 2026-12-06 B1 window;
 /// XTX_Q4_VATT=0: one launch per op and token (the old path)
@@ -71,21 +72,23 @@ pub fn vatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::Once
 /// (q4v_kv_gather16) for B >= 2 (B = 1: q4v_kv_gather, the faster one for a single scratch)
 fn gather16() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VGATHER").map(|v| v != "8").unwrap_or(true)) }
 /// selection row stride (ints) of the batched verify: [n, pos, up to topk + 1 groups] (topk <= 512)
-const SELS: usize = 520;
+pub(super) const SELS: usize = 520;
 /// indexer projection rows [k_raw 128 | 4 query heads x 128]: the k_raw rows (the only ones the MTP ingest keeps)
-const IDX_KR: usize = 128;
+pub(super) const IDX_KR: usize = 128;
 
 /// per-token QSA buffers of the batched verify attention: pool scores [B][ctx / 4], selections [B][SELS], compact K / V
 /// scratch caches per token (2 kv heads of QSA_SCR cells each), split partials of B tokens (po / pml, fdq layout)
-pub struct VAtt {
+pub(super) struct VAtt {
     prep: Kernel, prep_f: Kernel, ingest_f: Kernel, score: Kernel, score_b: Kernel, score_bn: Vec<Kernel>, select: Kernel, gather: Kernel, gather16: Kernel,
-    scores: DevBuf, sel: DevBuf, ks: DevBuf, vs: DevBuf, po: DevBuf, pml: DevBuf,
-    lds: usize, kts: usize, vts: usize,
+    pub(super) scores: DevBuf, pub(super) sel: DevBuf, ks: DevBuf, vs: DevBuf, pub(super) po: DevBuf, pub(super) pml: DevBuf,
+    pub(super) lds: usize, kts: usize, vts: usize,
 }
 
 impl VBufs {
     /// qsa: (hsk, hsv) of the QSA scratch (QSA_SCR cells) when QSA is on: the batched verify attention's buffers (XTX_Q4_VATT)
-    pub fn new(h: &Hip, m: &Module, n_gdn: usize, vocab: usize, ctx: usize, qsa: Option<(usize, usize)>) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(h: &Hip, m: &Module, n_gdn: usize, vocab: usize, ctx: usize, mtp: bool, max_slots: usize, nsplit: usize,
+               qsa: Option<(usize, usize)>) -> Result<Self> {
         let kk = |n: &str| h.kernel(m, n);
         let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, gdn_abv: kk("gdn_bw_q4_abv")?, gdn_abvo: kk("gdn_bw_q4_abvo")?, finish_h: kk("q4_spec_finish_h")?, start: kk("q4_spec_start")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
                      mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: kk("q4_argmax_rows")?, argmax_rows_mb: kk("q4_argmax_rows_mb")?,
@@ -95,19 +98,19 @@ impl VBufs {
         let v = VBufs {
             k,
             vt: a(64)?, st: a(64)?, nacc: a(16)?, res: a(64)?, stats: a(16)?, posv: a(64)?, dpos: a(16)?, par: a(16)?,
-            r: a(bm * sz(HD))?, pend: a(sz(HD))?, mr: a(sz(HD))?, mrv: a(bm * sz(HD))?, xnq: a(bm * HD)?, xnd: a(bm * sz(HD / 32))?,
+            r: a(bm * sz(HD))?, pend: a(if mtp { max_slots * sz(HD) } else { 4 })?, mr: a(sz(HD))?, mrv: a(bm * sz(HD))?, xnq: a(bm * HD)?, xnd: a(bm * sz(HD / 32))?,
             part: a(bm * sz(256))?, li_a: a(bm * sz(264))?, li_f: a(bm * sz(264))?, mf: a(bm * sz(D))?, mq: a(bm * D)?, md: a(bm * sz(D / 32))?,
             proj: a(bm * sz(12288))?, ab: a(bm * sz(64))?, q16: a(bm * 16 * 256 * 2)?, of: a(bm * sz(4096))?, oq: a(bm * 4096)?,
             od: a(bm * sz(128))?, y: a(bm * 8 * sz(D))?, ysh: a(bm * sz(D))?, ya: a(bm * sz(D))?, router: a(bm * sz(264))?,
             ids: a(bm * 8 * 4)?, wts: a(bm * sz(9))?, cnt: a(bm * 64)?, bar: a(bm * 32)?, gu: a(bm * 8 * sz(1024))?, gus: a(bm * sz(1024))?,
             aq: a(bm * 8 * 512)?, ad: a(bm * 8 * sz(16))?, aqs: a(bm * 512)?, ads: a(bm * sz(16))?, amx: a(AMXV)?,
-            sav: a(n_gdn.max(1) * bm * sz(SAV))?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
+            sav: a(if mtp { n_gdn.max(1) * bm * sz(SAV) } else { 4 })?, logits: a(bm * sz(vocab))?, cq: a(bm * 4 * 4096)?, cd: a(bm * 4 * sz(128))?,
             iproj: a(bm * sz(640))?, qidx: a(bm * sz(512))?, pe: a(bm * sz(D))?, pkv: a(bm * sz(HD + D))?, apart: a(bm * 64 * 8)?, acnt: a(64)?,
             hrows: h.host_alloc(bm * 16 * PLE_ROW)?, hvt: h.host_alloc(64)?, hres: h.host_alloc(64)?, hmar: h.host_alloc(64)?, mp2: a(1024)?,
             va: None,
         };
         let mut v = v;
-        if let (Some((hsk, hsv)), true) = (qsa, vatt_on()) {
+        if let (Some((hsk, hsv)), true) = (qsa, vatt_on() || max_slots > 1) {
             let nsp = crate::q4model::qsa_nsp();
             let need_scr = !selatt_on();
             let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=BMAX).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
@@ -115,6 +118,11 @@ impl VBufs {
                             ks: a(if need_scr { bm * 2 * hsk } else { 4 })?, vs: a(if need_scr { bm * 2 * hsv } else { 4 })?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
+            v.va = Some(va);
+        } else if qsa.is_none() && max_slots > 1 {
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: vec![], select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+                            scores: a(4)?, sel: a(4)?, ks: a(4)?, vs: a(4)?,
+                            po: a(bm * sz(nsplit * 16 * 256))?, pml: a(bm * sz(nsplit * 16 * 2))?, lds: 0, kts: 0, vts: 0 };
             v.va = Some(va);
         }
         for b in [&v.vt, &v.st, &v.nacc, &v.res, &v.stats, &v.posv, &v.dpos, &v.par, &v.pend, &v.mr, &v.cnt, &v.bar, &v.amx, &v.ids, &v.wts, &v.acnt] { h.memset(b, 0)?; }
@@ -127,7 +135,7 @@ impl VBufs {
 /// w = Some: the head rows of the first N distinct ids of a ranked list gathered into a compact matrix of the same
 /// quantisation, map = those ids on the device (argmax row -> token id); w = None: the first N rows of the head (no copy).
 /// full_steps: draft steps 0..full_steps keep the full head (hybrid).
-pub struct DHead { w: Option<DevBuf>, map: Option<DevBuf>, mat: Mat, pub n: usize, pub full_steps: usize, pub bytes: usize, pub label: String,
+pub struct DHead { pub(super) w: Option<DevBuf>, pub(super) map: Option<DevBuf>, pub(super) mat: Mat, pub n: usize, pub full_steps: usize, pub bytes: usize, pub label: String,
                   /// prompt mode: the base id order (ranked file or 0..vocab) and the installed selection (draft_head_prompt)
                   base: Option<Vec<u32>>, sel: Vec<i32> }
 
@@ -137,7 +145,7 @@ pub fn draft_prompt(a: &[String]) -> Result<bool> {
 }
 
 /// XTX_Q4_MTP_NT=0: the MTP block's weights keep the default cache policy (else they follow XTX_IC like the trunk)
-fn mtp_nt() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true)) }
+pub(super) fn mtp_nt() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true)) }
 
 fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
@@ -182,10 +190,10 @@ fn vscore_split_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::
 fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
 
 impl<'g> Q4<'g> {
-    fn vb(&self) -> &VBufs { self.vb.as_ref().expect("model built without --mtp") }
+    pub(super) fn vb(&self) -> &VBufs { self.vb.as_ref().expect("model built without --mtp") }
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
 
-    fn gemvb(&self, h: &Hip, base: *mut c_void, m: &Mat, xq: *mut c_void, xd: *mut c_void, y: *mut c_void, nb: usize, xtok: usize) -> Result<()> {
+    pub(super) fn gemvb(&self, h: &Hip, base: *mut c_void, m: &Mat, xq: *mut c_void, xd: *mut c_void, y: *mut c_void, nb: usize, xtok: usize) -> Result<()> {
         let n = self.ks.gemvb_raw(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xq, xd, y, nb, xtok, m.nrows)?;
         self.launches.set(self.launches.get() + n);
         Ok(())
@@ -195,7 +203,7 @@ impl<'g> Q4<'g> {
     /// ya + t * ytok + MoE shared row ysh + t * 2048 with wts; na = 1: ya + t * ytok; scatter weights li_prev + 264 t),
     /// grouped norm, down(+inject) -> li + 264 t, up + gated mean -> vb.mf / mq / md rows
     #[allow(clippy::too_many_arguments)]
-    fn mixer_v(&self, h: &Hip, base: *mut c_void, mx: &Mixer, nb: usize, li: *mut c_void, r: *mut c_void, na: i32, ya: *mut c_void,
+    pub(super) fn mixer_v(&self, h: &Hip, base: *mut c_void, mx: &Mixer, nb: usize, li: *mut c_void, r: *mut c_void, na: i32, ya: *mut c_void,
                ysh: *mut c_void, ytok: usize, wts: *mut c_void, li_prev: *mut c_void, pre_only: bool, rt: Option<&Layer>) -> Result<bool> {
         let vb = self.vb();
         let u = nb as u32;
@@ -293,14 +301,14 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(nb));
                 self.gemvb(h, base, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
                 let kvl = ly.kv_idx;
-                let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
+                let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
                 let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";
                 let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.vq4;
                 if !fuse {
                     let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                     self.launches.set(self.launches.get() + 1);
-                    self.pk.prep(h, self.kv, vb.proj.ptr, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
-                                 1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+                    self.attn_prep(h, vb.proj.ptr, ly.qkv.nrows, p(base, ly.qn), p(base, ly.kn), kcl, vcl, b.pos.ptr, nb, vb.q16.ptr,
+                                   1.0 / (self.hp.head_dim as f32).sqrt(), theta_scale)?;
                 }
                 if qsa_v {
                     self.attn_v(h, base, ly, nb, theta_scale, kcl, vcl, fuse)?;
@@ -385,7 +393,7 @@ impl<'g> Q4<'g> {
         let vb = self.vb();
         let va = vb.va.as_ref().unwrap();
         let u = nb as u32;
-        let (ctx, kvl) = (self.ctx, ly.kv_idx);
+        let (ctx, kvl) = (self.kv_ctx, ly.kv_idx);
         if ly.idx.nrows != 640 || ly.idx.k != D { bail!("MTP verify: indexer projection [2048 -> 640] expected"); }
         if nb > BMAX { bail!("MTP verify: {nb} > {BMAX} tokens"); }
         {
@@ -398,15 +406,28 @@ impl<'g> Q4<'g> {
             // attn_prep + idx_prep in one launch (q4v_attn_idx_prep, bit-identical)
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
             self.launches.set(self.launches.get() + 1);
-            self.run(h, &va.prep_f, (19, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
-                .buf(&self.b.pos).buf(&vb.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
-                .i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-                .buf(&vb.posv).buf(&vb.qidx)
-                .i32(ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_attn_idx_prep, (19, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
+                    .buf(&self.b.pos).buf(&vb.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                    .i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .buf(&vb.posv).buf(&vb.qidx)
+                    .i32(ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &va.prep_f, (19, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(base, ly.qn)).ptr(p(base, ly.kn)).ptr(kcl).ptr(vcl)
+                    .buf(&self.b.pos).buf(&vb.q16).i64(fb(1.0 / (self.hp.head_dim as f32).sqrt())).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                    .i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .buf(&vb.posv).buf(&vb.qidx)
+                    .i32(ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
+            }
         } else {
             let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(nb));
-            self.run(h, &va.prep, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
-                .buf(&vb.posv).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_idx_prep, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .buf(&vb.posv).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &va.prep, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw).ptr(pool)
+                    .buf(&vb.posv).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            }
         }
         let nsp = crate::q4model::qsa_nsp();
         let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
@@ -416,7 +437,7 @@ impl<'g> Q4<'g> {
             // short path for B tokens
             let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::model::ATT_FPK, vb.posv.ptr));
             self.launches.set(self.launches.get() + 1);
-            self.pk.fdq_pf(h, self.kv, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
+            self.fdq_pf_paged(h, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             return self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new().buf(&va.po).buf(&va.pml).i32(nsp as i32).buf(&vb.posv).i32(0)
                 .buf(&vb.proj).i32(ldg as i32).buf(&vb.of).ptr(null()).buf(&vb.oq).buf(&vb.od).i32(self.kv.vrot as i32));
@@ -427,24 +448,38 @@ impl<'g> Q4<'g> {
             // score + select in one launch (bit-identical to the two launches below with the default kernels)
             let _o = prof::op(|| Op::new("idx_scsel").lt("qsa").bytes(256 * 64).tok(nb));
             let gh = &self.b.gh;
-            self.run(h, &self.k.scsel[nb.clamp(1, 5) - 1], (crate::q4model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
-                .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::q4model::SCSEL_CNT))
-                .buf(&self.b.err))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_idx_scsel[nb.clamp(1, 5) - 1], (crate::q4model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
+                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::q4model::SCSEL_CNT))
+                    .buf(&self.b.err).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &self.k.scsel[nb.clamp(1, 5) - 1], (crate::q4model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
+                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::q4model::SCSEL_CNT))
+                    .buf(&self.b.err))?;
+            }
         } else {
         {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64).tok(nb));
-            if vscore_on() {
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_idx_score_bn[nb.clamp(1, BMAX) - 1], (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                    .i32(va.lds as i32).i32(nb as i32).ptr(pg.bt_slot_ptr(0)))?;
+            } else if vscore_on() {
                 self.run(h, if vscore_split_on() { &va.score_bn[nb.clamp(1, BMAX) - 1] } else { &va.score_b }, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
                     .i32(va.lds as i32).i32(nb as i32))?;
             } else {
-                self.run(h, &va.score, ((ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                self.run(h, &va.score, ((self.ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
                     .i32(va.lds as i32))?;
             }
         }
         {
             let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));
-            self.run(h, &va.select, (u, 1, 1), 1024, &mut Args::new().buf(&va.scores).i32(va.lds as i32).buf(&vb.posv).i32(topk as i32)
-                .buf(&va.sel).i32(SELS as i32))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_idx_select3, (u, 1, 1), 1024, &mut Args::new().buf(&va.scores).i32(va.lds as i32).buf(&vb.posv).i32(topk as i32)
+                    .buf(&va.sel).i32(SELS as i32).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &va.select, (u, 1, 1), 1024, &mut Args::new().buf(&va.scores).i32(va.lds as i32).buf(&vb.posv).i32(topk as i32)
+                    .buf(&va.sel).i32(SELS as i32))?;
+            }
         }
         }
         let selatt = selatt_on();
@@ -471,7 +506,7 @@ impl<'g> Q4<'g> {
     }
 
     /// router + MoE of nb tokens (vb.mf / mq / md rows) -> routed rows vb.y (slot 8t + k), shared rows vb.ysh, wts
-    fn moe_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, routed: bool) -> Result<()> {
+    pub(super) fn moe_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, routed: bool) -> Result<()> {
         let vb = self.vb();
         let u = nb as u32;
         if !crate::q4model::router_fusable(&ly.router) { bail!("MTP verify: F32 router expected"); }
@@ -675,9 +710,9 @@ impl<'g> Q4<'g> {
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).buf(&vb.cq).buf(&vb.cd).i32(self.hp.n_vocab as i32).buf(&b.err))?;
         self.gemvb(h, mb, &mw.eh, vb.cq.ptr, vb.cd.ptr, vb.mrv.ptr, HC * nb, 2 * D)?;
         let kvl = ly.kv_idx;
-        let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
+        let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-        let (raw, pool) = (p(b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
+        let (raw, pool) = (p(self.b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(self.b.idxp.ptr, kvl * self.kv_ctx / 4 * 256));
         // batched (Q8_0 MTP mixers, the default): the fused mixer, the qkv GEMV and the K / V store over the nb tokens at
         // once (the verify kernels: per token the decode step's arithmetic), the indexer projections per token, then the
         // raw indexer keys and the pools completed by the batch with the batched prefill kernels. K / V + indexer keys only.
@@ -689,8 +724,8 @@ impl<'g> Q4<'g> {
             self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
             self.launches.set(self.launches.get() + 1);
-            self.pk.prep(h, self.kv, vb.proj.ptr, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
-                         1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+            self.attn_prep(h, vb.proj.ptr, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, nb, vb.q16.ptr,
+                           1.0 / (self.hp.head_dim as f32).sqrt(), theta_scale)?;
             if self.qsa {
                 let _o = prof::op(|| Op::new("idx_proj").lt("qsa").tok(nb));
                 if ingest_idxb_on() {
@@ -701,8 +736,13 @@ impl<'g> Q4<'g> {
                     for t in 0..nb { self.gemv_f32(h, mb, &ly.idx, p(vb.mf.ptr, t * sz(D)), p(vb.iproj.ptr, t * sz(640)))?; }
                 }
                 let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
-                self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
-                    .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                if let Some(pg) = &self.paged {
+                    self.run(h, &pg.k.q4b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                        .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)))?;
+                } else {
+                    self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                        .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                }
                 self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
                     .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
             }
@@ -714,12 +754,17 @@ impl<'g> Q4<'g> {
             self.mixer(h, mb, &ly.mix_a, &b.li_a, p(vb.mrv.ptr, t * sz(HD)), 0, null(), null(), None)?;
             self.gemv(h, mb, &ly.qkv, b.mq.ptr, b.md.ptr, b.proj.ptr)?;
             self.launches.set(self.launches.get() + 1);
-            self.pk.prep(h, self.kv, b.proj.ptr, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, post, self.ctx, 1, b.q16.ptr,
-                         1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+            self.attn_prep(h, b.proj.ptr, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, post, 1, b.q16.ptr,
+                           1.0 / (self.hp.head_dim as f32).sqrt(), theta_scale)?;
             if self.qsa {
                 self.gemv_f32(h, mb, &ly.idx, b.mf.ptr, b.iproj.ptr)?;
-                self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
-                    .ptr(post).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                if let Some(pg) = &self.paged {
+                    self.run(h, &pg.k.q4_idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
+                        .ptr(post).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)))?;
+                } else {
+                    self.run(h, &self.k.idx_prep, (1, 1, 1), 512, &mut Args::new().buf(&b.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
+                        .ptr(post).buf(&b.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+                }
             }
         }
         Ok(())
@@ -730,6 +775,7 @@ impl<'g> Q4<'g> {
     /// of `pos - 1`), then updates `vb.pend <- b.r` and restores `b.pos = pos + 1`.
     pub fn ingest_last_tok(&self, h: &Hip, tok: i32, pos: usize) -> Result<()> {
         let (b, vb) = (&self.b, self.vb());
+        self.ensure_pages(h, 0, (pos + 1).min(self.ctx))?;
         h.h2d_at(&vb.vt, 0, &tok.to_le_bytes())?;
         h.h2d(&b.pos, &(pos as i32).to_le_bytes())?;
         h.h2d_at(&vb.posv, 0, &(pos as i32).to_le_bytes())?;
@@ -767,8 +813,8 @@ impl<'g> Q4<'g> {
         if !self.qsa {
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
             self.launches.set(self.launches.get() + 1);
-            self.pk.prep(h, self.kv, vb.proj.ptr, ld, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
-                         qscale, self.eps, theta_scale, self.hp.n_rot)?;
+            self.attn_prep(h, vb.proj.ptr, ld, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, nb, vb.q16.ptr,
+                           qscale, theta_scale)?;
             return Ok(true);
         }
         // indexer: k_raw rows only (row stride 640 kept: the layout q4v / q4b idx kernels read)
@@ -788,22 +834,35 @@ impl<'g> Q4<'g> {
             // K / V of the 2 kv heads + idx_prep in one launch (grid 3 x nb)
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
             self.launches.set(self.launches.get() + 1);
-            self.run(h, &va.ingest_f, (3, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ld as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
-                .buf(&b.pos).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
-                .i64(self.kv.hsk(self.ctx) as i64).i64(self.kv.hsv(self.ctx) as i64).buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
-                .buf(&b.pos).buf(&vb.qidx)
-                .i32(self.ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4v_ingest_kv_idx_prep, (3, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ld as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
+                    .buf(&b.pos).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                    .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
+                    .buf(&b.pos).buf(&vb.qidx)
+                    .i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)))?;
+            } else {
+                self.run(h, &va.ingest_f, (3, u, 1), 512, &mut Args::new().buf(&vb.proj).i32(ld as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
+                    .buf(&b.pos).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32)
+                    .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw).ptr(pool)
+                    .buf(&b.pos).buf(&vb.qidx)
+                    .i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32))?;
+            }
             return Ok(true);
         }
         {
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
             self.launches.set(self.launches.get() + 1);
-            self.pk.prep(h, self.kv, vb.proj.ptr, ld, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, self.ctx, nb, vb.q16.ptr,
-                         qscale, self.eps, theta_scale, self.hp.n_rot)?;
+            self.attn_prep(h, vb.proj.ptr, ld, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, b.pos.ptr, nb, vb.q16.ptr,
+                           qscale, theta_scale)?;
         }
         let _o = prof::op(|| Op::new("idx_keys").lt("qsa").tok(nb));
-        self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
-            .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        if let Some(pg) = &self.paged {
+            self.run(h, &pg.k.q4b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)))?;
+        } else {
+            self.run(h, &self.k.b_idx_pool, (u, 1, 1), 128, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                .buf(&b.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+        }
         self.run(h, &self.k.b_idx_raw, (u, 1, 1), 512, &mut Args::new().buf(&vb.iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
             .buf(&b.pos).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
         Ok(true)
@@ -837,7 +896,8 @@ impl<'g> Q4<'g> {
     /// MTP prompt ingest of a batched prefill chunk (u tokens pb.tok at pb.pos, trunk residual rows pb.r complete):
     /// MTP K / V + indexer keys with h = pend (token 0) / the previous rows; pend <- the last row
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn ingest_prefill(&self, h: &Hip, u: usize, r_buf: &DevBuf, x16: *mut c_void, rr: *mut c_void, mixer: &dyn Fn(*mut c_void, *mut c_void, &Mixer) -> Result<()>,
+    pub(super) fn ingest_prefill_slot(&self, h: &Hip, slot: usize, u: usize, r_buf: &DevBuf, x16: *mut c_void, rr: *mut c_void,
+                      mixer: &dyn Fn(*mut c_void, *mut c_void, &Mixer) -> Result<()>,
                       mf: *mut c_void, m16: *mut c_void, proj: *mut c_void, q16: *mut c_void, iproj: *mut c_void, qidx: *mut c_void, hc_f16: bool) -> Result<()> {
         let (b, vb, mw) = (&self.b, self.vb(), self.mtp.as_ref().unwrap());
         let pb = self.pb.as_ref().unwrap();
@@ -845,14 +905,15 @@ impl<'g> Q4<'g> {
         let ly = &self.layers[nl];
         let eb = self.block(h, nl + 1)?;
         let mb = self.block(h, nl + 2)?;
+        let pend = self.slot_pend(slot);
         let _l = prof::layer(nl as i32, "mtp");
         let km = if hc_f16 { &self.b4.b_mtp_in_rh } else { &vb.k.b_mtp_in };
-        self.run(h, km, (u as u32, 1, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).buf(&pb.tok).buf(&vb.pend).buf(r_buf)
+        self.run(h, km, (u as u32, 1, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).buf(&pb.tok).ptr(pend).buf(r_buf)
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).ptr(x16).i32(self.hp.n_vocab as i32).buf(&b.err))?;
         if hc_f16 {
-            self.run(h, &self.b4.b_h2f, ((HD / 2048) as u32, 1, 1), 256, &mut Args::new().ptr(p(r_buf.ptr, (u - 1) * HD * 2)).buf(&vb.pend).i32(HD as i32))?;
+            self.run(h, &self.b4.b_h2f, ((HD / 2048) as u32, 1, 1), 256, &mut Args::new().ptr(p(r_buf.ptr, (u - 1) * HD * 2)).ptr(pend).i32(HD as i32))?;
         } else {
-            h.d2d_async(vb.pend.ptr, p(r_buf.ptr, (u - 1) * sz(HD)), sz(HD))?;
+            h.d2d_async(pend, p(r_buf.ptr, (u - 1) * sz(HD)), sz(HD))?;
         }
         let bm = if u >= 512 { 128 } else { 64 };
         self.launches.set(self.launches.get() + 2);
@@ -860,17 +921,22 @@ impl<'g> Q4<'g> {
         mixer(rr, mb, &ly.mix_a)?;
         self.pk.gemm(h, ly.qkv.q.unwrap(), p(mb, ly.qkv.off), 0, ly.qkv.k, ly.qkv.nrows, m16, D, null(), proj, ly.qkv.nrows, u, null(), null(), 0, bm)?;
         let kvl = ly.kv_idx;
-        let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.ctx)));
+        let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
         self.launches.set(self.launches.get() + 1);
-        self.pk.prep(h, self.kv, proj, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, pb.pos.ptr, self.ctx, u, q16,
-                     1.0 / (self.hp.head_dim as f32).sqrt(), self.eps, theta_scale, self.hp.n_rot)?;
+        self.attn_prep_slot(h, proj, ly.qkv.nrows, p(mb, ly.qn), p(mb, ly.kn), kcl, vcl, pb.pos.ptr, u, q16,
+                            1.0 / (self.hp.head_dim as f32).sqrt(), theta_scale, slot)?;
         if self.qsa {
-            let (raw, pool) = (p(b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(b.idxp.ptr, kvl * self.ctx / 4 * 256));
+            let (raw, pool) = (self.slot_idxr(slot, kvl), p(b.idxp.ptr, kvl * self.kv_ctx / 4 * 256));
             self.launches.set(self.launches.get() + 1);
             self.pk.gemmf(h, ly.idx.q.unwrap(), p(mb, ly.idx.off), ly.idx.k, ly.idx.nrows, mf, D, iproj, 640, u)?;
-            self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
-                .buf(&pb.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            if let Some(pg) = &self.paged {
+                self.run(h, &pg.k.q4b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                    .buf(&pb.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(slot)))?;
+            } else {
+                self.run(h, &self.k.b_idx_pool, (u as u32, 1, 1), 128, &mut Args::new().ptr(iproj).i32(640).ptr(p(mb, ly.ikn)).ptr(raw).ptr(pool)
+                    .buf(&pb.pos).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
+            }
             self.run(h, &self.k.b_idx_raw, (u as u32, 1, 1), 512, &mut Args::new().ptr(iproj).i32(640).ptr(p(mb, ly.iqn)).ptr(raw)
                 .buf(&pb.pos).ptr(qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
         }
@@ -970,7 +1036,8 @@ impl<'g> Q4<'g> {
 impl<'g> Q4<'g> {
     /// sampling parameters of the next generation (llama-server semantics, crate::model::spec::Sampling); sampled mode = not
     /// greedy, or greedy with penalties (sample_b applies them before its argmax). Pure greedy keeps the argmax kernels.
-    pub fn set_sampling(&self, h: &Hip, s: &crate::model::spec::Sampling) -> Result<bool> {
+    pub fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::model::spec::Sampling) -> Result<bool> {
+        if slot >= self.max_slots { bail!("set_sampling_slot: slot {slot} >= {}", self.max_slots); }
         let sm = &self.smp;
         let pen = (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0;
         let on = !s.greedy() || pen;
@@ -981,32 +1048,62 @@ impl<'g> Q4<'g> {
                                   win as f32, f32::from_bits(s.seed as u32), f32::from_bits((s.seed >> 32) as u32), 0.0]);
         let b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         h.sync()?;
-        h.h2d(&sm.sp, &b(&v))?;
+        h.h2d_at(&sm.sp, slot * 64, &b(&v))?;
         // grammar resample: penalties already applied to the row in place by sample_b; RNG stream 1 (sp[11]), so the
         // resample draws independently of the rejected sample (llama.cpp: a fresh draw after the grammar is applied)
         let mut vf = v; vf[5] = 1.0; vf[6] = 0.0; vf[7] = 0.0; vf[8] = 0.0; vf[11] = f32::from_bits(1);
-        h.h2d(&sm.spfix, &b(&vf))?;
-        self.smp_on.set(on);
+        h.h2d_at(&sm.spfix, slot * 64, &b(&vf))?;
+        if slot == 0 { self.smp_on.set(on); }
         Ok(on)
     }
+    pub fn set_sampling(&self, h: &Hip, s: &crate::model::spec::Sampling) -> Result<bool> {
+        self.set_sampling_slot(h, 0, s)
+    }
     /// penalty history = the last ring-size tokens of toks
-    pub fn set_hist(&self, h: &Hip, toks: &[i32]) -> Result<()> {
+    pub fn set_hist_slot(&self, h: &Hip, slot: usize, toks: &[i32]) -> Result<()> {
+        if slot >= self.max_slots { bail!("set_hist_slot: slot {slot} >= {}", self.max_slots); }
         let sm = &self.smp;
+        let slot_off = slot * (sm.hmask + 2) * 4;
         let tail = &toks[toks.len().saturating_sub(sm.hmask + 1)..];
         h.sync()?;
-        if !tail.is_empty() { h.h2d(&sm.hist, &i32s(tail))?; }
-        h.h2d_at(&sm.hist, (sm.hmask + 1) * 4, &(tail.len() as i32).to_le_bytes())
+        if !tail.is_empty() { h.h2d_at(&sm.hist, slot_off, &i32s(tail))?; }
+        h.h2d_at(&sm.hist, slot_off + (sm.hmask + 1) * 4, &(tail.len() as i32).to_le_bytes())
+    }
+    pub(super) fn rewind_hist_slot(&self, h: &Hip, slot: usize, delta: usize) -> Result<()> {
+        if delta == 0 { return Ok(()); }
+        if slot >= self.max_slots { bail!("rewind_hist_slot: slot {slot} >= {}", self.max_slots); }
+        let sm = &self.smp;
+        let cnt_off = (slot * (sm.hmask + 2) + sm.hmask + 1) * 4;
+        let mut buf = [0u8; 4];
+        h.sync()?;
+        h.d2h_ptr(&mut buf, p(sm.hist.ptr, cnt_off))?;
+        let cnt = i32::from_le_bytes(buf);
+        let new_cnt = (cnt - delta as i32).max(0);
+        h.h2d_at(&sm.hist, cnt_off, &new_cnt.to_le_bytes())
+    }
+    pub fn set_hist(&self, h: &Hip, toks: &[i32]) -> Result<()> {
+        self.set_hist_slot(h, 0, toks)
     }
     /// sampled mode, after the prefill of the whole prompt: the first token from the prefill logits (penalty window =
     /// prompt, RNG position = b.pos = the prompt length) -> b.tok (+ host copy); history = prompt. Returns the token.
-    pub fn sample_first(&self, h: &Hip, prompt: &[i32]) -> Result<i32> {
-        let sm = &self.smp;
+    pub fn sample_first_slot(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<i32> {
+        if slot >= self.max_slots { bail!("sample_first_slot: slot {slot} >= {}", self.max_slots); }
+        let (b, sm) = (&self.b, &self.smp);
         let last = *prompt.last().context("empty prompt")?;
-        self.set_hist(h, &prompt[..prompt.len() - 1])?;
+        self.set_hist_slot(h, slot, &prompt[..prompt.len() - 1])?;
         h.h2d(&sm.vt1, &last.to_le_bytes())?;
-        self.sample_tok(h)?;
+        let sp_ptr = p(sm.sp.ptr, slot * 64);
+        let hist_ptr = p(sm.hist.ptr, slot * (sm.hmask + 2) * 4);
+        let _o = prof::op(|| Op::new("sample").lt("head"));
+        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().buf(&b.logits).i32(self.vocab() as i32).ptr(sp_ptr)
+            .ptr(hist_ptr).i32(sm.hmask as i32).buf(&sm.vt1).buf(&b.pos).buf(&b.tok).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt))?;
+        self.run(h, &sm.push, (1, 1, 1), 32, &mut Args::new().buf(&sm.vt1).ptr(null()).i32(1).ptr(hist_ptr).i32(sm.hmask as i32))?;
+        self.run(h, &self.k.copy_i32, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.htok))?;
         h.sync()?;
         Ok(self.read_i32(h, "tok")?)
+    }
+    pub fn sample_first(&self, h: &Hip, prompt: &[i32]) -> Result<i32> {
+        self.sample_first_slot(h, 0, prompt)
     }
     /// sampled mode, plain decode: before the step (b.tok = its input token) keep that token for the penalty window
     pub fn sample_pre(&self, h: &Hip) -> Result<()> {
@@ -1026,7 +1123,8 @@ impl<'g> Q4<'g> {
     /// grammar resample in sampled mode (llama.cpp: grammar applied to the logits, then the chain again): tokens whose
     /// bit is clear get -inf in the row (in place), then the chain without penalties (already applied) with RNG stream
     /// 1 at position `pos` (the position of the token). row: None = the decode / prefill logits, Some(r) = verify row r.
-    pub fn masked_sample(&self, h: &Hip, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
+    pub fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
+        if slot >= self.max_slots { bail!("masked_sample_slot: slot {slot} >= {}", self.max_slots); }
         let sm = &self.smp;
         let n = self.vocab();
         if bits.len() < n.div_ceil(32) { bail!("grammar mask: {} words < {}", bits.len(), n.div_ceil(32)); }
@@ -1038,7 +1136,8 @@ impl<'g> Q4<'g> {
         h.h2d(&sm.mbits, &bits[..n.div_ceil(32)].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
         h.h2d(&sm.fpos, &(pos as i32).to_le_bytes())?;
         self.run(h, &sm.mask, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(rp).buf(&sm.mbits).i32(n as i32))?;
-        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().ptr(rp).i32(n as i32).buf(&sm.spfix).buf(&sm.hist).i32(sm.hmask as i32)
+        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().ptr(rp).i32(n as i32).ptr(p(sm.spfix.ptr, slot * 64))
+            .ptr(p(sm.hist.ptr, slot * (sm.hmask + 2) * 4)).i32(sm.hmask as i32)
             .buf(&sm.vt1).buf(&sm.fpos).buf(&sm.fout).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt))?;
         h.sync()?;
         let mut v = [0u8; 4];
@@ -1046,6 +1145,9 @@ impl<'g> Q4<'g> {
         let t = i32::from_le_bytes(v);
         if !(0..n as i32).contains(&t) { bail!("masked sample: token {t} outside the vocabulary"); }
         Ok(t)
+    }
+    pub fn masked_sample(&self, h: &Hip, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
+        self.masked_sample_slot(h, 0, row, bits, pos)
     }
 }
 
@@ -1325,6 +1427,7 @@ impl Spec {
         let nv = m.vocab() as i32;
         // host guards (always): positions of the round inside the caches, token ids inside the vocabulary
         if pos + nb > m.ctx { bail!("MTP round at position {pos} with {nb} tokens exceeds ctx {}", m.ctx); }
+        m.ensure_pages(h, 0, pos + nb)?;
         if !(0..nv).contains(&pending) { bail!("MTP round: pending token {pending} outside the vocabulary"); }
         if let Some(f) = forced {
             if f.len() < nd || f[..nd].iter().any(|t| !(0..nv).contains(t)) { bail!("MTP round: forced drafts {f:?} invalid"); }

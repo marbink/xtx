@@ -40,8 +40,10 @@ struct Job { kind: Kind, body: Value, tx: Sender<Out>, cancel: Arc<AtomicBool>, 
 
 const LOADING: u8 = 0; const READY: u8 = 1; const FATAL: u8 = 2;
 struct Shared {
-    tk: OnceLock<Tokenizer>, model_name: String, ctx: usize, info: Mutex<Value>, state: AtomicU8,
-    queued: AtomicUsize, busy: AtomicBool, defaults: Sampling,
+    tk: OnceLock<Tokenizer>, model_name: String, ctx: usize, np: usize, info: Mutex<Value>, state: AtomicU8,
+    queued: AtomicUsize, active_slots: AtomicUsize, busy: AtomicBool, defaults: Sampling,
+    /// Per-slot state snapshot for GET /slots
+    slots_info: Mutex<Value>,
     /// Opt 6: GET /draft-vocab (aggregates only, updated by the engine thread)
     dv: Mutex<Value>,
     /// profiler status (GET /profile), updated by the engine thread
@@ -151,12 +153,27 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
             let d = &sh.defaults;
             respond(&mut st, 200, &json!({"default_generation_settings": {"n_ctx": sh.ctx, "params": {"temperature": d.temp, "top_k": d.top_k, "top_p": d.top_p,
                 "min_p": d.min_p, "repeat_penalty": d.rep, "repeat_last_n": d.last_n,
-                "presence_penalty": d.pres, "frequency_penalty": d.freq}}, "total_slots": 1, "model_alias": sh.model_name,
+                "presence_penalty": d.pres, "frequency_penalty": d.freq}}, "total_slots": sh.np, "model_alias": sh.model_name,
                 "chat_template_caps": {"supports_parallel_tool_calls": true, "supports_tool_calls": true, "supports_tools": true, "supports_preserve_reasoning": true},
                 "is_sleeping": false, "build_info": "xtx"}).to_string())
         }
-        ("GET", "/slots") => respond(&mut st, 200, &json!([{"id": 0, "n_ctx": sh.ctx, "speculative": true, "is_processing": sh.busy.load(Ordering::SeqCst),
-            "n_queued": sh.queued.load(Ordering::SeqCst), "prompt_cache": sh.info.lock().unwrap().get("prompt_cache").cloned().unwrap_or(json!({}))}]).to_string()),
+        ("GET", "/slots") => {
+            let cached = sh.slots_info.lock().unwrap().clone();
+            let q = sh.queued.load(Ordering::SeqCst);
+            let v = if let Value::Array(mut arr) = cached {
+                if !arr.is_empty() {
+                    if let Some(first) = arr.first_mut().and_then(|x| x.as_object_mut()) {
+                        first.insert("n_queued".into(), json!(q));
+                    }
+                    Value::Array(arr)
+                } else {
+                    json!([{"id": 0, "n_ctx": sh.ctx, "state": if sh.busy.load(Ordering::SeqCst) { "processing" } else { "idle" },
+                        "speculative": true, "is_processing": sh.busy.load(Ordering::SeqCst),
+                        "n_queued": q, "prompt_cache": sh.info.lock().unwrap().get("prompt_cache").cloned().unwrap_or(json!({}))}])
+                }
+            } else { cached };
+            respond(&mut st, 200, &v.to_string())
+        }
         ("GET", "/draft-vocab") => respond(&mut st, 200, &sh.dv.lock().unwrap().to_string()),
         ("GET", "/profile") => respond(&mut st, 200, &sh.prof.lock().unwrap().to_string()),
         // statistics page and its data (aggregates only, read-only; answered by this HTTP thread)
@@ -492,79 +509,176 @@ fn prompt_thinking(prompt: &str) -> bool {
     prompt.contains("<|im_start|>assistant\n") && tail.contains("<think>") && !tail.contains("</think>")
 }
 
-fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
-    let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    if !b.get("messages").map(|m| m.is_array()).unwrap_or(false) { return Err(bad("'messages' is required")); }
-    if let Some(t) = b.get("tools") { if !t.is_array() && !t.is_null() { return Err(bad("Expected 'tools' to be an array")); } }
-    let mut cs = e.chat_setup(b)?;
-    let grammar = cs.grammar.take();
-    let max_new = max_new_of(b, &["max_completion_tokens", "max_tokens", "n_predict"]);
-    let n_probs = n_probs_of(b, true)?;
-    let req = GenReq { prompt: std::mem::take(&mut cs.prompt), samp: sampling_of(b, &e.sh().defaults)?, max_new, stops: stops_of(b), ignore_eos: b.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false), n_probs, test_delay_ms: test_delay(b), learn: learn_of(b),
-                       q4text: cs.q4_prefix.is_some() };
-    let id = format!("chatcmpl-{}", rand_id(32));
-    let model = e.sh().model_name.clone();
-    let created = now_s();
-    let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
-    let chunk = |delta: Value, finish: Value| json!({"choices": [{"finish_reason": finish, "index": 0, "delta": delta}], "created": created, "id": id,
-        "model": model, "system_fingerprint": "xtx", "object": "chat.completion.chunk"});
-    let mut prev = Msg::default();
-    let mut ids: Vec<String> = vec![];
-    let mut first = true;
-    let tk = e.tk();
-    let res = e.gen(&req, grammar, cancel, &mut |s| {
-        if !stream { return true; }
-        let mut sent = true;
-        let msg = cs.parse(s.text, true);
-        let mut ds = diffs(&prev, &msg, &mut ids);
-        if first && s.n_tokens > 0 { ds.insert(0, json!({"role": "assistant", "content": null})); first = false; }
-        let n = ds.len();
-        for (k, d) in ds.into_iter().enumerate() {
-            let mut c = chunk(d, Value::Null);
-            if k + 1 == n && !s.probs.is_empty() { c["choices"][0]["logprobs"] = json!({"content": probs_json(tk, s.probs)}); }
-            sent &= tx.send(Out::Chunk(c.to_string())).is_ok();
+enum RespMode {
+    Chat { cs: ChatSetup, include_usage: bool, prev: Msg, ids: Vec<String>, first: bool },
+    Text { oai: bool, sent: usize },
+}
+
+pub(super) struct SlotResponder {
+    kind: Kind,
+    stream: bool,
+    tx: Sender<Out>,
+    pub(super) req: GenReq,
+    pub(super) grammar: Option<ToolGrammar>,
+    id: String,
+    created: u64,
+    model: String,
+    mode: RespMode,
+}
+
+impl SlotResponder {
+    pub(super) fn prepare(kind: Kind, b: &Value, sh: &Arc<Shared>, tk: &Tokenizer, tx: Sender<Out>,
+                          chat_setup: &mut dyn FnMut(&Value) -> Result<ChatSetup>) -> Result<Self> {
+        let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        let stops = stops_of(b);
+        let samp = sampling_of(b, &sh.defaults)?;
+        let ignore_eos = b.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
+        let test_delay_ms = test_delay(b);
+        let learn = learn_of(b);
+        let model = sh.model_name.clone();
+        let created = now_s();
+        if kind == Kind::Chat {
+            if !b.get("messages").map(|m| m.is_array()).unwrap_or(false) { return Err(bad("'messages' is required")); }
+            if let Some(t) = b.get("tools") { if !t.is_array() && !t.is_null() { return Err(bad("Expected 'tools' to be an array")); } }
+            let mut cs = chat_setup(b)?;
+            let grammar = cs.grammar.take();
+            let max_new = max_new_of(b, &["max_completion_tokens", "max_tokens", "n_predict"]);
+            let n_probs = n_probs_of(b, true)?;
+            let req = GenReq {
+                prompt: std::mem::take(&mut cs.prompt), samp, max_new, stops, ignore_eos, n_probs, test_delay_ms, learn,
+                q4text: cs.q4_prefix.is_some(),
+            };
+            let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(SlotResponder {
+                kind, stream, tx, req, grammar, id: format!("chatcmpl-{}", rand_id(32)), created, model,
+                mode: RespMode::Chat { cs, include_usage, prev: Msg::default(), ids: vec![], first: true },
+            })
+        } else {
+            let prompt = prompt_of_tk(tk, b)?;
+            let max_new = max_new_of(b, &["n_predict", "max_tokens"]);
+            let req = GenReq {
+                prompt, samp, max_new, stops, ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms, learn, q4text: false,
+            };
+            let oai = kind == Kind::OaiText;
+            Ok(SlotResponder {
+                kind, stream, tx, req, grammar: None, id: format!("cmpl-{}", rand_id(32)), created, model,
+                mode: RespMode::Text { oai, sent: 0 },
+            })
         }
-        prev = msg;
-        sent
-    })?;
-    if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
-    let fin = cs.parse(&res.text, false);
-    let msg = if fin.failed && stream { let mut l = cs.parse(&res.text, true); l.failed = true; l } else { fin };
-    let finish = if res.finish == "length" { "length" } else if !msg.calls.is_empty() { "tool_calls" } else { "stop" };
-    while ids.len() < msg.calls.len() { ids.push(rand_id(32)); }
-    let usage = json!({"completion_tokens": res.toks.len(), "prompt_tokens": req.prompt.len(), "total_tokens": res.toks.len() + req.prompt.len(),
-                       "prompt_tokens_details": {"cached_tokens": res.t.cache_n}});
-    if stream {
-        if first { tx.send(Out::Chunk(chunk(json!({"role": "assistant", "content": null}), Value::Null).to_string())).ok(); }
-        for d in diffs(&prev, &msg, &mut ids) { tx.send(Out::Chunk(chunk(d, Value::Null).to_string())).ok(); }
-        let mut last = chunk(json!({}), json!(finish));
-        if include_usage {
-            tx.send(Out::Chunk(last.to_string())).ok();
-            last = json!({"choices": [], "created": created, "id": id, "model": model, "system_fingerprint": "xtx", "object": "chat.completion.chunk", "usage": usage});
-        }
-        last["timings"] = res.t.json();
-        tx.send(Out::Chunk(last.to_string())).ok();
-        tx.send(Out::Done(200, String::new())).ok();
-    } else {
-        let mut m = json!({"role": "assistant", "content": msg.content});
-        if !msg.reasoning.is_empty() { m["reasoning_content"] = json!(msg.reasoning); }
-        if !msg.calls.is_empty() {
-            m["tool_calls"] = Value::Array(msg.calls.iter().enumerate().map(|(i, (n, a))| json!({"type": "function", "function": {"name": n, "arguments": a}, "id": ids[i]})).collect());
-        }
-        let mut choice = json!({"finish_reason": finish, "index": 0, "message": m});
-        if !res.probs.is_empty() { choice["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
-        let v = json!({"choices": [choice], "created": created, "model": model, "system_fingerprint": "xtx", "object": "chat.completion", "usage": usage, "id": id, "timings": res.t.json()});
-        tx.send(Out::Done(200, v.to_string())).ok();
     }
+
+    pub(super) fn on_step(&mut self, tk: &Tokenizer, slot_id: usize, s: Step) -> bool {
+        if !self.stream { return true; }
+        match &mut self.mode {
+            RespMode::Chat { cs, prev, ids, first, .. } => {
+                let mut sent = true;
+                let msg = cs.parse(s.text, true);
+                let mut ds = diffs(prev, &msg, ids);
+                if *first && s.n_tokens > 0 { ds.insert(0, json!({"role": "assistant", "content": null})); *first = false; }
+                let n = ds.len();
+                for (k, d) in ds.into_iter().enumerate() {
+                    let mut c = json!({"choices": [{"finish_reason": Value::Null, "index": 0, "delta": d}], "created": self.created,
+                        "id": self.id, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion.chunk"});
+                    if k + 1 == n && !s.probs.is_empty() { c["choices"][0]["logprobs"] = json!({"content": probs_json(tk, s.probs)}); }
+                    sent &= self.tx.send(Out::Chunk(c.to_string())).is_ok();
+                }
+                *prev = msg;
+                sent
+            }
+            RespMode::Text { oai, sent } => {
+                if s.text.len() <= *sent { return true; }
+                let d = &s.text[*sent..];
+                *sent = s.text.len();
+                let v = if *oai {
+                    json!({"choices": [{"text": d, "index": 0, "logprobs": null, "finish_reason": null}], "created": self.created, "model": self.model, "object": "text_completion", "id": self.id})
+                } else {
+                    let mut v = json!({"content": d, "stop": false, "id_slot": slot_id});
+                    if !s.probs.is_empty() { v["completion_probabilities"] = probs_json(tk, s.probs); }
+                    v
+                };
+                self.tx.send(Out::Chunk(v.to_string())).is_ok()
+            }
+        }
+    }
+
+    pub(super) fn on_finish(&mut self, tk: &Tokenizer, slot_id: usize, res: &GenOut) {
+        if res.finish == "cancelled" { return; }
+        let prompt_len = self.req.prompt.len();
+        match &mut self.mode {
+            RespMode::Chat { cs, include_usage, prev, ids, first } => {
+                let chunk = |delta: Value, finish: Value| json!({"choices": [{"finish_reason": finish, "index": 0, "delta": delta}], "created": self.created,
+                    "id": self.id, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion.chunk"});
+                let fin = cs.parse(&res.text, false);
+                let msg = if fin.failed && self.stream { let mut l = cs.parse(&res.text, true); l.failed = true; l } else { fin };
+                let finish = if res.finish == "length" { "length" } else if !msg.calls.is_empty() { "tool_calls" } else { "stop" };
+                while ids.len() < msg.calls.len() { ids.push(rand_id(32)); }
+                let usage = json!({"completion_tokens": res.toks.len(), "prompt_tokens": prompt_len, "total_tokens": res.toks.len() + prompt_len,
+                                   "prompt_tokens_details": {"cached_tokens": res.t.cache_n}});
+                if self.stream {
+                    if *first { self.tx.send(Out::Chunk(chunk(json!({"role": "assistant", "content": null}), Value::Null).to_string())).ok(); }
+                    for d in diffs(prev, &msg, ids) { self.tx.send(Out::Chunk(chunk(d, Value::Null).to_string())).ok(); }
+                    let mut last = chunk(json!({}), json!(finish));
+                    if *include_usage {
+                        self.tx.send(Out::Chunk(last.to_string())).ok();
+                        last = json!({"choices": [], "created": self.created, "id": self.id, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion.chunk", "usage": usage});
+                    }
+                    last["timings"] = res.t.json();
+                    self.tx.send(Out::Chunk(last.to_string())).ok();
+                    self.tx.send(Out::Done(200, String::new())).ok();
+                } else {
+                    let mut m = json!({"role": "assistant", "content": msg.content});
+                    if !msg.reasoning.is_empty() { m["reasoning_content"] = json!(msg.reasoning); }
+                    if !msg.calls.is_empty() {
+                        m["tool_calls"] = Value::Array(msg.calls.iter().enumerate().map(|(i, (n, a))| json!({"type": "function", "function": {"name": n, "arguments": a}, "id": ids[i]})).collect());
+                    }
+                    let mut choice = json!({"finish_reason": finish, "index": 0, "message": m});
+                    if !res.probs.is_empty() { choice["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
+                    let v = json!({"choices": [choice], "created": self.created, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion", "usage": usage, "id": self.id, "timings": res.t.json()});
+                    self.tx.send(Out::Done(200, v.to_string())).ok();
+                }
+            }
+            RespMode::Text { oai, sent } => {
+                let rest = if self.stream { res.text.get(*sent..).unwrap_or("").to_string() } else { res.text.clone() };
+                let finish = if res.finish == "length" { "length" } else { "stop" };
+                let v = if *oai {
+                    let mut c = json!({"text": rest, "index": 0, "logprobs": null, "finish_reason": finish});
+                    if !res.probs.is_empty() && !self.stream { c["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
+                    json!({"choices": [c], "created": self.created, "model": self.model, "system_fingerprint": "xtx", "object": "text_completion", "id": self.id,
+                           "usage": {"completion_tokens": res.toks.len(), "prompt_tokens": prompt_len, "total_tokens": res.toks.len() + prompt_len}, "timings": res.t.json()})
+                } else {
+                    let mut v = json!({"content": rest, "tokens": if self.stream { json!([]) } else { json!(res.toks) }, "id_slot": slot_id, "stop": true, "model": self.model,
+                        "tokens_predicted": res.toks.len(), "tokens_evaluated": prompt_len, "tokens_cached": res.t.cache_n,
+                        "stop_type": if res.finish == "length" { "limit" } else if !res.stop_word.is_empty() { "word" } else { "eos" }, "stopping_word": res.stop_word,
+                        "truncated": false, "timings": res.t.json()});
+                    if !res.probs.is_empty() && !self.stream { v["completion_probabilities"] = probs_json(tk, &res.probs); }
+                    v
+                };
+                if self.stream { self.tx.send(Out::Chunk(v.to_string())).ok(); self.tx.send(Out::Done(200, String::new())).ok(); }
+                else { self.tx.send(Out::Done(200, v.to_string())).ok(); }
+            }
+        }
+    }
+}
+
+fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
+    let sh = e.sh().clone();
+    let tk = e.tk();
+    let mut resp = SlotResponder::prepare(Kind::Chat, b, &sh, tk, tx.clone(), &mut |v| e.chat_setup(v))?;
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let grammar = resp.grammar.take();
+    let res = e.gen(&req, grammar, cancel, &mut |s| resp.on_step(tk, 0, s))?;
+    resp.req.prompt = req.prompt;
+    if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
+    resp.on_finish(tk, 0, &res);
     Ok(())
 }
 
-fn prompt_of<'a>(e: &dyn Eng<'a>, b: &Value) -> Result<Vec<i32>> {
+fn prompt_of_tk(tk: &Tokenizer, b: &Value) -> Result<Vec<i32>> {
     let mut prompt = vec![];
     let mut add = |v: &Value| -> Result<()> {
         match v {
-            Value::String(s) => prompt.extend(e.tk().encode(s, true)),
-            Value::Number(n) => { let t = n.as_i64().unwrap_or(-1); if t < 0 || t as usize >= e.tk().n_vocab() { return Err(bad(format!("invalid token id {t}"))); } prompt.push(t as i32) }
+            Value::String(s) => prompt.extend(tk.encode(s, true)),
+            Value::Number(n) => { let t = n.as_i64().unwrap_or(-1); if t < 0 || t as usize >= tk.n_vocab() { return Err(bad(format!("invalid token id {t}"))); } prompt.push(t as i32) }
             _ => return Err(bad("\"prompt\" must be a string, token ids or an array of them")),
         }
         Ok(())
@@ -578,39 +692,15 @@ fn prompt_of<'a>(e: &dyn Eng<'a>, b: &Value) -> Result<Vec<i32>> {
 }
 
 fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool, oai: bool) -> Result<()> {
-    let prompt = prompt_of(e, b)?;
-    let max_new = max_new_of(b, &["n_predict", "max_tokens"]);
-    let ignore_eos = b.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
-    let req = GenReq { prompt, samp: sampling_of(b, &e.sh().defaults)?, max_new, stops: stops_of(b), ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms: test_delay(b), learn: learn_of(b), q4text: false };
-    let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (id, created, model) = (format!("cmpl-{}", rand_id(32)), now_s(), e.sh().model_name.clone());
-    let mut sent = 0usize;
+    let sh = e.sh().clone();
     let tk = e.tk();
-    let res = e.gen(&req, None, cancel, &mut |s| {
-        if !stream || s.text.len() <= sent { return true; }
-        let d = &s.text[sent..];
-        sent = s.text.len();
-        let v = if oai { json!({"choices": [{"text": d, "index": 0, "logprobs": null, "finish_reason": null}], "created": created, "model": model, "object": "text_completion", "id": id}) }
-                else { let mut v = json!({"content": d, "stop": false, "id_slot": 0}); if !s.probs.is_empty() { v["completion_probabilities"] = probs_json(tk, s.probs); } v };
-        tx.send(Out::Chunk(v.to_string())).is_ok()
-    })?;
+    let kind = if oai { Kind::OaiText } else { Kind::Native };
+    let mut resp = SlotResponder::prepare(kind, b, &sh, tk, tx.clone(), &mut |_| bail!("unused"))?;
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let res = e.gen(&req, None, cancel, &mut |s| resp.on_step(tk, 0, s))?;
+    resp.req.prompt = req.prompt;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
-    let rest = if stream { res.text.get(sent..).unwrap_or("").to_string() } else { res.text.clone() };
-    let finish = if res.finish == "length" { "length" } else { "stop" };
-    let v = if oai {
-        let mut c = json!({"text": rest, "index": 0, "logprobs": null, "finish_reason": finish});
-        if !res.probs.is_empty() && !stream { c["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
-        json!({"choices": [c], "created": created, "model": model, "system_fingerprint": "xtx", "object": "text_completion", "id": id,
-               "usage": {"completion_tokens": res.toks.len(), "prompt_tokens": req.prompt.len(), "total_tokens": res.toks.len() + req.prompt.len()}, "timings": res.t.json()})
-    } else {
-        let mut v = json!({"content": rest, "tokens": if stream { json!([]) } else { json!(res.toks) }, "id_slot": 0, "stop": true, "model": model,
-            "tokens_predicted": res.toks.len(), "tokens_evaluated": req.prompt.len(), "tokens_cached": res.t.cache_n,
-            "stop_type": if res.finish == "length" { "limit" } else if !res.stop_word.is_empty() { "word" } else { "eos" }, "stopping_word": res.stop_word,
-            "truncated": false, "timings": res.t.json()});
-        if !res.probs.is_empty() && !stream { v["completion_probabilities"] = probs_json(tk, &res.probs); }
-        v
-    };
-    if stream { tx.send(Out::Chunk(v.to_string())).ok(); tx.send(Out::Done(200, String::new())).ok(); } else { tx.send(Out::Done(200, v.to_string())).ok(); }
+    resp.on_finish(tk, 0, &res);
     Ok(())
 }
 
@@ -675,7 +765,9 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               --draft-state-every TOKENS (default 65536 counted tokens) and at SIGTERM/SIGINT; loaded at
                               start. Suggested: a mounted directory, e.g. /state/draft_vocab.counts (tools/xtx_serve.sh). Env
                               XTX_ARG_DRAFT_VOCAB_STATE (the Docker image sets /state/draft_vocab.counts)
-  -np, --parallel 1           only 1 slot is supported (requests queue)
+  -np, --parallel N            concurrent slots in 1..=4 (default 1)
+  --kv-pool-tokens N          paged KV pool capacity in tokens (multiple of 64; default ctx for -np 1, 163840 for -np >= 2 at ctx 131072)
+  --prefill-chunk N           prefill chunk size while decode slots wait (default 1024, clamped 64..=ub)
   --kv-type f16|q8_0          KV cache type for both K and V (default hybrid: -ctk f16 -ctv q8_0); q8_0 = llama.cpp
                               q8_0 blocks (32 dims, f16 scale). -ctk/--cache-type-k and -ctv/--cache-type-v set K and V separately
   --kv-rot on|off             Hadamard rotation of quantised K/V as llama.cpp (default on; env LLAMA_ATTN_ROT_DISABLE=1 = off)
@@ -729,13 +821,23 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
                          interval: num(&["--anchor-interval"], 0)?, save_min: num(&["--anchor-save-min"], 2048)? };
     let budget = num(&["--budget-mb"], 22000)?;
     let vram_limit = num(&["--vram-limit-mb"], 0)?;
-    if num(&["-np", "--parallel"], 1)? != 1 { bail!("xtx serves one slot (-np 1)"); }
+    let np = num(&["-np", "--parallel"], 1)?;
+    if !(1..=4).contains(&np) { bail!("-np / --parallel must be in 1..=4 (got {np})"); }
+    let default_pool = if np == 1 { ctx } else if ctx >= 131072 { 163840.max(ctx) } else { (ctx * np).min(163840).div_ceil(64) * 64 };
+    let kv_pool = num(&["--kv-pool-tokens"], default_pool)?;
+    if kv_pool % 64 != 0 || (np >= 2 && kv_pool < ctx) {
+        bail!("--kv-pool-tokens ({kv_pool}) must be a multiple of 64 and >= ctx ({ctx}) when -np >= 2");
+    }
+    let prefill_chunk = num(&["--prefill-chunk"], 1024)?.clamp(64, ub.max(64));
     if let Some(t) = argv(a, &["--spec-type"]) { if t != "draft-mtp" && t != "none" { bail!("--spec-type {t}: only draft-mtp (MTP head) is supported"); } }
-    let nd = if argv(a, &["--spec-type"]).as_deref() == Some("none") { 0 } else { nd };
+    let _nd = if argv(a, &["--spec-type"]).as_deref() == Some("none") { 0 } else { nd };
     let log = flag(a, "--log-requests") || flag(a, "--log-prompts");
     let g = Gguf::open(&path)?;
     // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/server4.rs)
-    if g.get_s("general.architecture") == Some("qwen4exp") { drop(g); return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac); }
+    if g.get_s("general.architecture") == Some("qwen4exp") {
+        drop(g);
+        return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac, np, kv_pool, prefill_chunk);
+    }
     let arch = g.get_s("general.architecture").unwrap_or("?");
     bail!("unsupported model architecture `{arch}`: this build serves Qwen4 (`qwen4exp`) models only");
 }

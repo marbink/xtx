@@ -180,6 +180,21 @@ impl Gather {
         self.wait_submitted(pending)
     }
 
+    /// Gather the final token's PLE rows for `seqs.len()` independent sequences concurrently via the reader pool.
+    pub fn gather_batch(&self, hp: &Hp, seqs: &[&[i32]], dst: &mut [u8]) -> Result<()> {
+        let rb = self.row_bytes;
+        let per = 16 * rb;
+        if dst.len() < seqs.len() * per { bail!("PLE gather buffer too small"); }
+        let mut pending = 0usize;
+        for (i, seq) in seqs.iter().enumerate() {
+            match self.submit_token(hp, seq, &mut dst[i * per..(i + 1) * per]) {
+                Ok(p) => pending += p,
+                Err(e) => { let _ = self.wait_submitted(pending); return Err(e); }
+            }
+        }
+        self.wait_submitted(pending)
+    }
+
     /// Parallel + within-chunk deduplicated + offset-sorted work-stealing gather for prefill chunks (bit-identical to `gather_many`).
     pub fn gather_many_fast(&self, hp: &Hp, seq: &[i32], start: usize, n: usize, dst: &mut [u8]) -> Result<()> {
         if n < 32 || !ple_pf_on() {

@@ -206,7 +206,8 @@ impl Stats {
         v["now"] = json!(r2(unix_f()));
         v["server"] = json!({"model": sh.model_name, "state": state, "uptime_s": r1(self.t0.elapsed().as_secs_f64()),
             "load_s": if load_ms > 0 { json!(load_ms as f64 / 1e3) } else { Value::Null }, "busy": sh.busy.load(Ordering::SeqCst),
-            "queued": sh.queued.load(Ordering::SeqCst), "ctx": sh.ctx, "ring_cap": RING_CAP});
+            "queued": sh.queued.load(Ordering::SeqCst), "np": sh.np, "active_slots": sh.active_slots.load(Ordering::SeqCst),
+            "ctx": sh.ctx, "ring_cap": RING_CAP});
         v["config"] = self.cfg.lock().unwrap().clone();
         v["build"] = self.build.get_or_init(build_info).clone();
         v["switches"] = switches();
@@ -218,6 +219,9 @@ impl Stats {
             if let Some(x) = info.get(k) { mem[k] = x.clone(); }
         }
         v["memory"] = mem;
+        if let Some(kp) = eng.get("kv_pool").filter(|x| !x.is_null()) {
+            v["kv_pool"] = kp.clone();
+        }
         let mut cache = info.get("prompt_cache").cloned().unwrap_or(json!({}));
         if let Value::Object(e) = &eng { for (k, x) in e { if k.starts_with("host_") || k.starts_with("cache_") { cache[k] = x.clone(); } } }
         v["cache"] = cache;
@@ -345,6 +349,8 @@ pub fn switches() -> Value {
     // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
     eff.push(("XTX_GDN_CHUNK", (if env("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) {
         format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
+    eff.push(("XTX_Q4_PAGED_KV", (if crate::kvpool::paged_kv_on() { "on" } else { "off" }.to_string(), "off")));
+    eff.push(("XTX_Q4_BATCH_MTP", flag_s(crate::q4model::batch_mtp_on())));
     let eff: Vec<Value> = eff.into_iter().map(|(k, (v, d))| json!({"name": k, "value": v, "default": d, "set": env(k).is_some()})).collect();
     json!({"set": set.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(), "effective": eff})
 }
@@ -421,6 +427,7 @@ mod tests {
         assert_eq!(find("XTX_Q4_F16EPI")["default"], json!("all"));
         assert_eq!(find("XTX_Q4_IDX_WMMA")["default"], json!("1"));
         assert_eq!(find("XTX_Q4_SUFFIX_MINEXT")["default"], json!("8"));
+        assert_eq!(find("XTX_Q4_PAGED_KV")["default"], json!("off"));
         for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_PLE_PF", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
             assert_eq!(find(k)["default"], json!("on"));
         }

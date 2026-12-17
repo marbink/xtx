@@ -209,7 +209,7 @@ function render(d) {
   const s = d.summary, sv = d.series, srv = d.server, tot = d.totals;
   $("h-model").textContent = `${srv.model} · ${d.config.arch || ""}`;
   $("h-state").innerHTML = `state <b class="${srv.state === "ready" ? "good" : srv.state === "loading" ? "warn" : "bad"}">${esc(srv.state)}</b>` +
-    ` · ${srv.busy ? "running 1" : "idle"} · queued ${srv.queued}`;
+    ` · ${(srv.np || 1) > 1 ? `running ${srv.active_slots ?? (srv.busy ? 1 : 0)}/${srv.np}` : (srv.busy ? "running 1" : "idle")} · queued ${srv.queued}`;
   $("h-up").textContent = `uptime ${ago(srv.uptime_s)}`;
   $("h-upd").textContent = `updated ${new Date(d.now * 1000).toLocaleTimeString()}`;
 
@@ -269,13 +269,19 @@ function render(d) {
     tile("host RAM entries", nf(ca.host_entries, 0), `${nf(ca.host_mb, 0)} MB · evicted ${nf(ca.host_evicted, 0)}`) +
     tile("host pages", ca.host_pages_max != null ? `${ca.host_pages_used}/${ca.host_pages_max}` : "–", ca.host_pages_max != null ? `free ${ca.host_pages_free} (${d.config.host_page_mb || 16} MB each)` : "not paged (Qwen3.6)") +
     tile("device snapshots", `${(ca.pool || []).length}/${ca.snapshots ?? "–"}`, `${nf(ca.snapshot_mb, 1)} MB each · live evictions ${ca.evicted_live ?? 0}`);
+  const kp = d.kv_pool;
   $("cache-kv").innerHTML = kv([["host saves / restores", `${ca.host_saves ?? "–"} / ${ca.host_restores ?? "–"}`], ["host save / restore ms (total)", `${ca.host_save_ms ?? "–"} / ${ca.host_restore_ms ?? "–"}`],
     ["snapshot ms (total)", ca.snapshot_ms], ["anchors", ca.anchors ? `on (head ≥ ${ca.anchor_head_min}, branch ≥ ${ca.anchor_branch_min}, interval ${ca.anchor_interval})` : "off"],
     ["anchors taken", ca.anchors_taken], ["anchor hit tokens", ca.anchor_hit_tokens], ["host budget / pinned MB", `${ca.host_budget_mb ?? d.config.cache_ram_mb ?? "–"} / ${ca.host_pinned_mb ?? "–"}`],
-    ["resume source (window)", Object.entries(s.cache_src || {}).map(([k, v]) => `${k} ${v}`).join(" · ")]]);
+    ["resume source (window)", Object.entries(s.cache_src || {}).map(([k, v]) => `${k} ${v}`).join(" · ")],
+    ...(kp ? [["KV pool pages (active/shared/cached/free)", `${kp.active_pages}/${kp.shared_pages}/${kp.cached_pages}/${kp.free_pages} of ${kp.total_pages}`],
+              ["batch size histogram (B=1..4)", JSON.stringify(kp.batch_hist)],
+              ["swap out / in / recompute (active)", `${kp.swap_out_count ?? 0} / ${kp.swap_in_count ?? 0} / ${kp.recompute_count ?? 0} (${kp.swapped_slots ?? 0} swapped)`]] : [])]);
   const gpu = (d.gpu || [])[0] || {};
   const meter = (label, used, total, unit) => total ? `<div>${esc(label)}: <b>${nf(used, 0)}</b> / ${nf(total, 0)} ${unit} (${nf(100 * used / total, 1)} %)</div><div class="meter"><div style="width:${Math.min(100, 100 * used / total)}%"></div></div>` : "";
-  $("mem-meters").innerHTML = meter("VRAM (device, all processes)", gpu.vram_used_mb, gpu.vram_total_mb, "MB") + meter("context in use", mem.ctx_used, mem.ctx, "tokens");
+  $("mem-meters").innerHTML = meter("VRAM (device, all processes)", gpu.vram_used_mb, gpu.vram_total_mb, "MB") +
+    (kp ? meter("KV pool pages (VRAM)", kp.active_pages, kp.total_pages, "pages") : "") +
+    meter("context in use", mem.ctx_used, mem.ctx, "tokens");
   $("mem-kv").innerHTML = kv([["process RSS MB", mem.rss_mb], ["RSS anon MB", mem.rss_anon_mb], ["RSS peak (VmHWM) MB", mem.vm_hwm_mb], ["xtx VRAM now / peak MB", `${mem.xtx_vram_now_mb ?? "–"} / ${mem.xtx_vram_peak_mb ?? "–"}`],
     ["VRAM after load (device / xtx) MB", `${mem.vram_after_load_mb ?? "–"} / ${mem.xtx_vram_after_load_mb ?? "–"}`], ["host prompt cache MB", mem.host_cache_mb], ["--cache-ram MB", mem.cache_ram_mb]]);
   $("t-pool").innerHTML = `<tr><th class="l">slot</th><th>position</th><th class="l">kind</th><th class="l">live</th></tr>` +
