@@ -32,38 +32,26 @@ pub struct PK {
     /// split (Opt 8 and before; same results), "fdq" dot2 (the M3-M5 fdec arithmetic); env XTX_DEC_ATTN
     pub dec_attn: String,
     pub merge: Kernel,
-    pub merge_b: Kernel,
     /// Qwen4 MTP verify over per-token QSA scratch caches (docs/QWEN4.md 22): fdx_hh with token strides, merge by key count
     pub fdxs: Kernel,
     /// fdxs_sel_hh: the same over the layer's caches through the per-token selection lists (no gather launch)
     pub fdxs_sel: HashMap<&'static str, Kernel>,
     pub merge_bs: Kernel,
-    kv_deq: Kernel,
-    attn_acc: Kernel,
     pub prep_b: Kernel,
-    pub embed_q6: Kernel,
-    pub embed_q8: Kernel,
-    pub rn_b: Kernel,
     pub swiglu: Kernel,
     pub route: Kernel,
     pub count: Kernel,
     pub scan: Kernel,
     pub scatter: Kernel,
-    pub conv: Kernel,
     pub ring: Kernel,
-    pub gprep: Kernel,
     pub gpre: Kernel,
     pub gscan: Kernel,
     /// chunked WMMA gated delta rule (XTX_GDN_CHUNK, default on, 0 = the exact sequential scan; not bit-identical) and the smallest batch it is used for
     pub gscan_c: Kernel, pub gdn_chunk_min: usize,
-    pub gout: Kernel,
-    pub copy_row: Kernel,
-    pub wmma_test: Kernel,
     /// XTX_Q4_Q8I8 (opt-in, not bit-identical): activation quantisation (q8x_quant), int8 WMMA Q8_0 GEMMs keyed (bm, swiglu
-    /// epilogue), WMMA rate probes f16 / iu8 / iu4 (`xtx wmma-rate`)
+    /// epilogue)
     pub q8x_quant: Kernel,
     gemm_i8: HashMap<(u32, bool), Kernel>,
-    pub wmma_rate: [Kernel; 3],
     /// XTX_Q4_F16EPI (opt-in, not bit-identical): the default (pipelined, PL 1) GEMMs with an f16 output, keyed (type, bm), and the
     /// f16-reading copies of their consumers (GDN qkvz: gdn_pre_b_h / gdn_ring_b_h / q4b_gdn_out_h; hc gate: q4b_mix4_h; MoE yd / ysh: q4b_hc_pre4w_h)
     gemm_h: HashMap<(QType, u32), Kernel>,
@@ -207,7 +195,6 @@ pub const F16_MOE: u32 = 4;
 
 /// f32 bits as a kernel argument
 pub fn fb(v: f32) -> i64 { v.to_bits() as i64 }
-pub fn null() -> *mut c_void { std::ptr::null_mut() }
 
 impl PK {
     pub fn load(h: &Hip) -> Result<Self> { Self::load_fd(h, None) }
@@ -286,15 +273,14 @@ impl PK {
         }
         Ok(Self {
             fattn_qsa, fdxs_sel,
-            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, merge_b: k("attn_merge_b")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, kv_deq: k("kv_deq")?, attn_acc: k("attn_acc")?, prep_b: k("attn_prep_b")?, embed_q6: k("embed_b_q6_k")?,
-            embed_q8: k("embed_b_q8_0")?, rn_b: k("rn_b")?, swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
-            scan: k("moe_scan")?, scatter: k("moe_scatter")?, conv: k("gdn_conv_b")?, ring: k("gdn_ring_b")?, gprep: k("gdn_prep_b")?, gpre: k("gdn_pre_b")?,
+            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, prep_b: k("attn_prep_b")?,
+            swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
+            scan: k("moe_scan")?, scatter: k("moe_scatter")?, ring: k("gdn_ring_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gscan_c: k("gdn_scan_c")?,
-            gdn_chunk_min: if std::env::var("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) { std::env::var("XTX_GDN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64) } else { usize::MAX }, gout: k("gdn_out_b")?, copy_row: k("copy_row")?, wmma_test: k("wmma_test")?,
+            gdn_chunk_min: if std::env::var("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) { std::env::var("XTX_GDN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64) } else { usize::MAX },
             q8x_quant: k("q8x_quant")?,
             gemm_i8: [((64, false), "gemm_q8_0_m64_i8"), ((128, false), "gemm_q8_0_m128_i8"), ((64, true), "gemm_q8_0_m64_sw_i8"), ((128, true), "gemm_q8_0_m128_sw_i8")]
                 .iter().map(|(key, n)| Ok((*key, k(n)?))).collect::<Result<HashMap<_, _>>>()?,
-            wmma_rate: [k("wmma_rate_f16")?, k("wmma_rate_iu8")?, k("wmma_rate_iu4")?],
             gemm_h, gpre_h: k("gdn_pre_b_h")?, ring_h: k("gdn_ring_b_h")?, gdn_out_h: k("q4b_gdn_out_h")?, mix4_h: k("q4b_mix4_h")?,
             hc_pre4w_h: k("q4b_hc_pre4w_h")?,
             _m: m,
@@ -419,41 +405,6 @@ impl PK {
                 .i32(0).i32(i32::MAX).i32(0).ptr(plh).ptr(qmask).i32(qnw as i32))?;
         }
         Ok(())
-    }
-    /// prefill attention over a q8_0 cache: keys in chunks of `chunk` dequantised into the f16 scratch (kscr/vscr, head
-    /// stride chunk*512 bytes), the f16 kernel continues its online softmax chunk by chunk (nsplit 1). total = keys seen
-    /// by the last query (pos0 + t, host-side); f16 parts of the cache are read in place. po2/pml2: partials of chunks > 0
-    /// (folded into po/pml by attn_acc).
-    #[allow(clippy::too_many_arguments)]
-    pub fn fattn_q8(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, t: usize, posp: *mut c_void,
-                    total: usize, po: *mut c_void, pml: *mut c_void, kscr: *mut c_void, vscr: *mut c_void, chunk: usize,
-                    po2: *mut c_void, pml2: *mut c_void) -> Result<usize> {
-        let mut n = 0;
-        let off = |base: *mut c_void, k0: usize| -> *mut c_void { unsafe { (base as *mut u8).sub((k0 / 16) * 16 * 256 * 2) as *mut c_void } };
-        for (ci, k0) in (0..total).step_by(chunk).enumerate() {
-            let nk = (total - k0).min(chunk).div_ceil(16) * 16;
-            for (q8, src, dst) in [(kv.kq8, kc, kscr), (kv.vq8, vc, vscr)] {
-                if !q8 { continue; }
-                h.run(&self.kv_deq, ((nk / 16) as u32, 16, 2), 256, &mut Args::new().ptr(src).i32(ctx as i32).i64(KvFmt::head_bytes(true, ctx) as i64)
-                    .ptr(dst).i64((chunk * 512) as i64).i32(k0 as i32).i32((dst == vscr) as i32))?;
-                n += 1;
-            }
-            let (kp, hsk) = if kv.kq8 { (off(kscr, k0), chunk * 512) } else { (kc, ctx * 512) };
-            let (vp, hsv) = if kv.vq8 { (off(vscr, k0), chunk * 512) } else { (vc, ctx * 512) };
-            let (o, ml) = if ci == 0 { (po, pml) } else { (po2, pml2) };
-            // one chunk holds every key: the plain f16 kernel (faster code than the range-limited one)
-            let tag = if total <= chunk { "hh" } else { "chunk" };
-            self.fattn_x(h, tag, q16, kp, vp, hsk, hsv, ctx, t, posp, 1, o, ml, k0, k0 + chunk, false)?;
-            n += 2;
-            if ci > 0 { h.run(&self.attn_acc, (16, t as u32, 1), 256, &mut Args::new().ptr(po).ptr(pml).ptr(po2).ptr(pml2))?; n += 1; }
-        }
-        Ok(n)
-    }
-    /// decode / verify attention of `nt` (1..=5) tokens at positions pos0.. (posp), split layout per token (see fdq_impl)
-    #[allow(clippy::too_many_arguments)]
-    pub fn fdq(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
-               nsplit: usize, po: *mut c_void, pml: *mut c_void) -> Result<()> {
-        self.fdq_pf(h, kv, q16, kc, vc, ctx, nt, posp, nsplit, po, pml, PF_NONE)
     }
     /// fdq with a weight prefetch (fdx path only): pf = (pointer, 16-byte units, extra workgroup columns); see fdx_pf
     #[allow(clippy::too_many_arguments)]

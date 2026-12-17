@@ -435,7 +435,7 @@ pub fn sim(a: &[String], path: &str) -> Result<()> {
         let mut learned = 0usize; let mut ci = 0usize;
         let (mut on, mut oh) = (0usize, 0usize);
         let mut max_rank = rank_ms;
-        let mut pr = |ad: &Adapt, l: usize, on: &mut usize, oh: &mut usize, mr: f64| {
+        let pr = |ad: &Adapt, l: usize, on: &mut usize, oh: &mut usize, mr: f64| {
             println!("  {:>8} {:>8} {}  {:>14} {:>9.2}", l, ad.rebuilds, eval(ad).iter().map(|s| format!("{s:>16}")).collect::<String>(),
                      if *on > 0 { format!("{:.2}", 100.0 * *oh as f64 / *on as f64) } else { "-".into() }, mr);
             *on = 0; *oh = 0;

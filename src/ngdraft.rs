@@ -167,6 +167,7 @@ pub struct NgDraft {
 fn ngsync_full() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_NGSYNC_FULL").map(|v| v == "1").unwrap_or(false)) }
 
 impl NgDraft {
+    #[cfg(test)]
     pub fn new(d: usize, kmax: usize, cost: NgCost) -> Self { Self::with_kmin(d, kmax, 2.min(kmax), cost) }
     pub fn with_kmin(d: usize, kmax: usize, kmin: usize, cost: NgCost) -> Self {
         let kmax = kmax.clamp(1, 4);

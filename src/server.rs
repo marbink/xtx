@@ -404,38 +404,6 @@ fn row_probs(row: &[f32], tok: i32, n: usize) -> TokProb {
     TokProb { id: tok, lp: row[tok as usize] - lz, top }
 }
 
-/// device segments (ptr, bytes, output index) -> host vectors, through the pinned staging buffer when there is one
-/// (pageable hipMemcpy d2h ran at ~1 GB/s): pieces of up to half the buffer, double-buffered (the DMA of piece i
-/// overlaps the host copy-out of piece i-1)
-pub(crate) fn d2h_segs(h: &Hip, stage: Option<&(DevBuf, [crate::hip::Event; 2])>, segs: &[(*mut c_void, usize, usize)], outs: &mut [&mut Vec<u8>]) -> Result<()> {
-    let Some((st, ev)) = stage else {
-        for &(dp, len, k) in segs { let v = &mut *outs[k]; let o = v.len(); v.resize(o + len, 0); h.d2h_ptr(&mut v[o..], dp)?; }
-        return Ok(());
-    };
-    let half = st.bytes / 2;
-    let pieces: Vec<(*mut c_void, usize, usize)> = segs.iter().flat_map(|&(dp, len, k)| (0..len).step_by(half)
-        .map(move |o| (unsafe { (dp as *mut u8).add(o) } as *mut c_void, (len - o).min(half), k))).collect();
-    let hb = |i: usize| unsafe { (st.ptr as *mut u8).add((i % 2) * half) };
-    for i in 0..=pieces.len() {
-        if i < pieces.len() { h.d2h_async(hb(i) as *mut c_void, pieces[i].0, pieces[i].1)?; h.record(&ev[i % 2])?; }
-        if i > 0 {
-            let (_, n, k) = pieces[i - 1];
-            h.event_sync(&ev[(i - 1) % 2])?;
-            outs[k].extend_from_slice(unsafe { std::slice::from_raw_parts(hb(i - 1), n) });
-        }
-    }
-    Ok(())
-}
-pub(crate) fn h2d_staged(h: &Hip, stage: Option<&(DevBuf, [crate::hip::Event; 2])>, dp: *mut c_void, src: &[u8]) -> Result<()> {
-    let Some((st, _)) = stage else { return h.h2d_ptr(dp, src); };
-    for (k, c) in src.chunks(st.bytes).enumerate() {
-        let buf = unsafe { std::slice::from_raw_parts_mut(st.ptr as *mut u8, c.len()) };
-        buf.copy_from_slice(c);
-        h.h2d_ptr(unsafe { (dp as *mut u8).add(k * st.bytes) } as *mut c_void, buf)?;
-    }
-    Ok(())
-}
-
 /// length of the longest suffix of text that is a proper prefix of the stop string
 fn partial_stop(text: &str, stop: &str) -> usize {
     let (t, s) = (text.as_bytes(), stop.as_bytes());
@@ -551,23 +519,16 @@ fn diffs(prev: &Msg, cur: &Msg, ids: &mut Vec<String>) -> Vec<Value> {
     out
 }
 
-/// thinking: the prompt ends inside an open <think> block of the assistant turn
-fn prompt_thinking(prompt: &str) -> bool {
-    let tail = prompt.rsplit("<|im_start|>assistant\n").next().unwrap_or("");
-    prompt.contains("<|im_start|>assistant\n") && tail.contains("<think>") && !tail.contains("</think>")
-}
-
 enum RespMode {
     Chat { cs: ChatSetup, include_usage: bool, prev: Msg, ids: Vec<String>, first: bool },
     Text { oai: bool, sent: usize },
 }
 
-pub(super) struct SlotResponder {
-    kind: Kind,
+struct SlotResponder {
     stream: bool,
     tx: Sender<Out>,
-    pub(super) req: GenReq,
-    pub(super) grammar: Option<ToolGrammar>,
+    req: GenReq,
+    grammar: Option<ToolGrammar>,
     id: String,
     created: u64,
     model: String,
@@ -575,7 +536,7 @@ pub(super) struct SlotResponder {
 }
 
 impl SlotResponder {
-    pub(super) fn prepare(kind: Kind, b: &Value, sh: &Arc<Shared>, tk: &Tokenizer, tx: Sender<Out>,
+    fn prepare(kind: Kind, b: &Value, sh: &Arc<Shared>, tk: &Tokenizer, tx: Sender<Out>,
                           chat_setup: &mut dyn FnMut(&Value) -> Result<ChatSetup>) -> Result<Self> {
         let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
         let stops = stops_of(b);
@@ -598,7 +559,7 @@ impl SlotResponder {
             };
             let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(SlotResponder {
-                kind, stream, tx, req, grammar, id: format!("chatcmpl-{}", rand_id(32)), created, model,
+                stream, tx, req, grammar, id: format!("chatcmpl-{}", rand_id(32)), created, model,
                 mode: RespMode::Chat { cs, include_usage, prev: Msg::default(), ids: vec![], first: true },
             })
         } else {
@@ -609,13 +570,13 @@ impl SlotResponder {
             };
             let oai = kind == Kind::OaiText;
             Ok(SlotResponder {
-                kind, stream, tx, req, grammar: None, id: format!("cmpl-{}", rand_id(32)), created, model,
+                stream, tx, req, grammar: None, id: format!("cmpl-{}", rand_id(32)), created, model,
                 mode: RespMode::Text { oai, sent: 0 },
             })
         }
     }
 
-    pub(super) fn on_step(&mut self, tk: &Tokenizer, slot_id: usize, s: Step) -> bool {
+    fn on_step(&mut self, tk: &Tokenizer, slot_id: usize, s: Step) -> bool {
         if !self.stream { return true; }
         match &mut self.mode {
             RespMode::Chat { cs, prev, ids, first, .. } => {
@@ -649,7 +610,7 @@ impl SlotResponder {
         }
     }
 
-    pub(super) fn on_finish(&mut self, tk: &Tokenizer, slot_id: usize, res: &GenOut) {
+    fn on_finish(&mut self, tk: &Tokenizer, slot_id: usize, res: &GenOut) {
         if res.finish == "cancelled" { return; }
         let prompt_len = self.req.prompt.len();
         match &mut self.mode {

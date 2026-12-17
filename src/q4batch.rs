@@ -347,10 +347,6 @@ impl<'g> Q4<'g> {
         }
     }
 
-    pub(crate) fn batch_step_part(&self, h: &Hip, meta: &BatchMeta, nb: usize, part: u32, sampled: bool) -> Result<()> {
-        self.batch_verify_part(h, meta, nb, nb, part, sampled, false, false)
-    }
-
     /// Batched multi-slot forward + verify / decode tail (`ns` active slots, `nb` total tokens).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn batch_verify_part(&self, h: &Hip, meta: &BatchMeta, ns: usize, nb: usize, part: u32, sampled: bool,

@@ -49,7 +49,7 @@ fn split_qwen35(c: &[u32]) -> Vec<usize> {
     let fl = |p: usize| if p < n { flags_of(c[p]) } else { Flags::default() };
     let mut out = vec![];
     let mut prev = 0usize;
-    let mut add = |end: usize, prev: &mut usize, out: &mut Vec<usize>| -> usize { let l = end - *prev; if l > 0 { out.push(l); } *prev = end; l };
+    let add = |end: usize, prev: &mut usize, out: &mut Vec<usize>| -> usize { let l = end - *prev; if l > 0 { out.push(l); } *prev = end; l };
     let lower = |x: u32| if (b'A' as u32..=b'Z' as u32).contains(&x) { x + 32 } else { x };
     let mut pos = 0;
     while pos < n {
@@ -123,7 +123,6 @@ pub struct Tokenizer {
     bmap: [char; 256],
     unmap: HashMap<char, u8>,
     pub eos: i32,
-    pub bos: i32,
     ignore_merges: bool,
 }
 
@@ -151,8 +150,7 @@ impl Tokenizer {
         let bmap = byte_map();
         let unmap = bmap.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let eos = g.get_u("tokenizer.ggml.eos_token_id").unwrap_or(0) as i32;
-        let bos = g.get_u("tokenizer.ggml.bos_token_id").unwrap_or(0) as i32;
-        Ok(Self { tokens, types, tok_id, ranks, special, bmap, unmap, eos, bos, ignore_merges })
+        Ok(Self { tokens, types, tok_id, ranks, special, bmap, unmap, eos, ignore_merges })
     }
 
     pub fn n_vocab(&self) -> usize { self.tokens.len() }

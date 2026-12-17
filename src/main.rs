@@ -24,7 +24,7 @@ mod q4ple;
 mod q4cmd;
 mod big4;
 use anyhow::{bail, Context, Result};
-use gguf::{Gguf, QType, TensorInfo};
+use gguf::{Gguf, TensorInfo};
 use hip::{DevBuf, Hip};
 use qk::{GemvArgs, QKernels};
 use std::collections::BTreeMap;
@@ -303,7 +303,7 @@ fn bench_gemv(a: &[String], path: &str, name: &str) -> Result<()> {
              s.k, s.nrows, if s.nexp > 1 { nslots } else { 0 }, call_bytes, (positions * call_bytes) as f64 / 1e6, copies, nsets,
              if hot { "HOT" } else { "cold" }, free as f64 / (1u64 << 30) as f64);
 
-    let mut call = |i: usize, tpr: (u32, u32, u32)| -> Result<()> {
+    let call = |i: usize, tpr: (u32, u32, u32)| -> Result<()> {
         let pos = i % positions;
         let (c, p) = (pos / nsets, pos % nsets);
         let ga = GemvArgs { w: wptr(c), k: s.k, nrows: s.nrows, expert_stride: s.exp_bytes,

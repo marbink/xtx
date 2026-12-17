@@ -108,10 +108,6 @@ impl KvPool {
         self.num_pages
     }
 
-    pub fn max_pages_per_slot(&self) -> usize {
-        self.max_pages_per_slot
-    }
-
     /// Pop a free physical page or evict the LRU unreferenced cached page (`refcnt == 0`).
     pub fn alloc_page(&mut self) -> Option<u32> {
         if let Some(pg) = self.free_pages.pop() {
@@ -247,6 +243,7 @@ impl KvPool {
     }
 
     /// Ensure the active write tail page of `slot` is exclusive (`refcnt == 1`), returning `Some((old_pg, new_pg))` on CoW split.
+    #[cfg(test)]
     pub fn ensure_writable_tail(&mut self, slot: usize) -> Result<Option<(u32, u32)>> {
         if slot >= self.slots.len() {
             bail!("KvPool: slot {slot} >= {}", self.slots.len());

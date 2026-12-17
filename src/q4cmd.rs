@@ -11,10 +11,6 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-pub fn is_q4(path: &str) -> bool {
-    Gguf::open(path).map(|g| g.get_s("general.architecture") == Some("qwen4exp")).unwrap_or(false)
-}
-
 pub fn open(a: &[String], path: &str) -> Result<Gguf> {
     let shards: Vec<String> = opt(a, "--ple-file").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
     Gguf::open_with(path, &shards)

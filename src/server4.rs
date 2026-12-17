@@ -77,12 +77,84 @@ fn admission_pick_index(
     None
 }
 
+#[derive(Clone, Copy)]
+struct SnapMeta<'a> {
+    pos: usize,
+    valid: bool,
+    live: bool,
+    toks: &'a [i32],
+    used: u64,
+    kind: SnapKind,
+}
+
+fn is_snap_dominated(snaps: &[SnapMeta<'_>], i: usize) -> bool {
+    let s = &snaps[i];
+    if !s.live { return false; }
+    snaps.iter().enumerate().any(|(j, o)| j != i && o.live && o.pos > s.pos && o.toks[..s.pos] == s.toks[..])
+}
+
+fn find_superseded_end(snaps: &[SnapMeta<'_>], toks: &[i32]) -> Option<usize> {
+    let pos = toks.len();
+    snaps.iter().enumerate()
+        .filter(|(_, s)| s.live && s.kind == SnapKind::End && s.pos > 0 && s.pos < pos && toks[..s.pos] == s.toks[..])
+        .max_by_key(|(_, s)| (s.pos, s.used))
+        .map(|(i, _)| i)
+}
+
+fn pick_snap_slot(snaps: &[SnapMeta<'_>], incoming: SnapKind) -> usize {
+    let n = snaps.len();
+    let max_anchors = if n <= 4 { (n / 2).max(1) } else { (n * 3 / 8).max(2) };
+    let n_anchor = snaps.iter().filter(|s| s.live && s.kind.anchor()).count();
+    let over_anchor_cap = n_anchor + usize::from(incoming.anchor()) > max_anchors;
+    let tier = |i: usize| -> u8 {
+        let s = &snaps[i];
+        if !s.valid { return 0; }
+        if !s.live { return if s.kind.anchor() { 2 } else { 1 }; }
+        let dom = is_snap_dominated(snaps, i);
+        match s.kind {
+            SnapKind::Interval => if dom { 3 } else { 6 },
+            SnapKind::End => if dom { 4 } else { 7 },
+            SnapKind::Head | SnapKind::Branch => if over_anchor_cap { 5 } else { 8 },
+        }
+    };
+    (0..n).min_by_key(|&i| (tier(i), snaps[i].used, snaps[i].pos)).unwrap()
+}
+
+struct HostMeta {
+    used: u64,
+    pages: usize,
+    protected: bool,
+    superseded: bool,
+}
+
+fn plan_host_eviction(entries: &[HostMeta], free_pages: usize, need: usize, incoming_used: u64, respect_lru: bool) -> Option<(Vec<usize>, Vec<usize>)> {
+    let superseded_idxs: Vec<usize> = entries.iter().enumerate()
+        .filter(|(_, e)| e.superseded && !e.protected)
+        .map(|(i, _)| i)
+        .collect();
+    let mut avail = free_pages + superseded_idxs.iter().map(|&i| entries[i].pages).sum::<usize>();
+    let mut evicted_idxs = Vec::new();
+    if avail < need {
+        let mut cands: Vec<usize> = entries.iter().enumerate()
+            .filter(|(_, e)| !e.protected && !e.superseded && (!respect_lru || e.used <= incoming_used))
+            .map(|(i, _)| i)
+            .collect();
+        cands.sort_by_key(|&i| (entries[i].used, i));
+        for i in cands {
+            evicted_idxs.push(i);
+            avail += entries[i].pages;
+            if avail >= need { break; }
+        }
+    }
+    if avail >= need { Some((superseded_idxs, evicted_idxs)) } else { None }
+}
+
 /// a device snapshot slot (allocated once at load): the recurrent state (Q4::state_regions) after the prefix `toks`
 /// (pos tokens), usable while the device caches hold that prefix (toks a prefix of `cur`: live). kind: Opt 10 reason
 struct Snap4 { pos: usize, valid: bool, buf: DevBuf, tail_kv: Option<DevBuf>, toks: Vec<i32>, used: u64, kind: SnapKind }
 /// a host-RAM prompt-cache entry (section 17): the prefix and, in its pinned pages (in order), the position-indexed
 /// caches of [0, pos) (Q4::kv_regions bytes, kv of them) followed by its recurrent state (state_regions bytes)
-struct HostE4 { toks: Vec<i32>, pages: Vec<usize>, kv: usize, state: usize, used: u64 }
+struct HostE4 { toks: Vec<i32>, pages: Vec<usize>, kv: usize, state: usize, used: u64, kind: SnapKind }
 /// page of the host prompt cache (section 17.1): pinned host memory, all allocated at load (pinning runs at ~0.6-1.8 GB/s,
 /// too slow for the request path), never freed, reused after evictions; an entry is a list of pages (no fragmentation)
 const HPAGE: usize = 16 << 20;
@@ -220,24 +292,15 @@ impl<'a, 'g> Engine4<'a, 'g> {
         self.h.sync()
     }
     fn snap_copy(&self, i: usize, save: bool) -> Result<()> { self.snap_copy_slot(i, 0, save) }
-    /// the pool slot to overwrite: Qwen3.6 Opt 10 eviction order (server.rs Engine::snap_slot)
-    fn snap_slot(&self) -> usize {
-        let n = self.snaps.len();
-        let live: Vec<bool> = (0..n).map(|i| self.live(i)).collect();
-        let n_anchor = (0..n).filter(|&i| live[i] && self.snaps[i].kind.anchor()).count();
-        let top = (0..n).filter(|&i| live[i]).map(|i| self.snaps[i].pos).max().unwrap_or(0);
-        let tier = |i: usize| -> u8 {
-            let s = &self.snaps[i];
-            if !s.valid { return 0; }
-            if !live[i] { return if s.kind.anchor() { 2 } else { 1 }; }
-            let dom = s.pos < top;
-            match s.kind {
-                SnapKind::Interval => if dom { 3 } else { 6 },
-                SnapKind::End => if dom { 4 } else { 6 },
-                _ => if n_anchor > (n / 2).max(1) { 5 } else { 7 },
-            }
-        };
-        (0..n).min_by_key(|&i| (tier(i), self.snaps[i].used, self.snaps[i].pos)).unwrap()
+    fn snap_metas(&self) -> Vec<SnapMeta<'_>> {
+        self.snaps.iter().enumerate().map(|(i, s)| SnapMeta {
+            pos: s.pos, valid: s.valid, live: self.live(i), toks: &s.toks, used: s.used, kind: s.kind,
+        }).collect()
+    }
+    /// the pool slot to overwrite (caps anchors to reserve End slots, avoids cross-conversation dominance)
+    fn snap_slot_for(&self, incoming: SnapKind) -> usize {
+        let metas = self.snap_metas();
+        pick_snap_slot(&metas, incoming)
     }
     /// snapshot the recurrent state of `slot` after `toks` (`pos = toks.len()` tokens, all prefilled)
     fn take_snapshot_slot(&mut self, slot: usize, toks_src: &[i32], kind: SnapKind) -> Result<()> {
@@ -250,8 +313,23 @@ impl<'a, 'g> Engine4<'a, 'g> {
             return Ok(());
         }
         let t0 = Instant::now();
-        let i = self.snap_slot();
-        if self.live(i) { self.cs.evicted_live += 1; }
+        let (i, spill_victim, was_live) = {
+            let metas = self.snap_metas();
+            let (i, replaced_in_place) = if kind == SnapKind::End {
+                if let Some(prev_i) = find_superseded_end(&metas, toks_src) {
+                    (prev_i, true)
+                } else {
+                    (pick_snap_slot(&metas, kind), false)
+                }
+            } else {
+                (pick_snap_slot(&metas, kind), false)
+            };
+            let spill = !replaced_in_place && metas[i].live && metas[i].kind == SnapKind::End && !is_snap_dominated(&metas, i);
+            let live = !replaced_in_place && metas[i].live;
+            (i, spill, live)
+        };
+        if spill_victim { let _ = self.save_snap_to_host(i, None, true); }
+        if was_live { self.cs.evicted_live += 1; }
         if self.m.paged.is_some() && pos > 0 {
             self.m.register_full_pages(slot, toks_src);
             if !pos.is_multiple_of(64) {
@@ -294,10 +372,6 @@ impl<'a, 'g> Engine4<'a, 'g> {
     /// host RAM the entries hold: their pinned pages + token lists (the reserved pinned pages: hpages.len() * HPAGE; both
     /// together stay <= --cache-ram MB)
     fn host_bytes(&self) -> usize { (self.hpages.len() - self.hfree.len()) * HPAGE + self.host.iter().map(|e| 4 * e.toks.capacity()).sum::<usize>() }
-    /// pinned pages of a host entry at pos (kv + state)
-    fn entry_pages(&self, pos: usize) -> usize {
-        (self.m.kv_regions(pos).iter().map(|r| r.1).sum::<usize>() + self.snaps.first().map(|s| s.buf.bytes).unwrap_or(0)).div_ceil(HPAGE)
-    }
     /// the copy pieces of a host buffer backed by `pages`: device regions split at page boundaries -> (device, host, bytes)
     fn pages_pieces(&self, pages: &[usize], regions: &[(*mut c_void, usize)]) -> Result<Vec<(*mut c_void, *mut c_void, usize)>> {
         let mut v = vec![];
@@ -336,7 +410,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         Ok(self.hfree.split_off(self.hfree.len() - n))
     }
     /// keep a snapshot `si` (or longest live snapshot in `-np 1`) in host RAM within --cache-ram
-    fn save_snap_to_host(&mut self, si: usize) -> Result<()> {
+    fn save_snap_to_host(&mut self, si: usize, protect_toks: Option<&[i32]>, respect_lru: bool) -> Result<()> {
         if self.host_pages_max == 0 { return Ok(()); }
         let pos = self.snaps[si].pos;
         if pos < 512 || !self.live(si) || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.snaps[si].toks[..]) {
@@ -353,15 +427,30 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let kv: usize = regions.iter().map(|r| r.1).sum();
         let (sb_ptr, sb_bytes) = (self.snaps[si].buf.ptr, self.snaps[si].buf.bytes);
         let need = (kv + sb_bytes).div_ceil(HPAGE);
-        if need > self.reclaimable_host_pages() {
+        let (si_kind, si_used) = (self.snaps[si].kind, self.snaps[si].used);
+        let hmetas: Vec<HostMeta> = self.host.iter().map(|e| HostMeta {
+            used: e.used,
+            pages: e.pages.len(),
+            protected: protect_toks.map(|pt| e.toks.len() == pt.len() && e.toks[..] == *pt).unwrap_or(false),
+            superseded: si_kind == SnapKind::End && e.kind == SnapKind::End && e.toks.len() < pos && self.snaps[si].toks[..e.toks.len()] == e.toks[..],
+        }).collect();
+        let Some((superseded_idxs, evicted_idxs)) = plan_host_eviction(&hmetas, self.hfree.len(), need, si_used, respect_lru) else {
             if self.log { println!("prompt cache: {pos} tokens need {} MB > reclaimable host RAM", need * HPAGE >> 20); }
             return Ok(());
-        }
+        };
         let t0 = Instant::now();
-        let pages = self.take_pages(need)?;
+        self.cs.host_evicted += evicted_idxs.len() as u64;
+        let mut to_remove = superseded_idxs;
+        to_remove.extend_from_slice(&evicted_idxs);
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        for idx in to_remove.into_iter().rev() {
+            let e = self.host.remove(idx);
+            self.hfree.extend(e.pages);
+        }
+        let pages = self.hfree.split_off(self.hfree.len() - need);
         regions.push((sb_ptr, sb_bytes));
-        self.clock += 1;
-        let e = HostE4 { toks: self.snaps[si].toks.clone(), pages, kv, state: sb_bytes, used: self.clock };
+        let e = HostE4 { toks: self.snaps[si].toks.clone(), pages, kv, state: sb_bytes, used: si_used, kind: si_kind };
         let r = (|| -> Result<()> {
             for (dp, hp, n) in self.entry_pieces(&e, &regions)? { self.h.d2h_async(hp, dp, n)?; }
             self.h.stream_sync()
@@ -377,10 +466,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
     }
     /// keep the device sequence in host RAM: the longest live snapshot (>= 512 tokens) with the caches of its prefix.
     /// LRU eviction keeps the total <= --cache-ram (allocated bytes; entries are allocated with exact capacity)
-    fn save_to_host(&mut self) -> Result<()> {
+    fn save_to_host(&mut self, protect_toks: Option<&[i32]>) -> Result<()> {
         if self.host_pages_max == 0 { return Ok(()); }
         let Some(si) = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos) else { return Ok(()) };
-        self.save_snap_to_host(si)
+        self.save_snap_to_host(si, protect_toks, false)
     }
     /// Paged multi-slot prepare for `slot` with `prompt`: restores longest live `Snap4` or `HostE4` prefix.
     /// Caller sets `l0` (longest common prefix with known sequences) and ensures `slot` is freshly reset.
@@ -401,21 +490,54 @@ impl<'a, 'g> Engine4<'a, 'g> {
             .max_by_key(|&i| self.snaps[i].pos)
             .map(|i| (i, self.snaps[i].pos));
         let dpos = dev.map(|d| d.1).unwrap_or(0);
-        if self.ac.on {
-            let best_live = (0..self.snaps.len()).filter(|&i| self.live(i)).max_by_key(|&i| self.snaps[i].pos);
-            if let Some(bi) = best_live {
-                let tip = self.snaps[bi].pos;
-                if tip > l0 && tip - l0 >= self.ac.save_min { let _ = self.save_snap_to_host(bi); }
+        let hostc = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max();
+        let restore_hpos = hostc
+            .filter(|&hp| hp > dpos + 256)
+            .filter(|&hp| !self.snaps.is_empty() && self.m.available_pages() >= hp.div_ceil(64) + 1);
+        if let Some(hp) = restore_hpos {
+            if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hp && prompt[..hp] == e.toks[..]) {
+                self.host[hi].used = self.clock;
             }
         }
-        let hostc = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max();
-        if let Some(hpos) = hostc.filter(|&hp| hp > dpos + 256) {
-            if !self.snaps.is_empty() && self.m.available_pages() >= hpos.div_ceil(64) + 1 {
+        if self.ac.on && self.host_pages_max > 0 {
+            let need_kv_pages = if restore_hpos.is_some() { p.div_ceil(64) } else { p.saturating_sub(dpos).div_ceil(64) };
+            let free_kv = self.m.paged_stats().map(|st| st.free_pages).unwrap_or(0);
+            if free_kv < need_kv_pages || restore_hpos.is_some() {
+                let mut cands: Vec<(u64, usize, usize)> = {
+                    let metas = self.snap_metas();
+                    (0..self.snaps.len())
+                        .filter(|&i| {
+                            let s = &self.snaps[i];
+                            metas[i].live
+                                && s.kind == SnapKind::End
+                                && s.pos >= self.ac.save_min
+                                && !is_snap_dominated(&metas, i)
+                                && lcp(prompt, &s.toks) + self.ac.save_min <= s.pos
+                                && !self.host.iter().any(|e| e.toks.len() == s.pos && e.toks[..] == s.toks[..])
+                        })
+                        .map(|i| (self.snaps[i].used, self.snaps[i].pos, i))
+                        .collect()
+                };
+                cands.sort_by_key(|&(used, pos, _)| (std::cmp::Reverse(used), std::cmp::Reverse(pos)));
+                let prot = restore_hpos.map(|hp| &prompt[..hp]);
+                for (_, _, ci) in cands.into_iter().take(2) {
+                    let _ = self.save_snap_to_host(ci, prot, true);
+                }
+            }
+        }
+        if let Some(hpos) = restore_hpos {
+            if self.host.iter().any(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
                 let t0 = Instant::now();
+                self.m.reset_slot(self.h, slot)?;
+                self.m.ensure_pages(self.h, slot, hpos)?;
+                let si = self.snap_slot_for(SnapKind::End);
+                let (spill_si, was_live) = {
+                    let metas = self.snap_metas();
+                    (metas[si].live && metas[si].kind == SnapKind::End && !is_snap_dominated(&metas, si), metas[si].live)
+                };
+                if spill_si { let _ = self.save_snap_to_host(si, Some(&prompt[..hpos]), true); }
+                if was_live { self.cs.evicted_live += 1; }
                 if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
-                    self.m.reset_slot(self.h, slot)?;
-                    self.m.ensure_pages(self.h, slot, hpos)?;
-                    let si = self.snap_slot();
                     let e = &self.host[hi];
                     let mut regions = self.m.kv_regions_slot(slot, hpos);
                     let kvb: usize = regions.iter().map(|r| r.1).sum();
@@ -502,12 +624,12 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let dpos = dev.map(|d| d.1).unwrap_or(0);
         if self.ac.on {
             let tip = (0..self.snaps.len()).filter(|&i| self.live(i)).map(|i| self.snaps[i].pos).max().unwrap_or(0);
-            if tip > l && tip - l >= self.ac.save_min { self.save_to_host()?; }
+            if tip > l && tip - l >= self.ac.save_min { self.save_to_host(None)?; }
         }
         let hostc = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max();
         if let Some(hpos) = hostc.filter(|&hp| hp > dpos + 256) {
             if !self.snaps.is_empty() {
-                self.save_to_host()?;
+                self.save_to_host(Some(&prompt[..hpos]))?;
                 let t0 = Instant::now();
                 if let Some(hi) = self.host.iter().position(|e| e.toks.len() == hpos && prompt[..hpos] == e.toks[..]) {
                     self.m.reset(self.h)?;
@@ -515,7 +637,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                     self.m.ensure_pages(self.h, 0, hpos)?;
                     self.cur = prompt[..hpos].to_vec();
                     // the recurrent state through a pool slot (no allocation), which then is a valid snapshot at hpos
-                    let si = self.snap_slot();
+                    let si = self.snap_slot_for(SnapKind::End);
                     let e = &self.host[hi];
                     let mut regions = self.m.kv_regions(hpos);
                     let kvb: usize = regions.iter().map(|r| r.1).sum();
@@ -547,7 +669,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             self.cur.truncate(pos);
             return Ok((pos, l));
         }
-        if l < 512 { self.save_to_host()?; }
+        if l < 512 { self.save_to_host(None)?; }
         self.m.reset(self.h)?;
         for s in self.snaps.iter_mut() { s.valid = false; }
         self.cur.clear();
@@ -1882,7 +2004,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                             batch_hist[1] += 1;
                             let mut tok = nxt.pop().unwrap();
                             let n_probs = slots[0].as_ref().unwrap().resp.req.n_probs;
-                            let mut row: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.verify_logits(self.h, 0)?) } else { None };
+                            let row: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.verify_logits(self.h, 0)?) } else { None };
                             let mut fixups = 0u64;
                             let fin = {
                                 let sl = slots[0].as_mut().unwrap();
@@ -2279,7 +2401,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                     let sl = slots[s].as_ref().unwrap();
                                     (sl.resp.req.n_probs, sl.samp)
                                 };
-                                let mut row: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.verify_logits(self.h, row_idx)?) } else { None };
+                                let row: Option<Vec<f32>> = if n_probs > 0 { Some(self.m.verify_logits(self.h, row_idx)?) } else { None };
                                 let mut fixups = 0u64;
                                 let fin = {
                                     let sl = slots[s].as_mut().unwrap();
@@ -2704,5 +2826,93 @@ mod tests {
         for tok in 0..gv.n() as i32 {
             assert_eq!(g_fresh.allows(&gv, tok), g_cloned.allows(&gv, tok));
         }
+    }
+
+    #[test]
+    fn snap_slot_caps_anchors_and_protects_multi_agent_ends() {
+        let end_seqs: Vec<Vec<i32>> = vec![
+            (1000..1032).collect(),
+            (2000..2045).collect(),
+            (3000..3060).collect(),
+            (4000..4080).collect(),
+            (5000..5102).collect(),
+        ];
+        let anch_seqs: Vec<Vec<i32>> = vec![
+            (1000..1010).collect(),
+            (2000..2012).collect(),
+            (3000..3015).collect(),
+        ];
+        fn mk(toks: &[i32], valid: bool, live: bool, used: u64, kind: SnapKind) -> SnapMeta<'_> {
+            SnapMeta { pos: toks.len(), valid, live, toks, used, kind }
+        }
+        // 8 slots: 3 anchors (slots 0..3) + 5 independent Ends of different lengths 32..102 (slots 3..8)
+        let snaps = vec![
+            mk(&anch_seqs[0], true, true, 10, SnapKind::Head),
+            mk(&anch_seqs[1], true, true, 20, SnapKind::Branch),
+            mk(&anch_seqs[2], true, true, 30, SnapKind::Branch),
+            mk(&end_seqs[0], true, true, 40, SnapKind::End), // shortest End (32), must NOT be falsely dominated by 102
+            mk(&end_seqs[1], true, true, 50, SnapKind::End),
+            mk(&end_seqs[2], true, true, 15, SnapKind::End), // LRU End
+            mk(&end_seqs[3], true, true, 60, SnapKind::End),
+            mk(&end_seqs[4], true, true, 70, SnapKind::End),
+        ];
+        // A 4th anchor exceeds max_anchors=3 -> evicts oldest anchor (slot 0), not an End
+        assert_eq!(pick_snap_slot(&snaps, SnapKind::Branch), 0);
+        // A 6th End leaves anchors at 3 <= max_anchors -> evicts LRU End (slot 5)
+        assert_eq!(pick_snap_slot(&snaps, SnapKind::End), 5);
+
+        // Truly dominated End (strict prefix of another live End) is evicted before non-dominated Ends
+        let prefix_of_4 = (5000..5050).collect::<Vec<i32>>();
+        let mut dom_snaps = snaps.clone();
+        dom_snaps[4] = mk(&prefix_of_4, true, true, 99, SnapKind::End);
+        assert_eq!(pick_snap_slot(&dom_snaps, SnapKind::End), 4);
+
+        // Dead (!live) slot always wins over live slots
+        let mut dead_snaps = snaps;
+        dead_snaps[6] = mk(&end_seqs[3], true, false, 999, SnapKind::End);
+        assert_eq!(pick_snap_slot(&dead_snaps, SnapKind::End), 6);
+    }
+
+    #[test]
+    fn find_superseded_end_replaces_same_conversation_tip_only() {
+        let head_p: Vec<i32> = (0..12).collect();
+        let branch_p: Vec<i32> = (0..24).collect();
+        let old_turn: Vec<i32> = (0..50).collect();
+        let cur_turn: Vec<i32> = (0..84).collect();
+        let other_conv: Vec<i32> = (9000..9070).collect();
+        let next_turn: Vec<i32> = (0..99).collect();
+        let metas = vec![
+            SnapMeta { pos: head_p.len(), valid: true, live: true, toks: &head_p, used: 1, kind: SnapKind::Head },
+            SnapMeta { pos: branch_p.len(), valid: true, live: true, toks: &branch_p, used: 2, kind: SnapKind::Branch },
+            SnapMeta { pos: old_turn.len(), valid: true, live: true, toks: &old_turn, used: 3, kind: SnapKind::End },
+            SnapMeta { pos: cur_turn.len(), valid: true, live: true, toks: &cur_turn, used: 4, kind: SnapKind::End },
+            SnapMeta { pos: other_conv.len(), valid: true, live: true, toks: &other_conv, used: 5, kind: SnapKind::End },
+        ];
+        // Picks longest live End prefix of the same conversation (slot 3, len 84), never Head/Branch
+        assert_eq!(find_superseded_end(&metas, &next_turn), Some(3));
+        // A different conversation has no End prefix here
+        let fresh_conv: Vec<i32> = (8000..8040).collect();
+        assert_eq!(find_superseded_end(&metas, &fresh_conv), None);
+        // Only Head/Branch prefix match -> returns None (anchors are never replaced as superseded Ends)
+        let early_fork: Vec<i32> = (0..30).chain(777..785).collect();
+        assert_eq!(find_superseded_end(&metas, &early_fork), None);
+    }
+
+    #[test]
+    fn host_eviction_plan_reclaims_superseded_protects_target_and_respects_lru() {
+        // Entry 0: old turn of incoming conversation (superseded, 80p)
+        // Entry 1: agent B (protected restore target, 80p, used 20)
+        // Entry 2: agent C (live cached, 60p, used 50)
+        let entries = vec![
+            HostMeta { used: 10, pages: 80, protected: false, superseded: true },
+            HostMeta { used: 20, pages: 80, protected: true, superseded: false },
+            HostMeta { used: 50, pages: 60, protected: false, superseded: false },
+        ];
+        // Reclaims only superseded entry 0, does not touch protected entry 1 or agent C
+        assert_eq!(plan_host_eviction(&entries, 10, 85, 30, true), Some((vec![0], vec![])));
+        // Target is protected and remaining free+superseded < need; with respect_lru=true cannot evict used=50 when incoming_used=30
+        assert_eq!(plan_host_eviction(&entries, 10, 120, 30, true), None);
+        // With newer incoming_used=60, can evict non-protected entry 2 cleanly while protected entry 1 remains untouched
+        assert_eq!(plan_host_eviction(&entries, 10, 120, 60, true), Some((vec![0], vec![2])));
     }
 }

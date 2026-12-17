@@ -51,7 +51,6 @@ pub struct Applied {
     pub choice_none: bool,
     /// tools tool_choice allows (empty = all)
     pub allowed: Vec<String>,
-    pub parallel: bool,
 }
 
 fn ws(c: char) -> bool { matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') }
@@ -394,7 +393,7 @@ fn apply_protected_inner(body: &Value, k: &Toks4, prot: Option<&Protect>, cache:
         }
     } else { None };
     let (prompt, marked) = if prot.is_some() { (unmark(&prompt), prompt) } else { (prompt.clone(), prompt) };
-    Ok(Applied { prompt, marked, gen_prompt, thinking, parse_prefix, grammar, choice_none: choice.none, allowed: choice.allowed, parallel })
+    Ok(Applied { prompt, marked, gen_prompt, thinking, parse_prefix, grammar, choice_none: choice.none, allowed: choice.allowed })
 }
 
 /// prefill tokens of the grammar (common_sampler_init): the generation prompt tokenized without BOS, with special

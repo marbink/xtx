@@ -405,7 +405,7 @@ fn gbnf_escape_length(p: &[u8], pos: usize) -> usize {
     2 + nhex
 }
 
-enum PatErr { Unsupported(String), Invalid(String) }
+enum PatErr { Unsupported, Invalid(String) }
 
 pub(crate) struct Conv { rules: BTreeMap<String, String>, resolving: HashSet<String>, pub(crate) errors: Vec<String>, depth: usize }
 
@@ -568,13 +568,13 @@ impl Conv {
         let snap = self.rules.clone();
         match self.pattern_to_rule(pattern, name) {
             Ok(r) => r,
-            Err(PatErr::Unsupported(_)) => { self.rules = snap; let s = self.add_primitive("string", primitive("string").unwrap()); self.add_rule(name, &s) }
+            Err(PatErr::Unsupported) => { self.rules = snap; let s = self.add_primitive("string", primitive("string").unwrap()); self.add_rule(name, &s) }
             Err(PatErr::Invalid(e)) => { self.rules = snap; self.errors.push(format!("Invalid pattern {pattern}: {e}")); String::new() }
         }
     }
     fn pattern_to_rule(&mut self, pattern: &str, name: &str) -> std::result::Result<String, PatErr> {
         let pb = pattern.as_bytes();
-        if pb.len() < 2 || pb[0] != b'^' || pb[pb.len() - 1] != b'$' { return Err(PatErr::Unsupported("not anchored".into())); }
+        if pb.len() < 2 || pb[0] != b'^' || pb[pb.len() - 1] != b'$' { return Err(PatErr::Unsupported); }
         let sub: Vec<u8> = pb[1..pb.len() - 1].to_vec();
         let mut sub_ids: HashMap<String, String> = HashMap::new();
         let mut i = 0usize; let mut depth = 0usize;
@@ -595,9 +595,9 @@ impl Conv {
                 if ch == b'.' { seq.push((c.add_rule("dot", "[^\\x0A\\x0D]"), false)); *i += 1; }
                 else if ch == b'(' {
                     *i += 1;
-                    if *i < len && sub[*i] == b'?' { if *i + 1 < len && sub[*i + 1] == b':' { *i += 2; } else { return Err(PatErr::Unsupported("group".into())); } }
+                    if *i < len && sub[*i] == b'?' { if *i + 1 < len && sub[*i + 1] == b':' { *i += 2; } else { return Err(PatErr::Unsupported); } }
                     *depth += 1;
-                    if *depth > RECURSIVE_LIMIT { return Err(PatErr::Unsupported("deep".into())); }
+                    if *depth > RECURSIVE_LIMIT { return Err(PatErr::Unsupported); }
                     let t = transform(c, sub, i, depth, name, sub_ids, to_rule)?;
                     seq.push((format!("({})", to_rule(&t)), false));
                 } else if ch == b')' {
@@ -605,14 +605,14 @@ impl Conv {
                     if *depth == 0 { return Err(PatErr::Invalid("unbalanced parentheses".into())); }
                     *depth -= 1;
                     return Ok(join(&seq));
-                } else if ch == b'^' || ch == b'$' { return Err(PatErr::Unsupported("anchor".into())); }
+                } else if ch == b'^' || ch == b'$' { return Err(PatErr::Unsupported); }
                 else if ch == b'[' {
                     let mut sq = vec![b'['];
                     *i += 1;
                     while *i < len && sub[*i] != b']' {
                         if sub[*i] == b'\\' {
                             let el = gbnf_escape_length(sub, *i);
-                            if el == 0 { return Err(PatErr::Unsupported("escape".into())); }
+                            if el == 0 { return Err(PatErr::Unsupported); }
                             sq.extend_from_slice(&sub[*i..*i + el]); *i += el;
                         } else { sq.push(sub[*i]); *i += 1; }
                     }
@@ -628,15 +628,15 @@ impl Conv {
                     let mut cb = vec![b'{'];
                     *i += 1;
                     while *i < len && sub[*i] != b'}' { cb.push(sub[*i]); *i += 1; }
-                    if *i >= len { return Err(PatErr::Unsupported("curly".into())); }
+                    if *i >= len { return Err(PatErr::Unsupported); }
                     cb.push(b'}'); *i += 1;
                     let inner = String::from_utf8_lossy(&cb[1..cb.len() - 1]).into_owned();
                     let nums: Vec<&str> = inner.split(',').collect();
                     let (mut mn, mut mx) = (0i64, i32::MAX as i64);
-                    let pi = |s: &str| s.trim().parse::<i32>().map(|v| v as i64).map_err(|_| PatErr::Unsupported("num".into()));
+                    let pi = |s: &str| s.trim().parse::<i32>().map(|v| v as i64).map_err(|_| PatErr::Unsupported);
                     if nums.len() == 1 { mn = pi(nums[0])?; mx = mn; }
                     else if nums.len() == 2 { if !nums[0].is_empty() { mn = pi(nums[0])?; } if !nums[1].is_empty() { mx = pi(nums[1])?; } }
-                    else { return Err(PatErr::Unsupported("curly values".into())); }
+                    else { return Err(PatErr::Unsupported); }
                     if seq.is_empty() { return Err(PatErr::Invalid("nothing to repeat".into())); }
                     let (sub_s, is_lit) = seq.last().cloned().unwrap();
                     let item = if is_lit { format!("\"{sub_s}\"") } else {
@@ -653,7 +653,7 @@ impl Conv {
                             if b"^$.[]()|{}*+?".contains(&nx) { *i += 1; lit.push(sub[*i] as char); *i += 1; }
                             else {
                                 let el = gbnf_escape_length(sub, *i);
-                                if el == 0 { return Err(PatErr::Unsupported("escape".into())); }
+                                if el == 0 { return Err(PatErr::Unsupported); }
                                 lit += &String::from_utf8_lossy(&sub[*i..*i + el]); *i += el;
                             }
                         } else if sub[*i] == b'"' { lit += "\\\""; *i += 1; }
@@ -664,7 +664,7 @@ impl Conv {
                             lit += &String::from_utf8_lossy(&sub[st..*i]);
                         } else { break; }
                     }
-                    if lit.is_empty() { return Err(PatErr::Unsupported("character".into())); }
+                    if lit.is_empty() { return Err(PatErr::Unsupported); }
                     seq.push((lit, true));
                 }
             }

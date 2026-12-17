@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::null_mut;
 
 type Err = c_int;
-pub struct Hip { lib: Library, pub stream: *mut c_void, pad: Option<(Module, Kernel, DevBuf)>, vmm: std::cell::RefCell<Vec<(usize, usize, usize)>> }
+pub struct Hip { lib: Library, pub stream: *mut c_void, pad: Option<(Module, Kernel, DevBuf)> }
 /// instantiated graph; `seg` / `words`: profiler segment and stamp-log words per replay (profiled captures only)
 pub struct Graph { exec: *mut c_void, seg: Option<u32>, words: u64 }
 pub struct Module(*mut c_void);
@@ -49,7 +49,7 @@ impl Args {
 impl Hip {
     pub fn new() -> Result<Self> {
         let lib = unsafe { Library::new("libamdhip64.so").or_else(|_| Library::new("libamdhip64.so.7"))? };
-        let mut h = Self { lib, stream: null_mut(), pad: None, vmm: Default::default() };
+        let mut h = Self { lib, stream: null_mut(), pad: None };
         h.check(unsafe { (sym!(h, b"hipInit\0", unsafe extern "C" fn(c_uint) -> Err))(0) }, "hipInit")?;
         h.check(unsafe { (sym!(h, b"hipSetDevice\0", unsafe extern "C" fn(c_int) -> Err))(0) }, "hipSetDevice")?;
         // one blocking stream for all launches and events (hipGraph capture needs a non-null stream; synchronous
@@ -82,72 +82,6 @@ impl Hip {
         let mut p = null_mut();
         self.check(unsafe { (sym!(self, b"hipMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize) -> Err))(&mut p, bytes.max(4)) }, "hipMalloc")?;
         Ok(DevBuf { ptr: p, bytes })
-    }
-    /// IC study: device memory with an allocation attribute (only what ROCm 7.2.1 exposes, see DESIGN.md "Infinity Cache
-    /// study"): default (hipMalloc), fine / uncached / contig (hipExtMallocWithFlags 0x1 / 0x3 / 0x4), managed
-    /// (hipMallocManaged + hipMemAdvise SetCoarseGrain + preferred location device 0 + prefetch), vmm / vmm_uc
-    /// (hipMemCreate type Pinned / Uncached + hipMemMap + hipMemSetAccess). Free with free_kind.
-    pub fn alloc_kind(&self, bytes: usize, kind: &str) -> Result<DevBuf> {
-        let mut p = null_mut();
-        let bytes = bytes.max(4);
-        match kind {
-            "default" => return self.alloc(bytes),
-            "fine" | "uncached" | "contig" => {
-                let fl: c_uint = match kind { "fine" => 1, "uncached" => 3, _ => 4 };
-                self.check(unsafe { (sym!(self, b"hipExtMallocWithFlags\0", unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Err))(&mut p, bytes, fl) }, "hipExtMallocWithFlags")?;
-            }
-            "managed" => {
-                self.check(unsafe { (sym!(self, b"hipMallocManaged\0", unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Err))(&mut p, bytes, 1) }, "hipMallocManaged")?;
-                let adv = sym!(self, b"hipMemAdvise\0", unsafe extern "C" fn(*const c_void, usize, c_int, c_int) -> Err);
-                self.check(unsafe { adv(p, bytes, 100, 0) }, "hipMemAdvise SetCoarseGrain")?;
-                self.check(unsafe { adv(p, bytes, 3, 0) }, "hipMemAdvise SetPreferredLocation")?;
-                self.check(unsafe { (sym!(self, b"hipMemPrefetchAsync\0", unsafe extern "C" fn(*const c_void, usize, c_int, *mut c_void) -> Err))(p, bytes, 0, self.stream) }, "hipMemPrefetchAsync")?;
-                self.stream_sync()?;
-            }
-            "vmm" | "vmm_uc" => {
-                // hipMemAllocationProp: type u32, handle u32, location {type u32 (1 = device), id i32}, win32 ptr, flags
-                #[repr(C)] struct Prop { ty: u32, ht: u32, lt: u32, lid: i32, w: *mut c_void, fl: u32, pad: u32 }
-                #[repr(C)] struct Acc { lt: u32, lid: i32, fl: u32 }
-                let prop = Prop { ty: if kind == "vmm" { 1 } else { 0x4000_0000 }, ht: 0, lt: 1, lid: 0, w: null_mut(), fl: 0, pad: 0 };
-                let mut gran = 0usize;
-                self.check(unsafe { (sym!(self, b"hipMemGetAllocationGranularity\0", unsafe extern "C" fn(*mut usize, *const Prop, c_int) -> Err))(&mut gran, &prop, 1) }, "hipMemGetAllocationGranularity")?;
-                let sz = bytes.div_ceil(gran.max(4096)) * gran.max(4096);
-                let mut hd: *mut c_void = null_mut();
-                self.check(unsafe { (sym!(self, b"hipMemCreate\0", unsafe extern "C" fn(*mut *mut c_void, usize, *const Prop, u64) -> Err))(&mut hd, sz, &prop, 0) }, "hipMemCreate")?;
-                self.check(unsafe { (sym!(self, b"hipMemAddressReserve\0", unsafe extern "C" fn(*mut *mut c_void, usize, usize, *mut c_void, u64) -> Err))(&mut p, sz, 0, null_mut(), 0) }, "hipMemAddressReserve")?;
-                self.check(unsafe { (sym!(self, b"hipMemMap\0", unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void, u64) -> Err))(p, sz, 0, hd, 0) }, "hipMemMap")?;
-                let acc = Acc { lt: 1, lid: 0, fl: 3 };
-                self.check(unsafe { (sym!(self, b"hipMemSetAccess\0", unsafe extern "C" fn(*mut c_void, usize, *const Acc, usize) -> Err))(p, sz, &acc, 1) }, "hipMemSetAccess")?;
-                self.vmm.borrow_mut().push((p as usize, sz, hd as usize));
-            }
-            _ => bail!("alloc kind {kind}: default|fine|uncached|contig|managed|vmm|vmm_uc"),
-        }
-        Ok(DevBuf { ptr: p, bytes })
-    }
-    pub fn free_kind(&self, b: DevBuf) -> Result<()> {
-        let v = { let mut l = self.vmm.borrow_mut(); l.iter().position(|e| e.0 == b.ptr as usize).map(|i| l.remove(i)) };
-        match v {
-            Some((p, sz, hd)) => {
-                self.check(unsafe { (sym!(self, b"hipMemUnmap\0", unsafe extern "C" fn(*mut c_void, usize) -> Err))(p as _, sz) }, "hipMemUnmap")?;
-                self.check(unsafe { (sym!(self, b"hipMemRelease\0", unsafe extern "C" fn(*mut c_void) -> Err))(hd as _) }, "hipMemRelease")?;
-                self.check(unsafe { (sym!(self, b"hipMemAddressFree\0", unsafe extern "C" fn(*mut c_void, usize) -> Err))(p as _, sz) }, "hipMemAddressFree")
-            }
-            None => self.free(b),
-        }
-    }
-    /// IC study: hipStreamSetAttribute(AccessPolicyWindow) on the main stream (prop 0 normal, 1 streaming, 2 persisting);
-    /// returns the hip error code (0 = accepted; whether it does anything is what the bench measures)
-    pub fn set_access_policy(&self, base: *mut c_void, bytes: usize, hit: u32, ratio: f32, miss: u32) -> i32 {
-        #[repr(C)] struct W { base: *mut c_void, hit: u32, ratio: f32, miss: u32, pad: u32, n: usize, rest: [u8; 32] }
-        let w = W { base, hit, ratio, miss, pad: 0, n: bytes, rest: [0; 32] };
-        let f = unsafe { self.lib.get::<unsafe extern "C" fn(*mut c_void, c_int, *const W) -> Err>(b"hipStreamSetAttribute\0") };
-        match f { Ok(f) => unsafe { f(self.stream, 1, &w) }, Err(_) => -1 }
-    }
-    /// hipDeviceGetAttribute(attr) for device 0 (-1 if the call fails)
-    pub fn dev_attr(&self, attr: i32) -> i64 {
-        let mut v: c_int = 0;
-        let f = unsafe { self.lib.get::<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> Err>(b"hipDeviceGetAttribute\0") };
-        match f { Ok(f) if unsafe { f(&mut v, attr, 0) } == 0 => v as i64, _ => -1 }
     }
     /// host-pinned, device-mapped, coherent memory (hipHostMalloc Mapped | Coherent): kernels write it directly (same
     /// address on host and device), the host reads it after a stream synchronisation without a copy (Opt 8)
@@ -333,30 +267,8 @@ impl Hip {
         if g.words > 0 && crate::prof::on() { crate::prof::graph_launched(g.seg, g.words); }
         self.graph_launch_raw(g)
     }
-    /// true if the graph was captured with profiler stamps
-    pub fn graph_profiled(g: &Graph) -> bool { g.words > 0 }
     pub fn graph_launch_raw(&self, g: &Graph) -> Result<()> {
         self.check(unsafe { (sym!(self, b"hipGraphLaunch\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(g.exec, self.stream) }, "hipGraphLaunch")
-    }
-    /// Opt 9 (prefetch side stream): a second blocking stream, events on any stream, cross-stream waits, launches on it
-    /// (during a capture of self.stream, a fork = record on self.stream + wait on the side stream, join = the reverse)
-    pub fn new_stream(&self) -> Result<*mut c_void> {
-        let mut st = null_mut();
-        self.check(unsafe { (sym!(self, b"hipStreamCreate\0", unsafe extern "C" fn(*mut *mut c_void) -> Err))(&mut st) }, "hipStreamCreate")?;
-        Ok(st)
-    }
-    pub fn record_on(&self, e: &Event, st: *mut c_void) -> Result<()> {
-        self.check(unsafe { (sym!(self, b"hipEventRecord\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(e.0, st) }, "hipEventRecord")
-    }
-    pub fn wait_on(&self, st: *mut c_void, e: &Event) -> Result<()> {
-        self.check(unsafe { (sym!(self, b"hipStreamWaitEvent\0", unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> Err))(st, e.0, 0) }, "hipStreamWaitEvent")
-    }
-    pub fn run_on(&self, st: *mut c_void, k: &Kernel, grid: (u32, u32, u32), block: u32, args: &mut Args) -> Result<()> {
-        let (mut ptrs, _) = args.ptrs();
-        self.check(unsafe {
-            (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
-                (k.0, grid.0, grid.1, grid.2, block, 1, 1, 0, st, ptrs.as_mut_ptr(), null_mut())
-        }, "launch")
     }
     /// runtime identity (profiler): hipRuntimeGetVersion / hipDriverGetVersion / device name / PCI bus id / library path
     pub fn runtime_version(&self) -> i64 {

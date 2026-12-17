@@ -211,12 +211,23 @@ impl Stats {
         v["config"] = self.cfg.lock().unwrap().clone();
         v["build"] = self.build.get_or_init(build_info).clone();
         v["switches"] = switches();
+        let gpu_list = gpus();
         let eng = self.eng.lock().unwrap().clone();
         let mut mem = json!({"ctx": sh.ctx, "ctx_used": eng.get("ctx_used").cloned().unwrap_or(Value::Null), "rss_mb": proc_kb("VmRSS:") >> 10,
             "rss_anon_mb": proc_kb("RssAnon:") >> 10, "vm_hwm_mb": proc_kb("VmHWM:") >> 10});
         for k in ["vram_before_load_mb", "vram_after_load_mb", "xtx_vram_after_load_mb", "vram_now_mb", "vram_peak_mb", "xtx_vram_now_mb", "xtx_vram_peak_mb",
                   "host_cache_mb", "rss_anon_after_load_mb", "cache_ram_mb"] {
             if let Some(x) = info.get(k) { mem[k] = x.clone(); }
+        }
+        if let Some(g0) = gpu_list.get(0) {
+            for k in ["vram_total_mb", "vram_used_mb", "vram_free_mb"] {
+                if let Some(x) = g0.get(k).filter(|x| !x.is_null()) { mem[k] = x.clone(); }
+            }
+        }
+        if let Value::Object(hr) = host_ram() {
+            for (k, x) in hr {
+                if !x.is_null() { mem[k] = x; }
+            }
         }
         v["memory"] = mem;
         if let Some(kp) = eng.get("kv_pool").filter(|x| !x.is_null()) {
@@ -229,7 +240,7 @@ impl Stats {
             "grammar_fixups": info.get("grammar_fixups"), "grammar_rollbacks": info.get("grammar_rollbacks"), "ngram": info.get("ngram"),
             "kv_type_k": info.get("kv_type_k"), "kv_type_v": info.get("kv_type_v"), "decode_attn": info.get("decode_attn"), "mtp_adaptive": info.get("mtp_adaptive"),
             "draft_vocab": info.get("draft_vocab"), "kv_kb_per_token": info.get("kv_kb_per_token")});
-        v["gpu"] = gpus();
+        v["gpu"] = gpu_list;
         let prof = sh.prof.lock().unwrap().clone();
         v["profile"] = json!({"status": prof, "kernels": self.prof_kernels(&prof)});
         v
@@ -276,6 +287,31 @@ fn proc_kb(key: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with(key))
         .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok())).unwrap_or(0)
 }
+fn parse_meminfo(s: &str) -> Value {
+    let get = |key: &str| -> Option<u64> {
+        s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())
+    };
+    let total = get("MemTotal:");
+    let free = get("MemFree:");
+    let available = get("MemAvailable:").or(free);
+    let cached = get("Cached:");
+    let swap_tot = get("SwapTotal:");
+    let swap_free = get("SwapFree:");
+    let used = total.zip(available).map(|(t, a)| t.saturating_sub(a));
+    let swap_used = swap_tot.zip(swap_free).map(|(t, f)| t.saturating_sub(f));
+    json!({
+        "ram_total_mb": total.map(|x| x >> 10),
+        "ram_used_mb": used.map(|x| x >> 10),
+        "ram_available_mb": available.map(|x| x >> 10),
+        "ram_free_mb": free.map(|x| x >> 10),
+        "ram_cached_mb": cached.map(|x| x >> 10),
+        "swap_total_mb": swap_tot.map(|x| x >> 10),
+        "swap_used_mb": swap_used.map(|x| x >> 10),
+    })
+}
+fn host_ram() -> Value {
+    std::fs::read_to_string("/proc/meminfo").map(|s| parse_meminfo(&s)).unwrap_or_else(|_| json!({}))
+}
 fn rd(p: &std::path::Path) -> Option<u64> { std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse().ok()) }
 fn rds(p: &std::path::Path) -> Option<String> { std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()) }
 
@@ -288,8 +324,10 @@ pub fn gpus() -> Value {
         if !name.starts_with("card") || name.contains('-') { continue; }
         let d = e.path().join("device");
         let Some(total) = rd(&d.join("mem_info_vram_total")) else { continue };
-        let mut g = json!({"card": name, "vram_total_mb": total >> 20, "vram_used_mb": rd(&d.join("mem_info_vram_used")).map(|x| x >> 20),
-                           "busy_pct": rd(&d.join("gpu_busy_percent"))});
+        let used = rd(&d.join("mem_info_vram_used"));
+        let free = used.map(|u| total.saturating_sub(u));
+        let mut g = json!({"card": name, "vram_total_mb": total >> 20, "vram_used_mb": used.map(|x| x >> 20),
+                           "vram_free_mb": free.map(|x| x >> 20), "busy_pct": rd(&d.join("gpu_busy_percent"))});
         if let Some(hw) = std::fs::read_dir(d.join("hwmon")).ok().and_then(|mut i| i.next()).and_then(|x| x.ok()).map(|x| x.path()) {
             let mut temps = serde_json::Map::new();
             for i in 1..=4 {
@@ -433,5 +471,30 @@ mod tests {
         for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_PLE_PF", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
             assert_eq!(find(k)["default"], json!("on"));
         }
+    }
+    #[test]
+    fn meminfo_parses_host_ram_and_swap() {
+        let sample = "\
+MemTotal:       16309000 kB
+MemFree:          884264 kB
+MemAvailable:    8783736 kB
+Buffers:           26072 kB
+Cached:         11156544 kB
+SwapTotal:      29360120 kB
+SwapFree:       16788072 kB
+";
+        let v = parse_meminfo(sample);
+        assert_eq!(v["ram_total_mb"], json!(16309000u64 >> 10));
+        assert_eq!(v["ram_available_mb"], json!(8783736u64 >> 10));
+        assert_eq!(v["ram_used_mb"], json!((16309000u64 - 8783736) >> 10));
+        assert_eq!(v["ram_free_mb"], json!(884264u64 >> 10));
+        assert_eq!(v["ram_cached_mb"], json!(11156544u64 >> 10));
+        assert_eq!(v["swap_total_mb"], json!(29360120u64 >> 10));
+        assert_eq!(v["swap_used_mb"], json!((29360120u64 - 16788072) >> 10));
+
+        let no_avail = "MemTotal:       1048576 kB\nMemFree:         262144 kB\n";
+        let v2 = parse_meminfo(no_avail);
+        assert_eq!(v2["ram_available_mb"], json!(256));
+        assert_eq!(v2["ram_used_mb"], json!(768));
     }
 }

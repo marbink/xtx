@@ -309,7 +309,7 @@ struct K {
 struct Bufs {
     r: DevBuf, xnf: DevBuf, xnq: DevBuf, xnd: DevBuf, li_a: DevBuf, li_f: DevBuf, lq: DevBuf, ld: DevBuf, lf: DevBuf, gate: DevBuf,
     mf: DevBuf, mq: DevBuf, md: DevBuf, proj: DevBuf, ab: DevBuf, of: DevBuf, oq: DevBuf, od: DevBuf, y: DevBuf,
-    router: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, gus: DevBuf, aq: DevBuf, ad: DevBuf, af: DevBuf,
+    router: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, gus: DevBuf, aq: DevBuf, ad: DevBuf,
     q16: DevBuf, po: DevBuf, pml: DevBuf, logits: DevBuf, tok: DevBuf, pos: DevBuf, zero: DevBuf, amx: DevBuf,
     /// device guard flags (bit 0: a token id outside the vocabulary was clamped, see q4_tok in kernels/q4.hip)
     err: DevBuf,
@@ -811,7 +811,7 @@ impl<'g> Q4<'g> {
             r: a(sz(HD))?, xnf: a(sz(HD))?, xnq: a(HD)?, xnd: a(sz(HD / 32))?, li_a: a(sz(264))?, li_f: a(sz(264))?, lq: a(256)?, ld: a(sz(8))?,
             lf: a(sz(256))?, gate: a(sz(HD))?, mf: a(sz(D))?, mq: a(D)?, md: a(sz(D / 32))?, proj: a(sz(12288))?, ab: a(sz(64))?,
             of: a(sz(4096))?, oq: a(4096)?, od: a(sz(128))?, y: a(sz(9 * D))?, router: a(sz(257))?, ids: a(4 * 8)?, wts: a(sz(9))?,
-            gu: a(sz(8 * 1024))?, gus: a(sz(1024))?, aq: a(9 * 512)?, ad: a(sz(9 * 16))?, af: a(sz(9 * 512))?,
+            gu: a(sz(8 * 1024))?, gus: a(sz(1024))?, aq: a(9 * 512)?, ad: a(sz(9 * 16))?,
             q16: a(16 * 256 * 2)?, po: a(sz(16 * nsplit.max(qsa_nsp()) * 256))?, pml: a(sz(16 * nsplit.max(qsa_nsp()) * 2))?,
             logits: a(sz(hp.n_vocab))?,
             tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?, err: a(16)?,

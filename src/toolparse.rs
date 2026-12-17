@@ -47,12 +47,6 @@ pub const TEXT_TAGS: Fmt = Fmt { tc: "<tool_call>", tce: "</tool_call>", te: "</
 pub const QWEN4: Fmt = Fmt { tc: "\u{FDD2}", tce: "\u{FDD3}", te: "\u{FDD5}", name_nl: false };
 const Q4_THINK: &str = "\u{FDD4}";
 
-/// Qwen4: the generated text with the four preserved special tokens as their noncharacters
-pub fn q4_text(tk: &crate::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, ids: &[i32]) -> Vec<u8> {
-    let mut b = vec![];
-    for &t in ids { q4_push(tk, k, t, &mut b); }
-    b
-}
 pub fn q4_push(tk: &crate::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, t: i32, b: &mut Vec<u8>) {
     let s = match t as u32 { x if x == k.tc => QWEN4.tc, x if x == k.tce => QWEN4.tce, x if x == k.think_end => QWEN4.te, x if x == k.think => Q4_THINK, _ => "" };
     if s.is_empty() { b.extend(tk.token_bytes(t)); } else { b.extend(s.as_bytes()); }

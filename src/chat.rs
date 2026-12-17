@@ -242,45 +242,6 @@ impl Protect {
             _ => {}
         }
     }
-    fn mark_strings(list: &[String], v: &mut Value) {
-        match v {
-            Value::String(s) => *s = Self::mark(list, s),
-            Value::Array(a) => a.iter_mut().for_each(|x| Self::mark_strings(list, x)),
-            Value::Object(o) => o.values_mut().for_each(|x| Self::mark_strings(list, x)),
-            _ => {}
-        }
-    }
-    /// the request body with the protected strings marked (tool_text_inputs, mode MARK)
-    pub fn body(&self, body: &Value) -> Value {
-        let mut b = body.clone();
-        if let Some(t) = b.get_mut("tools") { Self::strip(t); }
-        if let Some(ms) = b.get_mut("messages").and_then(|m| m.as_array_mut()) {
-            for m in ms.iter_mut() {
-                Self::strip(m);
-                let r = role(m).to_string();
-                let text_parts = |m: &mut Value, list: &[String]| {
-                    match m.get_mut("content") {
-                        Some(Value::String(s)) => *s = Self::mark(list, s),
-                        Some(Value::Array(items)) => for it in items { if let Some(Value::String(t)) = it.get_mut("text") { *t = Self::mark(list, t); } },
-                        _ => {}
-                    }
-                };
-                if r == "tool" || r == "function" { text_parts(m, &self.all); }
-                else if r == "assistant" {
-                    text_parts(m, &self.ctrl);
-                    if let Some(Value::String(s)) = m.get_mut("reasoning_content") { *s = Self::mark(&self.ctrl, s); }
-                    if let Some(tcs) = m.get_mut("tool_calls").and_then(|t| t.as_array_mut()) {
-                        for tc in tcs {
-                            if let Some(a) = tc.get_mut("function").and_then(|f| f.get_mut("arguments")) {
-                                match a { Value::String(s) => *s = Self::mark(&self.all, s), x => Self::mark_strings(&self.all, x) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        b
-    }
     /// tool_text_tokenize: the marked prompt -> ids (marked strings as ordinary text, cut after their first character)
     pub fn encode(&self, tk: &crate::tokenizer::Tokenizer, prompt: &str) -> Vec<i32> {
         let mut out = vec![];

@@ -1081,9 +1081,6 @@ impl<'g> Q4<'g> {
         let new_cnt = (cnt - delta as i32).max(0);
         h.h2d_at(&sm.hist, cnt_off, &new_cnt.to_le_bytes())
     }
-    pub fn set_hist(&self, h: &Hip, toks: &[i32]) -> Result<()> {
-        self.set_hist_slot(h, 0, toks)
-    }
     /// sampled mode, after the prefill of the whole prompt: the first token from the prefill logits (penalty window =
     /// prompt, RNG position = b.pos = the prompt length) -> b.tok (+ host copy); history = prompt. Returns the token.
     pub fn sample_first_slot(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<i32> {

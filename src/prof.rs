@@ -31,10 +31,6 @@ static ST: Mutex<Option<Prof>> = Mutex::new(None);
 /// profiling active (one relaxed load: the only cost of every hook when off)
 #[inline(always)]
 pub fn on() -> bool { ON.load(Ordering::Relaxed) }
-static SESSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// 0 when off, else the id of the profiler session: graphs captured with stamps bake in the log pointer and the site
-/// ids of their session, so graph caches key on this (a later session captures its own graphs)
-pub fn session_key() -> u32 { if on() { SESSION.load(Ordering::Relaxed) } else { 0 } }
 
 /// data-dependent byte count of a launch, resolved from the stamp payload
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -135,12 +131,6 @@ pub fn seg(h: &Hip, label: &str) {
     let _ = p.stamp(h, SEG_BIT | si, std::ptr::null(), 0);
     if p.capturing { p.cap_words += 4; } else { p.pending_words += 4; }
 }
-/// context suffix appended to every segment label from now on (e.g. " @d32k" in depth-bench)
-pub fn set_suffix(s: &str) {
-    let mut g = ST.lock().unwrap();
-    if let Some(p) = g.as_mut() { p.suffix = s.to_string(); }
-}
-pub fn suffix() -> String { ST.lock().unwrap().as_ref().map(|p| p.suffix.clone()).unwrap_or_default() }
 /// label under which the inter-segment gaps of the next harvest are filed ("b2b" back-to-back replays, "loop" with the
 /// host round trip, "serve", ...)
 pub fn gap_label(s: &str) {
@@ -164,27 +154,6 @@ pub fn seg_ref(label: &str, unprof_ms: f64, how: &str) {
     let l = format!("{label}{}", p.suffix);
     let si = p.seg_index(&l) as usize;
     p.segs[si].unprof_ms = Some(unprof_ms); p.segs[si].unprof_how = how.to_string();
-}
-/// profiled time per call of a segment measured by the caller (hip events around the profiled replays)
-pub fn seg_prof_ms(label: &str, ms: f64) {
-    let mut g = ST.lock().unwrap();
-    let Some(p) = g.as_mut() else { return };
-    let l = format!("{label}{}", p.suffix);
-    let si = p.seg_index(&l) as usize;
-    p.segs[si].prof_ms = Some(ms);
-}
-/// free-form note / key value stored in the JSON
-pub fn note(k: &str, v: Value) {
-    let mut g = ST.lock().unwrap();
-    if let Some(p) = g.as_mut() { p.notes.insert(k.to_string(), v); }
-}
-/// append a value to the JSON array notes[k]
-pub fn push_note(k: &str, v: Value) {
-    let mut g = ST.lock().unwrap();
-    if let Some(p) = g.as_mut() {
-        let e = p.notes.entry(k.to_string()).or_insert_with(|| json!([]));
-        if let Some(a) = e.as_array_mut() { if a.len() < 100_000 { a.push(v); } }
-    }
 }
 /// host-side span (ms), e.g. graph launch call, result readback, host sampling / grammar / stop logic per round
 pub fn host_ms(name: &'static str, ms: f64) {
@@ -293,7 +262,6 @@ pub fn init(h: &Hip, path: &str, a: &[String]) -> Result<()> {
     let m = h.load_module(&std::fs::read("kernels/prof.hsaco").context("kernels/prof.hsaco (run ./build.sh)")?)?;
     let kstamp = h.kernel(&m, "xtx_stamp")?;
     let mb: usize = std::env::var("XTX_PROF_LOG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-    SESSION.fetch_add(1, Ordering::SeqCst);
     let log = h.alloc(mb << 20)?;
     h.memset(&log, 0)?;
     let cap_words = ((mb << 20) / 4) as u64;
@@ -310,7 +278,6 @@ pub fn init(h: &Hip, path: &str, a: &[String]) -> Result<()> {
     *ST.lock().unwrap() = Some(p);
     Ok(())
 }
-pub fn active() -> bool { ST.lock().unwrap().is_some() }
 /// switch stamping on / off (sites and statistics are kept); graphs captured while on contain stamps
 pub fn enable(on: bool) {
     if ST.lock().unwrap().is_some() { ON.store(on, Ordering::SeqCst); }
@@ -494,13 +461,6 @@ pub fn harvest(h: &Hip) -> Result<()> {
     }
     p.harvests += 1;
     p.harvest_ms += t0.elapsed().as_secs_f64() * 1e3;
-    Ok(())
-}
-/// harvest only when the log may fill up (call at a point where a stream sync is harmless, e.g. after a round result)
-pub fn maybe_harvest(h: &Hip) -> Result<()> {
-    if !on() { return Ok(()); }
-    let need = { let g = ST.lock().unwrap(); g.as_ref().map(|p| p.pending_words * 2 > p.log_words).unwrap_or(false) };
-    if need { harvest(h)?; }
     Ok(())
 }
 
