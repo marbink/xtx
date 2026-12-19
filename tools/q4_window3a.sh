@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# NOTE: historical window. XTX_Q4_FUSE was removed in P1 (docs/REFACTOR_PLAN.md 1.3): both decode runs now use the
+# fused launches.
 # Qwen4 phase 3a full-GPU window (needs the whole GPU): decode before/after the launch work (XTX_Q4_FUSE=0 / 1, PLE off
 # and on), profiles, the QSA validation runs at 4k / 16k (resident q4-forward, logits of the last 8 positions, compared
 # with the CPU oracle of tools/llama_q4_ref.sh evaltail) and the decode depth curve with QSA (synthetic context, see

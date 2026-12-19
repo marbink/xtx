@@ -334,7 +334,7 @@ struct Layer {
 struct K {
     embed: Kernel, hc_norm: Kernel, hc_lo: Kernel, hc_mix: Kernel, ple_deq: Kernel, ple_block: Kernel, gdn: Kernel,
     copy_i32: Kernel, route: Kernel, act: Kernel, argmax_mb: Kernel, argmax_mbm: Kernel,
-    // phase 3a fused kernels (bit-identical to the unfused sequence; XTX_Q4_FUSE=0 selects the old launches)
+    // phase 3a fused kernels (bit-identical to the unfused sequence)
     hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
     // QSA
     idx_prep: Kernel, attn_idx_prep: Kernel, idx_score: Kernel, idx_score_b1: Kernel, idx_select: Kernel, kv_gather: Kernel,
@@ -511,8 +511,6 @@ pub struct Q4<'g> {
     pub ple: Option<crate::q4ple::Gather>,
     ple_layer: usize,
     eps: f32,
-    /// phase 3a launch fusion (default on; XTX_Q4_FUSE=0: the phase-2 launch sequence)
-    pub fuse: bool,
     /// prefill hc mixers (always: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + token-major mix):
     /// the fused up GEMM + mix (XTX_Q4_HCPF_UPMIX=fused) instead of up GEMM + q4b_mix4
     pub hcpf_fused: bool,
@@ -557,7 +555,6 @@ struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
 /// 2026-12-13 window (decode-bench plain +0.5..1 % at 4k / 35k, replay TG +0.3 %, TTFT -1.4 %, same text); XTX_Q4_IC=0: off
 pub(crate) fn q4_ic() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_IC").map(|v| v != "0").unwrap_or(true)) }
 
-fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
 /// M tile rows of the grouped MoE GEMMs: 128 for ubatches of >= 2048 rows (one weight dequantisation per expert instead of
 /// two for the ~76 rows an expert gets; +0.7 % at 2k .. +4.5 % at 32k prompt tokens, -0.4 % at 1k), else 64. Same results
 /// (bit-identical logits). XTX_Q4_MOEBM=64|128 forces a size.
@@ -882,7 +879,6 @@ impl<'g> Q4<'g> {
         }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp || max_slots > 1 {
-            if mtp && !fuse_on() { bail!("--mtp needs the fused kernels (XTX_Q4_FUSE=1)"); }
             Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
         } else { None };
         let smp = {
@@ -909,7 +905,7 @@ impl<'g> Q4<'g> {
         } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
-                      ple: gather, ple_layer, fuse: fuse_on(), hcpf_fused: hcpf_fused(), qsa,
+                      ple: gather, ple_layer, hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
                       smp, smp_on: Cell::new(false), paged };
         h.memset(&md.b.err, 0)?;
@@ -1380,7 +1376,7 @@ impl<'g> Q4<'g> {
     #[allow(clippy::too_many_arguments)]
     fn mixer(&self, h: &Hip, base: *mut c_void, mx: &Mixer, li: &DevBuf, r: *mut c_void, na: i32, wts: *mut c_void, li_prev: *mut c_void, rt: Option<&Layer>) -> Result<bool> {
         // the fused kernels are Q8_0-only (trunk); the MTP block's Q4_K mixers take the 5-launch sequence
-        if !self.fuse || !Self::fusable(mx) {
+        if !Self::fusable(mx) {
             {
                 let _o = prof::op(|| Op::new("hc_norm").lt("hc"));
                 self.hc_norm(h, r, na, wts, li_prev, p(base, mx.norm))?;
@@ -1552,10 +1548,7 @@ impl<'g> Q4<'g> {
         let na = if prev.is_some() { 9 } else { 0 };
         // PLE (before the attention mixer): complete R first, then the PLE block, then the mixer norm alone
         if let Some(pl) = &ly.ple {
-            if self.fuse { self.hc_pre(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?; } else {
-                let _o = prof::op(|| Op::new("hc_combine").lt("hc"));
-                self.hc_norm(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?;
-            }
+            self.hc_pre(h, r, na, b.wts.ptr, b.li_f.ptr, p(base, ly.mix_a.norm))?;
             if let Some(pl) = prev { d(format!("l_last-{pl}"), r, HD)?; }
             self.ple_block(h, base, pl, r, pos, rows, ple_dbg)?;
             d("ple_embd".into(), b.e.ptr, D)?;
@@ -1613,7 +1606,7 @@ impl<'g> Q4<'g> {
             self.gemv(h, base, &ly.qkvz, b.mq.ptr, b.md.ptr, b.proj.ptr)?;
             let gi = ly.gdn_idx;
             let mut gdn_out_done = false;
-            if self.fuse && ly.ab.q == Some(QType::Q8_0) && ly.ab.k == D && ly.ab.nrows == 64 {
+            if ly.ab.q == Some(QType::Q8_0) && ly.ab.k == D && ly.ab.nrows == 64 {
                 let npf = gdnpf();
                 let (pfp, pf16) = if npf > 0 { pf_range(base, &ly.ssm_out) } else { (null(), 0) };
                 let mut args = Args::new().buf(&b.proj).ptr(p(base, ly.ab.off)).buf(&b.mq).buf(&b.md)
@@ -1650,7 +1643,7 @@ impl<'g> Q4<'g> {
         d(format!("hc_mixed-{il}"), b.mf.ptr, D)?;
         // MoE: router (+ shared gate) on the f32 mixed input, routing, gate/up (+ swiglu), down; combined later
         if routed {
-        } else if self.fuse && router_fusable(&ly.router) {
+        } else if router_fusable(&ly.router) {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe"));
             self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, 1, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&b.mf)
                 .buf(&b.router).buf(&b.ids).buf(&b.wts).buf(&b.cnt))?;
