@@ -1938,19 +1938,6 @@ extern "C" __global__ void __launch_bounds__(256) q4b_lo(const float * __restric
     const int t = blockIdx.x, i = threadIdx.x;
     lo16[t * 256 + i] = (_Float16) silu(li[(long long) t * Q4B_LI + i] * (1.f / HC));
 }
-// mixed[t][d] = (1/4) sum_s R_s[d] sc_s nw_s[d] sigmoid(gate[t][s][d]) -> mf (f32) and m16 (f16). grid (T, 8) x 256
-extern "C" __global__ void __launch_bounds__(256) q4b_mix(const float * __restrict__ R, const float * __restrict__ scs,
-        const float * __restrict__ nw, const float * __restrict__ gate, float * __restrict__ mf, _Float16 * __restrict__ m16) {
-    const int t = blockIdx.x, d = blockIdx.y * 256 + threadIdx.x;
-    const float * Rt = R + (long long) t * HC_D;
-    const float * gt = gate + (long long) t * HC_D;
-    float m = Rt[d] * scs[t * HC] * nw[d] * sigm(gt[d]);
-#pragma unroll
-    for (int s = 1; s < HC; ++s) m += Rt[s * D_EMBD + d] * scs[t * HC + s] * nw[s * D_EMBD + d] * sigm(gt[s * D_EMBD + d]);
-    m *= 1.f / HC;
-    mf[(long long) t * D_EMBD + d] = m;
-    m16[(long long) t * D_EMBD + d] = (_Float16) m;
-}
 
 // ---------------------------------------------------------------- prefill hc mixers, token-major (docs/QWEN4.md 21)
 // q4b_hc_pre4w: q4b_hc_pre with the 4 stream workgroups of a token merged into one of 1024 threads (group g = tid / 256 =
@@ -2008,7 +1995,7 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_hc_pre4w(float * __restri
     }
 }
 
-// q4b_mix with one workgroup per token (q4b_mix: 8 workgroups of 256 positions, launched token-fastest, so the running
+// the old q4b_mix (removed in P1) with one workgroup per token (q4b_mix: 8 workgroups of 256 positions, launched token-fastest, so the running
 // workgroups each touch 8 separate 1 KB pieces of R / gate); thread tid computes d = tid + 256 j, j < 8, with q4b_mix's
 // expression (bit-identical). grid T x 256. Accesses: R / gate [t][0..8192), nw [0..8192), scs [t][0..4), mf / m16
 // [t][0..2048).

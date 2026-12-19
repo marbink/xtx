@@ -345,7 +345,7 @@ struct K {
     /// XTX_Q4_COPYFOLD: argmax_mb with the host-mapped token copy
     argmax_mb_h: Kernel,
     // batched prefill (phase 3b)
-    b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_mix: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
+    b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
     b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel, b_idx_sel_list: Kernel,
     // prefill hc mixers, combine of a MoE output token-major (docs/QWEN4.md 21; bit-identical to b_hc_pre)
     b_hc_pre4w: Kernel, b_mix4: Kernel,
@@ -513,9 +513,8 @@ pub struct Q4<'g> {
     eps: f32,
     /// phase 3a launch fusion (default on; XTX_Q4_FUSE=0: the phase-2 launch sequence)
     pub fuse: bool,
-    /// prefill hc mixers: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + token-major mix (default; XTX_Q4_HCPF=0: old kernels; same results)
-    pub hcpf: bool,
-    /// with hcpf: the fused up GEMM + mix (XTX_Q4_HCPF_UPMIX=fused) instead of up GEMM + q4b_mix4
+    /// prefill hc mixers (always: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + token-major mix):
+    /// the fused up GEMM + mix (XTX_Q4_HCPF_UPMIX=fused) instead of up GEMM + q4b_mix4
     pub hcpf_fused: bool,
     /// QSA sparse attention (on when ctx > top-k cells + tail; XTX_Q4_QSA=0 forces dense attention)
     pub qsa: bool,
@@ -559,7 +558,6 @@ struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
 pub(crate) fn q4_ic() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_IC").map(|v| v != "0").unwrap_or(true)) }
 
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
-/// prefill hc mixers (docs/QWEN4.md 21; bit-identical; default on since the 2026-12-06 window, XTX_Q4_HCPF=0: old kernels)
 /// M tile rows of the grouped MoE GEMMs: 128 for ubatches of >= 2048 rows (one weight dequantisation per expert instead of
 /// two for the ~76 rows an expert gets; +0.7 % at 2k .. +4.5 % at 32k prompt tokens, -0.4 % at 1k), else 64. Same results
 /// (bit-identical logits). XTX_Q4_MOEBM=64|128 forces a size.
@@ -589,12 +587,11 @@ fn wmmaf_split(kind: usize) -> Option<i32> {
         1 => Some(if kind == 1 { 1 } else { 2 }), 2 => Some(2), 3 => Some(1), _ => None,
     }
 }
-fn hcpf_on() -> bool { std::env::var("XTX_Q4_HCPF").map(|v| v != "0").unwrap_or(true) }
-/// with XTX_Q4_HCPF: XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
+/// XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
 fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
 // ---- prefill non-GEMM switches (2026-12-14; every one bit-identical by construction, `xtx pfx-test` compares old vs new kernels)
 fn env_on(v: &'static std::sync::OnceLock<bool>, name: &str, dflt: bool) -> bool { *v.get_or_init(|| std::env::var(name).map(|x| x != "0").unwrap_or(dflt)) }
-/// XTX_Q4_HCDEFER (default off: measured slower or equal in the prefill A/B, needs XTX_Q4_HCPF on and the split up + mix): the FFN mixer's hc_pre (mode 1) does not store R; its mix
+/// XTX_Q4_HCDEFER (default off: measured slower or equal in the prefill A/B, needs the split up + mix): the FFN mixer's hc_pre (mode 1) does not store R; its mix
 /// and the next mode-9 hc_pre add the token-mixer output (x.y, inject of x.li_a) themselves (-34 MB of DRAM traffic per layer and ubatch of 2048)
 pub fn hcdefer_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_HCDEFER", false) }
 /// XTX_Q4_HCPRE_LDS (default off: measured slower or equal in the prefill A/B): the mode-9 hc_pre forms the MoE combine o once per token into LDS (q4b_hc_pre4o) instead of once per stream group
@@ -678,7 +675,7 @@ impl<'g> Q4<'g> {
             argmax_mb: kk("argmax_mb")?, argmax_mbm: kk("argmax_mb_m")?,
             idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_score_b1: kk("q4v_idx_score_b1")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
             scsel: (1..=5).map(|b| kk(&format!("q4v_idx_scsel_b{b}"))).collect::<Result<Vec<_>>>()?, gdn_abo: kk("gdn_bw_q4_abo")?, argmax_mb_h: kk("q4_argmax_mb_h")?,
-            b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
+            b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score3: kk("q4b_idx_score4")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
@@ -820,20 +817,20 @@ impl<'g> Q4<'g> {
         let idx_bytes = if qsa { n_attn * (max_slots * IDXR_RING * 256 + kv_ctx / 4 * 256) + ctx + if need_dec_scr { 2 * (kv.hsk(QSA_SCR) + kv.hsv(QSA_SCR)) } else { 0 } } else { 0 };
         let gstride = if mtp { 2 * GSTATE } else { GSTATE };
         let state_b = max_slots * (n_gdn * (RING * 8192 * 4 + gstride * 4) + PRING * HD * 4) + kv_bytes + idx_bytes;
-        let (hcpf, hcpf_f) = (hcpf_on(), hcpf_fused());
-        let defer = hcpf && !hcpf_f && hcdefer_on();
+        let hcpf_f = hcpf_fused();
+        let defer = !hcpf_f && hcdefer_on();
         let fe = crate::prefill::f16epi_mask();
         let has_h_both = |q: Option<QType>| pk.has_h(q, 64) && pk.has_h(q, 128);
         let px_cfg = PxCfg {
-            f16_gate: fe & crate::prefill::F16_GATE != 0 && hcpf && !hcpf_f && !defer && !mix4v_on()
+            f16_gate: fe & crate::prefill::F16_GATE != 0 && !hcpf_f && !defer && !mix4v_on()
                 && run_layers.iter().all(|&il| has_h_both(layers[il].mix_a.up.q) && has_h_both(layers[il].mix_f.up.q))
                 && (!mtp || has_h_both(layers[nl].mix_a.up.q)),
             f16_gdn: fe & crate::prefill::F16_GDN != 0 && !gdnpre8_on() && run_layers.iter().all(|&il| layers[il].attn || has_h_both(layers[il].qkvz.q)),
-            f16_moe: fe & crate::prefill::F16_MOE != 0 && hcpf && !defer && !hcpre_lds_on()
+            f16_moe: fe & crate::prefill::F16_MOE != 0 && !defer && !hcpre_lds_on()
                 && run_layers.iter().all(|&il| has_h_both(layers[il].down.q) && has_h_both(layers[il].down_sh.q)),
             swiglu_epi: swiglu_epi_on(),
         };
-        let r_f16 = crate::big4::hc_f16_on() && hcpf && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on() && !layer_prefill();
+        let r_f16 = crate::big4::hc_f16_on() && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on() && !layer_prefill();
         let r_row_b = HD * if r_f16 { 2 } else { 4 };
         let pbytes = if ub > 0 { ub * (r_row_b + 8 + 16 * PLE_ROW) + if layer_prefill() { 0 } else { let (a, b2, c2) = PX::sizes(ub, ctx, px_cfg); a + b2 + c2 } } else { 0 };
         let extra_b = if max_slots > 1 && !mtp { 16 << 20 } else { 0 } + (max_slots - 1) * (ctx.next_power_of_two() + 1) * 4;
@@ -912,7 +909,7 @@ impl<'g> Q4<'g> {
         } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
-                      ple: gather, ple_layer, fuse: fuse_on(), hcpf: hcpf_on(), hcpf_fused: hcpf_fused(), qsa,
+                      ple: gather, ple_layer, fuse: fuse_on(), hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,
                       smp, smp_on: Cell::new(false), paged };
         h.memset(&md.b.err, 0)?;
@@ -1932,24 +1929,24 @@ impl<'g> Q4<'g> {
             };
             // XTX_Q4_HCDEFER: every mode-1 mixer (the FFN mixer of a layer, on pb.r) is followed in the same chunk by a mode-9 hc_pre on pb.r
             // (next layer, PLE layer or head) before anything else reads R: that one applies the pending token-mixer add
-            let defer = self.hcpf && !self.hcpf_fused && hcdefer_on();
+            let defer = !self.hcpf_fused && hcdefer_on();
             // XTX_Q4_F16EPI: f16 GEMM outputs for DRAM-bound consumers, per site only with the default consumer kernels (else f32).
             // f16g: hc gate -> q4b_mix4_h; f16y: MoE yd + shared ysh -> q4b_hc_pre4w_h (fixed for the chunk: the writer is one
             // layer's MoE, the consumer the next mode-9 hc_pre); f16p (per GDN layer below): qkvz -> gdn_pre_b_h / gdn_ring_b_h / q4b_gdn_out_h
             let fe = crate::prefill::f16epi_mask();
-            let hc_f16 = crate::big4::hc_f16_on() && self.hcpf && !self.hcpf_fused && !defer && !hcpre_lds_on() && !mix4v_on() && !has_dump;
+            let hc_f16 = crate::big4::hc_f16_on() && !self.hcpf_fused && !defer && !hcpre_lds_on() && !mix4v_on() && !has_dump;
             let _dump_r = if !hc_f16 && pb.r.bytes < u * sz(HD) { Some(h.alloc(u * sz(HD))?) } else { None };
             let r_buf = _dump_r.as_ref().unwrap_or(&pb.r);
-            let f16g = fe & crate::prefill::F16_GATE != 0 && self.hcpf && !self.hcpf_fused && !defer && !mix4v_on();
-            let f16y = fe & crate::prefill::F16_MOE != 0 && self.hcpf && !defer && !hcpre_lds_on()
+            let f16g = fe & crate::prefill::F16_GATE != 0 && !self.hcpf_fused && !defer && !mix4v_on();
+            let f16y = fe & crate::prefill::F16_MOE != 0 && !defer && !hcpre_lds_on()
                 && self.run_layers.iter().all(|&il| pk.has_h(self.layers[il].down.q, moebm(u)) && pk.has_h(self.layers[il].down_sh.q, bm));
             // combine of the pending block output (mode 0 none / 1 token mixer y / 9 MoE) + RMS -> scs (+ xn16 if nw given)
             let hc_pre_r = |r: *mut c_void, mode: i32, li_prev: *mut c_void, nw: *mut c_void, xn: bool| -> Result<()> {
                 let _o = prof::op(|| Op::new("hc_pre").lt("hc").tok(u));
-                // XTX_Q4_HCPF: mode 9 (MoE output) token-major; modes 0 / 1 are DRAM-bound either way and keep q4b_hc_pre
+                // mode 9 (MoE output) token-major; modes 0 / 1 are DRAM-bound either way and keep q4b_hc_pre
                 let xnp = if xn { x.xn16 } else { null() };
                 if hc_f16 && r == r_buf.ptr {
-                    let (kp, gy, nt) = if self.hcpf && mode == 9 {
+                    let (kp, gy, nt) = if mode == 9 {
                         (if f16y { &self.b4.b_hc_pre4w_rh_h } else { &self.b4.b_hc_pre4w_rh }, 1, 1024)
                     } else { (&self.b4.b_hc_pre_rh, HC as u32, 256) };
                     return self.run(h, kp, (u as u32, gy, 1), nt, &mut Args::new().ptr(r).i32(mode).ptr(x.y).ptr(x.yd)
@@ -1960,13 +1957,13 @@ impl<'g> Q4<'g> {
                     return self.run(h, &self.k.b_hc_pre1n, (u as u32, HC as u32, 1), 256, &mut Args::new().ptr(r).i32(mode).ptr(x.y)
                         .ptr(li_prev).ptr(nw).ptr(x.scs).ptr(xnp).i64(fb(self.eps)));
                 }
-                if self.hcpf && mode == 9 && (defer || hcpre_lds_on()) {
+                if mode == 9 && (defer || hcpre_lds_on()) {
                     let kp = if hcpre_lds_on() { &self.k.b_hc_pre4o } else { &self.k.b_hc_pre4d };
                     let (ya1, li1) = if defer { (x.y, x.li_a) } else { (null(), null()) };
                     return self.run(h, kp, (u as u32, 1, 1), 1024, &mut Args::new().ptr(r).ptr(x.yd).ptr(x.pos_of).ptr(x.wts).ptr(x.ysh)
                         .ptr(li_prev).ptr(nw).ptr(x.scs).ptr(xnp).i64(fb(self.eps)).ptr(ya1).ptr(li1));
                 }
-                let (kp, gy, nt) = if self.hcpf && mode == 9 { (if f16y { &pk.hc_pre4w_h } else { &self.k.b_hc_pre4w }, 1, 1024) } else { (&self.k.b_hc_pre, HC as u32, 256) };
+                let (kp, gy, nt) = if mode == 9 { (if f16y { &pk.hc_pre4w_h } else { &self.k.b_hc_pre4w }, 1, 1024) } else { (&self.k.b_hc_pre, HC as u32, 256) };
                 self.run(h, kp, (u as u32, gy, 1), nt, &mut Args::new().ptr(r).i32(mode).ptr(x.y).ptr(x.yd)
                     .ptr(x.pos_of).ptr(x.wts).ptr(x.ysh).ptr(li_prev).ptr(nw).ptr(x.scs).ptr(xnp).i64(fb(self.eps)))
             };
@@ -1978,15 +1975,15 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| wop("hc_down", &mx.down).lt("hc").tok(u));
                 if i8on(crate::prefill::I8_HC_DOWN, &mx.down) {
                     q8x(x.xn16, HD, mx.down.k)?;
-                    gemm8(base, &mx.down, nr, li, 384, if self.hcpf { 64 } else { bm }, false)?;
-                } else if self.hcpf {
+                    gemm8(base, &mx.down, nr, li, 384, 64, false)?;
+                } else {
                     // 64-row M tiles (2x the workgroups of BM 128 for this K 8192 x 384 GEMM; same per-output WMMA chain)
                     self.launches.set(self.launches.get() + 1);
                     pk.gemm(h, mx.down.q.unwrap(), p(base, mx.down.off), 0, mx.down.k, nr, x.xn16, HD, null(), li, 384, u, null(), null(), 0, 64)?;
-                } else { gemm(base, &mx.down, nr, x.xn16, HD, li, 384)?; }
+                }
                 let _o = prof::op(|| Op::new("hc_lo").lt("hc").tok(u));
                 self.run(h, &self.k.b_lo, (u as u32, 1, 1), 256, &mut Args::new().ptr(li).ptr(x.lo16))?;
-                if self.hcpf && self.hcpf_fused && mx.up.q == Some(QType::Q8_0) && mx.up.k == 256 && mx.up.nrows == HD {
+                if self.hcpf_fused && mx.up.q == Some(QType::Q8_0) && mx.up.k == 256 && mx.up.nrows == HD {
                     // up GEMM + mix in one kernel, the gates stay in LDS (bit-identical to the two launches below)
                     let _o = prof::op(|| wop("hc_up", &mx.up).lt("hc").tok(u));
                     return self.run(h, &pk.q4_up_mix, (u.div_ceil(64) as u32, (D / 32) as u32, 1), 256, &mut Args::new().ptr(p(base, mx.up.off))
@@ -2007,13 +2004,12 @@ impl<'g> Q4<'g> {
                     return self.run(h, &self.b4.b_mix4_rh, (u as u32, 1, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
                         .ptr(x.gate).ptr(x.mf).ptr(x.m16));
                 }
-                if self.hcpf && (defer || mix4v_on()) {
+                if defer || mix4v_on() {
                     let (ya1, li1) = if defer && mode == 1 { (x.y, li_prev) } else { (null(), null()) };
                     return self.run(h, &self.k.b_mix4v, (u as u32, 1, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
                         .ptr(x.gate).ptr(x.mf).ptr(x.m16).ptr(ya1).ptr(li1));
                 }
-                let (km, gy) = if self.hcpf { (&self.k.b_mix4, 1) } else { (&self.k.b_mix, (D / 256) as u32) };
-                self.run(h, km, (u as u32, gy, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
+                self.run(h, &self.k.b_mix4, (u as u32, 1, 1), 256, &mut Args::new().ptr(r).ptr(x.scs).ptr(p(base, mx.norm))
                     .ptr(x.gate).ptr(x.mf).ptr(x.m16))
             };
             let mixer = |base: *mut c_void, mx: &Mixer, li: *mut c_void, mode: i32, li_prev: *mut c_void| -> Result<()> { mixer_r(r_buf.ptr, base, mx, li, mode, li_prev) };

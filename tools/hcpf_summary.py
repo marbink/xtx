@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Summary of tools/hcpf_window.sh (docs/QWEN4.md section 21): prefill hc mixers new (XTX_Q4_HCPF=1) vs old
+"""(Historical: XTX_Q4_HCPF was removed in P1, see tools/hcpf_window.sh.)
+Summary of tools/hcpf_window.sh (docs/QWEN4.md section 21): prefill hc mixers new (XTX_Q4_HCPF=1) vs old
 (XTX_Q4_HCPF=0, same binary) vs the base commit. Reads only the window's own outputs (generate / decode-bench stdout,
 stamp-profiler JSONs). Writes summary.md next to them and prints it.
 

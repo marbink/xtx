@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# NOTE: historical window. XTX_Q4_HCPF was removed in P1 (docs/REFACTOR_PLAN.md 1.3): the "old" runs now use the
+# token-major kernels too, so only BASE_REV still measures the old kernels.
 # Prefill hc mixer window (docs/QWEN4.md section 21): A/B of the token-major prefill hc mixers (XTX_Q4_HCPF=1, "new")
 # against the current kernels (XTX_Q4_HCPF=0, "old", same binary) and the base commit BASE_REV (the commit before the
 # change, built into out/hcpf/base), on the WHOLE GPU. Stop the other GPU users first: this script never stops
