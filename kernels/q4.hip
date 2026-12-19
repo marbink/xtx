@@ -2161,44 +2161,11 @@ extern "C" __global__ void __launch_bounds__(128) q4b_idx_pool(const float * __r
     const float pr = idx_rope(py, sx, d, pos - 3, theta_scale, n_rot);
     pool[(long long)(pos >> 2) * IDX_D + d] = (_Float16) pr;
 }
-// scores[t][j] = sum_h relu(q[t0 + t]_h . pool_j) / sqrt(128) for j < npool (tile: 64 pools x 16 tokens).
-// grid (ceil(npool / 64), ceil(nt / 16)) x 256; q rows from token t0
-extern "C" __global__ void __launch_bounds__(256) q4b_idx_score(const _Float16 * __restrict__ pool, const float * __restrict__ q,
-        int t0, int nt, int npool, int lds, float * __restrict__ scores) {
-    __shared__ _Float16 ks[64][IDX_D + 8];
-    __shared__ float qs[16][512 + 4];
-    const int tid = threadIdx.x, j0 = blockIdx.x * 64, tb = blockIdx.y * 16;
-    for (int e = tid; e < 64 * IDX_D; e += 256) {
-        const int j = e / IDX_D, d = e % IDX_D;
-        ks[j][d] = j0 + j < npool ? pool[(long long)(j0 + j) * IDX_D + d] : (_Float16) 0.f;
-    }
-    for (int e = tid; e < 16 * 512; e += 256) {
-        const int tt = e / 512, d = e % 512;
-        qs[tt][d] = tb + tt < nt ? q[(long long)(t0 + tb + tt) * 512 + d] : 0.f;
-    }
-    __syncthreads();
-    const int j = tid & 63, tq = tid >> 6;   // 4 tokens per thread: tq, tq + 4, tq + 8, tq + 12
-    const float w = 1.f / sqrtf((float) IDX_D);
-    float sc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-    for (int hh = 0; hh < IDX_H; ++hh) {
-        float a[4] = {0.f, 0.f, 0.f, 0.f};
-        for (int d = 0; d < IDX_D; ++d) {
-            const float k = (float) ks[j][d];
-#pragma unroll
-            for (int r = 0; r < 4; ++r) a[r] += qs[tq + 4 * r][hh * IDX_D + d] * k;
-        }
-#pragma unroll
-        for (int r = 0; r < 4; ++r) sc[r] += fmaxf(a[r], 0.f) * w;
-    }
-    if (j0 + j >= npool) return;
-#pragma unroll
-    for (int r = 0; r < 4; ++r) if (tb + tq + 4 * r < nt) scores[(long long)(tb + tq + 4 * r) * lds + j0 + j] = sc[r];
-}
-// Same scores as q4b_idx_score (bit for bit), tile 96 pools x 32 tokens (32 pool lanes x 8 token rows, 3 pools x 4 tokens per
-// thread), with vectorised LDS reads (the scalar-read q4b_idx_score3 was removed in P1): the same tile and the same sequential-d f32 FMA chain per output (bit for bit), but 4
-// consecutive d of a pool (one 8-byte read) and of a token row (one 16-byte read) per LDS instruction instead of one 2- or 4-byte read
-// per value. ks rows are padded to IDX_D + 4 halves (8-byte aligned)
+// scores[t][j] = sum_h relu(q[t0 + t]_h . pool_j) / sqrt(128) for j < npool, q rows from token t0. Sequential-d f32 FMA chain
+// per output, heads in order. Tile 96 pools x 32 tokens: 32 pool lanes x 8 token rows, 3 pools x 4 tokens per thread; 4
+// consecutive d of a pool (one 8-byte read) and of a token row (one 16-byte read) per LDS instruction. ks rows are padded to
+// IDX_D + 4 halves (8-byte aligned). (P1 removed the bit-identical q4b_idx_score (64 x 16 tile, XTX_Q4_IDXT=0) and
+// q4b_idx_score3 (scalar LDS reads).)
 extern "C" __global__ void __launch_bounds__(256) q4b_idx_score4(const _Float16 * __restrict__ pool, const float * __restrict__ q,
         int t0, int nt, int npool, int lds, float * __restrict__ scores) {
     constexpr int NP = 3, NT = 4, TP = 32 * NP, TT = 8 * NT;

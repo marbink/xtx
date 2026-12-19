@@ -346,7 +346,7 @@ struct K {
     argmax_mb_h: Kernel,
     // batched prefill (phase 3b)
     b_embed: Kernel, b_hc_pre: Kernel, b_lo: Kernel, b_mix: Kernel, b_ple_deq: Kernel, b_ple_a: Kernel, b_ple_conv: Kernel,
-    b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel, b_idx_sel_list: Kernel,
+    b_ple_ring: Kernel, b_gdn_out: Kernel, b_idx_raw: Kernel, b_idx_pool: Kernel, b_idx_score3: Kernel, b_idx_select: Kernel, b_idx_sel_list: Kernel,
     // prefill hc mixers, combine of a MoE output token-major (docs/QWEN4.md 21; bit-identical to b_hc_pre)
     b_hc_pre4w: Kernel, b_mix4: Kernel,
     // prefill non-GEMM pass 2026-12-14 (bit-identical): mode-1 hc_pre without the R store, mode-9 hc_pre with a pending mode-1 add
@@ -560,8 +560,6 @@ pub(crate) fn q4_ic() -> bool { static B: std::sync::OnceLock<bool> = std::sync:
 
 fn fuse_on() -> bool { std::env::var("XTX_Q4_FUSE").map(|v| v != "0").unwrap_or(true) }
 /// prefill hc mixers (docs/QWEN4.md 21; bit-identical; default on since the 2026-12-06 window, XTX_Q4_HCPF=0: old kernels)
-/// XTX_Q4_IDXT=0 -> the 64 x 16 tile prefill indexer score kernel (bit-identical output, 2.4x slower)
-fn idxt_on() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("XTX_Q4_IDXT").map(|v| v != "0").unwrap_or(true)) }
 /// M tile rows of the grouped MoE GEMMs: 128 for ubatches of >= 2048 rows (one weight dequantisation per expert instead of
 /// two for the ~76 rows an expert gets; +0.7 % at 2k .. +4.5 % at 32k prompt tokens, -0.4 % at 1k), else 64. Same results
 /// (bit-identical logits). XTX_Q4_MOEBM=64|128 forces a size.
@@ -682,7 +680,7 @@ impl<'g> Q4<'g> {
             scsel: (1..=5).map(|b| kk(&format!("q4v_idx_scsel_b{b}"))).collect::<Result<Vec<_>>>()?, gdn_abo: kk("gdn_bw_q4_abo")?, argmax_mb_h: kk("q4_argmax_mb_h")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_mix: kk("q4b_mix")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
-            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score: kk("q4b_idx_score")?, b_idx_score3: kk("q4b_idx_score4")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
+            b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score3: kk("q4b_idx_score4")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             b_hc_pre1n: kk("q4b_hc_pre1n")?, b_hc_pre4d: kk("q4b_hc_pre4d")?, b_hc_pre4o: kk("q4b_hc_pre4o")?, b_mix4v: kk("q4b_mix4v")?, b_idx_score5: kk("q4b_idx_score5")?, b_gdn_pre8: kk("q4b_gdn_pre8")?,
             hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(&format!("{}{}", if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" }, if router_bf16_on() { "_rb" } else { "" }))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
@@ -1063,8 +1061,7 @@ impl<'g> Q4<'g> {
         let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
             1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
             2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
-            _ if idxt_on() => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
-            _ => (&self.k.b_idx_score, npool.div_ceil(64), nt.div_ceil(16)),
+            _ => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
         };
         self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
             .ptr(qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(scores))
