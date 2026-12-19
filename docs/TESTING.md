@@ -128,7 +128,7 @@ The gate runs `xtx generate` on the 21 prompts in `tools/m4_prompts/*.txt` and `
 - Run B: the default path (`--mtp 2`, n-gram drafts).
 
 Both runs must give the same text. The hash of the text (md5 of all "generated text" lines, first 8 characters) must
-agree with `tools/ref/ident_gate.ref`. The reference hash is `e61f4aad` (default `XTX_Q4_F16EPI=7`).
+agree with `tools/ref/ident_gate.ref`. The reference hash is `8567fea1` (build e6f3dfb, default KV cache f16 K and q8_0 V).
 
 Options: `--quick` (run A only), `--logs A.txt [B.txt]` (examine old logs, no GPU), `--update` (write a new reference),
 `-- ENV=VAL` (test a switch).

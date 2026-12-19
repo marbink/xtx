@@ -1,24 +1,24 @@
 # xtx greedy identity gate reference (tools/ident_gate.sh). Written by --update; edit only by re-running it.
-# seeded 2026-12-18 from the 2026-12-15 r14n logs (build 0d59189, XTX_Q4_F16EPI=7 default); NOT yet re-verified on e6f3dfb
-hash e61f4aad
-prompt c01_sky.nothink f4066382
-prompt c02_story.nothink 740c33b5
-prompt c03_tips.chat 5d7e233d
-prompt c04_translate.nothink 003b2429
+# build e6f3dfb, 2026-12-19, env default
+hash 8567fea1
+prompt c01_sky.nothink 48ff0808
+prompt c02_story.nothink fe46760f
+prompt c03_tips.chat 027691ef
+prompt c04_translate.nothink d1fef6e4
 prompt c05_time.chat ebe74f0c
 prompt c06_table.nothink d427530e
-prompt k01_fib 6f406959
-prompt k02_list 8086d319
-prompt k03_rust.nothink 46020e80
-prompt k04_shell.nothink 8305f25c
+prompt k01_fib 2b737ef9
+prompt k02_list 8bfc7638
+prompt k03_rust.nothink 562322dd
+prompt k04_shell.nothink 074f91d2
 prompt p1_capital c0eb6dc7
-prompt p2_haiku.nothink ad9a14c5
-prompt p3_math.chat 0a0dce00
-prompt p5_code d20fe743
+prompt p2_haiku.nothink 4a864e80
+prompt p3_math.chat 96587822
+prompt p5_code e07dc021
 prompt p6_long d99cbd8b
-prompt q01_dates.nothink f1a5f24e
-prompt q02_history.nothink 5ce56f40
-prompt q03_mutex.chat c0bd1b84
+prompt q01_dates.nothink 152a0ec1
+prompt q02_history.nothink 0fc72d75
+prompt q03_mutex.chat 22bb47ff
 prompt q04_train.chat 59bb1881
-prompt q05_translate.nothink 38cfb1a8
-prompt q06_list b72ce7c1
+prompt q05_translate.nothink cf1e3a59
+prompt q06_list be1e5e20
