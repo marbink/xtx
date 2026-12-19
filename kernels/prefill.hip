@@ -59,20 +59,10 @@ static __device__ __forceinline__ void wave_quant(float v, int8_t * q, float * d
     if ((threadIdx.x & 31) == 0) d[i / 32] = dd;
 }
 
-// ---------------------------------------------------------------- WMMA layout self-test: D = A * B, A/B row-major 16x16
-extern "C" __global__ void __launch_bounds__(32) wmma_test(const _Float16 * A, const _Float16 * B, float * D) {
-    const int l = threadIdx.x;
-    h16x16 a, b;
-    for (int k = 0; k < 16; ++k) { a[k] = A[(l % 16) * 16 + k]; b[k] = B[k * 16 + (l % 16)]; }
-    f32x8 c = {};
-    c = wmma(a, b, c);
-    for (int v = 0; v < 8; ++v) D[(2 * v + l / 16) * 16 + (l % 16)] = c[v];
-}
-
 // ---------------------------------------------------------------- fast weight dequantisation for the GEMM (FD kernels)
 // FDQ<T>::deqh(b, c, o, tab) writes the 32 weights of T::deq(b, c, .) as 16 packed f16 pairs, bit-identical to the old
-// path's (_Float16) of T::deq's f32 values for every block (argument per type below; `xtx deq-check` compares both on
-// the GPU). Building blocks:
+// path's (_Float16) of T::deq's f32 values for every block (argument per type below; the GPU check
+// kernels deq_check_* were removed in P1, the Tier 1 GEMM test compares the GEMMs with the CPU reference). Building blocks:
 //   mag_lo / mag_hi: v_perm puts bytes 0, 1 (2, 3) of w under 0x64: f16 0x64XX = 1024 + XX exactly, and 1024 + XX - C
 //     (C an integer) is exact in f16 (v_pk_add_f16), as is any multiplication of f16 values whose result fits 11 bits.
 //   mulh2(x, s): f16 x (exact) times f32 s, rounded once to f16 (v_fma_mix*_f16, addend -0 = a multiplication, also for the
@@ -252,36 +242,6 @@ template <> struct FDQ<T_Q4_K> {
         }
     }
 };
-// exactness check of FDQ against T::deq on the GPU (`xtx deq-check`): thread = one 32-weight group c of block g / GPB;
-// res[0] += mismatching f16 values (bitwise); the first mismatch: res[1] = 1, res[2] = group, res[3] = pair, res[4] = old
-// pair bits, res[5] = new pair bits.
-template <class T>
-static __device__ __forceinline__ void deq_check_impl(const uint8_t * __restrict__ B, int ngroups, unsigned * __restrict__ res) {
-    __shared__ uint4 Tl[FDQ<T>::LT > 0 ? FDQ<T>::LT : 1];
-    if constexpr (FDQ<T>::LT > 0) { FDQ<T>::init(Tl, threadIdx.x); __syncthreads(); }
-    const int g = blockIdx.x * 256 + threadIdx.x;
-    if (g >= ngroups) return;
-    constexpr int GPB = T::QK / 32;
-    const uint8_t * b = B + (long long)(g / GPB) * T::BYTES;
-    float o[32]; uint32_t h[16];
-    T::deq(b, g % GPB, o);
-    FDQ<T>::deqh(b, g % GPB, h, Tl);
-    int bad = 0, first = -1;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        const uint32_t ov = hu(h2v{(_Float16) o[2 * i], (_Float16) o[2 * i + 1]});
-        const int n = ((ov ^ h[i]) & 0xFFFF ? 1 : 0) + ((ov ^ h[i]) >> 16 ? 1 : 0);
-        if (n && first < 0) first = i;
-        bad += n;
-    }
-    if (bad) {
-        atomicAdd(res, (unsigned) bad);
-        if (atomicCAS(res + 1, 0u, 1u) == 0u) {
-            const uint32_t ov = hu(h2v{(_Float16) o[2 * first], (_Float16) o[2 * first + 1]});
-            res[2] = g; res[3] = first; res[4] = ov; res[5] = h[first];
-        }
-    }
-}
 
 // ---------------------------------------------------------------- quantised-weight GEMM: Y[r][n] = sum_k X[r][k] W[n][k]
 // W: GGML blocks (rows of K), dequantised per 32-element group into LDS as f16 (T::deq, bit-exact vs gguf-py, then
@@ -499,10 +459,6 @@ XTX_FOR_TYPES(GEMM_SW_KERNELS)
         gemm_impl<T, 128, true, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
 #define XTX_FOR_FD_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
 XTX_FOR_FD_TYPES(GEMM_FD_KERNELS)
-#define DEQ_CHECK_KERNEL(name, T) \
-    extern "C" __global__ void __launch_bounds__(256) deq_check_##name(const uint8_t * B, int ngroups, unsigned * res) { \
-        deq_check_impl<T>(B, ngroups, res); }
-XTX_FOR_FD_TYPES(DEQ_CHECK_KERNEL)
 
 // ---------------------------------------------------------------- GEMM pipelining experiments (gemm_*_fd_pl*, gemm_*_fd_x*)
 // FDS<T>: FDQ<T>::deqh split in two: load(b, c) = all global loads of the 32-weight group into registers (R), deqr(R, c, o,
@@ -2430,62 +2386,6 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float * __re
 }
 
 // ---------------------------------------------------------------- batched elementwise
-// token embedding rows: x[t] = dequant(W row tok[t]). grid T x 64
-template <class T>
-static __device__ __forceinline__ void embed_b_impl(const uint8_t * W, const int * tok, float * x) {
-    const int g = threadIdx.x, t = blockIdx.x;
-    const uint8_t * row = W + (long long) tok[t] * (2048 / T::QK) * T::BYTES;
-    float o[32];
-    T::deq(row + (g * 32 / T::QK) * T::BYTES, (g * 32 % T::QK) / 32, o);
-#pragma unroll
-    for (int i = 0; i < 32; ++i) x[(long long) t * 2048 + g * 32 + i] = o[i];
-}
-extern "C" __global__ void __launch_bounds__(64) embed_b_q6_k(const uint8_t * W, const int * tok, float * x) { embed_b_impl<T_Q6_K>(W, tok, x); }
-extern "C" __global__ void __launch_bounds__(64) embed_b_q8_0(const uint8_t * W, const int * tok, float * x) { embed_b_impl<T_Q8_0>(W, tok, x); }
-
-// residual + RMSNorm per token row (2048): x += ya[t] (if ya), or the MoE combine (if yd): x += sum_k wts[t][k] *
-// yd[pos_of[t*8+k]] + wts[t][8] * ysh[t]; then hf = norm(x) * nw (f32, optional) and h16 (f16). grid T x 256.
-extern "C" __global__ void __launch_bounds__(256) rn_b(float * __restrict__ x, const float * __restrict__ ya,
-        const float * __restrict__ yd, const int * __restrict__ pos_of, const float * __restrict__ wts, const float * __restrict__ ysh,
-        const float * __restrict__ nw, float * __restrict__ hf, _Float16 * __restrict__ h16, float eps) {
-    __shared__ float red[32];
-    const int t = threadIdx.x, tk = blockIdx.x;
-    float * xr = x + (long long) tk * 2048;
-    float v[8];
-    float ss = 0.f;
-    int po[8]; float wk[9];
-    if (yd) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) { po[k] = pos_of[tk * 8 + k]; wk[k] = wts[tk * 9 + k]; }
-        wk[8] = wts[tk * 9 + 8];
-    }
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int i = t + 256 * r;
-        float a = xr[i];
-        if (ya) a += ya[(long long) tk * 2048 + i];
-        if (yd) {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) a += wk[k] * yd[(long long) po[k] * 2048 + i];
-            a += wk[8] * ysh[(long long) tk * 2048 + i];
-        }
-        v[r] = a;
-        ss += a * a;
-    }
-    if (ya || yd) {
-#pragma unroll
-        for (int r = 0; r < 8; ++r) xr[t + 256 * r] = v[r];
-    }
-    ss = block_sum<256>(ss, red);
-    const float sc = 1.f / sqrtf(ss / 2048 + eps);
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int i = t + 256 * r;
-        const float y = v[r] * sc * nw[i];
-        if (hf) hf[(long long) tk * 2048 + i] = y;
-        h16[(long long) tk * 2048 + i] = (_Float16) y;
-    }
-}
 
 // swiglu: rows of [gate 512 | up 512] (f32) -> f16 [512]. grid (R, 2) x 256; nrows from *nrp if given (MoE: T*8)
 extern "C" __global__ void __launch_bounds__(256) swiglu_b(const float * __restrict__ gu, _Float16 * __restrict__ out) {
@@ -3005,13 +2905,6 @@ extern "C" __global__ void __launch_bounds__(256) gdn_out_b(const float * __rest
     dst[2] = (_Float16)(ov.z * r * nw.z * silu(z.z)); dst[3] = (_Float16)(ov.w * r * nw.w * silu(z.w));
 }
 
-// copy one f32 row (n values) and set pos/tok scalars for the decode tail after a prefill. grid 1 x 256
-extern "C" __global__ void __launch_bounds__(256) copy_row(const float * __restrict__ src, float * __restrict__ dst, int n,
-        int * __restrict__ pos, int newpos) {
-    for (int i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
-    if (threadIdx.x == 0 && pos) pos[0] = newpos;
-}
-
 // ==================================================================== int8 WMMA path for the Q8_0 GEMMs (XTX_Q4_Q8I8, opt-in, NOT bit-identical)
 // Y[r][n] = sum_b (dw[n][b] * dx[r][b]) * sum_{k in block b} qw[n][k] * qx[r][k]: Q8_0 weights as stored (int8 q, f16 scale d per 32),
 // activations quantised per (row, 32-block) by q8x_quant (Q8_1-like: dx = amax / 127, qx = round(x / dx) in [-127, 127], dx f32).
@@ -3176,56 +3069,6 @@ extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m64_i8(GEMM_I8_ARGS,
 extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m128_i8(GEMM_I8_ARGS, float * Y, int ldy, int M) { gemm_i8_impl<128, false>(W, K, Xq, Xd, Y, ldy, M, nullptr); }
 extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m64_sw_i8(GEMM_I8_ARGS, _Float16 * Y, int ldy, int M) { gemm_i8_impl<64, true>(W, K, Xq, Xd, nullptr, ldy, M, Y); }
 extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m128_sw_i8(GEMM_I8_ARGS, _Float16 * Y, int ldy, int M) { gemm_i8_impl<128, true>(W, K, Xq, Xd, nullptr, ldy, M, Y); }
-// WMMA issue-rate probe (`xtx wmma-rate`): every wave runs `iters` rounds of 8 independent WMMA chains on register operands.
-// mode 0 f16 (v_wmma_f32_16x16x16_f16), 1 iu8 (v_wmma_i32_16x16x16_iu8), 2 iu4 (v_wmma_i32_16x16x16_iu4); 16 x 16 x 16 per instruction.
-template <int MODE>
-static __device__ __forceinline__ void wmma_rate_impl(const uint32_t * __restrict__ in, int iters, uint32_t * __restrict__ out) {
-    const int lane = threadIdx.x & 31;
-    uint32_t s[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) s[i] = in[(lane + i) & 31];
-    if constexpr (MODE == 0) {
-        h16x16 a, b;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) { const h2v x = uh(s[i]); a[2 * i] = x[0]; a[2 * i + 1] = x[1]; b[2 * i] = x[1]; b[2 * i + 1] = x[0]; }
-        f32x8 c[8];
-#pragma unroll
-        for (int q = 0; q < 8; ++q) c[q] = f32x8{};
-        for (int it = 0; it < iters; ++it)
-#pragma unroll
-            for (int q = 0; q < 8; ++q) c[q] = wmma(a, b, c[q]);
-        float t = 0.f;
-#pragma unroll
-        for (int q = 0; q < 8; ++q)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) t += c[q][v];
-        if (t == 1.2345f) out[threadIdx.x] = 1;
-    } else {
-        i32x8v c[8];
-#pragma unroll
-        for (int q = 0; q < 8; ++q) c[q] = i32x8v{};
-        if constexpr (MODE == 1) {
-            const i32x4v a = {(int) s[0], (int) s[1], (int) s[2], (int) s[3]}, b = {(int) s[4], (int) s[5], (int) s[6], (int) s[7]};
-            for (int it = 0; it < iters; ++it)
-#pragma unroll
-                for (int q = 0; q < 8; ++q) c[q] = wmma_i8(a, b, c[q]);
-        } else {
-            const i32x2v a = {(int) s[0], (int) s[1]}, b = {(int) s[2], (int) s[3]};
-            for (int it = 0; it < iters; ++it)
-#pragma unroll
-                for (int q = 0; q < 8; ++q) c[q] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, b, c[q], false);
-        }
-        int t = 0;
-#pragma unroll
-        for (int q = 0; q < 8; ++q)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) t += c[q][v];
-        if (t == 12345) out[threadIdx.x] = 1;
-    }
-}
-extern "C" __global__ void __launch_bounds__(256) wmma_rate_f16(const uint32_t * in, int iters, uint32_t * out) { wmma_rate_impl<0>(in, iters, out); }
-extern "C" __global__ void __launch_bounds__(256) wmma_rate_iu8(const uint32_t * in, int iters, uint32_t * out) { wmma_rate_impl<1>(in, iters, out); }
-extern "C" __global__ void __launch_bounds__(256) wmma_rate_iu4(const uint32_t * in, int iters, uint32_t * out) { wmma_rate_impl<2>(in, iters, out); }
 
 // ==================================================================== f16 GEMM outputs for DRAM-bound consumers (XTX_Q4_F16EPI, opt-in, NOT bit-identical)
 // Copies of the q4.hip prefill kernels (same expressions, same order) that read the GEMM output as f16 instead of f32:
