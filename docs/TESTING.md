@@ -59,8 +59,8 @@ A GPU page fault can stop the computer. Obey these rules:
 - "hipMalloc: out of memory" means that the GPU is busy. It is not an engine error.
 - Tier 1 uses small buffers with a guard area after each output buffer. The test stops if a kernel writes past the end.
 - All tests build and run in the development container (`tools/env.sh`, `run.sh`).
-- The GPU tiers use the model in `XTX_Q4_MODEL` (default: the Qwen4 UD-IQ3_XXS file). Do not use `XTX_MODEL`: in
-  `tools/env.sh` it still points to an older model.
+- The GPU tiers use the model in `XTX_Q4_MODEL` (default in `tools/env.sh`: the Qwen4 UD-IQ3_XXS file). `XTX_MODEL`
+  defaults to the same file.
 
 ## Tier 0: CPU tests
 

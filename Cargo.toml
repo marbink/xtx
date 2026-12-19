@@ -2,7 +2,7 @@
 name = "xtx"
 version = "0.0.1"
 edition = "2021"
-description = "Inference engine specialised for RX 7900 XTX (gfx1100): Qwen3.6-35B-A3B (qwen35moe) with MTP speculative decoding"
+description = "Inference engine specialised for RX 7900 XTX (gfx1100): Qwen4-35B-A3B (qwen4exp) with MTP speculative decoding"
 
 [dependencies]
 anyhow = "1"

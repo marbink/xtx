@@ -29,6 +29,6 @@ gpu_wait() {
     sleep 20
   done
 }
-# Model of the GPU tiers (path inside the container). tools/env.sh still defaults XTX_MODEL to an older model, so the
-# tiers use their own variable: XTX_Q4_MODEL (the same variable as the model-gated Tier 0 tests).
+# Model of the GPU tiers (path inside the container): XTX_Q4_MODEL (the same variable as the model-gated Tier 0 tests;
+# tools/env.sh sets the same default, and XTX_MODEL defaults to it).
 XTX_Q4_MODEL=${XTX_Q4_MODEL:-/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf}

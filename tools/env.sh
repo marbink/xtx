@@ -4,8 +4,9 @@
 #   XTX_IMAGE    ROCm dev container image with hipcc (gfx1100), rocprofv3, g++, python3 + numpy, curl. The Rust toolchain
 #                lives in ./rust-home (mounted at /rh), so the image needs no Rust. Default: xtx-dev
 #   XTX_MODELS   host directory with the GGUF files, mounted read-only at /models. Default: ./models
-#   XTX_MODEL    model path INSIDE the container. Default: the UD-IQ3_XXS file of the unsloth Qwen3.6-35B-A3B-MTP-GGUF
-#                repository under /models
+#   XTX_Q4_MODEL model path INSIDE the container (the GPU test tiers and tools use it). Default: the UD-IQ3_XXS file of the
+#                unsloth Qwen4-35B-A3B-GGUF repository under /models (first split)
+#   XTX_MODEL    model path INSIDE the container for the older tools and tools/xtx_serve.sh. Default: $XTX_Q4_MODEL
 #   XTX_RENDER   DRM render node of the GPU. Default: /dev/dri/renderD128 (groups of /dev/kfd and the node are added)
 #   XTX_PYENV    optional host site-packages dir (e.g. numpy for the image's python3), mounted at /pyenv ($PYENV_VOL)
 #   LLAMA_BIN    llama.cpp ROCm build used as reference/oracle: directory with llama-server and the shared libraries
@@ -22,7 +23,8 @@
 _xtx_local="$(dirname "${BASH_SOURCE[0]}")/env.local.sh"; [ -f "$_xtx_local" ] && . "$_xtx_local"
 XTX_IMAGE=${XTX_IMAGE:-xtx-dev}
 XTX_MODELS=${XTX_MODELS:-$PWD/models}
-XTX_MODEL=${XTX_MODEL:-/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf}
+XTX_Q4_MODEL=${XTX_Q4_MODEL:-/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf}
+XTX_MODEL=${XTX_MODEL:-$XTX_Q4_MODEL}
 XTX_RENDER=${XTX_RENDER:-/dev/dri/renderD128}
 XTX_PYENV=${XTX_PYENV:-}
 PYENV_VOL=""; [ -n "$XTX_PYENV" ] && PYENV_VOL="-v $XTX_PYENV:/pyenv:ro"
