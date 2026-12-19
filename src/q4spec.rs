@@ -1430,7 +1430,7 @@ impl Spec {
             if f.len() < nd || f[..nd].iter().any(|t| !(0..nv).contains(t)) { bail!("MTP round: forced drafts {f:?} invalid"); }
         }
         let chk = xcheck();
-        if prof::on() { prof::seg(h, &format!("q4 mtp{nd} round")); }
+        if prof::seg_on() { prof::seg(h, &format!("q4 mtp{nd} round")); }
         let short = m.qsa && pos + nb - 1 <= QSA_SHORT_MAX && !no_short();
         m.qsa_short.set(short);
         let ple_pipe = ple_pipe_on() && m.ple.is_some() && forced.is_none() && margin_mode() == Margin::Off && !chk && nd > 0;

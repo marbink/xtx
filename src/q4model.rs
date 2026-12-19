@@ -1716,7 +1716,7 @@ impl<'g> Q4<'g> {
         let mut done = 0;
         for chunk in toks.chunks(pb.n) {
             let u = chunk.len();
-            if prof::on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
+            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
             self.ensure_pages(h, 0, pos0 + u)?;
             h.sync()?;
             h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -1829,7 +1829,7 @@ impl<'g> Q4<'g> {
         let mut pinned_used = [false; 2];
         for (ci, chunk) in chunks.iter().enumerate() {
             let u = chunk.len();
-            if prof::on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
+            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
             self.ensure_pages(h, slot, pos0 + u)?;
             let start = seq.len();
             seq.extend_from_slice(chunk);

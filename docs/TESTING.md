@@ -2,6 +2,8 @@
 
 This document tells you how to test xtx. It has five tiers. Each tier finds a different type of error.
 Run the tests on your computer. One script runs all the tiers: `tools/test_all.sh`.
+Three more checks make a refactor safe (see "Refactor safety"): the launch trace, the kernel resource check and the A/B
+comparison of two builds.
 
 ## Summary
 
@@ -10,11 +12,14 @@ Run the tests on your computer. One script runs all the tiers: `tools/test_all.s
 | 0 | CPU logic: GGUF, tokenizer, chat template, dequantization reference, sampler, drafter, KV pool, server JSON | `tools/test_all.sh --tier0` | no | no | 30 s |
 | 1 | GPU kernels against a CPU reference | `tools/test_all.sh --gpu` | yes, 300 MiB | no | 30 s |
 | 2 | Greedy output of 21 prompts is identical to the reference | `tools/test_all.sh --gate` | yes, full | yes | 5 min |
-| 3 | Speed (prefill, decode, MTP2, TTFT) and logits (KL) | `tools/test_all.sh --perf` | yes, full | yes | 15 min |
+| 3 | Speed (prefill, decode, MTP2, TTFT) and logits (KL) | `tools/test_all.sh --perf` | yes, full | yes | 20 min |
 | 4 | GPU time per kernel group | `tools/test_all.sh --prof` | yes, full | yes | 3 min |
+| R | Kernel resources: VGPR, occupancy, LDS, scratch, spills | `tools/test_all.sh --res` | no | no | 1 s |
+| T | Launch trace: each kernel launch, grid, block, LDS, arguments | `tools/test_all.sh --trace` | yes, full | yes | 1.5 min |
+| A/B | Speed and logits of two builds, measured alternately | `tools/ab_compare.sh --ref-tree DIR` | yes, full | yes | 6 min (quick) |
 | MTP | Speculative decoding: verify rows, acceptance, round time, server identity | `tools/test_all.sh --mtp` | yes, full | yes | 30 to 55 min |
 
-`tools/test_all.sh --all` runs tiers 0 to 4 in sequence. The script stops at the first failure. The exit code is not 0
+`tools/test_all.sh --all` runs tiers 0 to 4, R and T in sequence. The script stops at the first failure. The exit code is not 0
 when a tier fails. Use `--build` to build the kernels and `target/release/xtx` first. Use `--wait S` to wait S seconds
 for a free GPU.
 
@@ -32,7 +37,8 @@ Exit codes of all tools:
 | Documentation or tools only | 0 |
 | Host code (server, tokenizer, chat, scheduler, KV pool) | 0, 2 |
 | Model description (GGUF loading, tensor map, hyperparameters) | 0 (with `--model`), 1, 2 |
-| A kernel or a kernel launch | 0, 1, 2, 3, 4 |
+| A kernel or a kernel launch | 0, R, 1, 2, T, 3, 4 |
+| A refactor that must not change the GPU work | see "Refactor safety" |
 | MTP head, drafter, verify path, batched decode or the server scheduler | 0, 2, MTP |
 | A default switch (environment variable) | 0, 2, 3 |
 | A new model or a new input type (for example vision) | all tiers, then make new references |
@@ -136,7 +142,7 @@ If the gate fails:
 
 ## Tier 3: performance gate and KL check
 
-Command: `tools/perf_gate.sh` and `tools/kl_gate.sh check` (or `tools/test_all.sh --perf`). Time: 12 min and 1 min.
+Command: `tools/perf_gate.sh` and `tools/kl_gate.sh check` (or `tools/test_all.sh --perf`). Time: 18 min and 1 min.
 Needs the full GPU, no other GPU load, and default clocks.
 
 `perf_gate.sh` runs `xtx decode-bench` at the depths 4096, 34816 and 130000 tokens. It does 3 rounds and changes the
@@ -149,11 +155,25 @@ depth in each round. Each value is the median of the 3 rounds.
 | `tg_plain` | plain greedy decode, 128 tokens (tokens/s) |
 | `tg_mtp2` | MTP2 decode, 128 tokens (tokens/s) |
 | `ttft_s` | time to first token, the cold prefill time (s) |
+| `mtp2_ms_round` | MTP2 time per round (ms), information only |
+| `mtp2_acc_pct`, `mtp2_tpr` | MTP2 acceptance (%) and tokens per round, information only |
 
 The result goes to `out/gate/perf-*/perf.json`. The tool compares it with `tools/ref/perf_baseline.json`:
-a value that is more than 3 % worse fails, more than 1.5 % worse gives a warning. Cold values at 4096 tokens are only
-information, because the first prefill of a process changes by up to 30 %. The greedy output hash at each depth must
-not change. Write a new baseline only with `--write-baseline`.
+
+| Value | FAIL | WARN | Measured run-to-run noise |
+|---|---|---|---|
+| `pp_warm` | more than 3 % worse | more than 1.5 % worse | less than 1 % |
+| `tg_plain` | more than 3 % worse | more than 1.5 % worse | less than 2 % |
+| `tg_mtp2` | more than 3 % worse | more than 1.5 % worse | less than 5 % at 130k tokens |
+| `pp_cold`, `ttft_s` | never | more than 10 % worse | 4 % to 27 % (27 % at 4096 tokens) |
+
+The first prefill of a process includes one-time costs (page cache, first kernel use). Thus the cold values only give a
+warning. Use `--fail`, `--warn` and `--cold-warn` to change the limits. The greedy output hash at each depth must not
+change. Write a new baseline only with `--write-baseline`. Each verdict prints one line "what to do".
+
+MTP2 in `decode-bench` drafts on its own generated text. When the numerics change, the text changes, and then the
+acceptance and the MTP2 tokens/s change too. `decode-bench` uses no n-gram drafts, so each round has 2 drafts: the time per
+round (`mtp2_ms_round`) does not depend on the text. Use it to compare two builds with different numerics.
 
 Reference values (2026-12-15, same command): warm prefill 7112 / 6685 / 6234 tokens/s, plain decode 170 / 176 / 164.5
 tokens/s, MTP2 268 / 367 / 259 tokens/s, cold prefill 4339 / 6272 / 6155 tokens/s. If your values are more than 5 %
@@ -168,8 +188,12 @@ different, examine the GPU clock and other GPU load before you trust them.
 - Known value: the f16 epilogue (`XTX_Q4_F16EPI=7`, the default) costs a KL of 0.004 to 0.008 against the exact path
   (0.0104 at 100k tokens).
 
-If the performance gate fails: run it again one time. If it fails again, compare the profiles (Tier 4) of the old and the
-new build. If the KL check fails, the numerics changed. Examine the change before you update a reference.
+If the performance gate fails: run it again one time. If it fails again, run `tools/trace_gate.sh check` and
+`tools/kernel_resources.py check` to find the changed kernels, and compare the profiles (Tier 4) of the old and the new
+build. If the KL check fails, the numerics changed. Examine the change before you update a reference.
+
+Other options: `--tree DIR` measures the build of a different build tree (see "Build trees"), `--bench-args "ARGS"` adds
+arguments to `decode-bench`, `--no-compare` only writes `perf.json`.
 
 ## Tier 4: profile check
 
@@ -371,6 +395,175 @@ estimates: measure them on the first run.
   uses changed. Examine the categories: a problem in one category (for example tools) points to a special path.
 - ms per round FAIL: compare the profiles (Tier 4) of the two builds.
 
+## Refactor safety
+
+A refactor can make the engine slower and keep the output identical. Example: a kernel that was specialised for the
+Qwen4 shapes (hidden size 2048, 256 experts, QSA 4 pools x 128) becomes generic. Then the compiler cannot fold the
+constants, the kernel uses more registers, and a launch, a copy or a host synchronisation can be added. The end-to-end
+gates show only the result. The checks in this section show what runs on the GPU, and they name the kernel that changed.
+
+| Check | Question | Command | GPU | Time |
+|---|---|---|---|---|
+| Identity gate | Is the greedy output identical? | `tools/ident_gate.sh` | yes, full | 5 min |
+| Launch trace | Is the GPU work identical (kernels, order, grids, blocks, LDS, arguments, copies, synchronisations)? | `tools/trace_gate.sh check` | yes, full | 1.5 min |
+| Kernel resources | Did the code of a kernel get more registers, scratch, spills or less occupancy? | `tools/kernel_resources.py check` | no | 1 s |
+| A/B comparison | Is the new build as fast as the reference build? | `tools/ab_compare.sh --ref-tree DIR` | yes, full | 6 min (`--quick`), 45 min (`--full`) |
+
+### Order of the checks for each refactor step
+
+Do these steps after each step of the refactor. Stop at the first failure and find the cause before you continue.
+
+1. Build: `./build.sh`.
+2. Kernel resources (no GPU): `tools/kernel_resources.py check`. A FAIL line names the kernel.
+3. Stop the service that holds the GPU.
+4. Identity gate: `tools/ident_gate.sh` (or `--quick`, run A only, 2.5 min).
+5. Launch trace: `tools/trace_gate.sh check`. The result must be "TRACE IDENTICAL".
+6. Quick A/B: `tools/ab_compare.sh --ref-tree REF_TREE --quick`.
+7. Start the service again.
+
+If step 5 shows a difference that you want (for example a new kernel), do step 6. If the A/B result is good, write the
+new references (`tools/trace_gate.sh capture`, `tools/kernel_resources.py write-baseline`). Tell the reviewers why the GPU
+work changed.
+
+### Order of the checks for the final merge
+
+1. All the steps above.
+2. Full A/B: `tools/ab_compare.sh --ref-tree REF_TREE --full` (3 depths, 3 rounds, identity gate of both builds).
+3. MTP suite against the reference build (see "How to compare two builds").
+4. Performance gate: `tools/perf_gate.sh` and `tools/kl_gate.sh check`.
+5. Profile check: `tools/prof_gate.sh`.
+
+### Build trees
+
+The A/B comparison and the launch trace can run the build of a different directory (a build tree). A build tree is a
+checkout of xtx with its own build: `DIR/target/release/xtx` and `DIR/kernels/*.hsaco`. To make one for the reference
+build:
+
+1. `git worktree add --detach out/reftree main` (or the commit of the reference).
+2. `(cd out/reftree && ln -s ../../rust-home rust-home && ./build.sh)`.
+
+The process runs in the container of the tree, with the tree as working directory, because xtx loads the kernels from
+`kernels/` in the working directory. The container sees only the tree. A symbolic link to a file outside the tree does
+not resolve there. Thus `tools/tree_lib.sh` copies the token file `out/q6w/ids128k.txt` into the tree (a real copy) and
+`tools/env.local.sh` (the local image and model settings) when the tree does not have them. It links `rust-home` when
+the tree does not have it. The tools that use build trees: `tools/perf_gate.sh --tree`, `tools/ident_gate.sh --tree`,
+`tools/trace_gate.sh --tree / --ref-tree`, `tools/ab_compare.sh --ref-tree / --new-tree`.
+
+Do not use a build older than commit 48078c4 as the main reference: it has no `spec-tf` and no server with more than one
+slot (for example c844031).
+
+### Launch trace
+
+Commands:
+
+- `tools/trace_gate.sh capture`: trace this build and write the reference: `tools/ref/launch_trace.json` (the summary:
+  hashes and launches per kernel of each segment and graph, in git) and `out/trace/reference.txt` (the full trace, local).
+- `tools/trace_gate.sh check`: trace this build and compare it with the reference.
+- `tools/trace_gate.sh check --ref-tree DIR`: trace the build in DIR first, then this build, and compare the two.
+- `tools/trace_gate.sh det`: trace this build two times. The two traces must be identical.
+- `python3 tools/trace_compare.py compare A B`: compare two traces or two summaries (no GPU).
+
+The trace is in the engine (`src/trace.rs`). The environment variable `XTX_LAUNCH_TRACE=FILE` starts it. It is off by
+default. When it is off, each hook costs one relaxed atomic load. The trace does not change the GPU work. The trace run
+is one `xtx decode-bench` process: a prompt of 4096 tokens (two prefill chunks of 2048 tokens, `d0` and `d2k`), 32 plain
+decode steps and 32 tokens of MTP2 rounds, KV cache `-ctk f16 -ctv q8_0`.
+
+Each line of the trace is one operation, in the order that the host sends it:
+
+| Line | Meaning |
+|---|---|
+| `S label` | segment label of the profiler: `decode step A`, `decode step B`, `q4 mtp2 round`, `prefill ub 2048 d0` |
+| `C id`, `E id n` | start and end of a hipGraph capture (n = recorded operations) |
+| `G id` | replay of graph id |
+| `L kernel gx,gy,gz bx,by,bz lds args` | kernel launch: grid, block, dynamic LDS bytes, one item per argument (`p` = an address) |
+| `M kind bytes` | copy (`h2d`, `d2h`, `d2d`, with `a` = asynchronous) or memset (`set`) |
+| `Y kind` | host synchronisation (`stream`, `device`, `event`) |
+
+The decode steps and the MTP rounds run as hipGraphs. The trace records the launches at capture time. The stream is
+linear, so the capture order is the node order of the graph. The compare tool replaces each `G id` with the operations of
+the graph: this gives the order of execution. Addresses change from run to run, so the trace does not record them. The
+other argument values are recorded.
+
+The compare tool shows:
+
+- for each segment label: the steady-state instance (the instance with the most repetitions, for example the graph
+  replay of a decode step) and, if it changed, the launches per kernel before and after, and each added, removed or
+  moved operation and each changed grid, block, LDS or argument value;
+- for each captured graph (in capture order): the same diff of its nodes;
+- for the whole run stream: the operation count per kernel before and after.
+
+The full traces stay in `out/trace/` (local, not in git). The reference in `tools/ref/` contains only the summary: the
+hashes and the launches per kernel of each segment and each graph. With the local full trace of the reference, the compare
+tool shows each changed operation. Without it (for example on a different computer), it shows the changed segments and
+graphs, the launches per kernel and the names of the kernels whose launches changed (the summary has a short hash of the
+launches of each kernel). Then use `--ref-tree DIR` for the full diff.
+
+If the trace check fails: the line names the kernel and the segment. A difference only in the run stream (the graphs and
+segments are identical) means a different number of rounds: the numerics changed. Run the identity gate.
+
+### Kernel resources
+
+Commands (no GPU, no ROCm tool):
+
+- `tools/kernel_resources.py report [--top N]`: the resources of each kernel.
+- `tools/kernel_resources.py check`: compare with `tools/ref/kernel_resources.json`.
+- `tools/kernel_resources.py compare A.json B.json`: compare two reports (`report --kernels DIR/kernels --out A.json`).
+- `tools/kernel_resources.py write-baseline`: write the reference.
+
+The tool reads the AMDGPU metadata note and the symbol table of each `kernels/*.hsaco` (a clang offload bundle). For each
+kernel it gives: VGPR and SGPR count, AGPR count (if present), VGPR and SGPR spills, static LDS, scratch per lane, dynamic
+stack, wavefront size, maximum workgroup size, kernel argument size and code size.
+
+Occupancy (waves per SIMD) for gfx1100, wave32. These are the rules of the LLVM AMDGPU back end for targets with 1.5 times
+the VGPRs:
+
+- A SIMD has 1536 VGPRs (192 KiB register file, 128 bytes per wave32 VGPR). The VGPRs are given in steps of 24.
+  A SIMD runs at most 16 waves.
+- `waves_vgpr = min(16, floor(1536 / roundup(vgpr, 24)))`. Examples: 96 VGPRs give 16 waves, 97 give 13, 128 give 10,
+  168 give 9, 256 give 5.
+- SGPRs do not limit the occupancy on gfx10 and later.
+- A WGP (2 CUs, 4 SIMDs) has 128 KiB of LDS, given in steps of 1024 bytes:
+  `waves_lds = floor(131072 / roundup(lds, 1024)) * ceil(max_workgroup_size / 32) / 4`.
+- `occupancy = min(waves_vgpr, waves_lds)`.
+
+This formula gave the same value as the compiler (the `; Occupancy:` line of the hipcc assembly, `tools/isa_dump.sh`) for
+all 221 kernels of `dequant.hip`, `paged.hip` and `q4.hip` (2026-12-19). The compiler uses the maximum workgroup size and
+the static LDS. A launch with a smaller block or with dynamic LDS (see the launch trace) can have a different occupancy.
+
+| Verdict | Condition |
+|---|---|
+| FAIL | new or more scratch; more VGPR or SGPR spills; lower occupancy; a new dynamic stack |
+| WARN | lower `waves_vgpr` with the same occupancy (the kernel is limited by LDS); more static LDS; more VGPRs with the same occupancy (FAIL with `--strict`); kernel added or removed; other maximum workgroup size |
+| info | other changes (code size, SGPR count, kernel argument size, fewer resources) |
+
+### A/B comparison
+
+Command: `tools/ab_compare.sh --ref-tree DIR [--new-tree DIR] [--quick | --full] [--rounds N] [--ident]`.
+
+The tool runs the measurement of the performance gate (`tools/perf_gate.sh --no-compare`) on the two builds. The
+settings are the same for the two builds: `-ctk f16 -ctv q8_0`, `--mtp 2`, the same token file and the same environment.
+The builds run alternately: round 1 of the reference, round 1 of the new build, round 2 of the reference, and so on. Each
+value is the median of the rounds. After the speed runs, the tool compares the logits of the two builds at 4096 tokens
+(KL, top-1, bit identity, as `tools/kl_gate.sh`). With `--ident` (always with `--full`) it also runs the identity gate
+(run A) on the two builds.
+
+| Mode | Depths | Rounds | Time |
+|---|---|---|---|
+| `--quick` (default) | 4096 | 2 | 6 min |
+| `--full` | 4096, 34816, 130000, and `--ident` | 3 | 45 min |
+
+The table of each depth shows: cold prefill, warm prefill, plain decode, MTP2 decode, TTFT, MTP2 ms per round, MTP2
+acceptance and tokens per round, the delta, and the noise of each build ((maximum - minimum) / median of its rounds).
+
+| Value | FAIL | WARN |
+|---|---|---|
+| `pp_warm`, `tg_plain`, `mtp2_ms_round` | more than 3 % worse and more than the noise | more than 1.5 % worse |
+| `tg_mtp2` | as above, but only when the greedy output of the two builds is identical (else information) | |
+| `pp_cold`, `ttft_s` | never | more than 10 % worse |
+| KL at 4096 tokens | KL mean more than 0.002 or top-1 less than 98 % | |
+
+The result goes to `out/ab/<date>/` (`table.txt`, logs, `perf.json` of each build, `kl.json`).
+
 ## Reference files
 
 | File | Written by | Content |
@@ -382,4 +575,6 @@ estimates: measure them on the first run.
 | `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
 | `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |
 | `tools/ref/prof_baseline.json` | `tools/prof_gate.sh --write-baseline` | GPU time per group |
+| `tools/ref/launch_trace.json` | `tools/trace_gate.sh capture` | launch trace summary (the full trace is local: `out/trace/reference.txt`) |
+| `tools/ref/kernel_resources.json` | `tools/kernel_resources.py write-baseline` | resources of each kernel (one line per kernel) |
 | `tools/mtp_prompts/prompts.jsonl` | by hand (no generator) | MTP suite prompts |

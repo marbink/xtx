@@ -2,17 +2,21 @@
 # Local entry point of the test tiers (docs/TESTING.md). Runs the selected tiers in order, stops at the first failure
 # and exits non-zero. Everything runs in the dev container (tools/env.sh); nothing here stops or kills another process.
 #
-# Usage: tools/test_all.sh [--tier0] [--gpu] [--gate] [--perf] [--prof] [--mtp] [--mtp-ref DIR] [--all] [--build] [--model] [--wait S]
+# Usage: tools/test_all.sh [--tier0] [--res] [--gpu] [--gate] [--trace] [--perf] [--prof] [--mtp] [--mtp-ref DIR] [--all] [--build]
+#                          [--model] [--wait S]
 #   --tier0   Tier 0: CPU tests (`cargo test`), no GPU, no model. About 30 s with the build.
+#   --res     kernel resource check (tools/kernel_resources.py check: VGPR, occupancy, LDS, scratch, spills against
+#             tools/ref/kernel_resources.json). No GPU, about 1 s.
 #   --gpu     Tier 1: GPU kernel parity tests (small buffers, about 300 MiB of VRAM). About 30 s.
 #   --gate    Tier 2: greedy identity gate (tools/ident_gate.sh, full model). About 5 min.
-#   --perf    Tier 3: performance gate + KL check (tools/perf_gate.sh, tools/kl_gate.sh check, full model). About 15 min.
+#   --trace   launch trace check (tools/trace_gate.sh check against tools/ref/launch_trace.json, full model). About 1.5 min.
+#   --perf    Tier 3: performance gate + KL check (tools/perf_gate.sh, tools/kl_gate.sh check, full model). About 20 min.
 #   --prof    Tier 4: profile regression check (tools/prof_gate.sh, full model). About 3 min.
 #   --mtp     MTP suite (tools/mtp_gate.sh: check, generate, long context, teacher-forced, server identity; full model).
 #             About 30 min (55 min with --mtp-ref). Not part of --all.
 #   --mtp-ref DIR  result directory of the reference build (tools/mtp_gate.sh --tree <its tree>): the MTP suite then runs
 #             the teacher-forced mode on its texts and tools/mtp_compare.py DIR <this result> gives the verdict
-#   --all     all tiers (0 to 4)
+#   --all     all tiers (0 to 4) with --res and --trace
 #   --build   build kernels and target/release/xtx first (./build.sh); Tiers 2 to 4 use target/release/xtx
 #   --model   Tier 0 also runs the tests that read the model file (mounts the models directory, still no GPU)
 #   --wait S  wait up to S seconds for a free GPU before each GPU tier (default 0: fail with exit 3 when busy)
@@ -22,13 +26,14 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
 . tools/gpu_wait.sh
-T0=0; T1=0; T2=0; T3=0; T4=0; TM=0; MTPREF=; BUILD=0; MODEL=0; WAIT=0
+T0=0; T1=0; T2=0; T3=0; T4=0; TM=0; TR=0; TT=0; MTPREF=; BUILD=0; MODEL=0; WAIT=0
 [ $# -eq 0 ] && T0=1
 while [ $# -gt 0 ]; do case "$1" in
-  --tier0) T0=1;; --gpu) T1=1;; --gate) T2=1;; --perf) T3=1;; --prof) T4=1;; --all) T0=1; T1=1; T2=1; T3=1; T4=1;;
+  --tier0) T0=1;; --gpu) T1=1;; --gate) T2=1;; --perf) T3=1;; --prof) T4=1;; --res) TR=1;; --trace) TT=1;;
+  --all) T0=1; T1=1; T2=1; T3=1; T4=1; TR=1; TT=1;;
   --mtp) TM=1;; --mtp-ref) MTPREF=$2; TM=1; shift;;
   --build) BUILD=1;; --model) MODEL=1;; --wait) WAIT=$2; shift;;
-  -h|--help) sed -n 2,21p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+  -h|--help) sed -n 2,24p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 mkdir -p rust-home out
 RESULTS=()
 step() {  # step NAME CMD...: run, record the time and the verdict, stop on failure
@@ -57,8 +62,10 @@ tier1() {
 mkdir -p out/test
 [ $BUILD -eq 1 ] && step "build" ./build.sh
 [ $T0 -eq 1 ] && step "Tier 0 CPU tests" tier0
+[ $TR -eq 1 ] && step "kernel resource check" python3 tools/kernel_resources.py check
 [ $T1 -eq 1 ] && step "Tier 1 GPU kernel parity" tier1
 [ $T2 -eq 1 ] && step "Tier 2 identity gate" tools/ident_gate.sh --wait "$WAIT"
+[ $TT -eq 1 ] && step "launch trace check" tools/trace_gate.sh check --wait "$WAIT"
 [ $T3 -eq 1 ] && step "Tier 3 performance gate" tools/perf_gate.sh --wait "$WAIT"
 [ $T3 -eq 1 ] && step "Tier 3 KL check" tools/kl_gate.sh check --wait "$WAIT"
 [ $T4 -eq 1 ] && step "Tier 4 profile check" tools/prof_gate.sh --wait "$WAIT"

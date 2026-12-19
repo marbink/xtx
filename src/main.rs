@@ -17,6 +17,7 @@ mod dvocab;
 mod adapt;
 mod ndpol;
 mod prof;
+mod trace;
 mod qwen4;
 mod q4model;
 mod kvpool;

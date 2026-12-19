@@ -12,7 +12,9 @@
 #   --quick    run A only
 #   --gen-args "ARGS"  extra arguments for `xtx generate` in both runs (for example "-ctk f16 -ctv f16" to pin the KV cache type)
 #   --ref FILE  reference file (default tools/ref/ident_gate.ref); with --update the new reference is written there
-#   --bin P    xtx binary (default ./target/release/xtx; the path must be inside the repository)
+#   --bin P    xtx binary (default ./target/release/xtx; the path must be inside the repository or the --tree)
+#   --tree DIR build tree of the tested build (default: this repository; see tools/tree_lib.sh): the runs use DIR/--bin,
+#              DIR/kernels and DIR as working directory. The prompt files of DIR must be identical to this repository's.
 #   --logs A [B]  no GPU run: evaluate existing logs of runs A and B (checks the gate logic on old logs)
 #   ENV=VAL    extra environment for both runs (A/B tests of switches)
 # Exit: 0 identical to the reference, 1 mismatch, 2 run error, 3 GPU busy. Runtime: about 2.5 min per run.
@@ -20,21 +22,26 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
 . tools/gpu_wait.sh
-GENX=; REFARG=; WAIT=0; UPDATE=0; QUICK=0; LOGA=; LOGB=; BIN=./target/release/xtx; OUT=out/gate/ident-$(date +%Y%m%d-%H%M%S); EXTRA=()
+. tools/tree_lib.sh
+GENX=; REFARG=; TREE=$PWD; WAIT=0; UPDATE=0; QUICK=0; LOGA=; LOGB=; BIN=./target/release/xtx; OUT=out/gate/ident-$(date +%Y%m%d-%H%M%S); EXTRA=()
 while [ $# -gt 0 ]; do case "$1" in
-  --wait) WAIT=$2; shift 2;; --update) UPDATE=1; shift;; --quick) QUICK=1; shift;; --gen-args) GENX=$2; shift 2;; --ref) REFARG=$2; shift 2;; --bin) BIN=$2; shift 2;; --out) OUT=$2; shift 2;; --logs) LOGA=$2; shift 2; if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then LOGB=$1; shift; fi;;
+  --wait) WAIT=$2; shift 2;; --update) UPDATE=1; shift;; --quick) QUICK=1; shift;; --gen-args) GENX=$2; shift 2;; --ref) REFARG=$2; shift 2;; --bin) BIN=$2; shift 2;; --tree) TREE=$2; shift 2;; --out) OUT=$2; shift 2;; --logs) LOGA=$2; shift 2; if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then LOGB=$1; shift; fi;;
   --) shift; EXTRA=("$@"); break;; *) echo "unknown option $1" >&2; exit 2;; esac; done
 REF=${REFARG:-tools/ref/ident_gate.ref}
 mkdir -p "$OUT"
+TREE=$(realpath "$TREE"); BIN=./${BIN#./}
 if [ -z "$LOGA" ]; then
-  [ -x "$BIN" ] || { echo "no binary $BIN (build first)" >&2; exit 2; }
+  tree_prep "$TREE" "$BIN" || exit 2
+  if [ "$TREE" != "$PWD" ]; then
+    for f in tools/m4_prompts/*.txt tools/q6_prompts/*.txt; do cmp -s "$f" "$TREE/$f" || { echo "prompt $f differs or is missing in $TREE" >&2; exit 2; }; done
+  fi
   gpu_wait 23000 "$WAIT" || exit 3
 else
   cp "$LOGA" "$OUT/A.txt"; if [ -n "$LOGB" ]; then cp "$LOGB" "$OUT/B.txt"; else QUICK=1; fi
 fi
 PLIST=$(ls tools/m4_prompts/*.txt tools/q6_prompts/*.txt); PROMPTS=$(echo $PLIST | tr ' ' '\n' | sed 's|^|/w/|' | paste -sd,)
 GEN="$BIN generate $XTX_Q4_MODEL --ctx 8192 --budget-mb 23500 --ple on --prompt-file $PROMPTS --auto-chat --n 128 --ignore-eos $GENX"
-echo "identity gate: $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- src kernels || echo '+dirty') bin $BIN, env: ${EXTRA[*]:-<default>}, out $OUT"
+echo "identity gate: $(tree_id "$TREE" "$BIN") tree $TREE, env: ${EXTRA[*]:-<default>}, out $OUT"
 
 # per run: total hash, prompt=hash list, verify summary
 summ() {
@@ -47,7 +54,7 @@ summ() {
 run() {
   local tag=$1; shift
   local t0=$SECONDS
-  timeout 1800 ./run.sh env "$@" ${EXTRA[@]+"${EXTRA[@]}"} $GEN_ARGS > "$OUT/$tag.txt" 2>&1
+  (cd "$TREE" && timeout 1800 ./run.sh env "$@" ${EXTRA[@]+"${EXTRA[@]}"} $GEN_ARGS) > "$OUT/$tag.txt" 2>&1
   local rc=$?
   echo "run $tag: rc=$rc, $((SECONDS - t0)) s"
   if [ $rc -ne 0 ] || grep -q 'hipErrorOutOfMemory\|out of memory' "$OUT/$tag.txt"; then
@@ -62,7 +69,7 @@ if [ $QUICK -eq 0 ]; then [ -z "$LOGA" ] && { GEN_ARGS="$GEN --mtp 2"; run B XTX
 echo "run A (XTX_CHECK, MTP4 forced): hash $A_TOTAL, $A_N prompts, verify: ${A_VER:-none}"
 [ $QUICK -eq 0 ] && echo "run B (default MTP2 + n-gram):  hash $B_TOTAL, $B_N prompts"
 { echo "# xtx greedy identity gate reference (tools/ident_gate.sh). Written by --update; edit only by re-running it."
-  echo "# build $(git rev-parse --short HEAD), $(date -u +%Y-%m-%d), env ${EXTRA[*]:-default}"
+  echo "# build $(git -C "$TREE" rev-parse --short HEAD 2>/dev/null), $(date -u +%Y-%m-%d), env ${EXTRA[*]:-default}"
   echo "hash $A_TOTAL"; echo "$A_PER" | sed 's/^/prompt /'; } > "$OUT/result.ref"
 if [ $UPDATE -eq 1 ]; then
   [ "$A_TOTAL" = "$B_TOTAL" ] && ! echo "$A_VER" | grep -qv ' 0 differing' || { echo "refusing --update: runs A and B differ or verify rows differ" >&2; exit 1; }

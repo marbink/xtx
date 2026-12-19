@@ -8,7 +8,8 @@ use std::ptr::null_mut;
 type Err = c_int;
 pub struct Hip { lib: Library, pub stream: *mut c_void, pad: Option<(Module, Kernel, DevBuf)> }
 /// instantiated graph; `seg` / `words`: profiler segment and stamp-log words per replay (profiled captures only)
-pub struct Graph { exec: *mut c_void, seg: Option<u32>, words: u64 }
+/// `tid`: launch-trace id of the capture (src/trace.rs; 0 = not traced)
+pub struct Graph { exec: *mut c_void, seg: Option<u32>, words: u64, tid: u32 }
 pub struct Module(*mut c_void);
 /// kernel handle + its name (profiler attribution)
 #[derive(Clone, Copy)]
@@ -62,6 +63,7 @@ impl Hip {
             None => h.check(unsafe { (sym!(h, b"hipStreamCreate\0", unsafe extern "C" fn(*mut *mut c_void) -> Err))(&mut st) }, "hipStreamCreate")?,
         }
         h.stream = st;
+        crate::trace::init();
         // Opt 8 probe: XTX_PAD_NOOP=1 launches a no-op kernel after every kernel (graphs included), so the change of a
         // graph's time / its extra launches = the marginal cost of one dependent kernel boundary at the real clocks
         if std::env::var("XTX_PAD_NOOP").map(|v| v == "1").unwrap_or(false) {
@@ -97,6 +99,7 @@ impl Hip {
         Ok(DevBuf { ptr: p, bytes })
     }
     pub fn stream_sync(&self) -> Result<()> {
+        if crate::trace::on() { crate::trace::sync("stream"); }
         self.check(unsafe { (sym!(self, b"hipStreamSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(self.stream) }, "hipStreamSynchronize")
     }
     pub fn free(&self, b: DevBuf) -> Result<()> { self.check(unsafe { (sym!(self, b"hipFree\0", unsafe extern "C" fn(*mut c_void) -> Err))(b.ptr) }, "hipFree") }
@@ -114,6 +117,7 @@ impl Hip {
         *ON.get_or_init(|| std::env::var("XTX_STAGED_UPLOAD").map(|v| v != "0").unwrap_or(true))
     }
     pub fn h2d_ptr(&self, dst: *mut c_void, src: &[u8]) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("h2d", src.len()); }
         if Self::staged_upload() && src.len() > 4096 {
             const CH: usize = 16 << 20;
             static STAGE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
@@ -132,18 +136,22 @@ impl Hip {
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst, src.as_ptr() as _, src.len(), 1) }, "memcpy h2d")
     }
     pub fn d2h_ptr(&self, dst: &mut [u8], src: *mut c_void) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("d2h", dst.len()); }
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst.as_mut_ptr() as _, src, dst.len(), 2) }, "memcpy d2h")
     }
     /// asynchronous device -> host copy on the stream (dst must be pinned host memory for a true async copy)
     pub fn d2h_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("d2ha", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 2, self.stream) }, "memcpy d2h async")
     }
     /// asynchronous host -> device copy on the stream (pinned src: a DMA, the host returns at once)
     pub fn h2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("h2da", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 1, self.stream) }, "memcpy h2d async")
     }
     /// asynchronous device -> device copy on the stream
     pub fn d2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("d2da", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 3, self.stream) }, "memcpy d2d async")
     }
     /// true if all work before the event's record has completed (hipEventQuery == success), false if not ready yet
@@ -151,20 +159,25 @@ impl Hip {
         Ok(unsafe { (sym!(self, b"hipEventQuery\0", unsafe extern "C" fn(*mut c_void) -> Err))(e.0) } == 0)
     }
     pub fn event_sync(&self, e: &Event) -> Result<()> {
+        if crate::trace::on() { crate::trace::sync("event"); }
         self.check(unsafe { (sym!(self, b"hipEventSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(e.0) }, "hipEventSynchronize")
     }
     pub fn d2h(&self, dst: &mut [u8], src: &DevBuf) -> Result<()> {
         assert!(dst.len() <= src.bytes);
+        if crate::trace::on() { crate::trace::mem("d2h", dst.len()); }
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst.as_mut_ptr() as _, src.ptr, dst.len(), 2) }, "memcpy d2h")
     }
     pub fn d2d(&self, dst: &DevBuf, src: &DevBuf, bytes: usize) -> Result<()> {
         assert!(bytes <= src.bytes && bytes <= dst.bytes);
+        if crate::trace::on() { crate::trace::mem("d2d", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst.ptr, src.ptr, bytes, 3) }, "memcpy d2d")
     }
     pub fn d2d_raw(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("d2d", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemcpy\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> Err))(dst, src, bytes, 3) }, "memcpy d2d")
     }
     pub fn sync(&self) -> Result<()> {
+        if crate::trace::on() { crate::trace::sync("device"); }
         self.check(unsafe { (sym!(self, b"hipDeviceSynchronize\0", unsafe extern "C" fn() -> Err))() }, "sync")
     }
     pub fn mem_info(&self) -> Result<(usize, usize)> {
@@ -188,6 +201,7 @@ impl Hip {
             (sym!(self, b"hipModuleLaunchKernel\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> Err))
                 (k.0, grid.0, grid.1, grid.2, block.0, block.1, block.2, shm, self.stream, args.as_mut_ptr(), null_mut())
         }, "launch")?;
+        if crate::trace::on() { crate::trace::launch(k.1, grid, block, shm, args); }
         if crate::prof::on() { crate::prof::after_launch(self, k, grid, block); }
         if let Some((_, pk, pb)) = &self.pad {
             let (mut a0, mut a1) = (pb.ptr as u64, 1u64);
@@ -223,6 +237,7 @@ impl Hip {
     }
     /// milliseconds between two recorded events (waits for b)
     pub fn elapsed(&self, a: &Event, b: &Event) -> Result<f32> {
+        if crate::trace::on() { crate::trace::sync("event"); }
         self.check(unsafe { (sym!(self, b"hipEventSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(b.0) }, "hipEventSynchronize")?;
         let mut ms = 0f32;
         self.check(unsafe { (sym!(self, b"hipEventElapsedTime\0", unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> Err))(&mut ms, a.0, b.0) }, "hipEventElapsedTime")?;
@@ -231,6 +246,7 @@ impl Hip {
     /// begin capturing all launches on the stream into a graph (global capture mode)
     pub fn begin_capture(&self) -> Result<()> {
         if crate::prof::on() { crate::prof::capture_begin(); }
+        if crate::trace::on() { crate::trace::capture_begin(); }
         self.begin_capture_raw()
     }
     pub fn begin_capture_raw(&self) -> Result<()> {
@@ -240,6 +256,7 @@ impl Hip {
         let (seg, words) = if crate::prof::on() { crate::prof::capture_end() } else { (None, 0) };
         let mut g = self.end_capture_raw()?;
         g.seg = seg; g.words = words;
+        if crate::trace::on() { g.tid = crate::trace::capture_end(); }
         Ok(g)
     }
     pub fn end_capture_raw(&self) -> Result<Graph> {
@@ -257,7 +274,7 @@ impl Hip {
         if std::env::var("XTX_GRAPH_UPLOAD").map(|v| v == "1").unwrap_or(false) {
             self.check(unsafe { (sym!(self, b"hipGraphUpload\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(e, self.stream) }, "hipGraphUpload")?;
         }
-        Ok(Graph { exec: e, seg: None, words: 0 })
+        Ok(Graph { exec: e, seg: None, words: 0, tid: 0 })
     }
     /// destroy an instantiated graph (the caller must not launch it again; synchronise first if it may still run)
     pub fn graph_destroy(&self, g: Graph) -> Result<()> {
@@ -265,6 +282,7 @@ impl Hip {
     }
     pub fn graph_launch(&self, g: &Graph) -> Result<()> {
         if g.words > 0 && crate::prof::on() { crate::prof::graph_launched(g.seg, g.words); }
+        if crate::trace::on() { crate::trace::graph_launch(g.tid); }
         self.graph_launch_raw(g)
     }
     pub fn graph_launch_raw(&self, g: &Graph) -> Result<()> {
@@ -297,10 +315,12 @@ impl Hip {
             .find(|p| p.contains("libamdhip64")).map(|p| std::fs::canonicalize(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or(p.to_string())).unwrap_or_default()
     }
     pub fn memset(&self, b: &DevBuf, v: u8) -> Result<()> {
+        if crate::trace::on() { crate::trace::mem("set", b.bytes); }
         self.check(unsafe { (sym!(self, b"hipMemset\0", unsafe extern "C" fn(*mut c_void, c_int, usize) -> Err))(b.ptr, v as c_int, b.bytes) }, "hipMemset")
     }
     pub fn memset_ptr(&self, ptr: *mut c_void, v: u8, bytes: usize) -> Result<()> {
         if bytes == 0 { return Ok(()); }
+        if crate::trace::on() { crate::trace::mem("set", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemset\0", unsafe extern "C" fn(*mut c_void, c_int, usize) -> Err))(ptr, v as c_int, bytes) }, "hipMemset")
     }
     pub fn timed<F: FnOnce() -> Result<()>>(&self, f: F) -> Result<f32> {

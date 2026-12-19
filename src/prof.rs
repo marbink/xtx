@@ -120,6 +120,7 @@ pub const DRAFT: [&str; 6] = ["draft 0", "draft 1", "draft 2", "draft 3", "draft
 
 /// start of a segment (a captured graph or an eager region): one marker stamp is launched (captured when capturing)
 pub fn seg(h: &Hip, label: &str) {
+    if crate::trace::on() { crate::trace::seg(label); }
     if !on() { return; }
     let mut g = ST.lock().unwrap();
     let Some(p) = g.as_mut() else { return };
@@ -131,6 +132,9 @@ pub fn seg(h: &Hip, label: &str) {
     let _ = p.stamp(h, SEG_BIT | si, std::ptr::null(), 0);
     if p.capturing { p.cap_words += 4; } else { p.pending_words += 4; }
 }
+/// a segment label is wanted (profiler or launch trace): guards the format! of the per-chunk / per-round labels
+#[inline(always)]
+pub fn seg_on() -> bool { on() || crate::trace::on() }
 /// label under which the inter-segment gaps of the next harvest are filed ("b2b" back-to-back replays, "loop" with the
 /// host round trip, "serve", ...)
 pub fn gap_label(s: &str) {
