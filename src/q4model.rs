@@ -2,9 +2,8 @@
 //! hyper-connection residual and its mixers, Gated DeltaNet (sigmoid output gate), dense attention (exact up to the QSA
 //! top-k of 2048 cells: QSA itself is Q4), MoE, the final mixer + LM head, and the layer-1 PLE block with a host-side row
 //! gather. Batch-1 decode (one token per step, hipGraph replay); a batched prefill (phase 3b: WMMA GEMMs over ubatches,
-//! grouped MoE, batched GDN scan, QSA-masked flash attention; prefill-vs-decode tolerance) and the phase-2 layer-major
-//! prefill with the decode kernels (XTX_Q4_PREFILL=layer, bit-identical to decode; with --stream every block is uploaded
-//! once per prompt).
+//! grouped MoE, batched GDN scan, QSA-masked flash attention; prefill-vs-decode tolerance). (The phase-2 layer-major prefill
+//! with the decode kernels, XTX_Q4_PREFILL=layer, was removed in P1.)
 //!
 //! Weights stay in the GGUF layout; a layer block holds: hc mixers (down_inject Q8_0 [8192 -> 260], up Q8_0 [256 ->
 //! 8192], F32 norms), GDN (attn_qkv_gate Q6_K 12288 rows, ssm_beta_alpha Q8_0 64 rows, conv / dt / A / norm, ssm_out) or
@@ -474,9 +473,6 @@ impl PX {
     }
 }
 
-/// XTX_Q4_PREFILL=layer: the phase-2 layer-major prefill with the decode kernels (bit-identical to decode steps)
-pub fn layer_prefill() -> bool { std::env::var("XTX_Q4_PREFILL").map(|v| v == "layer").unwrap_or(false) }
-
 pub type Dump<'a> = Option<&'a mut dyn FnMut(&str, *mut c_void, usize) -> Result<()>>;
 
 pub struct Q4<'g> {
@@ -827,9 +823,9 @@ impl<'g> Q4<'g> {
                 && run_layers.iter().all(|&il| has_h_both(layers[il].down.q) && has_h_both(layers[il].down_sh.q)),
             swiglu_epi: swiglu_epi_on(),
         };
-        let r_f16 = crate::big4::hc_f16_on() && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on() && !layer_prefill();
+        let r_f16 = crate::big4::hc_f16_on() && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on();
         let r_row_b = HD * if r_f16 { 2 } else { 4 };
-        let pbytes = if ub > 0 { ub * (r_row_b + 8 + 16 * PLE_ROW) + if layer_prefill() { 0 } else { let (a, b2, c2) = PX::sizes(ub, ctx, px_cfg); a + b2 + c2 } } else { 0 };
+        let pbytes = if ub > 0 { ub * (r_row_b + 8 + 16 * PLE_ROW) + { let (a, b2, c2) = PX::sizes(ub, ctx, px_cfg); a + b2 + c2 } } else { 0 };
         let extra_b = if max_slots > 1 && !mtp { 16 << 20 } else { 0 } + (max_slots - 1) * (ctx.next_power_of_two() + 1) * 4;
         let total_mb = (weights + state_b + pbytes + (12 << 20) + nsplit * 16 * 258 * 4 + hp.n_vocab * 4 + extra_b) >> 20;
         let (free, _) = h.mem_info()?;
@@ -875,7 +871,7 @@ impl<'g> Q4<'g> {
             hrows: if ple_on { Some([h.host_alloc(ub * 16 * PLE_ROW)?, h.host_alloc(ub * 16 * PLE_ROW)?]) } else { None },
             rows_ev: [h.event()?, h.event()?],
             n: ub,
-            x: if layer_prefill() { None } else { Some(PX::new(h, ub, ctx, px_cfg)?) },
+            x: Some(PX::new(h, ub, ctx, px_cfg)?),
         }) } else { None };
         let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp || max_slots > 1 {
@@ -1734,90 +1730,12 @@ impl<'g> Q4<'g> {
     }
     pub fn step(&self, h: &Hip, dump: Dump) -> Result<()> { self.step_part(h, 0, dump) }
 
-    /// Layer-major prefill of `toks` at the current position (b.pos): every layer runs the per-token kernels over the
-    /// ubatch (bit-identical to token-by-token decode), then the head on the last token (logits_all: on every token,
-    /// passed to `on_logits(i, logits)`), argmax -> b.tok, pos = pos0 + n. PLE rows are gathered on the host for the
-    /// whole ubatch. dump: per-token checkpoints, called once per (name, token).
+    /// Prefill of `toks` at the current position (b.pos): the batched prefill (`prefill_b`); needs the prefill buffers
+    /// (ub > 0). on_logits(i, logits): logits of the tokens that need them; dump: per-token checkpoints.
     pub fn prefill(&self, h: &Hip, hist: &[i32], toks: &[i32], dump: Option<&mut dyn FnMut(&str, usize, *mut c_void, usize) -> Result<()>>,
                    on_logits: Option<&mut dyn FnMut(usize, &[f32]) -> Result<()>>) -> Result<()> {
-        if self.pb.as_ref().map(|pb| pb.x.is_some()).unwrap_or(false) { return self.prefill_b(h, hist, toks, dump, on_logits); }
-        self.prefill_layer(h, hist, toks, dump, on_logits)
-    }
-    /// the phase-2 layer-major prefill (decode kernels per token, bit-identical to decode steps; XTX_Q4_PREFILL=layer)
-    pub fn prefill_layer(&self, h: &Hip, hist: &[i32], toks: &[i32], mut dump: Option<&mut dyn FnMut(&str, usize, *mut c_void, usize) -> Result<()>>,
-                   mut on_logits: Option<&mut dyn FnMut(usize, &[f32]) -> Result<()>>) -> Result<()> {
-        let pb = self.pb.as_ref().context("model built without prefill buffers (ub = 0)")?;
-        if toks.is_empty() { bail!("empty prompt"); }
-        if self.mtp.is_some() { bail!("--mtp needs the batched prefill (not XTX_Q4_PREFILL=layer)"); }
-        let b = &self.b;
-        let mut pos0 = self.pos(h)?;
-        if pos0 + toks.len() > self.ctx { bail!("prompt of {} tokens at position {pos0} exceeds ctx {}", toks.len(), self.ctx); }
-        let _ph = prof::phase("prefill");
-        let mut seq: Vec<i32> = hist.to_vec();
-        let nl = self.hp.n_layer();
-        let mut done = 0;
-        for chunk in toks.chunks(pb.n) {
-            let u = chunk.len();
-            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
-            self.ensure_pages(h, 0, pos0 + u)?;
-            h.sync()?;
-            h.h2d(&pb.tok, &chunk.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
-            h.h2d(&pb.pos, &(0..u).flat_map(|i| ((pos0 + i) as i32).to_le_bytes()).collect::<Vec<u8>>())?;
-            let start = seq.len();
-            seq.extend_from_slice(chunk);
-            if let Some(gt) = &self.ple {
-                let t0 = std::time::Instant::now();
-                let mut rows = vec![0u8; u * 16 * PLE_ROW];
-                for i in 0..u { gt.gather(&self.hp, &seq[..start + i + 1], &mut rows[i * 16 * PLE_ROW..(i + 1) * 16 * PLE_ROW])?; }
-                prof::host_ms("ple_gather_prefill", t0.elapsed().as_secs_f64() * 1e3);
-                h.h2d(&pb.rows, &rows)?;
-            }
-            let rt = |i: usize| p(pb.r.ptr, i * sz(HD));
-            {
-                let base = self.block(h, nl + 1)?;
-                let _o = prof::op(|| Op::new("embed").tok(u));
-                for i in 0..u {
-                    self.run(h, &self.k.embed, (1, 1, 1), 64, &mut Args::new().ptr(p(base, self.embd.off)).ptr(p(pb.tok.ptr, i * 4)).ptr(rt(i)).i32(self.hp.n_vocab as i32).buf(&b.err))?;
-                }
-                if let Some(f) = dump.as_mut() { for i in 0..u { f("hc_init", done + i, rt(i), HD)?; } }
-            }
-            // the pending MoE output of each token lives in b.y only between two layers of the same token, so the
-            // layer-major order keeps it per token: y / wts / li_f saved and restored around each token's layer call
-            let ysz = 9 * D * 4 + 9 * 4 + 264 * 4;
-            let ysave = h.alloc(u * ysz)?;
-            for (ri, &il) in self.run_layers.iter().enumerate() {
-                for i in 0..u {
-                    self.qsa_short.set(self.qsa && pos0 + i <= QSA_SHORT_MAX && !no_short());
-                    if ri > 0 { self.restore_pending(h, p(ysave.ptr, i * ysz))?; }
-                    let ple_dbg = dump.is_some();
-                    let mut dd = |name: String, ptr: *mut c_void, n: usize| -> Result<()> { if let Some(f) = dump.as_mut() { f(&name, done + i, ptr, n) } else { Ok(()) } };
-                    self.layer(h, il, rt(i), p(pb.pos.ptr, i * 4), if ri > 0 { Some(self.run_layers[ri - 1]) } else { None }, p(pb.rows.ptr, i * 16 * PLE_ROW), ple_dbg, &mut dd)?;
-                    self.save_pending(h, p(ysave.ptr, i * ysz))?;
-                }
-            }
-            // head: last token always (decode continues from it); every token if logits are wanted
-            let pend = !self.run_layers.is_empty();
-            for i in 0..u {
-                let last = done + i + 1 == toks.len();
-                if !last && ((on_logits.is_none() && dump.is_none()) || done + i < self.logits_from.get()) { continue; }
-                if pend { self.restore_pending(h, p(ysave.ptr, i * ysz))?; }
-                let mut dd = |name: String, ptr: *mut c_void, n: usize| -> Result<()> { if let Some(f) = dump.as_mut() { f(&name, done + i, ptr, n) } else { Ok(()) } };
-                self.head(h, rt(i), pend, &mut dd)?;
-                if let Some(f) = on_logits.as_mut() { h.sync()?; f(done + i, &self.logits(h)?)?; }
-                if last {
-                    // decode continues from the last token's state; b.r = its residual (for dumps / debugging)
-                    h.sync()?;
-                    h.d2d_raw(b.r.ptr, rt(i), sz(HD))?;
-                    h.h2d(&b.pos, &((pos0 + i) as i32).to_le_bytes())?;
-                    self.sample(h)?;
-                }
-            }
-            h.sync()?;
-            h.free(ysave)?;
-            pos0 += u;
-            done += u;
-        }
-        Ok(())
+        self.pb.as_ref().context("model built without prefill buffers (ub = 0)")?;
+        self.prefill_b(h, hist, toks, dump, on_logits)
     }
 
     /// Batched (GEMM) prefill of `toks` at the current position, chunked by the ubatch size (docs/QWEN4.md Q5): per
@@ -2391,20 +2309,6 @@ impl<'g> Q4<'g> {
         if want_last_logits { Ok(Some(self.host_tok())) } else { Ok(None) }
     }
 
-    fn save_pending(&self, h: &Hip, dst: *mut c_void) -> Result<()> {
-        let b = &self.b;
-        self.launches.set(self.launches.get() + 3);
-        crate::q4model::d2d_async(h, dst, b.y.ptr, 9 * D * 4)?;
-        crate::q4model::d2d_async(h, p(dst, 9 * D * 4), b.wts.ptr, 9 * 4)?;
-        crate::q4model::d2d_async(h, p(dst, 9 * D * 4 + 36), b.li_f.ptr, 264 * 4)
-    }
-    fn restore_pending(&self, h: &Hip, src: *mut c_void) -> Result<()> {
-        let b = &self.b;
-        self.launches.set(self.launches.get() + 3);
-        crate::q4model::d2d_async(h, b.y.ptr, src, 9 * D * 4)?;
-        crate::q4model::d2d_async(h, b.wts.ptr, p(src, 9 * D * 4), 9 * 4)?;
-        crate::q4model::d2d_async(h, b.li_f.ptr, p(src, 9 * D * 4 + 36), 264 * 4)
-    }
     pub fn pos(&self, h: &Hip) -> Result<usize> { h.sync()?; Ok(self.read_i32(h, "pos")? as usize) }
 
     /// Benchmark helper (decode-bench --fill-depth): SYNTHETIC context of d cells for depth timing: the attention K / V
@@ -2487,9 +2391,6 @@ impl<'g> Q4<'g> {
 pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").map(|v| v.parse().unwrap_or(usize::MAX)).unwrap_or(2048)) }
 /// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
 pub fn no_short() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SHORT").map(|v| v == "0").unwrap_or(false)) }
-
-/// asynchronous device-to-device copy on the model stream (hipMemcpyAsync kind 3)
-pub fn d2d_async(h: &Hip, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> { h.d2d_async(dst, src, bytes) }
 
 /// profiler: weight bytes of a matrix (one expert slot for expert tensors)
 fn wbytes(m: &Mat) -> u64 {
