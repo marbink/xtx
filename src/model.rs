@@ -25,15 +25,9 @@ pub(crate) fn ic_groups() -> String {
     }
 }
 
-/// Legacy switch: XTX_NT=1 = every main-model GEMV (layers + LM head) non-temporal.
-pub(crate) fn nt_legacy() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_NT").map(|v| v == "1").unwrap_or(false))
-}
-
 /// XTX_IC GEMV groups: wproj, wout, wexp, w (the three), head (the main LM head).
 pub(crate) fn role_nt(group: &str) -> bool {
-    nt_legacy() || ic_nt(group) || (group != "head" && ic_nt("w"))
+    ic_nt(group) || (group != "head" && ic_nt("w"))
 }
 
 /// Sets QKernels::ntrole for one GEMV call site (effective only inside an NtOn region = the main model), restores it.

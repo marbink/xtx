@@ -5,8 +5,8 @@
 #   Recommended (best measured, README "Recommended configuration"):
 #     XTX_DRAFT_VOCAB=32768 XTX_DRAFT_VOCAB_FILE=none tools/xtx_serve.sh
 #                                           = MTP 3, f16 KV, adaptive 32k draft head learned online from a cold start,
-#                                           counts persisted under XTX_DRAFT_STATE_DIR; leave XTX_IC, XTX_NT and
-#                                           XTX_PREFETCH unset (the default Infinity Cache policy is the measured best)
+#                                           counts persisted under XTX_DRAFT_STATE_DIR; leave XTX_IC and XTX_PREFETCH
+#                                           unset (the default Infinity Cache policy is the measured best)
 #   XTX_DETACH=1 XTX_NAME=xtx XTX_PORT=8080 tools/xtx_serve.sh [extra xtx flags]   detached container (docker logs NAME)
 #   XTX_MTP=N                               MTP draft tokens per round (default 3; 0 = plain decoding)
 #   XTX_KV=q8_0 tools/xtx_serve.sh          KV cache type for K and V (-ctk/-ctv, default f16; q8_0 = llama.cpp q8_0 blocks
