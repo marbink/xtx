@@ -226,7 +226,7 @@ impl QKernels {
     }
     /// Routed-expert GEMV (expert slots, `a.ids`) and the shared-expert dense GEMV over `nb` tokens (`qb`, wb: kb x nrowsb,
     /// token b: xqb + b*xtok, yb + b*ytok) in ONE launch when a fused kernel exists for the pair of default configurations
-    /// (kernels/gemv.hip gemvfu*), else two launches; bit-identical either way. XTX_NOFUSE=1 forces two launches.
+    /// (kernels/gemv.hip gemvfu*), else two launches; bit-identical either way.
     /// Returns the number of launches.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_moe_shared(&self, h: &Hip, qa: QType, a: &GemvArgs, xqa: *mut c_void, xda: *mut c_void, ya: *mut c_void, xsha: u32,
@@ -235,8 +235,8 @@ impl QKernels {
         let ca = Self::default_cfg(qa, a.k);
         let cb = Self::fused_cfg_b(qb, Self::default_cfg(qb, kb), ca);
         // Opt 4: routed experts deduplicated across the nb tokens (verify batches; slots = 8 per token)
-        let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null() && !opt4_off();
-        let fusable = nb <= 8 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse();
+        let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null();
+        let fusable = nb <= 8 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10;
         let name = format!("gemvf{}{nb}_{}__{}", if dd { "d" } else { "u" }, Self::kernel_name(qa, ca).trim_start_matches("gemv_"),
                            Self::kernel_name(qb, cb).trim_start_matches("gemv_"));
         let kern = if fusable { self.gemv_kernel(h, &name) } else { None };
@@ -267,8 +267,8 @@ impl QKernels {
                                cnt: *mut c_void) -> Result<Option<usize>> {   // cnt: (nslots + 1) x 16 zeroed counters
         let ca = Self::default_cfg(qa, a.k);
         let cb = Self::fused_cfg_b(qb, Self::default_cfg(qb, kb), ca);
-        let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null() && !opt4_off();
-        let fusable = nb <= 8 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && !nofuse() && a.nrows == 1024 && nrowsb == 1024
+        let dd = nb >= 2 && a.nslots == 8 * nb && !a.ids.is_null();
+        let fusable = nb <= 8 && (qb != QType::Q8_0 || moefuse()) && ca.1 == cb.1 && ca.2 % 100 < 10 && cb.2 % 100 < 10 && a.nrows == 1024 && nrowsb == 1024
             && ytok == 1024 && a.nslots <= 64 && !a.ids.is_null();
         if !fusable { return Ok(None); }
         let name = format!("gemvfa{}{nb}_{}__{}", if dd { "d" } else { "u" }, Self::kernel_name(qa, ca).trim_start_matches("gemv_"),
@@ -334,8 +334,5 @@ impl QKernels {
 }
 
 pub fn null() -> *mut c_void { null_mut() }
-/// Opt 4 same-binary A/B: XTX_OPT4_OFF=1 runs the verify MoE as 8*B independent expert slots (results identical)
-pub fn opt4_off() -> bool { std::env::var("XTX_OPT4_OFF").map(|v| v == "1").unwrap_or(false) }
 /// Qwen4 routed + shared-expert (Q8_0) gate/up + swiglu and down in one launch each (default on; XTX_Q4_MOEFUSE=0: separate launches)
 pub fn moefuse() -> bool { std::env::var("XTX_Q4_MOEFUSE").map(|v| v != "0").unwrap_or(true) }
-fn nofuse() -> bool { std::env::var("XTX_NOFUSE").map(|v| v == "1").unwrap_or(false) }
