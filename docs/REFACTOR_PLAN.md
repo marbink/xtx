@@ -465,13 +465,30 @@ Effort: agent working days, including the gate runs. Risk: L/M/H for the Qwen4 p
 
 #### P1 — dead code and hygiene (2 to 3 days, one GPU window)
 
-- [ ] **1.1** Remove the 28 dead `model.h` kernels and the dead prefill kernels (list in 1.5). Keep every device function
+Status (branch `p1-dead-code`, 2026-12-19): steps 1.1, 1.2, 1.3 and 1.5 are done with CPU evidence only (G0 per commit:
+build, no cargo warning, Tier 0, kernel code hash identical for every remaining kernel, layout identical, no removed kernel
+in any launch-trace reference). **The GPU gates (G1/G2: identity, all trace runs, KL, profile, MTP suite, full A/B against
+`out/p0tree` = `51c1412`) are pending** (window script `out/window_p1.sh`, local). Step 1.4 is not started (not bit-exact).
+- 1.1: 61 kernels removed in total: the 38 `model.h` kernels of the list (the list has 18 names plus the 20
+  `norm_router_*` kernels: 38, not 28), the 14 prefill kernels of the list, and 7 more that a format-aware scan of all
+  string literals and `format!` strings of `src/` found unreferenced (`attn_acc`, `kv_deq`, `attn_merge_b`, `gdn_conv_b`,
+  `gdn_prep_b`, `gdn_out_b`, `q4b_idx_score3`). 1.3 removed 2 more (`q4b_idx_score`, `q4b_mix`).
+  `tools/ref/kernel_resources.json` is rewritten without them (2284 kernels).
+- 1.2: `kernels/lib/wave.h`, `kernels/gdn.h`, `kernels/sample.h`; `model.h` includes them at the old places, so the
+  translation unit of `q4.hip` has the same code in the same order.
+- 1.3: removed `XTX_Q4_FUSE`, `XTX_Q4_HCPF` (+ `q4b_mix`), `XTX_Q4_IDXT` (+ `q4b_idx_score`), `XTX_Q4_PREFILL=layer`
+  (+ `Q4::prefill_layer`), `XTX_NOFUSE`, `XTX_OPT4_OFF`, `XTX_NT`. Kept: `XTX_Q4_SELATT_DEC`, the non-WY GDN scan and all
+  tuning knobs.
+- 1.5: also `XTX_Q4_MODEL` is now set in `tools/env.sh`. Not done: the 59 references to `docs/QWEN4.md` (not in this
+  repository) in comments.
+
+- [x] **1.1** Remove the 28 dead `model.h` kernels and the dead prefill kernels (list in 1.5). Keep every device function
   that a live kernel uses. *Exit:* code hash identical for every remaining kernel. The removed kernels show as "removed"
   in the resource report (WARN: expected). Trace identical. 0.5 d, L. If a removed kernel is looked up at load, `Q4::new`
   fails at once, and Tier 2 catches that.
-- [ ] **1.2** Split `model.h` into `lib/wave.h` (helpers), the sampler part and the GDN part. `q4.hip` includes all three,
+- [x] **1.2** Split `model.h` into `lib/wave.h` (helpers), the sampler part and the GDN part. `q4.hip` includes all three,
   so the code object is unchanged in content. *Exit:* code hash identical. 0.5 d, L.
-- [ ] **1.3** (Decision D3) Remove the legacy environment branches that the user approves (candidates in 1.5), each with
+- [x] **1.3** (Decision D3) Remove the legacy environment branches that the user approves (candidates in 1.5), each with
   its switch, in one commit per switch family. Default paths are not touched, so the trace stays identical. Kernels used
   only by a removed branch go too. 1 d, L-M (the risk is removing a branch that is the default in a hidden combination:
   the trace and the identity gate catch it).
@@ -480,7 +497,7 @@ Effort: agent working days, including the gate runs. Risk: L/M/H for the Qwen4 p
   that is rendered with the wrong template today. It changes acceptance, never the output. Measure with `mtp_gate` (tf mode
   shows no change; server `a3` acceptance may move). Fix `/apply-template` (`server.rs:222`) in a separate commit (endpoint
   behaviour change, server check). 0.5 d, M.
-- [ ] **1.5** `Cargo.toml` description, the `tools/env.sh` `XTX_MODEL` default (point to `XTX_Q4_MODEL`). 0.1 d, L.
+- [x] **1.5** `Cargo.toml` description, the `tools/env.sh` `XTX_MODEL` default (point to `XTX_Q4_MODEL`). 0.1 d, L.
 
 #### P2 — move files, extract constants and options (3 to 4.5 days, one or two GPU windows)
 
