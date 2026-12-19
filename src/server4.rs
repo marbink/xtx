@@ -738,6 +738,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 extra: json!({"n_prompt_tokens": p, "n_ctx": m.ctx}) }));
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
+        if crate::trace::on() { crate::trace::request(0); }
         let t0 = Instant::now();
         self.rec = stats::GenRec::default();
         let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
@@ -1325,6 +1326,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         );
         let hits0 = self.cs.hits();
         let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
+        if crate::trace::on() { crate::trace::request(s); }
         let t_req = Instant::now();
         let reused = self.prepare_slot(s, &prompt, l0)?;
         self.cs.requests += 1;

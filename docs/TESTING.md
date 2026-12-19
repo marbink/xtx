@@ -18,7 +18,7 @@ weight-layout check, the model lint and the A/B comparison of two builds.
 | C | Kernel code hash: the instructions of each kernel (and the resources) | `tools/test_all.sh --code-hash` | no | no | 20 s |
 | L | Weight layout: tensor offsets, padding and conversions of the loader plan | `tools/test_all.sh --layout` | no | no (`--model`: yes) | 1 s |
 | N | Model lint: model names and constants outside the model modules (report only) | `tools/test_all.sh --lint` | no | no | 1 s |
-| T | Launch trace: each kernel launch, grid, block, LDS, arguments | `tools/test_all.sh --trace` | yes, full | yes | 1.5 min |
+| T | Launch trace: each kernel launch, grid, block, LDS, arguments | `tools/test_all.sh --trace` (run `decode`; all runs: `tools/trace_gate.sh check --runs all`) | yes, full | yes | 1.5 min (all runs: 12 min) |
 | A/B | Speed and logits of two builds, measured alternately | `tools/ab_compare.sh --ref-tree DIR` | yes, full | yes | 6 min (quick) |
 | MTP | Speculative decoding: verify rows, acceptance, round time, server identity | `tools/test_all.sh --mtp` | yes, full | yes | 30 to 55 min |
 
@@ -324,6 +324,14 @@ prompts at temperature 0, with `max_tokens` 96:
 | off3: `--spec-type none`, `-np 3` | sequential, 3 concurrent |
 | on3: draft-mtp, `-np 3` | sequential, 3 concurrent |
 
+Options for the launch trace (`tools/trace_gate.sh --runs server` uses them):
+
+- `--servers LIST`: start only these servers (for example `"off1 on1"`). Without `off1`, the tool does not compare the
+  outputs.
+- `--trace`: each server writes a launch trace to `OUT/<server>.trace.txt` (OUT must be in the tree). Only the sequential
+  passes run, because the order of concurrent requests depends on the timing. Before the tool stops a server, it waits
+  until the trace file does not grow for 3 s (the engine can save the prompt cache after the last response).
+
 All passes must give the outputs of off1: content, reasoning and tool calls. A build that serves only one slot skips
 `-np 3` and the tool writes a note. The prompt cache is on, so the later passes also test the cache restore with
 speculative decoding.
@@ -408,7 +416,7 @@ gates show only the result. The checks in this section show what runs on the GPU
 | Check | Question | Command | GPU | Time |
 |---|---|---|---|---|
 | Identity gate | Is the greedy output identical? | `tools/ident_gate.sh` | yes, full | 5 min |
-| Launch trace | Is the GPU work identical (kernels, order, grids, blocks, LDS, arguments, copies, synchronisations)? | `tools/trace_gate.sh check` | yes, full | 1.5 min |
+| Launch trace | Is the GPU work identical (kernels, order, grids, blocks, LDS, arguments, copies, synchronisations)? | `tools/trace_gate.sh check [--runs all]` | yes, full | 1.5 min (all runs: 12 min) |
 | Kernel resources | Did the code of a kernel get more registers, scratch, spills or less occupancy? | `tools/kernel_resources.py check` | no | 1 s |
 | Kernel code hash | Are the instructions of each kernel identical? | `tools/kernel_resources.py check --code` (dev container) | no | 20 s |
 | Weight layout | Does the loader put each weight at the same offset, with the same padding and conversion? | `tools/layout_hash.py check` | no | 1 s |
@@ -426,7 +434,9 @@ Do these steps after each step of the refactor. Stop at the first failure and fi
    IDENTICAL". The lint counts must not increase in a generic file.
 4. Stop the service that holds the GPU.
 5. Identity gate: `tools/ident_gate.sh` (or `--quick`, run A only, 2.5 min).
-6. Launch trace: `tools/trace_gate.sh check`. The result must be "TRACE IDENTICAL".
+6. Launch trace: `tools/trace_gate.sh check` (the `decode` run). If the step changes the multi-slot path, the sampler, the
+   n-gram verify, the PLE switch or the server, use `--runs` with the applicable runs (or `--runs all`). The result must
+   be "TRACE GATE PASS" for each run.
 7. Quick A/B: `tools/ab_compare.sh --ref-tree REF_TREE --quick`.
 8. Start the service again.
 
@@ -465,50 +475,100 @@ slot (for example c844031).
 
 Commands:
 
-- `tools/trace_gate.sh capture`: trace this build and write the reference: `tools/ref/launch_trace.json` (the summary:
-  hashes and launches per kernel of each segment and graph, in git) and `out/trace/reference.txt` (the full trace, local).
-- `tools/trace_gate.sh check`: trace this build and compare it with the reference.
+- `tools/trace_gate.sh capture [--runs LIST]`: trace this build and write the reference entry of each run:
+  `tools/ref/launch_trace.json` (the summary: hashes and launches per kernel of each segment and graph, one entry per
+  run, in git) and the full trace (local): `out/trace/reference.txt` for the run `decode`, `out/trace/reference-RUN.txt`
+  for the other runs. The entries of the other runs do not change.
+- `tools/trace_gate.sh check [--runs LIST]`: trace this build and compare it with the reference entry of each run.
 - `tools/trace_gate.sh check --ref-tree DIR`: trace the build in DIR first, then this build, and compare the two.
-- `tools/trace_gate.sh det`: trace this build two times. The two traces must be identical.
-- `python3 tools/trace_compare.py compare A B`: compare two traces or two summaries (no GPU).
+- `tools/trace_gate.sh check --tree DIR`: trace the build in DIR and compare it with the stored reference.
+- `tools/trace_gate.sh det [--runs LIST]`: trace this build two times for each run. The two traces must be identical.
+- `python3 tools/trace_compare.py compare A B [--run NAME]`: compare two traces or two summaries (no GPU).
+- `python3 tools/trace_compare.py runs FILE`: show the entries of a reference file and its size.
 
 The trace is in the engine (`src/trace.rs`). The environment variable `XTX_LAUNCH_TRACE=FILE` starts it. It is off by
-default. When it is off, each hook costs one relaxed atomic load. The trace does not change the GPU work. The trace run
-is one `xtx decode-bench` process: a prompt of 4096 tokens (two prefill chunks of 2048 tokens, `d0` and `d2k`), 32 plain
-decode steps and 32 tokens of MTP2 rounds, KV cache `-ctk f16 -ctv q8_0`.
+default. When it is off, each hook costs one relaxed atomic load. The trace does not change the GPU work.
+
+Trace runs (option `--runs`, a comma-separated list of names or groups; the default is `decode`):
+
+| Run | Process | What it adds |
+|---|---|---|
+| `decode` | `xtx decode-bench`: a prompt of 4096 tokens (two prefill chunks of 2048 tokens, `d0` and `d2k`), 32 plain decode steps and 32 tokens of MTP2 rounds, PLE on | the reference run (the first run of the tool) |
+| `decode-pleoff` | the same with `--ple off` | the decode step as one graph, the layout without PLE |
+| `ngram` | `xtx generate --mtp 2` with the n-gram drafter (`XTX_Q4_NGRAM_GATE=always`), a fixed repeated prompt (`out/trace/ngram_prompt.txt`, the tool writes it), 96 tokens | the verify graphs of forced drafts (1 to 7 drafts) |
+| `batch` | `xtx batch-test -np 3 --mtp 2 --no-sampled`, depths 3072, 1024 and 256 tokens, 32 tokens | the multi-slot graphs (`BatchDecoder`, `BatchSpec`, `*_ms` kernels), greedy |
+| `batch-sampled` | the same with the sampled tests (the seeds are fixed in `batch-test`) | `sample_b`, `mask_logits`, the penalties |
+| `server-off1` | `xtx serve -np 1 --spec-type none`, sequential requests (`tools/mtp_server_check.sh --trace`) | the server path: prompt cache, snapshots, host RAM cache |
+| `server-on1` | `xtx serve -np 1` with draft-mtp (3 drafts, adaptive), sequential requests | the server MTP path, the grammar fix-up, the draft vocabulary |
+
+Groups: `cli` (the five runs before the server runs), `server` (`server-off1`, `server-on1`) and `all`. All runs use
+`-ctk f16 -ctv q8_0`. The server runs send the prompts of the categories in `--server-cats` (default
+`tools,repetitive,multiturn` of `tools/mtp_prompts/prompts.jsonl`: 13 prompts) with `max_tokens` `--server-n` (default
+64). A reference entry of a server run is correct only for the settings of its capture: use the defaults.
+The option `--bench-args` changes only the runs `decode` and `decode-pleoff`. `ENV=VAL` after `--` changes only the
+runs before the server runs.
+
+Time for each traced build: 1.5 min for each of `decode`, `decode-pleoff` and `ngram`; 2 min for each of `batch` and
+`batch-sampled`; approximately 3 min for the two server runs together (the model load is included).
 
 Each line of the trace is one operation, in the order that the host sends it:
 
 | Line | Meaning |
 |---|---|
-| `S label` | segment label of the profiler: `decode step A`, `decode step B`, `q4 mtp2 round`, `prefill ub 2048 d0` |
+| `S label` | segment label of the profiler: `decode step A`, `decode step B`, `q4 mtp2 round`, `batch step`, `prefill ub 2048 d0` |
 | `C id`, `E id n` | start and end of a hipGraph capture (n = recorded operations) |
 | `G id` | replay of graph id |
 | `L kernel gx,gy,gz bx,by,bz lds args` | kernel launch: grid, block, dynamic LDS bytes, one item per argument (`p` = an address) |
 | `M kind bytes` | copy (`h2d`, `d2h`, `d2d`, with `a` = asynchronous) or memset (`set`) |
 | `Y kind` | host synchronisation (`stream`, `device`, `event`) |
+| `R n slot` | start of server request n on a slot (`src/server4.rs`). This is not an operation. It is not in a hash |
 
 The decode steps and the MTP rounds run as hipGraphs. The trace records the launches at capture time. The stream is
 linear, so the capture order is the node order of the graph. The compare tool replaces each `G id` with the operations of
 the graph: this gives the order of execution. Addresses change from run to run, so the trace does not record them. The
-other argument values are recorded.
+other argument values are recorded. The graph captures of the multi-slot path (`BatchDecoder`, `BatchSpec`) and of the
+server use the same hooks (`Hip::begin_capture`, `end_capture`, `graph_launch`), so the trace records them.
 
 The compare tool shows:
 
 - for each segment label: the steady-state instance (the instance with the most repetitions, for example the graph
   replay of a decode step) and, if it changed, the launches per kernel before and after, and each added, removed or
-  moved operation and each changed grid, block, LDS or argument value;
+  moved operation and each changed grid, block, LDS or argument value. The focus labels of the run are first (table
+  `RUN_FOCUS` in `tools/trace_compare.py`, stored in the entry);
 - for each captured graph (in capture order): the same diff of its nodes;
+- for each server request: the number of segment instances of each label (prefill chunks, decode steps, MTP rounds);
 - for the whole run stream: the operation count per kernel before and after.
 
+Compare modes:
+
+| Mode | Runs | The verdict uses |
+|---|---|---|
+| full | `decode`, `decode-pleoff`, `ngram`, `batch`, `batch-sampled` | the graphs (in capture order), the steady-state instance of each label, the per-request counts and the run stream |
+| graphs only | `server-off1`, `server-on1` | the graphs (a different capture order is information) and the per-request segment counts. The segments and the run stream are information |
+
+Why the server runs use the graphs-only mode: `batch-test`, `generate` and `decode-bench` do a fixed sequence of steps,
+and the number of rounds changes only with the tokens. Their traces must be identical (full mode). The server has an
+engine thread that waits for requests with a timeout, and an HTTP thread. With sequential requests and one slot, the
+code does not select a step from a time measurement, but this is not proved. Thus the gate does not use the run stream of
+a server. Use `--graphs-only` to compare all runs in this mode, and `--full` to compare the server runs in full mode.
+`det` always shows the two verdicts when the two traces are different. `check` shows the graphs-only verdict as a note when
+a full comparison fails: "graphs-only comparison IDENTICAL" means that only the number or the order of the instances
+changed.
+
 The full traces stay in `out/trace/` (local, not in git). The reference in `tools/ref/` contains only the summary: the
-hashes and the launches per kernel of each segment and each graph. With the local full trace of the reference, the compare
-tool shows each changed operation. Without it (for example on a different computer), it shows the changed segments and
-graphs, the launches per kernel and the names of the kernels whose launches changed (the summary has a short hash of the
-launches of each kernel). Then use `--ref-tree DIR` for the full diff.
+hashes and the launches per kernel of each segment and each graph (a graph with the same content as an earlier graph
+keeps only a link to it). The file must stay below 200 KB. When a capture makes it larger, the tool removes the
+per-kernel tables of the largest entries other than `decode` (field `compact`: 1 = no per-kernel launch hashes, 2 = no
+per-kernel counts). The hashes and the per-request counts always stay. A file of the first version (one run) is the
+entry `decode`. With the local full trace of the reference, the compare tool shows each changed operation. Without it (for
+example on a different computer), it shows the changed segments and graphs, the launches per kernel and the names of the
+kernels whose launches changed (the summary has a short hash of the launches of each kernel). Then use `--ref-tree DIR`
+for the full diff.
 
 If the trace check fails: the line names the kernel and the segment. A difference only in the run stream (the graphs and
-segments are identical) means a different number of rounds: the numerics changed. Run the identity gate.
+segments are identical) means a different number of rounds: the numerics changed. Run the identity gate. If `det` fails
+for a run in full mode and the graphs-only verdict is IDENTICAL, the step count of that run depends on the timing: add the
+run to `RUN_MODE` in `tools/trace_compare.py` (graphs only) and capture it again.
 
 ### Kernel resources
 
@@ -627,10 +687,23 @@ The total of each variant agrees with the "weights N MB" line of the engine: `ma
 What it proves: the tensor table (names, types, shapes) and the layout rules of the tool give the same offsets, padding,
 conversions and matrix descriptors as the reference. With `--model`, the GGUF on disk has the tensor table of the fixture.
 
-What it does not prove: it does not run the Rust loader. A refactor of the plan code in Rust is checked only when the
-engine writes the same lines and `cmp-dump` compares them (planned: `XTX_LAYOUT_DUMP=FILE`, step 0.4 of
-`docs/REFACTOR_PLAN.md`). Until then, the launch trace and the identity gate are the checks of a loader change. The tool
+What it does not prove: the tool does not run the Rust loader. The layout dump of the engine does (see below). The tool
 does not check the tensor bytes, the activation buffers, the KV cache or the prefill scratch.
+
+Layout dump of the engine (GPU, model): `XTX_LAYOUT_DUMP=FILE` makes `Q4::new_with_slots` (`src/q4model.rs`) write the
+weight plan to FILE in the line format of the tool (`B`, `C`, `H` and `M` lines). The engine writes FILE after the plan is
+complete and before it allocates or uploads a weight. The dump does not change the plan, the uploads or the GPU work. It
+is off by default. Compare the dump with the copy of the plan in the tool:
+
+1. `./run.sh env XTX_LAYOUT_DUMP=/w/out/layout/main.txt target/release/xtx decode-bench "$XTX_Q4_MODEL" --ctx 8192
+   --budget-mb 1 --ple on --mtp 2 --tokens-file /w/out/q6w/ids128k.txt --prompt-len 4096 --ub 2048 -ctk f16 -ctv q8_0`.
+   With `--budget-mb 1` the command stops after the dump ("needs ~N MB > budget 1 MB": expected), so it takes
+   approximately 20 s and it uses almost no VRAM. Use `--ple off` for the variant `no_ple`, and no `--mtp` for `no_mtp`.
+2. `python3 tools/layout_hash.py cmp-dump out/layout/main.txt [--variant NAME]`. The result must be "WEIGHT LAYOUT DUMP
+   IDENTICAL". A FAIL line gives the line number, the block and the two lines.
+
+A Tier 0 test (`layout_dump_lines_match_layout_hash_py` in `src/q4model.rs`) checks the dump lines of each plan function on
+a small synthetic GGUF against the output of the tool.
 
 ### Model lint
 
@@ -700,7 +773,7 @@ The result goes to `out/ab/<date>/` (`table.txt`, logs, `perf.json` of each buil
 | `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
 | `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |
 | `tools/ref/prof_baseline.json` | `tools/prof_gate.sh --write-baseline` | GPU time per group |
-| `tools/ref/launch_trace.json` | `tools/trace_gate.sh capture` | launch trace summary (the full trace is local: `out/trace/reference.txt`) |
+| `tools/ref/launch_trace.json` | `tools/trace_gate.sh capture [--runs LIST]` | launch trace summary, one entry per trace run (the full traces are local: `out/trace/reference.txt`, `out/trace/reference-RUN.txt`) |
 | `tools/ref/kernel_resources.json` | `tools/kernel_resources.py write-baseline` | resources and code hash of each kernel (one line per kernel) |
 | `tools/ref/weight_layout.json` | `tools/layout_hash.py write-baseline` | weight-layout hash of each loader configuration, block hashes of `main` |
 | `tools/ref/model_lint.txt` | `tools/model_lint.sh --write-baseline` | model lint counts of each scanned file |

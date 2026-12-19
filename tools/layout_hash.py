@@ -353,7 +353,9 @@ def main():
             want = layout_lines(build(m, VARIANTS[v])[0])
             got = [ln.rstrip("\n") for ln in open(a[1]) if ln.strip() and not ln.startswith("#")]
             for i, (x, y) in enumerate(zip(want, got)):
-                if x != y: print(f"FAIL  line {i + 1}: expected '{x}', dump has '{y}'"); return 1
+                if x != y:
+                    blk = next((w for w in reversed(want[:i + 1]) if w.startswith("B ")), "?")
+                    print(f"FAIL  line {i + 1} (block '{blk}'): expected '{x}', dump has '{y}'"); return 1
             if len(want) != len(got): print(f"FAIL  {len(want)} expected lines, the dump has {len(got)}"); return 1
             print(f"WEIGHT LAYOUT DUMP IDENTICAL ({len(want)} lines, variant {v}, hash {h16(want)})"); return 0
         r = report(m)

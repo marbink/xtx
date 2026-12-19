@@ -14,6 +14,8 @@
 //!                                deterministic and are not recorded), else the decimal slot value
 //!   M kind bytes                 copy (h2d, d2h, d2d; suffix a = asynchronous on the stream) or memset (set)
 //!   Y kind                       host synchronisation (stream, device, event)
+//!   R n slot                     start of server request n (1, 2, ... per process) on slot (src/server4.rs); not a GPU
+//!                                operation: the compare tool splits the run stream into requests at these lines
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -23,6 +25,7 @@ use std::sync::Mutex;
 static ON: AtomicBool = AtomicBool::new(false);
 static OUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static NEXT_GRAPH: AtomicU32 = AtomicU32::new(1);
+static NEXT_REQ: AtomicU32 = AtomicU32::new(1);
 /// (capture id, recorded nodes) of the open capture; id 0 = none
 static CAP: Mutex<(u32, u32)> = Mutex::new((0, 0));
 
@@ -81,6 +84,11 @@ pub fn capture_end() -> u32 {
     id
 }
 pub fn graph_launch(id: u32) { emit(&format!("G {id}\n"), false); }
+/// start of a server request on `slot` (before its prompt-cache restore and prefill)
+pub fn request(slot: usize) {
+    let n = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
+    emit(&format!("R {n} {slot}\n"), false);
+}
 
 #[cfg(test)]
 mod tests {
@@ -102,11 +110,12 @@ mod tests {
         super::mem("d2da", 16);
         let id = super::capture_end();
         super::graph_launch(id);
+        super::request(2);
         let t = std::fs::read_to_string(&p).unwrap();
         std::env::remove_var("XTX_LAUNCH_TRACE");
         let _ = std::fs::remove_file(&p);
         let want = format!("# xtx launch trace v1\nS prefill ub 2048 d0\nL k_a 2,1,1 256,1,1 1024 p,2048,4294967295,0\nY device\nC {id}\n\
-                            S decode step A\nL k_b 1,1,1 64,1,1 0 p,2048\nM d2da 16\nE {id} 2\nG {id}\n");
+                            S decode step A\nL k_b 1,1,1 64,1,1 0 p,2048\nM d2da 16\nE {id} 2\nG {id}\nR 1 2\n");
         assert_eq!(t, want);
     }
 }

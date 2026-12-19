@@ -40,9 +40,37 @@ fn sz(n: usize) -> usize { n * 4 }
 pub struct Mat { off: usize, q: Option<QType>, k: usize, nrows: usize, estride: usize }
 
 /// host -> device copies of one block: (dst offset, tensor index, byte offset in the tensor, length); host: converted
-/// tensors (dst offset, bytes)
+/// tensors (dst offset, bytes); dump: the weight-layout dump lines (XTX_LAYOUT_DUMP; None = off, the default): the H and M
+/// lines, each with the number of copies recorded before it
 #[derive(Default)]
-struct Plan { bytes: usize, copies: Vec<(usize, usize, usize, usize)>, host: Vec<(usize, Vec<u8>)> }
+struct Plan { bytes: usize, copies: Vec<(usize, usize, usize, usize)>, host: Vec<(usize, Vec<u8>)>, dump: Option<Vec<(usize, String)>> }
+
+/// XTX_LAYOUT_DUMP=FILE (docs/TESTING.md "Weight layout"): Q4::new_with_slots writes the weight plan to FILE in the line
+/// format of tools/layout_hash.py (cmp-dump compares it). Off by default; it runs once at load time, before any weight is
+/// allocated or uploaded, and it does not change the plan, the uploads or the GPU work.
+fn layout_dump_path() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("XTX_LAYOUT_DUMP").ok().filter(|v| !v.is_empty())).as_deref()
+}
+
+/// the layout lines of tools/layout_hash.py for the plans in block order (layers 0..nl, LM head, token embedding, MTP
+/// block): `B index label bytes`, then the block's lines in plan order: `C offset tensor offset_in_tensor length` (from the
+/// copies that the upload uses), `H offset conversion tensors length`, `M role offset type row_length rows expert_stride`.
+/// Offsets are inside the block; the GGUF file positions are not used.
+fn layout_lines(g: &Gguf, plans: &[Plan], nl: usize) -> Vec<String> {
+    let mut out = vec![];
+    for (i, pl) in plans.iter().enumerate() {
+        let label = if i < nl { format!("layer_{i}") } else if i == nl { "head".into() } else if i == nl + 1 { "token_embd".into() } else { format!("mtp_{nl}") };
+        out.push(format!("B {i} {label} {}", pl.bytes));
+        let notes = pl.dump.as_deref().unwrap_or(&[]);
+        let mut k = 0;
+        for j in 0..=pl.copies.len() {
+            while k < notes.len() && notes[k].0 == j { out.push(notes[k].1.clone()); k += 1; }
+            if let Some(&(dst, ti, so, len)) = pl.copies.get(j) { out.push(format!("C {dst} {} {so} {len}", g.tensors[ti].name)); }
+        }
+    }
+    out
+}
 
 fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();
@@ -100,6 +128,13 @@ fn quant_q8_0(x: &[f32]) -> Vec<u8> {
 }
 
 impl Plan {
+    /// an empty plan; it records the layout-dump lines when XTX_LAYOUT_DUMP is set
+    fn new() -> Self { Plan { dump: layout_dump_path().map(|_| Vec::new()), ..Plan::default() } }
+    /// layout dump only (off: nothing): an H or M line after the copies recorded so far
+    fn note(&mut self, line: impl FnOnce() -> String) { if let Some(d) = self.dump.as_mut() { d.push((self.copies.len(), line())); } }
+    fn note_mat(&mut self, role: &str, m: &Mat) {
+        self.note(|| format!("M {role} {} {} {} {} {}", m.off, m.q.map(|q| format!("{q:?}")).unwrap_or_else(|| "-".into()), m.k, m.nrows, m.estride));
+    }
     /// a Q4_K matrix requantised to Q8_0 on the host (dequantised exactly, then ggml's Q8_0 rounding), placed with room
     /// for `room` rows; returns the matrix and the max |Q8_0 - Q4_K| over the tensor relative to its max |value|
     fn rows_q8(&mut self, g: &Gguf, name: &str, room: usize) -> Result<(Mat, f32)> {
@@ -117,8 +152,12 @@ impl Plan {
         let err = x.iter().zip(&back).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / amax.max(1e-30);
         let rb = k / 32 * 34;
         let off = self.place(rb * room.max(n));
+        let qlen = q.len();
         self.host.push((off, q));
-        Ok((Mat { off, q: Some(QType::Q8_0), k, nrows: n, estride: 0, ..Mat::default() }, err))
+        self.note(|| format!("H {off} q4k_to_q8_0 {name} {qlen}"));
+        let mat = Mat { off, q: Some(QType::Q8_0), k, nrows: n, estride: 0, ..Mat::default() };
+        self.note_mat(&format!("{name}#q8"), &mat);
+        Ok((mat, err))
     }
 
     /// F32 rows of several tensors rounded to BF16 (round to nearest even) on the host (XTX_Q4_ROUTER_BF16)
@@ -140,8 +179,12 @@ impl Plan {
         }
         if std::env::var("XTX_Q4_ROUTER_BF16_LOG").is_ok() { eprintln!("router BF16: {} of {} values change", changed, out.len() / 2); }
         let off = self.place(out.len());
+        let len = out.len();
         self.host.push((off, out));
-        Ok(Mat { off, q: Some(QType::BF16), k, nrows, estride: 0, ..Mat::default() })
+        self.note(|| format!("H {off} f32_to_bf16 {} {len}", names.join("+")));
+        let mat = Mat { off, q: Some(QType::BF16), k, nrows, estride: 0, ..Mat::default() };
+        self.note_mat(&format!("{}#bf16", names[0]), &mat);
+        Ok(mat)
     }
     fn place(&mut self, len: usize) -> usize { let o = self.bytes.div_ceil(256) * 256; self.bytes = o + len; o }
     fn rows(&mut self, g: &Gguf, names: &[String]) -> Result<Mat> {
@@ -156,7 +199,9 @@ impl Plan {
             o += t.n_bytes() as usize;
         }
         let nrows = ts.iter().map(|t| t.dims.get(1).copied().unwrap_or(1) as usize).sum();
-        Ok(Mat { off, q: Some(q), k, nrows, estride: 0 })
+        let mat = Mat { off, q: Some(q), k, nrows, estride: 0 };
+        self.note_mat(&names[0], &mat);
+        Ok(mat)
     }
     fn experts(&mut self, g: &Gguf, names: &[String]) -> Result<Mat> {
         let ts: Vec<_> = names.iter().map(|n| g.tensor(n)).collect::<Result<_>>()?;
@@ -168,7 +213,9 @@ impl Plan {
         for e in 0..ne {
             for (j, n) in names.iter().enumerate() { self.copies.push((off + (e * ts.len() + j) * eb, g.index[n.as_str()], e * eb, eb)); }
         }
-        Ok(Mat { off, q: Some(t0.qtype), k: t0.dims[0] as usize, nrows: t0.dims[1] as usize * ts.len(), estride: eb * ts.len() })
+        let mat = Mat { off, q: Some(t0.qtype), k: t0.dims[0] as usize, nrows: t0.dims[1] as usize * ts.len(), estride: eb * ts.len() };
+        self.note_mat(&names[0], &mat);
+        Ok(mat)
     }
     fn raw(&mut self, g: &Gguf, name: &str) -> Result<usize> { Ok(self.rows(g, &[name.to_string()])?.off) }
     /// the rows [half, n) then [0, half) of a 2-D tensor (beta | alpha -> alpha | beta), placed in room for `room` rows
@@ -181,7 +228,9 @@ impl Plan {
         let ti = g.index[name];
         self.copies.push((off, ti, half * rb, (n - half) * rb));
         self.copies.push((off + (n - half) * rb, ti, 0, half * rb));
-        Ok(Mat { off, q: Some(t.qtype), k: t.dims[0] as usize, nrows: room, estride: 0, ..Mat::default() })
+        let mat = Mat { off, q: Some(t.qtype), k: t.dims[0] as usize, nrows: room, estride: 0, ..Mat::default() };
+        self.note_mat(&format!("{name}#swapped"), &mat);
+        Ok(mat)
     }
 }
 
@@ -667,7 +716,7 @@ impl<'g> Q4<'g> {
         if mtp && hp.n_nextn != 1 { bail!("--mtp: the model has no MTP block (nextn_predict_layers = {})", hp.n_nextn); }
         for il in 0..nl + mtp as usize {
             let n = |s: &str| format!("blk.{il}.{s}");
-            let mut pl = Plan::default();
+            let mut pl = Plan::new();
             let attn = !hp.recurrent[il];
             let q8 = il == nl && mtp_q8;
             let mix_a = if q8 { mixer_q8(&mut pl, &n("hc_attn_norm.weight"), &n("hc_attn_down_inject.weight"), &n("hc_attn_up.weight"))? }
@@ -721,7 +770,7 @@ impl<'g> Q4<'g> {
             } else { plans.push(pl); }
             layers.push(ly);
         }
-        let mut hpl = Plan::default();
+        let mut hpl = Plan::new();
         let head_mix = mixer(&mut hpl, "output_hc_norm.weight", &["output_hc_down.weight".to_string()], "output_hc_up.weight")?;
         let mut head = hpl.rows(g, &["output.weight".to_string()])?;
         // XTX_Q4_TEST_VOCAB=V (tests only): keep the first V LM-head rows (logits / argmax over V tokens), so that a
@@ -734,11 +783,17 @@ impl<'g> Q4<'g> {
             head.nrows = v;
             println!("q4: XTX_Q4_TEST_VOCAB={v}: LM head truncated to the first {v} rows (TEST MODE, not the real model)");
         }
-        let mut ep = Plan::default();
+        let mut ep = Plan::new();
         let embd = ep.rows(g, &["token_embd.weight".to_string()])?;
         plans.push(hpl);
         plans.push(ep);
         let mtpw = match mtp_plan { Some((pl, w)) => { plans.push(pl); Some(w) } None => None };
+        if let Some(path) = layout_dump_path() {
+            let lines = layout_lines(g, &plans, nl);
+            std::fs::write(path, format!("# xtx weight layout dump v1 (tools/layout_hash.py cmp-dump)\n{}\n", lines.join("\n")))
+                .with_context(|| format!("XTX_LAYOUT_DUMP={path}"))?;
+            println!("q4: weight layout dump: {} blocks, {} lines -> {path}", plans.len(), lines.len());
+        }
         let (n_gdn, n_attn) = (ngdn, nkv);
         // VRAM plan
         let used: Vec<usize> = run_layers.iter().copied().chain([nl, nl + 1]).chain(if mtp { Some(nl + 2) } else { None }).collect();
@@ -2536,5 +2591,56 @@ impl Decoder {
     pub fn destroy(self, h: &Hip) -> Result<()> {
         for g in self.ga.into_iter().chain(self.gb).flatten() { h.graph_destroy(g)?; }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod layout_dump_tests {
+    use super::{layout_lines, Plan};
+    use crate::gguf::Gguf;
+    use crate::testsuite::util::{GgufWriter, TempDir};
+
+    /// XTX_LAYOUT_DUMP lines of the plan methods (no GPU, synthetic GGUF). The expected lines are the output of the copy of
+    /// the plan in tools/layout_hash.py (class Plan) for the same tensor table and the same calls, so `cmp-dump` accepts them.
+    #[test]
+    fn layout_dump_lines_match_layout_hash_py() {
+        let d = TempDir::new("layout-dump");
+        GgufWriter::new()
+            .tensor("n.weight", &[5], 0, vec![0; 20])
+            .tensor("a.weight", &[32, 3], 8, vec![0; 3 * 34]).tensor("b.weight", &[32, 2], 8, vec![0; 2 * 34])
+            .tensor("g_exps.weight", &[32, 2, 3], 8, vec![0; 6 * 34]).tensor("u_exps.weight", &[32, 2, 3], 8, vec![0; 6 * 34])
+            .tensor("q4k.weight", &[256, 2], 12, vec![0; 2 * 144])
+            .tensor("r1.weight", &[32, 2], 0, vec![0; 64 * 4]).tensor("r2.weight", &[32], 0, vec![0; 32 * 4])
+            .tensor("ba.weight", &[32, 64], 8, vec![0; 64 * 34])
+            .write(&d.path("m.gguf"));
+        let g = Gguf::open(&d.s("m.gguf")).unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let run = |dump: bool| -> (Plan, Vec<String>) {
+            let mut p = Plan { dump: if dump { Some(vec![]) } else { None }, ..Plan::default() };
+            p.raw(&g, "n.weight").unwrap();
+            p.rows(&g, &s(&["a.weight", "b.weight"])).unwrap();
+            p.experts(&g, &s(&["g_exps.weight", "u_exps.weight"])).unwrap();
+            p.rows_q8(&g, "q4k.weight", 128).unwrap();
+            p.rows_bf16(&g, &s(&["r1.weight", "r2.weight"])).unwrap();
+            p.rows_swapped(&g, "ba.weight", 32, 128).unwrap();
+            p.raw(&g, "n.weight").unwrap();
+            let l = layout_lines(&g, std::slice::from_ref(&p), 1);
+            (p, l)
+        };
+        let (on, lines) = run(true);
+        let want = "B 0 layer_0 40468|C 0 n.weight 0 20|M n.weight 0 F32 5 1 0|C 256 a.weight 0 102|C 358 b.weight 0 68|\
+            M a.weight 256 Q8_0 32 5 0|C 512 g_exps.weight 0 68|C 580 u_exps.weight 0 68|C 648 g_exps.weight 68 68|\
+            C 716 u_exps.weight 68 68|C 784 g_exps.weight 136 68|C 852 u_exps.weight 136 68|M g_exps.weight 512 Q8_0 32 4 136|\
+            H 1024 q4k_to_q8_0 q4k.weight 544|M q4k.weight#q8 1024 Q8_0 256 2 0|H 35840 f32_to_bf16 r1.weight+r2.weight 192|\
+            M r1.weight#bf16 35840 BF16 32 3 0|C 36096 ba.weight 1088 1088|C 37184 ba.weight 0 1088|\
+            M ba.weight#swapped 36096 Q8_0 32 128 0|C 40448 n.weight 0 20|M n.weight 40448 F32 5 1 0";
+        assert_eq!(lines.join("|"), want);
+        // the dump changes nothing in the plan: same size, copies and host conversions with the dump off
+        let (off, lines_off) = run(false);
+        assert!(off.dump.is_none());
+        assert_eq!((off.bytes, &off.copies), (on.bytes, &on.copies));
+        assert_eq!(off.host, on.host);
+        // dump off: only the B and C lines (the copies), no H or M line
+        assert!(lines_off.iter().all(|l| l.starts_with('B') || l.starts_with('C')));
     }
 }
