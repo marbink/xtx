@@ -1,0 +1,94 @@
+{
+ "schema": "xtx-weight-layout/1",
+ "source": "qwen4_model.json",
+ "tensor_table": "c8118df7e63af755",
+ "variants": {
+  "main": {
+   "hash": "6578e39aee473bc1",
+   "bytes": 17263987712,
+   "blocks": 43,
+   "router_bf16": true,
+   "block_hashes": [
+    "765120e3ec2f7531",
+    "fd6f642641a3718d",
+    "bb4214a793d571ab",
+    "adc1aa8d416336db",
+    "0e097d87d9698023",
+    "cdbfd8f9f3d2bc33",
+    "f9558659fb2c32af",
+    "0f98d38957d73476",
+    "1614bbeeebc2f15e",
+    "a5520f32fe19dc6f",
+    "2be9a43e637cf6de",
+    "c082c45516905664",
+    "d661ac6913c4ecc6",
+    "6d5d6d81101af380",
+    "cd7a2b2a9fcf8c2d",
+    "e257e2fe0afb7a9d",
+    "1f7591751f556bfa",
+    "9aee4c472a860d1e",
+    "0b7a5fccab4e5a1f",
+    "34109b75f3809bb3",
+    "02444b824a72f495",
+    "567bdf9a3c5caef4",
+    "6b854986d677a7c7",
+    "d3b4f1d91a16a9bf",
+    "2d1c919c6075e7cd",
+    "9598a9a6df2f8b21",
+    "082281478fe7aa50",
+    "d2c8fbba757492bf",
+    "34f46f58d4ec052f",
+    "e2ee76d72340b848",
+    "528d0ca1778a2e31",
+    "2dd6824b19a86cf9",
+    "1650b4589eab8e64",
+    "1f480476a1b005d6",
+    "0737a9bd48678cb3",
+    "b9fbdb2ef78b445c",
+    "edbae61eda19b604",
+    "0ac060be54addc90",
+    "eff00bc681abea20",
+    "6542729961060e0f",
+    "acccf35f626a729d",
+    "7fc82efc05f43935",
+    "c0ce42fb9e94bc15"
+   ]
+  },
+  "router_f32": {
+   "hash": "07baecc7dae39ef0",
+   "bytes": 17307147264,
+   "blocks": 43,
+   "router_bf16": false
+  },
+  "no_mtp": {
+   "hash": "613443d49b3a848e",
+   "bytes": 16769765376,
+   "blocks": 42,
+   "router_bf16": true
+  },
+  "mtp_q4k": {
+   "hash": "abd51cb960265b44",
+   "bytes": 17256647680,
+   "blocks": 43,
+   "router_bf16": true
+  },
+  "no_qsa": {
+   "hash": "64ba64727fa2df39",
+   "bytes": 17235140608,
+   "blocks": 43,
+   "router_bf16": true
+  },
+  "no_ple": {
+   "hash": "357218a6c685e0f3",
+   "bytes": 17221880832,
+   "blocks": 43,
+   "router_bf16": true
+  },
+  "ub0": {
+   "hash": "6b3f2beb514c182b",
+   "bytes": 17255631872,
+   "blocks": 43,
+   "router_bf16": true
+  }
+ }
+}

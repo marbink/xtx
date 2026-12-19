@@ -2,8 +2,8 @@
 
 This document tells you how to test xtx. It has five tiers. Each tier finds a different type of error.
 Run the tests on your computer. One script runs all the tiers: `tools/test_all.sh`.
-Three more checks make a refactor safe (see "Refactor safety"): the launch trace, the kernel resource check and the A/B
-comparison of two builds.
+More checks make a refactor safe (see "Refactor safety"): the launch trace, the kernel resource and code hash check, the
+weight-layout check, the model lint and the A/B comparison of two builds.
 
 ## Summary
 
@@ -15,11 +15,14 @@ comparison of two builds.
 | 3 | Speed (prefill, decode, MTP2, TTFT) and logits (KL) | `tools/test_all.sh --perf` | yes, full | yes | 20 min |
 | 4 | GPU time per kernel group | `tools/test_all.sh --prof` | yes, full | yes | 3 min |
 | R | Kernel resources: VGPR, occupancy, LDS, scratch, spills | `tools/test_all.sh --res` | no | no | 1 s |
+| C | Kernel code hash: the instructions of each kernel (and the resources) | `tools/test_all.sh --code-hash` | no | no | 20 s |
+| L | Weight layout: tensor offsets, padding and conversions of the loader plan | `tools/test_all.sh --layout` | no | no (`--model`: yes) | 1 s |
+| N | Model lint: model names and constants outside the model modules (report only) | `tools/test_all.sh --lint` | no | no | 1 s |
 | T | Launch trace: each kernel launch, grid, block, LDS, arguments | `tools/test_all.sh --trace` | yes, full | yes | 1.5 min |
 | A/B | Speed and logits of two builds, measured alternately | `tools/ab_compare.sh --ref-tree DIR` | yes, full | yes | 6 min (quick) |
 | MTP | Speculative decoding: verify rows, acceptance, round time, server identity | `tools/test_all.sh --mtp` | yes, full | yes | 30 to 55 min |
 
-`tools/test_all.sh --all` runs tiers 0 to 4, R and T in sequence. The script stops at the first failure. The exit code is not 0
+`tools/test_all.sh --all` runs tiers 0 to 4, R, C, L, N and T in sequence. The script stops at the first failure. The exit code is not 0
 when a tier fails. Use `--build` to build the kernels and `target/release/xtx` first. Use `--wait S` to wait S seconds
 for a free GPU.
 
@@ -38,7 +41,7 @@ Exit codes of all tools:
 | Host code (server, tokenizer, chat, scheduler, KV pool) | 0, 2 |
 | Model description (GGUF loading, tensor map, hyperparameters) | 0 (with `--model`), 1, 2 |
 | A kernel or a kernel launch | 0, R, 1, 2, T, 3, 4 |
-| A refactor that must not change the GPU work | see "Refactor safety" |
+| A refactor that must not change the GPU work | 0, C, L, N (each commit), then see "Refactor safety" |
 | MTP head, drafter, verify path, batched decode or the server scheduler | 0, 2, MTP |
 | A default switch (environment variable) | 0, 2, 3 |
 | A new model or a new input type (for example vision) | all tiers, then make new references |
@@ -407,6 +410,9 @@ gates show only the result. The checks in this section show what runs on the GPU
 | Identity gate | Is the greedy output identical? | `tools/ident_gate.sh` | yes, full | 5 min |
 | Launch trace | Is the GPU work identical (kernels, order, grids, blocks, LDS, arguments, copies, synchronisations)? | `tools/trace_gate.sh check` | yes, full | 1.5 min |
 | Kernel resources | Did the code of a kernel get more registers, scratch, spills or less occupancy? | `tools/kernel_resources.py check` | no | 1 s |
+| Kernel code hash | Are the instructions of each kernel identical? | `tools/kernel_resources.py check --code` (dev container) | no | 20 s |
+| Weight layout | Does the loader put each weight at the same offset, with the same padding and conversion? | `tools/layout_hash.py check` | no | 1 s |
+| Model lint | Did a generic file get a new model name or model constant? | `tools/model_lint.sh` | no | 1 s |
 | A/B comparison | Is the new build as fast as the reference build? | `tools/ab_compare.sh --ref-tree DIR` | yes, full | 6 min (`--quick`), 45 min (`--full`) |
 
 ### Order of the checks for each refactor step
@@ -414,14 +420,17 @@ gates show only the result. The checks in this section show what runs on the GPU
 Do these steps after each step of the refactor. Stop at the first failure and find the cause before you continue.
 
 1. Build: `./build.sh`.
-2. Kernel resources (no GPU): `tools/kernel_resources.py check`. A FAIL line names the kernel.
-3. Stop the service that holds the GPU.
-4. Identity gate: `tools/ident_gate.sh` (or `--quick`, run A only, 2.5 min).
-5. Launch trace: `tools/trace_gate.sh check`. The result must be "TRACE IDENTICAL".
-6. Quick A/B: `tools/ab_compare.sh --ref-tree REF_TREE --quick`.
-7. Start the service again.
+2. Kernel resources and code hash (no GPU): `tools/test_all.sh --code-hash`. A FAIL line names the kernel. If the step
+   moves or renames kernels, give the map (see "Kernel code hash").
+3. Weight layout and model lint (no GPU): `tools/test_all.sh --layout --lint`. The layout must be "WEIGHT LAYOUT
+   IDENTICAL". The lint counts must not increase in a generic file.
+4. Stop the service that holds the GPU.
+5. Identity gate: `tools/ident_gate.sh` (or `--quick`, run A only, 2.5 min).
+6. Launch trace: `tools/trace_gate.sh check`. The result must be "TRACE IDENTICAL".
+7. Quick A/B: `tools/ab_compare.sh --ref-tree REF_TREE --quick`.
+8. Start the service again.
 
-If step 5 shows a difference that you want (for example a new kernel), do step 6. If the A/B result is good, write the
+If step 6 shows a difference that you want (for example a new kernel), do step 7. If the A/B result is good, write the
 new references (`tools/trace_gate.sh capture`, `tools/kernel_resources.py write-baseline`). Tell the reviewers why the GPU
 work changed.
 
@@ -503,12 +512,14 @@ segments are identical) means a different number of rounds: the numerics changed
 
 ### Kernel resources
 
-Commands (no GPU, no ROCm tool):
+Commands (no GPU):
 
 - `tools/kernel_resources.py report [--top N]`: the resources of each kernel.
 - `tools/kernel_resources.py check`: compare with `tools/ref/kernel_resources.json`.
 - `tools/kernel_resources.py compare A.json B.json`: compare two reports (`report --kernels DIR/kernels --out A.json`).
-- `tools/kernel_resources.py write-baseline`: write the reference.
+- `tools/kernel_resources.py write-baseline`: write the reference (resources and code hashes; dev container only).
+
+The resource part needs no ROCm tool. The code hash needs `llvm-objdump` (see "Kernel code hash").
 
 The tool reads the AMDGPU metadata note and the symbol table of each `kernels/*.hsaco` (a clang offload bundle). For each
 kernel it gives: VGPR and SGPR count, AGPR count (if present), VGPR and SGPR spills, static LDS, scratch per lane, dynamic
@@ -535,6 +546,120 @@ the static LDS. A launch with a smaller block or with dynamic LDS (see the launc
 | FAIL | new or more scratch; more VGPR or SGPR spills; lower occupancy; a new dynamic stack |
 | WARN | lower `waves_vgpr` with the same occupancy (the kernel is limited by LDS); more static LDS; more VGPRs with the same occupancy (FAIL with `--strict`); kernel added or removed; other maximum workgroup size |
 | info | other changes (code size, SGPR count, kernel argument size, fewer resources) |
+| FAIL | code hash changed (see "Kernel code hash") |
+| info | kernel moved or renamed, code hash and resources identical |
+
+### Kernel code hash
+
+Command: `tools/test_all.sh --code-hash` (this runs `tools/kernel_resources.py check --code` in the dev container).
+
+A kernel can get different instructions and keep the same register count. Example: a constant that the compiler folded
+becomes a kernel argument. The resource check does not see this. The code hash sees it.
+
+For each kernel, the tool disassembles the kernel function with `llvm-objdump` (the ROCm LLVM in the dev container) and
+makes the text independent of the position of the kernel:
+
+- It removes the address and encoding comments. Branch operands are relative, so they stay.
+- It replaces each PC-relative address (`s_getpc_b64` and `s_add_u32`/`s_addc_u32` with a literal) with the name of the
+  symbol, the offset in it and a hash of its bytes (for example the IQ4_NL value table).
+- It adds the kernel descriptor (`<kernel>.kd`: register, LDS and scratch settings) with the code entry offset set to 0.
+- A call to a function that is not inlined adds the hash of that function (there are none today).
+
+The hash (12 hex digits of a SHA-256) does not depend on the file path, the code object, the kernel name or the address of
+the kernel. It is the last item of each kernel line in `tools/ref/kernel_resources.json` (schema 2).
+
+| Option | Effect |
+|---|---|
+| `--code` | the code hash is necessary: exit 2 when `llvm-objdump` is not found |
+| `--no-code` | do not compare the code hash |
+| (none) | compare the code hash when `llvm-objdump` is found, else print "code hash: SKIPPED" (for example `--res` on the host) |
+| `--rename OLD=NEW` | the kernel `OLD` of the reference is the kernel `NEW` now. Keys are `<file>:<kernel>`. `q4:*=attn:*` maps all kernels of a file |
+| `--rename-file FILE` | one `OLD=NEW` per line, `#` starts a comment |
+| `--no-name-match` | do not match a removed kernel and an added kernel that have the same name |
+
+By default, the tool matches a removed kernel and an added kernel when their name is unique in the two lists. This is
+for a kernel that moves to a different file. The match shows as an info line "moved from ...". A move with the same code
+hash and the same resources passes. A name that is in two files (for example `xtx_noop` in `q4` and `prof`, or all `gemv`
+kernels in `gemv` and `gemv_nt`) is not matched. Give a rename map for it.
+
+If the code hash changes, compare the text of the two kernels:
+`tools/kernel_resources.py code-text --kernels DIR FILE:KERNEL` prints the normalised text that the tool hashes. Do it for
+the two builds and use `diff`.
+
+Verification (2026-12-19, in the dev container):
+
+| Test | Result |
+|---|---|
+| clean build of the same source in a different directory | 2345 of 2345 hashes identical |
+| `out/headtree` (e6f3dfb, same kernel source as `main`) | 2345 of 2345 hashes identical |
+| all `q4` kernels after a new kernel before them, and `dequant` + `prof` built as one new file | 0 FAIL, 155 kernels "moved" with identical hash; for 6 `q4` kernels the raw code bytes are different (PC-relative offsets), but the hash is identical |
+| one constant changed in one kernel (`xtx_wmma_peak`) | only that kernel: FAIL, its resources identical |
+| build c844031 | 351 of 1727 common kernels changed; 270 of them with no resource change other than the code size |
+
+What the code hash does not prove: it does not see the launch (grid, block, arguments: the launch trace sees these), and
+it does not see a kernel that is not in the reference. Two kernels with identical code can have different names; the
+tool does not care.
+
+### Weight layout
+
+Commands (no GPU, no model):
+
+- `tools/layout_hash.py report [--dump FILE] [--variant NAME]`: the hash of each loader configuration; `--dump` writes the
+  layout lines.
+- `tools/layout_hash.py check`: compare with `tools/ref/weight_layout.json`.
+- `tools/layout_hash.py write-baseline`: write the reference.
+- `tools/layout_hash.py cmp-dump FILE`: compare a layout dump of the engine with the layout of the tool.
+- `--model GGUF`: read the GGUF header (all splits) and the router tensors instead of the fixture
+  `tests/ref/qwen4_model.json`. `tools/test_all.sh --layout --model` does this with `$XTX_Q4_MODEL`.
+
+The tool contains a copy of the weight plan of `Q4::new_with_slots` (`src/q4model.rs`): the order of the blocks (layers,
+LM head, token embedding, MTP block), the 256-byte alignment, the concatenated and interleaved tensors, the padding rows of
+the mixers (260 to 384), the swapped `ssm_beta_alpha` copy, the BF16 router and the Q8_0 MTP mixers. For each block it writes
+one line per copy (device offset, tensor name, offset in the tensor, length), per host conversion and per matrix
+descriptor. The positions of the tensors in the GGUF file are not used. The hash is a SHA-256 of these lines (16 hex
+digits). There is one hash per loader configuration: `main` (the configuration of the gates) and one variant per switch
+that changes the layout (`router_f32`, `no_mtp`, `mtp_q4k`, `no_qsa`, `no_ple`, `ub0`). A FAIL line names the changed
+block of `main`.
+
+The total of each variant agrees with the "weights N MB" line of the engine: `main` 16464 MiB, `router_f32` 16505 MiB,
+`no_mtp` 15992 MiB (logs in `out/`). The `--model` run gives the same hashes as the fixture.
+
+What it proves: the tensor table (names, types, shapes) and the layout rules of the tool give the same offsets, padding,
+conversions and matrix descriptors as the reference. With `--model`, the GGUF on disk has the tensor table of the fixture.
+
+What it does not prove: it does not run the Rust loader. A refactor of the plan code in Rust is checked only when the
+engine writes the same lines and `cmp-dump` compares them (planned: `XTX_LAYOUT_DUMP=FILE`, step 0.4 of
+`docs/REFACTOR_PLAN.md`). Until then, the launch trace and the identity gate are the checks of a loader change. The tool
+does not check the tensor bytes, the activation buffers, the KV cache or the prefill scratch.
+
+### Model lint
+
+Command: `tools/model_lint.sh [--list] [--strict] [--write-baseline]` (bash and grep, no container).
+
+The lint counts the lines that name a model or contain a model constant in the files that are not model modules:
+
+- names: `qwen`, `XTX_Q4_`, `q4_`/`q4b_`/`q4v_`, `PLE`, `ple_`, `QSA`, `indexer`, hyper-connection, `hc_`, `nextn`, `MTP`,
+  and the Qwen4 types and modules (`Q4`, `q4model`, `q4spec`, `q4batch`, `q4cmd`, `q4ple`, `big4`, `chat4`, `grammar4`,
+  `server4`, `Engine4`, `Toks4`);
+- constants: 2048, 8192, 12288, 9216, 257, 260, 384, 640, 520 (whole numbers). The tool does not count 256 because it is
+  also a generic tile and block size;
+- imports: `crate::models` in `src/core`.
+
+Model modules: `src/models/`, `kernels/models/` and the Qwen4-only files of today (`src/qwen4.rs`, `q4model.rs`, `q4spec.rs`,
+`q4batch.rs`, `q4cmd.rs`, `q4ple.rs`, `big4.rs`, `chat4.rs`, `grammar4.rs`, `kernels/q4.hip`, `big4.hip`, `paged.hip`). The
+tests (`src/testsuite/`) and `src/unicode_data.rs` are not scanned.
+
+The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. Baseline (2026-12-19): 27 files
+scanned, 25 with hits, 415 name lines, 103 constant lines. The counts go down during the refactor. The target is 0 in
+`src/core`, `kernels/core` and `kernels/lib`.
+
+| Mode | Exit |
+|---|---|
+| report (default) | always 0 |
+| `--strict` | 1 when a scanned file has a count above 0 (use it from the end of P4 for `src/core`, and from the end of P5 for `kernels/`) |
+
+An entry in `tools/model_lint.allow` (`path:text # reason`) removes a line that is correct (for example `2048` as a default
+of a command-line option). Give the reason for each entry.
 
 ### A/B comparison
 
@@ -576,5 +701,7 @@ The result goes to `out/ab/<date>/` (`table.txt`, logs, `perf.json` of each buil
 | `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |
 | `tools/ref/prof_baseline.json` | `tools/prof_gate.sh --write-baseline` | GPU time per group |
 | `tools/ref/launch_trace.json` | `tools/trace_gate.sh capture` | launch trace summary (the full trace is local: `out/trace/reference.txt`) |
-| `tools/ref/kernel_resources.json` | `tools/kernel_resources.py write-baseline` | resources of each kernel (one line per kernel) |
+| `tools/ref/kernel_resources.json` | `tools/kernel_resources.py write-baseline` | resources and code hash of each kernel (one line per kernel) |
+| `tools/ref/weight_layout.json` | `tools/layout_hash.py write-baseline` | weight-layout hash of each loader configuration, block hashes of `main` |
+| `tools/ref/model_lint.txt` | `tools/model_lint.sh --write-baseline` | model lint counts of each scanned file |
 | `tools/mtp_prompts/prompts.jsonl` | by hand (no generator) | MTP suite prompts |
