@@ -1633,34 +1633,6 @@ extern "C" __global__ void __launch_bounds__(128) fattn_chunk_t(const _Float16 *
     fattn_impl<false, false, true, true>(q, kc, vc, hsk, hsv, ctx, T, posp, cw, nsplit, po, pml, jlo, jhi, cont, plh);
 }
 
-// fold a chunk's partial attention (po2/pml2, nsplit 1 layout, T tokens) into the running one (po/pml): split-merge rule.
-// grid (16 heads, T) x 256 (thread = dim)
-extern "C" __global__ void __launch_bounds__(256) attn_acc(float * __restrict__ po, float * __restrict__ pml,
-        const float * __restrict__ po2, const float * __restrict__ pml2) {
-    const long long r = (long long) blockIdx.y * 16 + blockIdx.x;
-    const float mp = pml[r * 2], lp = pml[r * 2 + 1], mc = pml2[r * 2], lc = pml2[r * 2 + 1];
-    const float mm = fmaxf(mp, mc);
-    const float fa = mp == -INFINITY ? 0.f : expf(mp - mm), fb = mc == -INFINITY ? 0.f : expf(mc - mm);
-    po[r * 256 + threadIdx.x] = po[r * 256 + threadIdx.x] * fa + po2[r * 256 + threadIdx.x] * fb;
-    __syncthreads();
-    if (threadIdx.x == 0) { pml[r * 2] = mm; pml[r * 2 + 1] = lp * fa + lc * fb; }
-}
-
-// q8_0 -> f16 for keys [k0, k0 + n) of one layer's cache (both kv heads): f16 tiles of the same geometry in dst (head
-// stride dhs bytes), key k at tile row/column k - k0 (k0 a multiple of 16). grid (n/16, 16 dim tiles, 2) x 256: one
-// tile element per thread, f16(q*d) as everywhere. isv: V layout (tile row = dim, scales [dim/32][key]).
-extern "C" __global__ void __launch_bounds__(256) kv_deq(const uint8_t * __restrict__ src, int ctx, long long shs,
-        _Float16 * __restrict__ dst, long long dhs, int k0, int isv) {
-    const int kt = blockIdx.x, dt = blockIdx.y, kv = blockIdx.z, e = threadIdx.x;
-    const uint8_t * sh = src + kv * shs;
-    const int key = k0 + kt * 16 + (isv ? (e & 15) : (e >> 4)), dim = dt * 16 + (isv ? (e >> 4) : (e & 15));
-    const long long ti = ((long long)(((k0 >> 4) + kt) * 16 + dt) << 8) + e;
-    const _Float16 * sc = (const _Float16 *)(sh + (long long) ctx * 256);
-    const _Float16 d = isv ? sc[(long long)(dim >> 5) * ctx + key] : sc[(long long) key * 8 + (dim >> 5)];
-    const _Float16 q = (_Float16)(float)(int8_t) sh[ti];
-    ((_Float16 *)((uint8_t *) dst + kv * dhs))[((long long)(kt * 16 + dt) << 8) + e] = q * d;
-}
-
 // WMMA decode / verify attention (fdw): T (1..5) query tokens at positions pos0.., the fattn wave structure, but ONE token
 // per wave: a wave owns the 8 q heads of one kv head for one token (WMMA columns 0..7; columns 8..15 unused) and one key
 // split. Split semantics per token exactly as a 1-token call: span_t = fa_span(pos0+t+1, nsplit), split sp covers keys
@@ -2306,14 +2278,6 @@ extern "C" __global__ void __launch_bounds__(256) attn_merge_bs(const float * __
     merge_impl(po + (long long) t * nsplit * 16 * 256, pml + (long long) t * nsplit * 16 * 2, nsplit, 1, 0, total,
                gate + (long long) t * ldg, ldg, vrot, outf, out16, outq, outd, (long long) t * 4096 + blockIdx.x * 256 + threadIdx.x);
 }
-// verify batch (fdq layout): token t = blockIdx.y at position posp[0] + t, gate row t (stride ldg), output row t
-extern "C" __global__ void __launch_bounds__(256) attn_merge_b(const float * __restrict__ po, const float * __restrict__ pml,
-        int nsplit, const int * __restrict__ posp, const float * __restrict__ gate, int ldg, float * __restrict__ outf,
-        _Float16 * __restrict__ out16, int8_t * __restrict__ outq, float * __restrict__ outd, int vrot) {
-    const int t = blockIdx.y;
-    merge_impl(po + (long long) t * nsplit * 16 * 256, pml + (long long) t * nsplit * 16 * 2, nsplit, 1, 0, posp[0] + t + 1,
-               gate + (long long) t * ldg, ldg, vrot, outf, out16, outq, outd, (long long) t * 4096 + blockIdx.x * 256 + threadIdx.x);
-}
 
 // ---------------------------------------------------------------- batched attention prep (Q/K RMSNorm, RoPE, KV store)
 // qkv rows (stride ld): [Qfull 16 x (q 256 | gate 256) | K 2 x 256 | V 2 x 256]. grid (18, T) x 256: blocks 0..15 q heads
@@ -2485,24 +2449,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_scatter(const int * __rest
 }
 
 // ---------------------------------------------------------------- Gated DeltaNet prefill
-// conv over the batch: out[t][c] = silu(sum_{d=0..3} w[c][d] * in(t-3+d)), in(t) = qkvz[t][c] for t >= 0, else the conv
-// ring slot of position pos0+t. Channels 0..8191 = q 2048 | k 2048 | v 4096. grid (32, T) x 256.
-extern "C" __global__ void __launch_bounds__(256) gdn_conv_b(const float * __restrict__ qkvz, int ld, const float * __restrict__ ring,
-        const float * __restrict__ convw, const int * __restrict__ posp, float * __restrict__ out) {
-    constexpr int CH = 8192;
-    const int c = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
-    const int pos0 = posp[0];
-    const float * w = convw + c * 4;
-    float acc = 0.f;
-#pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        const int tt = t - 3 + d;
-        const float xin = tt >= 0 ? qkvz[(long long) tt * ld + c] : ring[((pos0 + tt) & 15) * CH + c];
-        acc += xin * w[d];
-    }
-    out[(long long) t * CH + c] = silu(acc);
-}
-// store the last (up to 3) inputs of the batch into the conv ring (after gdn_conv_b). grid 32 x 256
+// store the last (up to 3) inputs of the batch into the conv ring (after the batch conv). grid 32 x 256
 extern "C" __global__ void __launch_bounds__(256) gdn_ring_b(const float * __restrict__ qkvz, int ld, float * __restrict__ ring,
         const int * __restrict__ posp, int T) {
     const int c = blockIdx.x * 256 + threadIdx.x;
@@ -2515,30 +2462,6 @@ extern "C" __global__ void __launch_bounds__(256) gdn_ring_b_h(const _Float16 * 
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int pos0 = posp[0];
     for (int d = 1; d <= 3 && d <= T; ++d) ring[((pos0 + T - d) & 15) * 8192 + c] = (float) qkvz[(long long)(T - d) * ld + c];
-}
-// L2-normalise q and k per (token, k head), k.q, and the per-(token, v head) decay and beta. grid (T, 16) x 128.
-// qn/kn: [T][16][128]; kq [T][16]; eg/beta [T][32] (v heads kh and kh+16 handled by the block of k head kh).
-extern "C" __global__ void __launch_bounds__(128) gdn_prep_b(const float * __restrict__ conv, const float * __restrict__ ab, int ldab,
-        const float * __restrict__ dt_bias, const float * __restrict__ ssm_a, float * __restrict__ qn, float * __restrict__ kn,
-        float * __restrict__ kq, float * __restrict__ eg, float * __restrict__ beta, float eps) {
-    __shared__ float red[32];
-    const int t = blockIdx.x, kh = blockIdx.y, i = threadIdx.x;
-    const float qv = conv[(long long) t * 8192 + kh * 128 + i];
-    const float kv = conv[(long long) t * 8192 + 2048 + kh * 128 + i];
-    const float qss = block_sum<128>(qv * qv, red);
-    const float kss = block_sum<128>(kv * kv, red);
-    const float qq = qv / sqrtf(qss + eps), kk = kv / sqrtf(kss + eps);
-    const float d = block_sum<128>(qq * kk, red);
-    qn[((long long) t * 16 + kh) * 128 + i] = qq;
-    kn[((long long) t * 16 + kh) * 128 + i] = kk;
-    if (i == 0) kq[t * 16 + kh] = d;
-    if (i < 2) {
-        const int h = kh + 16 * i;
-        const float al = ab[(long long) t * ldab + h] + dt_bias[h];
-        const float sp = al > 20.f ? al : log1pf(expf(al));
-        eg[t * 32 + h] = expf(sp * ssm_a[h]);
-        beta[t * 32 + h] = sigm(ab[(long long) t * ldab + 32 + h]);
-    }
 }
 // fused conv + silu + L2 norm + gates, one wave per task. Per token 20 waves (block of 640 threads): waves 0..15 =
 // k head kh (q and k channels, 4 each per lane: conv, silu, L2-normalise, k.q; lanes 0/1 also compute decay and beta of
@@ -2886,23 +2809,6 @@ extern "C" __global__ void __launch_bounds__(256) gdn_scan_c(const float * __res
     for (int jt = 0; jt < 2; ++jt)
 #pragma unroll
         for (int e = 0; e < 8; ++e) sg[(jt * 16 + 2 * e + hf) * 128 + w * 16 + lc] = as[jt][e];
-}
-// gated RMSNorm per (token, v head), one wave each (8 per block): y = o / rms(o) * normw * silu(z) -> f16 [T][4096].
-// z = qkvz[t][8192 + h*128 + i]. grid ceil(T*32/8) x 256
-extern "C" __global__ void __launch_bounds__(256) gdn_out_b(const float * __restrict__ o, const float * __restrict__ qkvz, int ld,
-        const float * __restrict__ normw, _Float16 * __restrict__ out, float eps, int T) {
-    const int u = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (u >= T * 32) return;
-    const int t = u >> 5, h = u & 31;
-    const float4 ov = *(const float4 *)(o + (long long) u * 128 + lane * 4);
-    const float ss = warp_sum(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z + ov.w * ov.w);
-    const float r = 1.f / sqrtf(ss / 128 + eps);
-    const float4 z = *(const float4 *)(qkvz + (long long) t * ld + 8192 + h * 128 + lane * 4);
-    const float4 nw = *(const float4 *)(normw + lane * 4);
-    h16x8 dummy; (void) dummy;
-    _Float16 * dst = out + (long long) t * 4096 + h * 128 + lane * 4;
-    dst[0] = (_Float16)(ov.x * r * nw.x * silu(z.x)); dst[1] = (_Float16)(ov.y * r * nw.y * silu(z.y));
-    dst[2] = (_Float16)(ov.z * r * nw.z * silu(z.z)); dst[3] = (_Float16)(ov.w * r * nw.w * silu(z.w));
 }
 
 // ==================================================================== int8 WMMA path for the Q8_0 GEMMs (XTX_Q4_Q8I8, opt-in, NOT bit-identical)
