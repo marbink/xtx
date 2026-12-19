@@ -1,0 +1,24 @@
+# xtx greedy identity gate reference (tools/ident_gate.sh). Written by --update; edit only by re-running it.
+# seeded 2026-12-18 from the 2026-12-15 r14n logs (build 0d59189, XTX_Q4_F16EPI=7 default); NOT yet re-verified on e6f3dfb
+hash e61f4aad
+prompt c01_sky.nothink f4066382
+prompt c02_story.nothink 740c33b5
+prompt c03_tips.chat 5d7e233d
+prompt c04_translate.nothink 003b2429
+prompt c05_time.chat ebe74f0c
+prompt c06_table.nothink d427530e
+prompt k01_fib 6f406959
+prompt k02_list 8086d319
+prompt k03_rust.nothink 46020e80
+prompt k04_shell.nothink 8305f25c
+prompt p1_capital c0eb6dc7
+prompt p2_haiku.nothink ad9a14c5
+prompt p3_math.chat 0a0dce00
+prompt p5_code d20fe743
+prompt p6_long d99cbd8b
+prompt q01_dates.nothink f1a5f24e
+prompt q02_history.nothink 5ce56f40
+prompt q03_mutex.chat c0bd1b84
+prompt q04_train.chat 59bb1881
+prompt q05_translate.nothink 38cfb1a8
+prompt q06_list b72ce7c1

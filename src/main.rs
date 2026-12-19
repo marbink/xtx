@@ -23,6 +23,8 @@ mod kvpool;
 mod q4ple;
 mod q4cmd;
 mod big4;
+#[cfg(test)]
+mod testsuite;
 use anyhow::{bail, Context, Result};
 use gguf::{Gguf, TensorInfo};
 use hip::{DevBuf, Hip};

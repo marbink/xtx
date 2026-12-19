@@ -146,6 +146,7 @@ impl Ring {
         let summary = json!({"window": self.buf.len(), "ok": ok.len(),
             "pp_tps": dist(col(&|r| r.pp_tps())), "tg_tps": dist(col(&|r| r.tg_tps())), "ttft_ms": dist(col(&|r| r.ttft_ms())),
             "queue_ms": dist(col(&|r| Some(r.queue_ms as f64))), "prompt_ms": dist(col(&|r| Some(r.g.prompt_ms as f64))),
+            "total_ms": dist(col(&|r| Some(r.total_ms as f64))),
             "prompt_n": dist(col(&|r| Some(r.g.prompt_tot as f64))), "new_n": dist(col(&|r| Some(r.g.new_n as f64))),
             "cache_n": dist(col(&|r| Some(r.g.cache_n as f64))), "gen_n": dist(col(&|r| Some(r.g.gen_n as f64))),
             "reuse_pct": pct(ct as f64, pt as f64), "reused_prefix_mean": if hits.is_empty() { Value::Null } else { json!(r1(hits.iter().sum::<f64>() / hits.len() as f64)) },
@@ -160,7 +161,7 @@ impl Ring {
         let series = json!({
             "id": self.buf.iter().map(|r| r.id).collect::<Vec<_>>(), "t": c(&|r| Some(r.t_end)),
             "status": self.buf.iter().map(|r| if r.cancelled { 0 } else { r.status }).collect::<Vec<_>>(),
-            "pp_tps": c(&|r| r.pp_tps()), "tg_tps": c(&|r| r.tg_tps()), "ttft_ms": c(&|r| r.ttft_ms()), "queue_ms": c(&|r| Some(r.queue_ms as f64)),
+            "pp_tps": c(&|r| r.pp_tps()), "tg_tps": c(&|r| r.tg_tps()), "ttft_ms": c(&|r| r.ttft_ms()), "queue_ms": c(&|r| Some(r.queue_ms as f64)), "total_ms": c(&|r| Some(r.total_ms as f64)),
             "prompt_ms": c(&|r| r.g.done.then_some(r.g.prompt_ms as f64)), "prompt_n": c(&|r| r.g.done.then_some(r.g.prompt_tot as f64)),
             "new_n": c(&|r| r.g.done.then_some(r.g.new_n as f64)), "cache_n": c(&|r| r.g.done.then_some(r.g.cache_n as f64)),
             "gen_n": c(&|r| r.g.done.then_some(r.g.gen_n as f64)), "reuse_pct": c(&|r| if r.g.done { r.reuse_pct() } else { None }),

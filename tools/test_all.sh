@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Local entry point of the test tiers (docs/TESTING.md). Runs the selected tiers in order, stops at the first failure
+# and exits non-zero. Everything runs in the dev container (tools/env.sh); nothing here stops or kills another process.
+#
+# Usage: tools/test_all.sh [--tier0] [--gpu] [--gate] [--perf] [--prof] [--mtp] [--mtp-ref DIR] [--all] [--build] [--model] [--wait S]
+#   --tier0   Tier 0: CPU tests (`cargo test`), no GPU, no model. About 30 s with the build.
+#   --gpu     Tier 1: GPU kernel parity tests (small buffers, about 300 MiB of VRAM). About 30 s.
+#   --gate    Tier 2: greedy identity gate (tools/ident_gate.sh, full model). About 5 min.
+#   --perf    Tier 3: performance gate + KL check (tools/perf_gate.sh, tools/kl_gate.sh check, full model). About 15 min.
+#   --prof    Tier 4: profile regression check (tools/prof_gate.sh, full model). About 3 min.
+#   --mtp     MTP suite (tools/mtp_gate.sh: check, generate, long context, teacher-forced, server identity; full model).
+#             About 30 min (55 min with --mtp-ref). Not part of --all.
+#   --mtp-ref DIR  result directory of the reference build (tools/mtp_gate.sh --tree <its tree>): the MTP suite then runs
+#             the teacher-forced mode on its texts and tools/mtp_compare.py DIR <this result> gives the verdict
+#   --all     all tiers (0 to 4)
+#   --build   build kernels and target/release/xtx first (./build.sh); Tiers 2 to 4 use target/release/xtx
+#   --model   Tier 0 also runs the tests that read the model file (mounts the models directory, still no GPU)
+#   --wait S  wait up to S seconds for a free GPU before each GPU tier (default 0: fail with exit 3 when busy)
+# With no tier option: --tier0. Exit: 0 all selected tiers pass, else the exit code of the first failed tier
+# (1 test failure / regression, 2 run error, 3 GPU busy).
+set -uo pipefail
+cd "$(dirname "$0")/.."
+. tools/env.sh
+. tools/gpu_wait.sh
+T0=0; T1=0; T2=0; T3=0; T4=0; TM=0; MTPREF=; BUILD=0; MODEL=0; WAIT=0
+[ $# -eq 0 ] && T0=1
+while [ $# -gt 0 ]; do case "$1" in
+  --tier0) T0=1;; --gpu) T1=1;; --gate) T2=1;; --perf) T3=1;; --prof) T4=1;; --all) T0=1; T1=1; T2=1; T3=1; T4=1;;
+  --mtp) TM=1;; --mtp-ref) MTPREF=$2; TM=1; shift;;
+  --build) BUILD=1;; --model) MODEL=1;; --wait) WAIT=$2; shift;;
+  -h|--help) sed -n 2,21p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+mkdir -p rust-home out
+RESULTS=()
+step() {  # step NAME CMD...: run, record the time and the verdict, stop on failure
+  local name=$1; shift
+  local t0=$SECONDS
+  echo; echo "===== $name ====="
+  "$@"; local rc=$?
+  RESULTS+=("$(printf '%-28s %-5s %4d s' "$name" "$([ $rc -eq 0 ] && echo PASS || echo "FAIL($rc)")" $((SECONDS - t0)))")
+  if [ $rc -ne 0 ]; then summary; exit $rc; fi
+}
+summary() { echo; echo "===== summary ====="; printf '%s\n' "${RESULTS[@]}"; }
+# cargo in the dev container; CARGO_TARGET_DIR out/test keeps the test build apart from target/
+CARGO_RUN="docker run --rm --user $(id -u):$(id -g) -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin -e CARGO_TARGET_DIR=/w/out/test -v $PWD/rust-home:/rh -v $PWD:/w -w /w"
+tier0() {
+  local mv=""; [ $MODEL -eq 1 ] && mv="-v $XTX_MODELS:/models:ro"
+  $CARGO_RUN $mv "$XTX_IMAGE" cargo test --release --offline 2>&1 | tee out/test/tier0.log | grep -E "^test result|FAILED|panicked|SKIPPED|^error" ; return "${PIPESTATUS[0]}"
+}
+tier1() {
+  gpu_wait 512 "$WAIT" || return 3
+  # GPU_WAIT_SELF: not needed, the cargo container starts after the check
+  ./run.sh env CARGO_TARGET_DIR=/w/out/test cargo test --release --offline -- --ignored --test-threads=1 gpu_ 2>&1 | tee out/test/tier1.log | grep -E "^test |^test result|panicked|GPU busy|^error"
+  local rc=${PIPESTATUS[0]}
+  grep -q "GPU busy" out/test/tier1.log && return 3
+  return "$rc"
+}
+mkdir -p out/test
+[ $BUILD -eq 1 ] && step "build" ./build.sh
+[ $T0 -eq 1 ] && step "Tier 0 CPU tests" tier0
+[ $T1 -eq 1 ] && step "Tier 1 GPU kernel parity" tier1
+[ $T2 -eq 1 ] && step "Tier 2 identity gate" tools/ident_gate.sh --wait "$WAIT"
+[ $T3 -eq 1 ] && step "Tier 3 performance gate" tools/perf_gate.sh --wait "$WAIT"
+[ $T3 -eq 1 ] && step "Tier 3 KL check" tools/kl_gate.sh check --wait "$WAIT"
+[ $T4 -eq 1 ] && step "Tier 4 profile check" tools/prof_gate.sh --wait "$WAIT"
+if [ $TM -eq 1 ]; then
+  MTPOUT=out/mtp/test-$(date +%Y%m%d-%H%M%S)
+  step "MTP suite" tools/mtp_gate.sh --wait "$WAIT" --out "$MTPOUT" ${MTPREF:+--tf-ref "$MTPREF"}
+  [ -n "$MTPREF" ] && step "MTP compare" python3 tools/mtp_compare.py "$MTPREF" "$MTPOUT"
+fi
+summary

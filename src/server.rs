@@ -952,3 +952,8 @@ mod tests {
         assert_eq!(format!("{}{}", d.text, String::from_utf8_lossy(&b[d.done..])), String::from_utf8_lossy(b));
     }
 }
+
+// Tier 0 tests of the request parsing and response JSON shapes (docs/TESTING.md)
+#[cfg(test)]
+#[path = "testsuite/server_t.rs"]
+mod server_t;

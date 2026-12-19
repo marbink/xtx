@@ -77,11 +77,12 @@ button:hover { border-color: var(--s1); }
     <div class="chart" id="c-pp"></div>
     <div class="chart" id="c-tg"></div>
     <div class="chart" id="c-ttft"></div>
+    <div class="chart" id="c-total"></div>
     <div class="chart" id="c-tok"></div>
   </div>
   <h3>Last 20 requests</h3>
   <div class="scroll"><table id="t-last"></table></div>
-  <div class="note">pp = prefill of the new (not reused) prompt tokens; TTFT = queue wait + prompt time (cache restore, prefill, first token). Only counts are kept: no prompt or response text.</div>
+  <div class="note">pp = prefill of the new (not reused) prompt tokens; TTFT = queue wait + prompt time (cache restore, prefill, first token); total = whole request, from arrival to the last token. Only counts are kept: no prompt or response text.</div>
 </section>
 
 <section id="spec">
@@ -221,6 +222,7 @@ function render(d) {
     tile("tg tok/s (median)", nf(s.tg_tps.p50, 1), ps(s.tg_tps, "", 1)) +
     tile("TTFT ms (median)", nf(s.ttft_ms.p50, 0), ps(s.ttft_ms, "", 0)) +
     tile("queue wait ms", nf(s.queue_ms.p50, 0), ps(s.queue_ms, "", 0)) +
+    tile("total request time ms", nf(s.total_ms.p50, 0), ps(s.total_ms, "", 0)) +
     tile("prompt time ms", nf(s.prompt_ms.p50, 0), ps(s.prompt_ms, "", 0)) +
     tile("prompt tokens", nf(s.prompt_n.p50, 0), `new p50 ${nf(s.new_n.p50, 0)} · reused p50 ${nf(s.cache_n.p50, 0)}`) +
     tile("prompt reuse", nf(s.reuse_pct, 1) + " %", `since start ${nf(tot.reuse_pct, 1)} %`) +
@@ -231,13 +233,14 @@ function render(d) {
   lineChart($("c-pp"), "prefill speed", sv.id, [{ name: "pp", v: sv.pp_tps, c: c[0] }], "tok/s", 0);
   lineChart($("c-tg"), "generation speed", sv.id, [{ name: "tg", v: sv.tg_tps, c: c[0] }], "tok/s", 1);
   lineChart($("c-ttft"), "time to first token", sv.id, [{ name: "TTFT", v: sv.ttft_ms, c: c[0] }, { name: "queue wait", v: sv.queue_ms, c: c[1] }], "ms", 0);
+  lineChart($("c-total"), "total request time", sv.id, [{ name: "total", v: sv.total_ms, c: c[0] }, { name: "prompt", v: sv.prompt_ms, c: c[1] }], "ms", 0);
   lineChart($("c-tok"), "tokens per request", sv.id, [{ name: "prompt new", v: sv.new_n, c: c[0] }, { name: "prompt reused", v: sv.cache_n, c: c[1] }, { name: "generated", v: sv.gen_n, c: c[2] }], "tokens", 0);
   const st = (r) => r.cancelled ? `<span class="warn">cancelled</span>` : r.status === 200 ? `<span class="good">200</span>` : `<span class="bad">${r.status}</span>`;
   $("t-last").innerHTML = `<tr><th>#</th><th class="l">time</th><th class="l">kind</th><th>status</th><th class="l">finish</th><th>prompt</th><th>new</th><th>reused</th><th>reuse %</th><th class="l">cache</th>` +
-    `<th>gen</th><th>queue ms</th><th>prompt ms</th><th>TTFT ms</th><th>pp tok/s</th><th>tg tok/s</th><th>drafts acc/n</th><th>rounds</th><th>ms/round</th></tr>` +
+    `<th>gen</th><th>queue ms</th><th>prompt ms</th><th>TTFT ms</th><th>total ms</th><th>pp tok/s</th><th>tg tok/s</th><th>drafts acc/n</th><th>rounds</th><th>ms/round</th></tr>` +
     d.last.map((r) => `<tr><td>${r.id}</td><td class="l">${new Date(r.t * 1000).toLocaleTimeString()}</td><td class="l">${esc(r.kind)}</td><td>${st(r)}</td><td class="l">${esc(r.finish || "–")}</td>` +
       `<td>${nf(r.prompt_n, 0)}</td><td>${nf(r.new_n, 0)}</td><td>${nf(r.cache_n, 0)}</td><td>${nf(r.reuse_pct, 1)}</td><td class="l">${esc(r.cache_src || "–")}</td><td>${nf(r.gen_n, 0)}</td>` +
-      `<td>${nf(r.queue_ms, 0)}</td><td>${nf(r.prompt_ms, 0)}</td><td>${nf(r.ttft_ms, 0)}</td><td>${nf(r.pp_tps, 0)}</td><td>${nf(r.tg_tps, 1)}</td>` +
+      `<td>${nf(r.queue_ms, 0)}</td><td>${nf(r.prompt_ms, 0)}</td><td>${nf(r.ttft_ms, 0)}</td><td>${nf(r.total_ms, 0)}</td><td>${nf(r.pp_tps, 0)}</td><td>${nf(r.tg_tps, 1)}</td>` +
       `<td>${r.draft_n ? `${r.draft_acc}/${r.draft_n}` : "–"}</td><td>${r.rounds || "–"}</td><td>${nf(r.round_ms, 2)}</td></tr>`).join("");
 
   // 2. speculative decoding
