@@ -637,3 +637,42 @@ mod tests {
         }
     }
 }
+
+/// the parser notation of a token: the Qwen4 delimiter tokens as their noncharacters (toolparse::QWEN4), else its bytes
+pub fn q4_push(tk: &crate::core::tok::tokenizer::Tokenizer, k: &Toks4, t: i32, b: &mut Vec<u8>) {
+    use crate::core::chat::toolparse::{QWEN4, Q4_THINK};
+    let s = match t as u32 { x if x == k.tc => QWEN4.tc, x if x == k.tce => QWEN4.tce, x if x == k.think_end => QWEN4.te, x if x == k.think => Q4_THINK, _ => "" };
+    if s.is_empty() { b.extend(tk.token_bytes(t)); } else { b.extend(s.as_bytes()); }
+}
+
+/// xtx parse-stream --q4 --model GGUF --body REQUEST.json --text F (registry command of Qwen4; moved from
+/// core/chat/toolparse.rs stream_cmd): the parsed message after every token in the Qwen4 notation, then the final parse
+pub fn parse_stream_cmd(a: &[String]) -> Result<()> {
+    use crate::core::chat::toolparse::{parse_fmt, Msg, ToolsInfo, QWEN4};
+    use crate::opt;
+    let g = crate::core::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
+    let body: Value = serde_json::from_str(&std::fs::read_to_string(opt(a, "--body").context("--body")?)?)?;
+    let text = std::fs::read_to_string(opt(a, "--text").context("--text")?)?;
+    let info = ToolsInfo::from_request_q4(&body);
+    // Qwen4: token-level delimiters, generation prompt from the upstream request handling
+    let k = Toks4::from_tokenizer(&tk)?;
+    let ap = apply(&body, &k)?;
+    let info = if ap.choice_none { None } else { info.map(|i| i.retain(&ap.allowed)) };
+    let ids = tk.encode(&text, true);
+    let pre = ap.parse_prefix.clone();
+    let line = |m: &Msg| {
+        let t: Vec<Value> = m.calls.iter().map(|(n, a)| serde_json::json!([n, a])).collect();
+        println!("{}", serde_json::json!({"r": m.reasoning, "c": m.content, "t": t}));
+    };
+    let mut bytes = vec![];
+    for &t in &ids {
+        q4_push(&tk, &k, t, &mut bytes);
+        let s = String::from_utf8_lossy(&bytes[..crate::core::serve::http::valid_utf8_len(&bytes)]).into_owned();
+        line(&parse_fmt(&(pre.clone() + &s), true, info.as_ref(), true, &QWEN4).untext());
+    }
+    let s = pre.clone() + &String::from_utf8_lossy(&bytes);
+    let fin = parse_fmt(&s, true, info.as_ref(), false, &QWEN4);
+    if fin.failed { let mut last = parse_fmt(&s, true, info.as_ref(), true, &QWEN4); last.failed = true; line(&last.untext()); } else { line(&fin.untext()); }
+    Ok(())
+}

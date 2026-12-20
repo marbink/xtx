@@ -110,6 +110,22 @@ fn parse(path: &str) -> Result<(Mmap, HashMap<String, Val>, Vec<TensorInfo>, usi
     Ok((mmap, kv, tensors, data_start))
 }
 
+/// `general.architecture` of a GGUF file: reads the metadata only up to that key (usually the first one), not the
+/// tensor directory (the model registry uses it to pick the model of a command)
+pub fn read_arch(path: &str) -> Result<String> {
+    let f = File::open(path).with_context(|| format!("open {path}"))?;
+    let mmap = unsafe { Mmap::map(&f)? };
+    let mut c = Cur { b: &mmap, p: 0 };
+    if c.take(4)? != b"GGUF" { bail!("{path}: not a GGUF file"); }
+    let ver = c.u32()?; if ver != 3 { bail!("{path}: GGUF version {ver} unsupported"); }
+    let _nt = c.u64()?; let nkv = c.u64()? as usize;
+    for _ in 0..nkv {
+        let k = c.string()?; let t = c.u32()?; let v = c.val(t)?;
+        if k == "general.architecture" { if let Val::S(s) = v { return Ok(s); } bail!("{path}: general.architecture is not a string"); }
+    }
+    bail!("{path}: no general.architecture")
+}
+
 /// path of split `idx` (0-based) of `n` for a split path, llama.cpp naming: <prefix>-%05d-of-%05d.gguf
 pub fn split_path(path: &str, idx: usize, n: usize) -> Option<String> {
     let tail = format!("-of-{n:05}.gguf");

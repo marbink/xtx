@@ -211,7 +211,7 @@ impl Stats {
             "ctx": sh.ctx, "ring_cap": RING_CAP});
         v["config"] = self.cfg.lock().unwrap().clone();
         v["build"] = self.build.get_or_init(build_info).clone();
-        v["switches"] = switches();
+        v["switches"] = switches((sh.flags)());
         let gpu_list = gpus();
         let eng = self.eng.lock().unwrap().clone();
         let mut mem = json!({"ctx": sh.ctx, "ctx_used": eng.get("ctx_used").cloned().unwrap_or(Value::Null), "rss_mb": proc_kb("VmRSS:") >> 10,
@@ -352,12 +352,12 @@ pub fn gpus() -> Value {
 
 /// the optimisation switches: every XTX_* variable set in the process environment, plus the effective value of the
 /// important ones (same parsing and defaults as the code that reads them)
-pub fn switches() -> Value {
+pub fn switches(eff: Vec<(&'static str, String, &'static str)>) -> Value {
     let mut set: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("XTX_")).collect();
     set.sort();
     let env = |k: &str| std::env::var(k).ok();
-    // the effective values come from the model (models/qwen4/opts.rs: the same parsing and defaults as the code that reads them)
-    let eff = crate::models::qwen4::opts::effective_flags();
+    // the effective values (name, value, default) come from the model (Shared::flags: the same parsing and defaults as
+    // the code that reads them)
     let eff: Vec<Value> = eff.into_iter().map(|(k, v, d)| json!({"name": k, "value": v, "default": d, "set": env(k).is_some()})).collect();
     json!({"set": set.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(), "effective": eff})
 }
@@ -426,20 +426,6 @@ mod tests {
         assert!(t["segments"][0]["kernels"][0].get("bytes").is_none());
     }
     #[test]
-    fn switches_report_current_defaults() {
-        let s = switches();
-        let eff = s["effective"].as_array().unwrap();
-        let find = |k: &str| eff.iter().find(|e| e["name"] == k).unwrap_or_else(|| panic!("missing switch {k}"));
-        assert_eq!(find("XTX_Q4_PFSEL")["default"], json!("2048"));
-        assert_eq!(find("XTX_Q4_F16EPI")["default"], json!("all"));
-        assert_eq!(find("XTX_Q4_IDX_WMMA")["default"], json!("1"));
-        assert_eq!(find("XTX_Q4_SUFFIX_MINEXT")["default"], json!("8"));
-        assert_eq!(find("XTX_Q4_PAGED_KV")["default"], json!("off"));
-        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_PLE_PF", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
-            assert_eq!(find(k)["default"], json!("on"));
-        }
-    }
-    #[test]
     fn meminfo_parses_host_ram_and_swap() {
         let sample = "\
 MemTotal:       16309000 kB
@@ -464,43 +450,4 @@ SwapFree:       16788072 kB
         assert_eq!(v2["ram_available_mb"], json!(256));
         assert_eq!(v2["ram_used_mb"], json!(768));
     }
-
-    /// /stats.json "effective": the list of switches, their effective values and defaults (plan step 2.3 keeps it identical
-    /// when the switches move into the options structs). Only with no XTX_* variable in the test environment.
-    #[test]
-    fn stats_effective_switches_default_list() {
-        if std::env::vars().any(|(k, _)| k.starts_with("XTX_")) { eprintln!("SKIPPED: XTX_* variables are set"); return; }
-        let got: Vec<String> = switches()["effective"].as_array().unwrap().iter()
-            .map(|e| format!("{}={}|{}|{}", e["name"].as_str().unwrap(), e["value"].as_str().unwrap(), e["default"].as_str().unwrap(), e["set"])).collect();
-        let want = EFFECTIVE_DEFAULT;
-        assert_eq!(got, want, "effective switch list: {got:#?}");
-    }
-    const EFFECTIVE_DEFAULT: &[&str] = &[
-        "XTX_Q4_WMMAF=2|2|false",
-        "XTX_Q4_WMMAF_MASK=7|7|false",
-        "XTX_Q4_PFSEL=2048|2048|false",
-        "XTX_Q4_FDXFUSE=on|on|false",
-        "XTX_Q4_IDX_WMMA=1|1|false",
-        "XTX_Q4_GDN_PRE8H=on|on|false",
-        "XTX_Q4_GDN_WY=on|on|false",
-        "XTX_Q4_HC_F16=on|on|false",
-        "XTX_Q4_MOE_PERSIST=on|on|false",
-        "XTX_Q4_MOE_LPT=on|on|false",
-        "XTX_Q4_F16EPI=all|all|false",
-        "XTX_Q4_SWIGLU_EPI=on|on|false",
-        "XTX_Q4_QSAFUSE=on|on|false",
-        "XTX_Q4_INGEST_TRIM=on|on|false",
-        "XTX_Q4_PLE_PIPE=on|on|false",
-        "XTX_Q4_PLE_PF=on|on|false",
-        "XTX_Q4_LAST_DEC=on|on|false",
-        "XTX_Q4_IC=on|on|false",
-        "XTX_Q4_NGRAM=on|on|false",
-        "XTX_Q4_SUFFIX=on|on|false",
-        "XTX_Q4_SUFFIX_MINEXT=8|8|false",
-        "XTX_GDN_CHUNK=on (min 64)|on (min 64)|false",
-        "XTX_Q4_PAGED_KV=off|off|false",
-        "XTX_Q4_BATCH_MTP=on|on|false",
-        "XTX_Q4_ADMIT_GUARD=on|on|false",
-        "XTX_Q4_DEC_PER_CHUNK=4|4|false",
-    ];
 }

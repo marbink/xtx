@@ -827,7 +827,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             for &t in &emit {
                 if stops.contains(&t) { finish = "stop"; break 'outer; }
                 out.push(t);
-                if r.q4text { crate::core::chat::toolparse::q4_push(self.tk, &self.k, t, &mut bytes); } else { bytes.extend(self.tk.token_bytes(t)); }
+                if r.q4text { crate::models::qwen4::chat::q4_push(self.tk, &self.k, t, &mut bytes); } else { bytes.extend(self.tk.token_bytes(t)); }
                 if out.len() >= max_new { break; }
             }
             let old_len = dec.text.len();
@@ -1120,7 +1120,7 @@ fn process_emitted(slot: &mut ActiveSlot, new_toks: &[i32], tk: &Tokenizer, k: &
     for &t in new_toks {
         if stops.contains(&t) { eog_hit = true; break; }
         slot.out.push(t);
-        if slot.resp.req.q4text { crate::core::chat::toolparse::q4_push(tk, k, t, &mut slot.bytes); } else { slot.bytes.extend(tk.token_bytes(t)); }
+        if slot.resp.req.q4text { crate::models::qwen4::chat::q4_push(tk, k, t, &mut slot.bytes); } else { slot.bytes.extend(tk.token_bytes(t)); }
         if slot.out.len() >= max_new { break; }
     }
     let old_len = slot.utf8.text.len();
@@ -2534,6 +2534,10 @@ impl<'a, 'g> Engine4<'a, 'g> {
     }
 }
 
+/// `xtx serve` of the registry entry (core::engine::ModelEntry::serve)
+pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
+    serve(a, &c.path, c.host.clone(), c.port, c.ctx, c.ub, c.cache_ram, c.nsnap, c.budget, c.vram_limit, c.nd, c.log, c.ac, c.np, c.kv_pool, c.prefill_chunk)
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usize, ub: usize, cache_ram: usize, nsnap: usize, budget: usize,
                     vram_limit: usize, nd: usize, log: bool, ac: AnchorCfg, np: usize, kv_pool: usize, prefill_chunk: usize) -> Result<()> {
@@ -2551,7 +2555,8 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
     let sh = Arc::new(Shared { tk: OnceLock::new(), q4_prep: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), active_slots: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, slots_info: Mutex::new(json!([])),
-        dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new() });
+        dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new(),
+        flags: crate::models::qwen4::opts::effective_flags });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
     let listener = TcpListener::bind((host.as_str(), port)).with_context(|| format!("bind {host}:{port}"))?;

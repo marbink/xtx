@@ -295,6 +295,7 @@ pub fn effective_flags() -> Vec<(&'static str, String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     /// the defaults (no XTX_* variable set): the values of the old per-switch readers
     #[test]
     fn qwen4_opts_defaults() {
@@ -316,4 +317,56 @@ mod tests {
         "draft_ids: false, batch_mtp: true, batch_mtp_nd: None, ple_pf: true, ple_threads: 16, last_dec: true, ",
         "admit_guard: true, dec_per_chunk: 4, test_max_new: 18446744073709551615 }",
     );
+    #[test]
+    fn switches_report_current_defaults() {
+        let s = crate::core::serve::stats::switches(effective_flags());
+        let eff = s["effective"].as_array().unwrap();
+        let find = |k: &str| eff.iter().find(|e| e["name"] == k).unwrap_or_else(|| panic!("missing switch {k}"));
+        assert_eq!(find("XTX_Q4_PFSEL")["default"], json!("2048"));
+        assert_eq!(find("XTX_Q4_F16EPI")["default"], json!("all"));
+        assert_eq!(find("XTX_Q4_IDX_WMMA")["default"], json!("1"));
+        assert_eq!(find("XTX_Q4_SUFFIX_MINEXT")["default"], json!("8"));
+        assert_eq!(find("XTX_Q4_PAGED_KV")["default"], json!("off"));
+        for k in ["XTX_Q4_FDXFUSE", "XTX_Q4_GDN_PRE8H", "XTX_Q4_GDN_WY", "XTX_Q4_HC_F16", "XTX_Q4_MOE_PERSIST", "XTX_Q4_MOE_LPT", "XTX_Q4_QSAFUSE", "XTX_Q4_PLE_PIPE", "XTX_Q4_PLE_PF", "XTX_Q4_LAST_DEC", "XTX_Q4_SUFFIX"] {
+            assert_eq!(find(k)["default"], json!("on"));
+        }
+    }
+    /// /stats.json "effective" (moved from core/serve/stats.rs in P3: the list is Qwen4's): the list of switches, their effective values and defaults (plan step 2.3 keeps it identical
+    /// when the switches move into the options structs). Only with no XTX_* variable in the test environment.
+    #[test]
+    fn stats_effective_switches_default_list() {
+        if std::env::vars().any(|(k, _)| k.starts_with("XTX_")) { eprintln!("SKIPPED: XTX_* variables are set"); return; }
+        let got: Vec<String> = crate::core::serve::stats::switches(effective_flags())["effective"].as_array().unwrap().iter()
+            .map(|e| format!("{}={}|{}|{}", e["name"].as_str().unwrap(), e["value"].as_str().unwrap(), e["default"].as_str().unwrap(), e["set"])).collect();
+        let want = EFFECTIVE_DEFAULT;
+        assert_eq!(got, want, "effective switch list: {got:#?}");
+    }
+    const EFFECTIVE_DEFAULT: &[&str] = &[
+        "XTX_Q4_WMMAF=2|2|false",
+        "XTX_Q4_WMMAF_MASK=7|7|false",
+        "XTX_Q4_PFSEL=2048|2048|false",
+        "XTX_Q4_FDXFUSE=on|on|false",
+        "XTX_Q4_IDX_WMMA=1|1|false",
+        "XTX_Q4_GDN_PRE8H=on|on|false",
+        "XTX_Q4_GDN_WY=on|on|false",
+        "XTX_Q4_HC_F16=on|on|false",
+        "XTX_Q4_MOE_PERSIST=on|on|false",
+        "XTX_Q4_MOE_LPT=on|on|false",
+        "XTX_Q4_F16EPI=all|all|false",
+        "XTX_Q4_SWIGLU_EPI=on|on|false",
+        "XTX_Q4_QSAFUSE=on|on|false",
+        "XTX_Q4_INGEST_TRIM=on|on|false",
+        "XTX_Q4_PLE_PIPE=on|on|false",
+        "XTX_Q4_PLE_PF=on|on|false",
+        "XTX_Q4_LAST_DEC=on|on|false",
+        "XTX_Q4_IC=on|on|false",
+        "XTX_Q4_NGRAM=on|on|false",
+        "XTX_Q4_SUFFIX=on|on|false",
+        "XTX_Q4_SUFFIX_MINEXT=8|8|false",
+        "XTX_GDN_CHUNK=on (min 64)|on (min 64)|false",
+        "XTX_Q4_PAGED_KV=off|off|false",
+        "XTX_Q4_BATCH_MTP=on|on|false",
+        "XTX_Q4_ADMIT_GUARD=on|on|false",
+        "XTX_Q4_DEC_PER_CHUNK=4|4|false",
+    ];
 }

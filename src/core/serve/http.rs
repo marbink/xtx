@@ -50,6 +50,8 @@ pub(crate) struct Shared {
     pub(crate) prof: Mutex<Value>,
     /// GET /stats, /stats.json: per-request ring and engine numbers (src/core/serve/stats.rs)
     pub(crate) stats: stats::Stats,
+    /// the model's switches for /stats: (name, effective value, default)
+    pub(crate) flags: fn() -> Vec<(&'static str, String, &'static str)>,
 }
 
 
@@ -316,6 +318,7 @@ impl SnapKind {
 /// a device snapshot slot of the prompt cache (allocated once at load). `toks` = the token prefix whose recurrent state it
 /// holds (pos tokens); it is usable while the device KV holds that prefix, i.e. while toks is a prefix of `cur` (live)
 /// Opt 10 anchor policy (--anchors, --anchor-*)
+#[derive(Clone, Copy)]
 pub(crate) struct AnchorCfg { pub(crate) on: bool, pub(crate) head_min: usize, pub(crate) branch_min: usize, pub(crate) interval: usize, pub(crate) save_min: usize }
 /// Opt 10 prompt-cache counters (GET /slots, /health "prompt_cache")
 #[derive(Default)]
@@ -358,7 +361,7 @@ impl std::fmt::Display for ReqError { fn fmt(&self, f: &mut std::fmt::Formatter)
 impl std::error::Error for ReqError {}
 pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { code: 400, ty: "invalid_request_error", msg: msg.into(), extra: json!({}) }) }
 
-/// q4text: the text keeps the Qwen4 special-token delimiters as the parser's notation (toolparse::q4_push; chat only)
+/// q4text: the text keeps the Qwen4 special-token delimiters as the parser's notation (models/qwen4/chat.rs q4_push; chat only)
 pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
 
 /// what a chat request becomes before generation (model specific: Qwen3.6 = chat.rs + the lazy grammar, Qwen4 =
@@ -831,9 +834,16 @@ pub(crate) fn sampling_defaults(a: &[String], g: &Gguf) -> Sampling {
         last_n: fs(&["--repeat-last-n"], "general.sampling.penalty_last_n", 64.0) as i32, seed: 0 }
 }
 
-/// xtx serve [-m] <gguf> [flags]   (see SERVE_HELP)
-pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
-    if flag(a, "--help") || flag(a, "-h") { println!("{}", SERVE_HELP.replace("{MTPD}", MTP_ADAPTIVE_DEFAULT)); return Ok(()); }
+/// The parsed `xtx serve` flags that every model engine takes (the model reads its own extra flags from the arguments).
+pub struct ServeCfg {
+    pub path: String, pub host: String, pub port: u16, pub ctx: usize, pub ub: usize, pub cache_ram: usize, pub nsnap: usize,
+    pub budget: usize, pub vram_limit: usize, pub nd: usize, pub log: bool, pub(crate) ac: AnchorCfg, pub np: usize,
+    pub kv_pool: usize, pub prefill_chunk: usize,
+}
+/// xtx serve [-m] <gguf> [flags]   (see SERVE_HELP): parse the flags; None after --help. `main` then gives the result to
+/// the serve function of the model's registry entry (core::engine::ModelEntry).
+pub fn serve_cfg(a: &[String]) -> Result<Option<ServeCfg>> {
+    if flag(a, "--help") || flag(a, "-h") { println!("{}", SERVE_HELP.replace("{MTPD}", MTP_ADAPTIVE_DEFAULT)); return Ok(None); }
     let path = argv(a, &["-m", "--model"]).or_else(|| a.get(2).filter(|s| !s.starts_with('-')).cloned())
         .or_else(|| std::env::var("LLAMA_ARG_MODEL").ok().filter(|s| !s.is_empty())).context("model path (-m or env LLAMA_ARG_MODEL)")?;
     let host = argv(a, &["--host"]).or_else(|| std::env::var("LLAMA_ARG_HOST").ok()).unwrap_or_else(|| "0.0.0.0".into());
@@ -860,14 +870,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     if let Some(t) = argv(a, &["--spec-type"]) { if t != "draft-mtp" && t != "none" { bail!("--spec-type {t}: only draft-mtp (MTP head) is supported"); } }
     let _nd = if argv(a, &["--spec-type"]).as_deref() == Some("none") { 0 } else { nd };
     let log = flag(a, "--log-requests") || flag(a, "--log-prompts");
-    let g = Gguf::open(&path)?;
-    // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/models/qwen4/serve.rs)
-    if g.get_s("general.architecture") == Some("qwen4exp") {
-        drop(g);
-        return crate::models::qwen4::serve::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac, np, kv_pool, prefill_chunk);
-    }
-    let arch = g.get_s("general.architecture").unwrap_or("?");
-    bail!("unsupported model architecture `{arch}`: this build serves Qwen4 (`qwen4exp`) models only");
+    Ok(Some(ServeCfg { path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd: nd_q4(a)?, log, ac, np, kv_pool, prefill_chunk }))
 }
 
 /// xtx parse-test --cases FILE: JSON array of {text, thinking, tools, parallel} -> parsed message per line (final parse)

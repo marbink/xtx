@@ -10,12 +10,55 @@
 //! Optional capabilities: `SpecDecode` (speculative rounds with a single-slot round driver `SpecRound`), the multi-slot
 //! drivers `BatchStep` (decode steps) and `BatchRound` (speculative rounds), `DeviceSampling` (sampled serving on the device) and `SlotState` (per-slot state regions for snapshots and host
 //! swap). The drivers are model types; the core gives their interface and the request / result types.
+use crate::core::gguf;
 use crate::core::hip::{Event, Graph, Hip};
+use crate::core::serve::http::ServeCfg;
 use crate::core::prof;
 use crate::core::shared::spec::Sampling;
 use crate::core::spec::ndpol::CostModel;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::ffi::c_void;
+
+/// A model command of the CLI (bench, test and tool commands): the whole argument list in, as `main` got it.
+pub type Cmd = fn(&[String]) -> Result<()>;
+/// One model of the registry (src/models/mod.rs), keyed by the GGUF `general.architecture`. Cold path: function
+/// pointers, called once per process. Inside, the model calls its generic code with its own type (static dispatch).
+pub struct ModelEntry {
+    /// GGUF general.architecture
+    pub arch: &'static str,
+    /// a short name for logs and errors
+    pub family: &'static str,
+    /// the usage lines of the model commands (`xtx` without a known command prints them)
+    pub usage: &'static str,
+    /// the model commands: name, function. A name can be in more than one entry; the model file then selects the entry
+    pub commands: &'static [(&'static str, Cmd)],
+    /// `xtx serve`: the model's engine behind the HTTP layer (core::serve::http)
+    pub serve: fn(&[String], &ServeCfg) -> Result<()>,
+}
+/// the registry entry of an architecture
+pub fn lookup(reg: &[&'static ModelEntry], arch: &str) -> Result<&'static ModelEntry> {
+    match reg.iter().find(|e| e.arch == arch) {
+        Some(e) => Ok(e),
+        None => bail!("unsupported model architecture `{arch}` (this build knows: {})", reg.iter().map(|e| e.arch).collect::<Vec<_>>().join(", ")),
+    }
+}
+/// the registry entry of a model file (reads only the GGUF metadata up to general.architecture)
+pub fn lookup_file(reg: &[&'static ModelEntry], path: &str) -> Result<&'static ModelEntry> { lookup(reg, &gguf::read_arch(path)?) }
+/// the model command `name`: None when no entry has it. With a readable model file the entry of its architecture is
+/// used (an error if that model has no such command); without one, the only entry that has the command.
+pub fn find_command(reg: &[&'static ModelEntry], name: &str, model: Option<&str>) -> Result<Option<Cmd>> {
+    let has = |e: &ModelEntry| e.commands.iter().find(|c| c.0 == name).map(|c| c.1);
+    let cands: Vec<&ModelEntry> = reg.iter().copied().filter(|e| has(e).is_some()).collect();
+    if cands.is_empty() { return Ok(None); }
+    if let Some(arch) = model.and_then(|p| gguf::read_arch(p).ok()) {
+        return match cands.iter().find(|e| e.arch == arch) {
+            Some(e) => Ok(has(e)),
+            None => bail!("model architecture `{arch}`: the command `{name}` is a command of {} only", cands.iter().map(|e| e.arch).collect::<Vec<_>>().join(", ")),
+        };
+    }
+    if cands.len() > 1 { bail!("command `{name}`: give the model file (it is a command of {})", cands.iter().map(|e| e.arch).collect::<Vec<_>>().join(", ")); }
+    Ok(has(cands[0]))
+}
 
 /// What every model gives the core.
 pub trait Model {

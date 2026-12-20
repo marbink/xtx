@@ -41,16 +41,12 @@ impl ToolsInfo {
 /// the delimiters of the output format: Qwen3.6 = text tags; Qwen4 = the special tokens <tool_call>, </tool_call>,
 /// </think> (the upstream parser matches them as tokens: the same text produced by ordinary tokens is plain text), here
 /// as noncharacters standing for those tokens in the parsed string (q4_text), mapped back by q4_untext
-pub struct Fmt { tc: &'static str, tce: &'static str, te: &'static str, name_nl: bool }
+pub struct Fmt { pub tc: &'static str, pub tce: &'static str, pub te: &'static str, pub name_nl: bool }
 pub const TEXT_TAGS: Fmt = Fmt { tc: "<tool_call>", tce: "</tool_call>", te: "</think>", name_nl: true };
 /// (Qwen4: the call opens at "<function=NAME>", before the newline: name_nl false)
 pub const QWEN4: Fmt = Fmt { tc: "\u{FDD2}", tce: "\u{FDD3}", te: "\u{FDD5}", name_nl: false };
-const Q4_THINK: &str = "\u{FDD4}";
+pub const Q4_THINK: &str = "\u{FDD4}";
 
-pub fn q4_push(tk: &crate::core::tok::tokenizer::Tokenizer, k: &crate::models::qwen4::grammar::Toks4, t: i32, b: &mut Vec<u8>) {
-    let s = match t as u32 { x if x == k.tc => QWEN4.tc, x if x == k.tce => QWEN4.tce, x if x == k.think_end => QWEN4.te, x if x == k.think => Q4_THINK, _ => "" };
-    if s.is_empty() { b.extend(tk.token_bytes(t)); } else { b.extend(s.as_bytes()); }
-}
 /// back to the token texts
 pub fn q4_untext(s: &str) -> String {
     if !s.contains(['\u{FDD2}', '\u{FDD3}', '\u{FDD4}', '\u{FDD5}']) { return s.to_string(); }
@@ -246,7 +242,7 @@ pub fn parse_fmt(text: &str, thinking: bool, info: Option<&ToolsInfo>, partial: 
 }
 
 /// xtx parse-stream --body REQUEST.json --text F: the message after every token (same lines as the oracle's
-/// `parse BODY TEXT stream`), then the final parse
+/// `parse BODY TEXT stream`), then the final parse. (`--q4`: the model's own variant, a registry command of Qwen4.)
 pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     use crate::opt;
     use anyhow::Context;
@@ -254,29 +250,6 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
     let body: Value = serde_json::from_str(&std::fs::read_to_string(opt(a, "--body").context("--body")?)?)?;
     let text = std::fs::read_to_string(opt(a, "--text").context("--text")?)?;
-    if crate::flag(a, "--q4") {
-        let info = ToolsInfo::from_request_q4(&body);
-        // Qwen4: token-level delimiters, generation prompt from the upstream request handling
-        let k = crate::models::qwen4::grammar::Toks4::from_tokenizer(&tk)?;
-        let ap = crate::models::qwen4::chat::apply(&body, &k)?;
-        let info = if ap.choice_none { None } else { info.map(|i| i.retain(&ap.allowed)) };
-        let ids = tk.encode(&text, true);
-        let pre = ap.parse_prefix.clone();
-        let line = |m: &Msg| {
-            let t: Vec<Value> = m.calls.iter().map(|(n, a)| serde_json::json!([n, a])).collect();
-            println!("{}", serde_json::json!({"r": m.reasoning, "c": m.content, "t": t}));
-        };
-        let mut bytes = vec![];
-        for &t in &ids {
-            q4_push(&tk, &k, t, &mut bytes);
-            let s = String::from_utf8_lossy(&bytes[..crate::core::serve::http::valid_utf8_len(&bytes)]).into_owned();
-            line(&parse_fmt(&(pre.clone() + &s), true, info.as_ref(), true, &QWEN4).untext());
-        }
-        let s = pre.clone() + &String::from_utf8_lossy(&bytes);
-        let fin = parse_fmt(&s, true, info.as_ref(), false, &QWEN4);
-        if fin.failed { let mut last = parse_fmt(&s, true, info.as_ref(), true, &QWEN4); last.failed = true; line(&last.untext()); } else { line(&fin.untext()); }
-        return Ok(());
-    }
     let info = ToolsInfo::from_request(&body);
     let prompt = crate::core::chat::render(&body, true)?;
     let thinking = prompt.ends_with("<think>\n");

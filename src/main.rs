@@ -3,13 +3,12 @@ mod models;
 #[cfg(test)]
 mod testsuite;
 use anyhow::{bail, Context, Result};
-use crate::core::{gguf, hip, prefill, prof};
+use crate::core::{engine, gguf, hip, prefill, prof};
 use crate::core::chat::{grammar, toolparse};
 use crate::core::spec::{adapt, dvocab, ndpol};
 use crate::core::tok::tokenizer;
 use crate::core::quant::gemv;
 use crate::core::serve::http;
-use crate::models::qwen4;
 use gguf::{Gguf, TensorInfo};
 use hip::{DevBuf, Hip};
 use gemv::{GemvArgs, QKernels};
@@ -18,16 +17,6 @@ use std::collections::BTreeMap;
 const USAGE: &str = "usage:
   xtx info <gguf> [--kv] [--ple SHARD]          (split GGUFs: give the first split, the others are opened from its directory)
   xtx ls <gguf> [substring] [--ple SHARD]
-  xtx q4-check <gguf> [--ple SHARD]                 (Qwen4 / qwen4exp: hparams + tensor map check)
-  xtx ple-rows <gguf> --tokens a,b,.. [--out E.f32] (Qwen4 PLE n-gram hash rows per token; --out: gathered f32 embedding)
-  xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--no-mmap]   (PLE row gather latency: O_DIRECT reads, mmap)
-  xtx q4-sample-test <gguf> [--samples N] [--mtp N] [--temp T --top-k K ...] [model opts]   (Qwen4 sampled-serving distribution check)
-  xtx spec-tf <gguf> --tokens-file F (--depths D1,D2,.. | --prompt-len P) [--n 256] [--mtp 2[,a3,..]] [--runs 3] [--no-plain] [--make-text OUT]
-                  [--json OUT] [--ctx C] [--ub 2048] [--budget-mb MB] [DRAFT] [--ngram]   (Qwen4: teacher-forced speculative decoding)
-  xtx batch-test <gguf> [--np 3] [--depths 256,32768,65536] [--tokens-file F] [--n 32] [--ctx 131072] [--kv-pool-tokens P] [--ub 2048] [--no-sampled]
-  xtx q4-forward <gguf> --tokens ids [--decode] [--dump DIR] [--names a,b] [--layers ..] [--stream] [--ple on|off|auto]
-  xtx decode-bench <gguf> [--prompt id0,id1,.. | --tokens-file F] [--n N] [--runs R] [--pp-reps R] [--ctx C] [--ub 2048] [--mtp N] [DRAFT]
-  xtx generate <gguf> --prompt-file F [--chat|--json] [--no-think] --n N [--ctx C] [--ub U] [--ignore-eos] [--mtp N] [DRAFT] [--ngram]
   xtx serve <gguf> [--host 0.0.0.0] [--port 8080] [--ctx 131072] [--ub 2048] [--mtp 3] [--mtp-adaptive on|off] [--cache-ram 1024] [--snapshots 4] [--alias NAME] [DRAFT]
   xtx tokenize <gguf> (--text T | --file F | --cases C.json) [--no-special]
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]
@@ -36,11 +25,11 @@ const USAGE: &str = "usage:
   xtx bench-read [--mb-per-call MB] [--set-mb MB] [--blocks N]
   xtx prof-calib [--out F.json] [--read-mb 256] [--set-mb 768]
   xtx prof-summary F.json
-  xtx ngram-probe --model GGUF --set REPLAY.json [--k 2,3,4] [--d 4,8] [--no-history] [--json OUT]
   xtx mtp-sim ...
   xtx draft-vocab <gguf> ... | draft-vocab-sim <gguf> ... | draft-vocab-export <gguf> ...
-  xtx parse-test --cases F.json | parse-stream ... | chat4 ... | grammar-dump ... | grammar-test ...
-  KV cache (every model command): default hybrid -ctk f16 -ctv q8_0; override with --kv-type f16|q8_0 or -ctk/-ctv separately; --kv-rot on|off";
+  xtx parse-test --cases F.json | parse-stream ... | grammar-dump ... | grammar-test ...
+  KV cache (every model command): default hybrid -ctk f16 -ctv q8_0; override with --kv-type f16|q8_0 or -ctk/-ctv separately; --kv-rot on|off
+model commands (the model of the GGUF file, src/models/mod.rs):";
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
@@ -49,38 +38,42 @@ fn main() -> Result<()> {
     match pos.get(1).copied() {
         Some("info") => info(&a, pos[2]),
         Some("ls") => ls(&a, pos[2], pos.get(3).copied().unwrap_or("")),
-        Some("q4-check") => qwen4::hparams::check_cmd(&a, pos[2]),
-        Some("ple-rows") => qwen4::hparams::rows_cmd(&a, pos[2]),
-        Some("ple-bench") => qwen4::hparams::bench_cmd(&a, pos[2]),
-        Some("q4-forward") => qwen4::cmd::forward(&a, pos[2]),
-        Some("q4-sample-test") => qwen4::cmd::sample_test(&a, pos[2]),
-        Some("spec-tf") => qwen4::cmd::spec_tf(&a, &a[2]),
         Some("dequant") => dequant(pos[2], pos[3], pos[4], pos.get(5).copied().unwrap_or("all"), pos.get(6).map(|s| s.parse().unwrap()).unwrap_or(0)),
         Some("gemv") => gemv(&a, pos[2], pos[3], pos[4], pos[5]),
         Some("bench-gemv") => bench_gemv(&a, pos[2], pos[3]),
         Some("bench-read") => bench_read(&a),
         Some("prof-calib") => prof::calib_cmd(&a),
         Some("prof-summary") => prof::summary_cmd(&a),
-        Some("decode-bench") => qwen4::cmd::decode_bench(&a, &a[2]),
-        Some("batch-test") => if pos.len() > 2 { qwen4::cmd::batch_test(&a, pos[2]) } else { anyhow::bail!("usage: xtx batch-test <gguf> ...") },
         Some("tokenize") => tokenize_cmd(&a, &a[2]),
-        Some("generate") => qwen4::cmd::generate(&a, &a[2]),
         Some("mtp-sim") => ndpol::mtp_sim(&a),
-        Some("serve") => http::serve(&a, &a[2]),
+        Some("serve") => match http::serve_cfg(&a)? {
+            Some(c) => (engine::lookup_file(models::REGISTRY, &c.path)?.serve)(&a, &c),
+            None => Ok(()),
+        },
         Some("draft-vocab") => dvocab::cmd(&a, &a[2]),
         Some("draft-vocab-sim") => adapt::sim(&a, &a[2]),
         Some("draft-vocab-export") => adapt::export_cmd(&a, &a[2]),
         Some("parse-test") => http::parse_cmd(&a),
         Some("grammar-dump") | Some("grammar-test") => grammar::cmd(&a),
-        Some("parse-stream") => toolparse::stream_cmd(&a),
-        Some("chat4") => qwen4::chat::cmd(&a),
-        Some("ngram-probe") => qwen4::ngram::cmd(&a),
-        _ => bail!("{USAGE}"),
+        Some("parse-stream") if !flag(&a, "--q4") => toolparse::stream_cmd(&a),
+        // a model command: the entry of the model file's architecture (or the only entry that has the command)
+        Some(name) => match engine::find_command(models::REGISTRY, name, opt(&a, "--model").or(pos.get(2).copied()))? {
+            Some(f) => f(&a),
+            None => bail!("{}", usage()),
+        },
+        None => bail!("{}", usage()),
     }
 }
 
+/// the generic usage lines, then the model commands of each registry entry
+fn usage() -> String {
+    let mut u = USAGE.to_string();
+    for e in models::REGISTRY { u.push_str(&format!("\n  [{} ({})]\n{}", e.family, e.arch, e.usage)); }
+    u
+}
+
 /// positional args: everything not an --option or its value (all options except --f32x/--hot take a value)
-fn positional(a: &[String]) -> Vec<&str> {
+pub(crate) fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
         if a[i].starts_with("--") || ["-ctk", "-ctv", "-np"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap", "--decode", "--ple-evict", "--no-sampled", "--sampled"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
