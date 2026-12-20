@@ -422,6 +422,7 @@ gates show only the result. The checks in this section show what runs on the GPU
 | Weight layout | Does the loader put each weight at the same offset, with the same padding and conversion? | `tools/layout_hash.py check` | no | 1 s |
 | Model lint | Did a generic file get a new model name or model constant? | `tools/model_lint.sh` | no | 1 s |
 | A/B comparison | Is the new build as fast as the reference build? | `tools/ab_compare.sh --ref-tree DIR` | yes, full | 6 min (`--quick`), 45 min (`--full`) |
+| Load A/B | Is the multi-slot server as fast under concurrent requests? | `tools/ab_load.sh --ref-tree DIR` | yes, full | 25 min |
 
 ### Order of the checks for each refactor step
 
@@ -773,6 +774,19 @@ acceptance and tokens per round, the delta, and the noise of each build ((maximu
 | KL at 4096 tokens | KL mean more than 0.002 or top-1 less than 98 % | |
 
 The result goes to `out/ab/<date>/` (`table.txt`, logs, `perf.json` of each build, `kl.json`).
+
+### Load A/B
+
+Command: `tools/ab_load.sh --ref-tree DIR [--tree DIR] [--rounds N] [--port P]`.
+
+The tool starts `xtx serve -np 3` with MTP on for each build (alternating, 3 rounds each) and runs
+`tools/bench_concurrent.py` against it: 11 single-user probes, then scenarios with 2 and 3 concurrent streams (short
+prompts, shared prefix, one long prompt with two short ones, tool calls with a cancellation). It reports, for each
+scenario, the aggregate tg, the mean tg of a stream, the largest TTFT and the largest ITL p95, with the delta. It fails
+when a concurrent stream does not give the same output as its single-user run, when the engine reports an error, or when
+the best-round aggregate tg of a scenario drops more than 3 %. The shared-prefix scenario has two modes (prefix cache hit
+or miss, about 5 % apart), so the gate uses the best round of each build. The result goes to `report.txt` in the output
+directory. The server check (`tools/mtp_server_check.sh`, `--np "1 3"`) covers the correctness of the same paths.
 
 ## Reference files
 

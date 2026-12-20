@@ -609,7 +609,7 @@ Deviations from section 2.2 (each one keeps the hot path at zero cost or avoids 
 - [x] **3.5** `ChatFormat` for Qwen4 (`chat4` + `grammar4` + the `QWEN4` mode of `toolparse` + `Toks4` + `Protect`
   setup, `server4.rs:200-266,2679`). Tier 0 fixtures (`tests/ref/chat4_cases.json`, parser cases) must pass unchanged.
   *Exit:* G0 + server check. 1 d, L-M.
-- [ ] **3.6** Phase gate G2.
+- [x] **3.6** Phase gate G2. Done: all gates green (merged 616077c), plus the multi-slot server check and `tools/ab_load.sh` (load A/B) before P4.
 
 #### P4 — generic server and scheduler (6 to 9 days, two or three GPU windows; needs 0.7)
 
