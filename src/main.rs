@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   xtx info <gguf> [--kv] [--ple SHARD]          (split GGUFs: give the first split, the others are opened from its directory)
   xtx ls <gguf> [substring] [--ple SHARD]
   xtx serve <gguf> [--host 0.0.0.0] [--port 8080] [--ctx 131072] [--ub 2048] [--mtp 3] [--mtp-adaptive on|off] [--cache-ram 1024] [--snapshots 4] [--alias NAME] [DRAFT]
-  xtx tokenize <gguf> (--text T | --file F | --cases C.json) [--no-special]
+  xtx tokenize <gguf> (--text T | --file F | --cases C.json) [--no-special | --add-bos]
   xtx dequant <gguf> <tensor> <out.f32> [ngroups|all] [start_group]
   xtx gemv <gguf> <tensor> <x.f32> <out.f32> [--as-k K] [--experts e0,e1,..] [--tpr 4|8|16|32] [--nw 2|4] [--variant V] [--wgs N] [--f32x] [--xq <out.bin>]
   xtx bench-gemv <gguf> <tensor> [--experts N] [--tpr 4|8|16|32|all] [--nw 2|4|all] [--variant V|all] [--wgs N] [--f32x] [--with-quantize] [--hot] [--cold-mb MB] [--reps R] [--ms MS] [--warmup-ms MS] [--nb 1..4] [--rows R]
@@ -76,7 +76,7 @@ fn usage() -> String {
 pub(crate) fn positional(a: &[String]) -> Vec<&str> {
     let mut v = vec![]; let mut i = 0;
     while i < a.len() {
-        if a[i].starts_with("--") || ["-ctk", "-ctv", "-np"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap", "--decode", "--ple-evict", "--no-sampled", "--sampled"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
+        if a[i].starts_with("--") || ["-ctk", "-ctv", "-np"].contains(&a[i].as_str()) { i += if ["--f32x", "--hot", "--with-quantize", "--stream", "--no-graph", "--check", "--grouped", "--prefill-only", "--ignore-eos", "--margins", "--no-special", "--add-bos", "--chat", "--no-think", "--raw", "--force", "--verbose", "--bench", "--fixup", "--jinja", "--log-requests", "--log-prompts", "--ident", "--no-merge", "--bf16", "--rdbw", "--act", "--prekv", "--stale", "--reset", "--icache", "--ic", "--kv", "--no-mmap", "--decode", "--ple-evict", "--no-sampled", "--sampled"].contains(&a[i].as_str()) { 1 } else { 2 }; continue; }
         v.push(a[i].as_str()); i += 1;
     }
     v
@@ -376,7 +376,7 @@ fn tokenize_cmd(a: &[String], path: &str) -> Result<()> {
         (None, Some(f)) => std::fs::read_to_string(f)?,
         _ => bail!("--text or --file"),
     };
-    let ids = t.encode(&text, !flag(a, "--no-special"));
+    let ids = if flag(a, "--add-bos") { t.encode_prompt(&text) } else { t.encode(&text, !flag(a, "--no-special")) };
     println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
     Ok(())
 }

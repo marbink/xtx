@@ -1,8 +1,9 @@
 //! Byte-level BPE tokenizer from GGUF metadata (tokenizer.ggml.*), a port of llama.cpp's BPE path for the
-//! "qwen35" pre-tokenizer (src/llama-vocab.cpp + src/unicode.cpp, MIT, (c) the ggml authors):
+//! "qwen35" and "llama3" pre-tokenizers (src/llama-vocab.cpp + src/unicode.cpp, MIT, (c) the ggml authors):
 //!   1. special-token partition: control / user-defined / unknown tokens, longest text first, split every raw fragment
-//!      at each occurrence (parse_special = true; no lstrip/rstrip attributes for this model family);
-//!   2. pre-tokenizer: unicode_regex_split_custom_qwen35 (hand-written form of the tokenizer.json regex);
+//!      at each occurrence (parse_special = true; no lstrip/rstrip attributes for these model families);
+//!   2. pre-tokenizer (`Pre`, chosen by tokenizer.ggml.pre): unicode_regex_split_custom_qwen35 or
+//!      unicode_regex_split_custom_llama3 (hand-written forms of the tokenizer.json regexes);
 //!   3. GPT-2 byte-to-unicode encoding of each word, BPE merges by rank (lowest rank first, ties: leftmost);
 //!   4. symbol -> token id, unknown symbols fall back to single-byte tokens.
 use crate::core::gguf::{Gguf, Val};
@@ -103,6 +104,99 @@ fn split_qwen35(c: &[u32]) -> Vec<usize> {
     out
 }
 
+/// unicode_regex_split_custom_llama3: word lengths (in codepoints) of one fragment. The regex of tokenizer.json:
+/// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// Against Pre::Qwen35: letter runs hold no marks (\p{M} goes to the punctuation class), digits form groups of 1 to 3.
+fn split_llama3(c: &[u32]) -> Vec<usize> {
+    let n = c.len();
+    const OOR: u32 = 0xFFFF_FFFF;
+    let get = |p: usize| if p < n { c[p] } else { OOR };
+    let fl = |p: usize| if p < n { flags_of(c[p]) } else { Flags::default() };
+    let mut out = vec![];
+    let mut prev = 0usize;
+    let add = |end: usize, prev: &mut usize, out: &mut Vec<usize>| -> usize { let l = end - *prev; if l > 0 { out.push(l); } *prev = end; l };
+    // unicode_tolower: only the ASCII letters s t m d r v e l are compared, and no other codepoint lowers to one of them
+    let lower = |x: u32| if (b'A' as u32..=b'Z' as u32).contains(&x) { x + 32 } else { x };
+    let mut pos = 0;
+    while pos < n {
+        let cpt = get(pos);
+        let f = fl(pos);
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if cpt == '\'' as u32 && pos + 1 < n {
+            let nx = lower(get(pos + 1));
+            if [b's', b't', b'm', b'd'].iter().any(|&ch| nx == ch as u32) { pos += add(pos + 2, &mut prev, &mut out); continue; }
+            if pos + 2 < n {
+                let nn = lower(get(pos + 2));
+                if (nx == 'r' as u32 && nn == 'e' as u32) || (nx == 'v' as u32 && nn == 'e' as u32) || (nx == 'l' as u32 && nn == 'l' as u32) {
+                    pos += add(pos + 3, &mut prev, &mut out); continue;
+                }
+            }
+        }
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        if !(cpt == '\r' as u32 || cpt == '\n' as u32 || f.number()) && (f.letter() || fl(pos + 1).letter()) {
+            pos += 1;
+            while fl(pos).letter() { pos += 1; }
+            add(pos, &mut prev, &mut out);
+            continue;
+        }
+        // \p{N}{1,3}
+        if f.number() {
+            let mut ini = pos;
+            while fl(pos).number() {
+                pos += 1;
+                if pos - ini >= 3 { add(pos, &mut prev, &mut out); ini = pos; }
+            }
+            add(pos, &mut prev, &mut out);
+            continue;
+        }
+        // <space>?[^\s\p{L}\p{N}]+[\r\n]*
+        let mut f2 = if cpt == ' ' as u32 { fl(pos + 1) } else { f };
+        if !(f2.ws || f2.letter() || f2.number()) && f.nonzero() {
+            if cpt == ' ' as u32 { pos += 1; }
+            while !(f2.ws || f2.letter() || f2.number()) && f2.nonzero() { pos += 1; f2 = fl(pos); }
+            let mut c2 = get(pos);
+            while c2 == '\r' as u32 || c2 == '\n' as u32 { pos += 1; c2 = get(pos); }
+            add(pos, &mut prev, &mut out);
+            continue;
+        }
+        let mut nws = 0; let mut last_rn = 0;
+        while fl(pos + nws).ws {
+            let c2 = get(pos + nws);
+            if c2 == '\r' as u32 || c2 == '\n' as u32 { last_rn = pos + nws + 1; }
+            nws += 1;
+        }
+        // \s*[\r\n]+
+        if last_rn > 0 { pos = last_rn; add(pos, &mut prev, &mut out); continue; }
+        // \s+(?!\S)
+        if nws > 1 && get(pos + nws) != OOR { pos += nws - 1; add(pos, &mut prev, &mut out); continue; }
+        // \s+
+        if nws > 0 { pos += nws; add(pos, &mut prev, &mut out); continue; }
+        pos += 1;
+        add(pos, &mut prev, &mut out);
+    }
+    out
+}
+
+/// the pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_*) of a tokenizer.ggml.pre value
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pre { Qwen35, Llama3 }
+/// the tokenizer.ggml.pre values this build knows: (value, pre-tokenizer, ignore_merges, add_bos default), as llama.cpp's
+/// vocabulary loader. ignore_merges: a pre-token that is itself a vocabulary entry is emitted as is (llm_tokenizer_bpe_session).
+pub const PRE_NAMES: &[(&str, Pre, bool, bool)] = &[
+    ("qwen35", Pre::Qwen35, false, false),
+    ("qwen4", Pre::Qwen35, true, false),
+    ("llama3", Pre::Llama3, true, true),
+    ("llama-v3", Pre::Llama3, true, true),
+    ("llama-bpe", Pre::Llama3, true, true),
+];
+/// tokenizer.ggml.pre -> (pre-tokenizer, ignore_merges, add_bos default)
+pub fn pre_of(name: Option<&str>) -> Result<(Pre, bool, bool)> {
+    match PRE_NAMES.iter().find(|e| Some(e.0) == name) {
+        Some(e) => Ok((e.1, e.2, e.3)),
+        None => bail!("pre-tokenizer {name:?} not supported (supported: {})", PRE_NAMES.iter().map(|e| e.0).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 /// GPT-2 bytes_to_unicode
 fn byte_map() -> [char; 256] {
     let mut m = ['\0'; 256];
@@ -123,18 +217,18 @@ pub struct Tokenizer {
     bmap: [char; 256],
     unmap: HashMap<char, u8>,
     pub eos: i32,
+    /// BOS id (tokenizer.ggml.bos_token_id) and whether a prompt starts with it (tokenizer.ggml.add_bos_token, else the
+    /// default of the pre-tokenizer). `encode` never adds it: the chat format of the model does.
+    pub bos: Option<i32>,
+    pub add_bos: bool,
+    pub pre: Pre,
     ignore_merges: bool,
 }
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         if g.get_s("tokenizer.ggml.model") != Some("gpt2") { bail!("tokenizer model {:?} not supported (gpt2/BPE only)", g.get_s("tokenizer.ggml.model")); }
-        // "qwen4" (Qwen4 / qwen4exp) = the qwen35 splitter with ignore_merges (a pre-token that is itself a vocabulary entry
-        // is emitted as is, llama.cpp llm_tokenizer_bpe_session)
-        let ignore_merges = match g.get_s("tokenizer.ggml.pre") {
-            Some("qwen35") => false, Some("qwen4") => true,
-            p => bail!("pre-tokenizer {p:?} not supported (qwen35 / qwen4 only)"),
-        };
+        let (pre, ignore_merges, add_bos_default) = pre_of(g.get_s("tokenizer.ggml.pre"))?;
         let arr = |k: &str| match g.kv.get(k) { Some(Val::Arr(v)) => Ok(v), _ => bail!("missing {k}") };
         let tokens: Vec<String> = arr("tokenizer.ggml.tokens")?.iter().map(|v| if let Val::S(s) = v { s.clone() } else { String::new() }).collect();
         let types: Vec<i32> = arr("tokenizer.ggml.token_type")?.iter().map(|v| match v { Val::I(x) => *x as i32, Val::U(x) => *x as i32, _ => 1 }).collect();
@@ -150,13 +244,15 @@ impl Tokenizer {
         let bmap = byte_map();
         let unmap = bmap.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let eos = g.get_u("tokenizer.ggml.eos_token_id").unwrap_or(0) as i32;
-        Ok(Self { tokens, types, tok_id, ranks, special, bmap, unmap, eos, ignore_merges })
+        let bos = g.get_u("tokenizer.ggml.bos_token_id").map(|b| b as i32);
+        let add_bos = match g.kv.get("tokenizer.ggml.add_bos_token") { Some(Val::B(b)) => *b, _ => add_bos_default } && bos.is_some();
+        Ok(Self { tokens, types, tok_id, ranks, special, bmap, unmap, eos, bos, add_bos, pre, ignore_merges })
     }
 
     pub fn n_vocab(&self) -> usize { self.tokens.len() }
     pub fn is_special(&self, id: i32) -> bool { matches!(self.types.get(id as usize), Some(2..=4)) }
 
-    /// text -> ids (no BOS; this model has add_bos = false). parse_special: recognise special token texts.
+    /// text -> ids (never a BOS, see `add_bos`). parse_special: recognise special token texts.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<i32> {
         // fragments: Ok(raw text) | Err(special id)
         let mut frags: Vec<std::result::Result<&str, i32>> = vec![Ok(text)];
@@ -188,16 +284,34 @@ impl Tokenizer {
         out
     }
 
+    /// a prompt as llama.cpp tokenizes it with add_special: the BOS when the vocabulary adds one, then the text (special
+    /// token texts recognised)
+    pub fn encode_prompt(&self, text: &str) -> Vec<i32> {
+        let mut v: Vec<i32> = self.bos.filter(|_| self.add_bos).into_iter().collect();
+        v.extend(self.encode(text, true));
+        v
+    }
+
     fn bpe_fragment(&self, text: &str, out: &mut Vec<i32>) {
         let c = cpts(text.as_bytes());
         let mut start = 0;
-        for len in split_qwen35(&c) {
+        let words = match self.pre { Pre::Qwen35 => split_qwen35(&c), Pre::Llama3 => split_llama3(&c) };
+        for len in words {
             let word: String = c[start..start + len].iter().map(|&x| char::from_u32(x).unwrap_or('\u{FFFD}')).collect();
             start += len;
             let enc: String = word.bytes().map(|b| self.bmap[b as usize]).collect();
             if self.ignore_merges { if let Some(&id) = self.tok_id.get(&enc) { out.push(id); continue; } }
             self.bpe_word(&enc, out);
         }
+    }
+
+    /// the pre-tokens of a raw fragment (Tier 0 tests of the splitters)
+    #[cfg(test)]
+    pub(crate) fn pre_split(&self, text: &str) -> Vec<String> {
+        let c = cpts(text.as_bytes());
+        let words = match self.pre { Pre::Qwen35 => split_qwen35(&c), Pre::Llama3 => split_llama3(&c) };
+        let mut start = 0;
+        words.iter().map(|&l| { let w: String = c[start..start + l].iter().map(|&x| char::from_u32(x).unwrap_or('\u{FFFD}')).collect(); start += l; w }).collect()
     }
 
     fn bpe_word(&self, word: &str, out: &mut Vec<i32>) {
@@ -256,7 +370,7 @@ impl Tokenizer {
     pub fn eog_ids(&self) -> Vec<i32> {
         let mut v = vec![self.eos];
         for s in ["<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<EOT>", "_<EOT>", "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
-                  "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_utterance>", "<|return|>", "<|call|>", "<|end_of_text|>"] {
+                  "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_utterance>", "<|return|>", "<|call|>", "<|end_of_text|>", "<|eom_id|>"] {
             if let Some(i) = self.id(s) { if !v.contains(&i) { v.push(i); } }
         }
         v
