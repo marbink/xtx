@@ -65,6 +65,9 @@ pub struct PK {
 /// verify batch must not be larger (each model checks its verify batch size against it at compile time)
 pub const DEC_ATT_MAX_ROWS: usize = 8;
 
+/// head dim of the KV cache layout of the attention templates in kernels/lib/attn.h (a literal there; KvFmt::hsk / hsv)
+pub const ATTN_LIB_D: usize = 256;
+
 /// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/lib/attn.h), plus the Hadamard
 /// rotations llama.cpp applies to quantised caches (K and Q by H_256 when K is q8_0, V by H_64 when V is q8_0)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,10 +78,14 @@ impl KvFmt {
     /// V cache in q4 (OPT-14b: 4-bit values, 32-dim f16 scales; K f16 or q8_0): data ctx * 128 + scales ctx * 16 bytes per head
     pub fn with_v_q4(mut self, rot: bool) -> Self { self.vq8 = false; self.vq4 = true; self.vrot = rot; self }
     pub fn v_quant(&self) -> bool { self.vq8 || self.vq4 }
-    /// bytes per kv head of one layer: f16 ctx*256*2; q8_0 ctx*256 int8 + ctx*8 f16 scales
-    pub fn head_bytes(q8: bool, ctx: usize) -> usize { if q8 { ctx * 272 } else { ctx * 512 } }
-    pub fn hsk(&self, ctx: usize) -> usize { Self::head_bytes(self.kq8, ctx) }
-    pub fn hsv(&self, ctx: usize) -> usize { if self.vq4 { ctx * 144 } else { Self::head_bytes(self.vq8, ctx) } }
+    /// bytes per kv head of one layer at head dim `d`: f16 ctx*d*2; q8_0 ctx*d int8 + ctx*d/32 f16 scales
+    pub fn head_bytes_d(q8: bool, ctx: usize, d: usize) -> usize { if q8 { ctx * (d + d / 16) } else { ctx * d * 2 } }
+    /// K / V bytes per kv head of one layer at head dim `d` (V q4: ctx*d/2 data + ctx*d/16 scales)
+    pub fn hsk_d(&self, ctx: usize, d: usize) -> usize { Self::head_bytes_d(self.kq8, ctx, d) }
+    pub fn hsv_d(&self, ctx: usize, d: usize) -> usize { if self.vq4 { ctx * (d / 2 + d / 16) } else { Self::head_bytes_d(self.vq8, ctx, d) } }
+    /// the forms above at the head dim of the kernels/lib/attn.h layout (ATTN_LIB_D): f16 ctx*512; q8_0 ctx*272; V q4 ctx*144
+    pub fn hsk(&self, ctx: usize) -> usize { self.hsk_d(ctx, ATTN_LIB_D) }
+    pub fn hsv(&self, ctx: usize) -> usize { self.hsv_d(ctx, ATTN_LIB_D) }
     pub fn tag(&self) -> &'static str { if self.vq4 { return if self.kq8 { "qp" } else { "hp" }; } match (self.kq8, self.vq8) { (false, false) => "hh", (true, false) => "qh", (false, true) => "hq", (true, true) => "qq" } }
     pub fn name(q8: bool) -> &'static str { if q8 { "q8_0" } else { "f16" } }
     pub fn describe(&self) -> String {

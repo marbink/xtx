@@ -8,6 +8,7 @@
 //!   rope_t    RoPE frequency helpers: llama3 factors against a GGUF tensor
 //!   ngram_t   n-gram / suffix drafter against a brute-force reference
 //!   kvpool_t  paged-KV pool: random operation sequences against invariants
+//!   kvfmt_t   KV cache byte sizes with a head-dim parameter
 //!   (server JSON shapes: src/testsuite/server_t.rs, included from server.rs because the types are private there)
 //! Tier 1 (GPU, #[ignore]; `cargo test --release -- --ignored --test-threads=1 gpu_`):
 //!   gpu_t     kernel parity against the CPU references, small guarded sizes
@@ -20,4 +21,5 @@ mod chat_t;
 mod rope_t;
 mod ngram_t;
 mod kvpool_t;
+mod kvfmt_t;
 mod gpu_t;
