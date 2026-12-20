@@ -65,7 +65,7 @@ pub struct PK {
 /// verify batch must not be larger (each model checks its verify batch size against it at compile time)
 pub const DEC_ATT_MAX_ROWS: usize = 8;
 
-/// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/prefill.hip), plus the Hadamard
+/// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/lib/attn.h), plus the Hadamard
 /// rotations llama.cpp applies to quantised caches (K and Q by H_256 when K is q8_0, V by H_64 when V is q8_0)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvFmt { pub kq8: bool, pub vq8: bool, pub krot: bool, pub vrot: bool, pub vq4: bool }
@@ -109,7 +109,7 @@ pub fn kv_fmt() -> KvFmt { KV_FMT.get().copied().unwrap_or_default() }
 pub const GEMM_TYPES: [QType; 10] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
                                      QType::IQ3XXS, QType::Q4K, QType::IQ4NL];
 
-/// types with fast-dequantisation GEMM kernels (gemm_*_fd, kernels/prefill.hip FDQ): bit-identical outputs, less VALU work
+/// types with fast-dequantisation GEMM kernels (gemm_*_fd, kernels/lib/gemm.h FDQ): bit-identical outputs, less VALU work
 pub const FD_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];
 /// XTX_Q4_DEQ_FAST: the quantised-weight GEMMs of the types in FD_TYPES use the _fd kernels. Unset / "1" = all of them,
 /// "0" = the old kernels, or a comma-separated list of type names (e.g. "q6_k,q8_0") = only those
@@ -122,7 +122,7 @@ pub fn deq_fast(q: QType) -> bool {
     }
 }
 
-/// types with the experimental pipelined / probe GEMM kernels (gemm_*_fd_pl*, gemm_*_m128_fd_x*, kernels/prefill.hip gemm_pl_impl)
+/// types with the experimental pipelined / probe GEMM kernels (gemm_*_fd_pl*, gemm_*_m128_fd_x*, kernels/lib/gemm.h gemm_pl_impl)
 pub const PL_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];
 /// XTX_Q4_GEMM_PIPE (default 1 = software pipelining, 0 = off): the _fd GEMMs of PL_TYPES use gemm_pl_impl; value = bit mask, 1 = software pipelining
 /// (the next K step's global loads overlap the WMMA), 2 = conflict-free LDS stores (other thread roles for the tile fill),

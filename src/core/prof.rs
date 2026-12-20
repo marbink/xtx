@@ -1,7 +1,7 @@
 //! Integrated profiler (`--profile FILE.json` / env XTX_PROFILE=FILE.json; see DESIGN.md "Profiler").
 //!
 //! Method (chosen by measurement, see DESIGN.md): every kernel launch is followed by a one-wave stamp kernel
-//! (kernels/prof.hip xtx_stamp) that appends [site id, wall_clock64, payload] to a device log. Stamps are ordinary
+//! (kernels/core/prof.hip xtx_stamp) that appends [site id, wall_clock64, payload] to a device log. Stamps are ordinary
 //! launches, so they are captured into hipGraphs too: graphs stay on, clocks stay real (no profiler interposition, no
 //! per-dispatch completion signals). The interval between two consecutive stamps is (stamp exec + boundary) + (kernel +
 //! boundary); the empty stamp-to-stamp interval d0 is calibrated at start, so a launch's attributed time = interval - d0

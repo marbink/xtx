@@ -33,7 +33,7 @@ pub struct Mat { off: usize, q: Option<QType>, k: usize, nrows: usize, estride: 
 
 
 /// XTX_Q4_MIXV=0: the fused mixer kernel q4_mixer; default: q4_mixer_v (8-lane up rows, fewer routing comparisons;
-/// bit-identical, kernels/q4.hip)
+/// bit-identical, kernels/models/qwen4/q4.hip)
 /// XTX_Q4_GDNPF=N: N extra workgroups of the GDN launch read the layer's ssm_out weights while the scan runs (they are then
 /// in the Infinity Cache for the gdn_out GEMV); 0 = off. Default 96. Outputs unchanged (the extra workgroups write nothing).
 pub fn gdnpf() -> u32 { opts().gdnpf }
@@ -162,7 +162,7 @@ struct Bufs {
     mf: DevBuf, mq: DevBuf, md: DevBuf, proj: DevBuf, ab: DevBuf, of: DevBuf, oq: DevBuf, od: DevBuf, y: DevBuf,
     router: DevBuf, ids: DevBuf, wts: DevBuf, gu: DevBuf, gus: DevBuf, aq: DevBuf, ad: DevBuf,
     q16: DevBuf, po: DevBuf, pml: DevBuf, logits: DevBuf, tok: DevBuf, pos: DevBuf, zero: DevBuf, amx: DevBuf,
-    /// device guard flags (bit 0: a token id outside the vocabulary was clamped, see q4_tok in kernels/q4.hip)
+    /// device guard flags (bit 0: a token id outside the vocabulary was clamped, see q4_tok in kernels/models/qwen4/q4.hip)
     err: DevBuf,
     conv: DevBuf, state: DevBuf, kc: DevBuf, vc: DevBuf,
     // PLE: dequantised embedding, [key | value] projections, conv history ring, debug outputs
@@ -331,7 +331,7 @@ pub struct Q4<'g> {
     pub(crate) paged: Option<crate::core::kvpool::PagedKv>,
 }
 
-/// Sampled serving (docs/QWEN4.md section 16): the Qwen3.6 device sampler chain (kernels/model.hip sample_b: penalties ->
+/// Sampled serving (docs/QWEN4.md section 16): the Qwen3.6 device sampler chain (kernels/core/sample.hip sample_b: penalties ->
 /// top_k -> top_p -> min_p -> temperature -> dist, RNG = f(seed, position of the sampled token)) on the decode / prefill
 /// logits and on the verify rows of an MTP round. Greedy requests without penalties never touch it (the argmax kernels
 /// run as before, bit-identical). Buffers: sp / spfix (16 floats: the parameters; spfix = no penalties, RNG stream 1,
@@ -861,7 +861,7 @@ impl<'g> Q4<'g> {
         }
         Ok(st.ptr)
     }
-    /// device guard flags (kernels/q4.hip q4_tok): error if any guard fired since the model was built
+    /// device guard flags (kernels/models/qwen4/q4.hip q4_tok): error if any guard fired since the model was built
     pub fn check_err(&self, h: &Hip, at: &str) -> Result<()> {
         h.sync()?;
         let mut v = [0u8; 4];

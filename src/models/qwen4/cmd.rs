@@ -566,7 +566,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     dec.destroy(&h)
 }
 
-/// host model of the device sampler chain (kernels/model.hip sample_b): the probability of every candidate token for a
+/// host model of the device sampler chain (kernels/core/sample.hip sample_b): the probability of every candidate token for a
 /// logits row with the penalty window `win` (llama.cpp order: penalties -> top_k (<= 1024) -> top_p -> min_p ->
 /// temperature -> dist). f64 arithmetic: only boundary cases can differ from the device's f32 (statistically invisible)
 pub fn chain_probs(row: &[f32], s: &crate::core::shared::spec::Sampling, win: &[i32]) -> Vec<(i32, f64)> {

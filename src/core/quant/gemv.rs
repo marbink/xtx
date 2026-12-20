@@ -11,7 +11,7 @@ use std::ptr::null_mut;
 //   base 1|2|4 = direct kernel (gemv_*) with that unroll of the unit loop, 11|13 = LDS-staged software-pipelined kernel
 //   (gemvp_*) with prefetch distance 1|3, 99 = load-only probe (gemvraw_*, wrong results, calibration only);
 //   wide 0 = 32-weight units, 1 = 128-weight units (*_x4), 2 = 64-weight units (*_x2, IQ2_S/IQ3_S only).
-// Not every combination is compiled (see kernels/gemv.hip); a missing one is reported as an error.
+// Not every combination is compiled (see kernels/core/gemv.hip); a missing one is reported as an error.
 pub const TPRS: [u32; 4] = [4, 8, 16, 32];
 pub const NWS: [u32; 2] = [2, 4];
 pub const UNRS: [u32; 15] = [1, 2, 4, 11, 13, 101, 102, 111, 201, 202, 211, 99, 199, 299, 113];
@@ -174,7 +174,7 @@ impl QKernels {
             }
             let total = ngroups * a.nslots;
             let per = total.div_ceil(self.lds_wgs.max(1));
-            let tab = match q { QType::IQ2S => 8192, QType::IQ3S => 2048, QType::IQ3XXS => 1024, _ => 0 };  // = T::TAB_BYTES (kernels/qtypes.h)
+            let tab = match q { QType::IQ2S => 8192, QType::IQ3S => 2048, QType::IQ3XXS => 1024, _ => 0 };  // = T::TAB_BYTES (kernels/lib/qtypes.h)
             let nx = if a.x_stride != 0 { a.nslots } else { 1 };
             let shm = (tab + nx * (a.k + a.k / 32 * 4)) as u32;
             if shm > 64 * 1024 { anyhow::bail!("pipelined gemv: {shm} bytes of LDS needed"); }
@@ -226,7 +226,7 @@ impl QKernels {
     }
     /// Routed-expert GEMV (expert slots, `a.ids`) and the shared-expert dense GEMV over `nb` tokens (`qb`, wb: kb x nrowsb,
     /// token b: xqb + b*xtok, yb + b*ytok) in ONE launch when a fused kernel exists for the pair of default configurations
-    /// (kernels/gemv.hip gemvfu*), else two launches; bit-identical either way.
+    /// (kernels/core/gemv.hip gemvfu*), else two launches; bit-identical either way.
     /// Returns the number of launches.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_moe_shared(&self, h: &Hip, qa: QType, a: &GemvArgs, xqa: *mut c_void, xda: *mut c_void, ya: *mut c_void, xsha: u32,
@@ -258,7 +258,7 @@ impl QKernels {
     }
 
     /// Opt 9: gemv_moe_shared for the gate/up projections with the swiglu + q8 of moe_act(_b) as a ticket epilogue
-    /// (kernels/gemv.hip gemvfa*): routed slot s -> aq/ad + s*512, shared token t -> aqs/ads + t*512; cnt: nslots + 1
+    /// (kernels/core/gemv.hip gemvfa*): routed slot s -> aq/ad + s*512, shared token t -> aqs/ads + t*512; cnt: nslots + 1
     /// zeroed counters. None (nothing launched) when no fused kernel exists for the configuration.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_moe_shared_act(&self, h: &Hip, qa: QType, a: &GemvArgs, xqa: *mut c_void, xda: *mut c_void, ya: *mut c_void, xsha: u32,

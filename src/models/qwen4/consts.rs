@@ -1,6 +1,6 @@
 //! Qwen4-35B-A3B compile-time shapes (docs/REFACTOR_PLAN.md step 2.2): the one definition of each constant that the host
 //! code, the buffers and the kernels are built for. The kernels hard-code the same values (`#define` / `constexpr` in
-//! kernels/q4.hip, big4.hip, paged.hip, prefill.hip). `check` ties each value to the GGUF hyper-parameters at load.
+//! kernels/models/qwen4/*.hip). `check` ties each value to the GGUF hyper-parameters at load.
 use crate::models::qwen4::hparams::Hp;
 use anyhow::{bail, Result};
 

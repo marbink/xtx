@@ -63,7 +63,7 @@ Measured hardware limits on `gfx1100`:
 
 ## Architecture
 
-### Decode (`kernels/gemv.hip`, `kernels/q4.hip`)
+### Decode (`kernels/core/gemv.hip`, `kernels/models/qwen4/q4.hip`)
 
 - Wave32 `v_dot4_i32_iu8` GEMVs run batch-1 decode and batch 2–8 verify at 690–890 GB/s on large matrices.
 - Single-launch kernels fuse the hyper-connection mixer and router (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`).
@@ -75,7 +75,7 @@ Measured hardware limits on `gfx1100`:
 - Exact speculative decoding combines calibrated adaptive `MTPa3`, SuffixDecoding (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`, up to 7 draft tokens on matches >= 8 tokens), and an adaptive prompt-mixed draft vocabulary (`src/core/spec/adapt.rs`).
 - A 16-thread `preadv2` pool reads the 10.7 GiB SSD PLE table and overlaps row gathers with per-draft GPU steps (`XTX_Q4_PLE_PIPE=1`).
 
-### Prefill (`kernels/prefill.hip`, `kernels/big4.hip`, `kernels/q4.hip`)
+### Prefill (`kernels/core/gemm.hip`, `kernels/models/qwen4/attn_q4.hip`, `prefill_q4.hip`, `big4.hip`, `q4.hip`)
 
 - RDNA3 FP16 WMMA GEMMs use software-pipelined K-loops (`XTX_Q4_GEMM_PIPE=1`), fast packed-f16 dequantisation (`XTX_Q4_DEQ_FAST`), fused SwiGLU epilogues (`XTX_Q4_SWIGLU_EPI`), and FP16 outputs (`XTX_Q4_F16EPI=all`).
 - Persistent work-stealing MoE WMMA uses 2 tile buckets (`BM=128` and `BM=64`) in LPT order (`XTX_Q4_MOE_PERSIST`, `XTX_Q4_MOE_LPT`).
@@ -85,11 +85,11 @@ Measured hardware limits on `gfx1100`:
 - Sparse prefill attention uses a single-pass fused selection-list kernel with wave-local `expf`, double-buffered LDS, and pool-contiguous KV tiles (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
 - A 16-slot per-layer raw indexer ring (`44 KB` total) and default-aware FP16 prefill scratch (`453 MB` at `ub 2048`) keep memory use low.
 
-### Continuous Batching and Paged KV (`kernels/paged.hip`, `src/core/kvpool.rs`, `src/models/qwen4/model/batch.rs`)
+### Continuous Batching and Paged KV (`kernels/models/qwen4/paged.hip`, `src/core/kvpool.rs`, `src/models/qwen4/model/batch.rs`)
 
 - A dynamic 64-token physical page pool (`KvPool`) manages shared KV and QSA indexer caches across `1..=4` slots with automatic 64-token Copy-on-Write (`CoW`) prefix sharing.
 - `BatchDecoder` and `BatchSpec` pre-capture multi-slot `hipGraph` objects indexed by fixed `BatchMeta` pointers to run concurrent plain decode or batched speculative decode across active slots.
-- Dedicated multi-slot HIP kernels in `kernels/paged.hip` execute parallel GDN state scans `(32, S)` and replays, per-slot PLE rings, per-slot sampling/penalty histories, and batched MTP draft/ingest steps.
+- Dedicated multi-slot HIP kernels in `kernels/models/qwen4/paged.hip` execute parallel GDN state scans `(32, S)` and replays, per-slot PLE rings, per-slot sampling/penalty histories, and batched MTP draft/ingest steps.
 - An iteration-level scheduler in `src/models/qwen4/serve.rs` interleaves `--prefill-chunk` prefill steps with active decode steps, and evicts idle or victim slot state to pinned host RAM (`--cache-ram`) or recomputes on demand when VRAM pages are exhausted.
 
 ### Server (`xtx serve`)
@@ -181,6 +181,6 @@ Set an environment variable to change or disable a feature:
 - `src/core/` contains the Rust host parts that do not depend on a model: the model traits and the generic decode-graph driver (`engine.rs`), the HIP loader, the GGUF reader, the GEMV and GEMM launchers, the paged KV allocator, the tokenizer, the grammar, the output parser and the chat format trait, the draft policies, the HTTP server, the `/stats` UI, the profiler and the core switches (`opts.rs`). Some of these files still contain Qwen4 parts.
 - `src/models/mod.rs` contains the model registry. The CLI and `xtx serve` use the GGUF architecture to find the model in this registry.
 - `src/models/qwen4/` contains the Qwen4 model: the registry entry (`mod.rs`), the trait implementations (`model/engine.rs`), the hyperparameters, the fixed shapes (`consts.rs`), the `XTX_Q4_*` switches (`opts.rs`), the weight plan (`model/weights.rs`), the forward pass, the speculative and multi-slot decoders, the PLE gather, the chat template, the tool grammar and the server engine.
-- `kernels/` contains the HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `paged.hip`, `dequant.hip`, `prof.hip`).
+- `kernels/` has the HIP C++ kernels. `lib/` has templates. `core/` has the kernels that do not depend on a model (`gemv`, `gemm`, `dequant`, `sample`, `prof`). `models/qwen4/` has the Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`). `build.list` names the code objects.
 - `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
 - AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.

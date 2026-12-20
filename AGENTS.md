@@ -30,7 +30,8 @@ The Rust toolchain and `hipcc` live in a dev container. Do not install them on t
 
 - `tools/env.sh` has the shared settings (image, model path, render node). Put machine settings in `tools/env.local.sh`
   (not tracked).
-- `./build.sh` builds the kernels (`kernels/*.hip` to `.hsaco`) and the Rust binary (`target/release/xtx`).
+- `./build.sh` builds the kernels (the code objects of `kernels/build.list`, to `kernels/<stem>.hsaco`) and the Rust binary
+  (`target/release/xtx`). `kernels/build_kernels.sh` does the kernel part; the Dockerfile calls it too.
 - `./run.sh <command...>` runs a command in the container with the GPU and the models directory (read-only).
 - Models: `XTX_Q4_MODEL` is the model path inside the container.
 - Kernels are loaded from `kernels/` relative to the working directory. A second build tree (for example a git worktree
@@ -44,7 +45,7 @@ The Rust toolchain and `hipcc` live in a dev container. Do not install them on t
 | `src/core/` | Model-free Rust host: `engine.rs` (model traits, generic `Decoder`, `ModelEntry` and registry lookup), `hip.rs` (HIP wrappers, graphs), `quant/gemv.rs` (GEMV, dequant), `prefill.rs` (GEMM, attention launchers), `kvpool.rs`, `trace.rs`, `prof.rs`, `gguf.rs`, `tok/`, `chat/` (GBNF, parser, `ChatFormat` trait), `spec/` (n-gram, draft policies, adaptive draft vocabulary and the `DraftVocab` trait), `serve/` (`http.rs`, `stats.rs`; the generic engine: `engine.rs` with `Engine<M>`, `ServeModel` and the single-slot path, `sched.rs` multi-slot scheduler and swap, `cache.rs` snapshot pool and host-RAM cache with `PromptKv`, `policy.rs` pure policies, `boot.rs` start-up helpers). `prefill.rs`, `kvpool.rs`, `shared.rs`, `serve/http.rs` and `serve/stats.rs` still hold Qwen4 parts |
 | `src/models/mod.rs` | `REGISTRY`: one `ModelEntry` per model (GGUF architecture, model commands, `serve`). `main.rs` and `xtx serve` find the model here |
 | `src/models/qwen4/` | Qwen4: `mod.rs` (`ENTRY`, model command usage), `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/engine.rs` (the `Model`/`Decode` impls), `model/spec.rs`, `model/batch.rs` and `model/weights.rs` (forward, speculative decode, batching, the pure weight plan), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (chat setup and load sequence of `xtx serve`), `serve_impl.rs` (the `ServeModel`, `PromptKv`, `ServeSpec`, `ServePrep`, `DraftVocab` impls for the generic engine) |
-| `kernels/` | HIP kernels. `qtypes.h`, `dequant`, `gemv` and the WMMA GEMMs are generic. `q4.hip`, `big4.hip`, `paged.hip` use Qwen4 shapes |
+| `kernels/` | HIP kernels. `build.list`: one line per code object (stem, source, flags); the output is `kernels/<stem>.hsaco`. `lib/`: templates and helpers, no kernels (`qtypes.h`, `wave.h`, `wmma.h`, `gemm.h`, `attn.h`). `core/`: model-free kernels (`dequant`, `gemv` and `gemv_nt`, `gemm`, `sample`, `prof`). `models/qwen4/`: Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`; headers `model.h`, `gdn.h`). A new model adds only its own directory under `kernels/models/` and lines in `build.list` |
 | `src/testsuite/`, `tests/ref/` | Tier 0 and Tier 1 tests and their fixtures |
 | `tools/` | Gates, benchmarks, comparison tools. `tools/ref/` holds the saved references |
 | `docs/TESTING.md` | All test tiers and gates (read it before you change code) |
@@ -59,7 +60,8 @@ Run them from the cheapest to the most costly. Details and exit codes are in `do
 2. No-GPU checks: `tools/test_all.sh --res --code-hash --layout --lint`.
    - kernel resources and code hash: each remaining kernel must have the same code bytes unless you changed it on purpose;
    - weight layout hash;
-   - model lint (counts of model names and constants outside model modules; report only today).
+   - model lint (enforce mode: names and constants outside model modules; `kernels/lib` and `kernels/core` must stay at 0,
+     `src` counts must not go up).
 3. GPU, free GPU only:
    - Tier 1 kernel parity: `tools/test_all.sh --gpu`;
    - identity gate: `tools/ident_gate.sh` (21 prompts, greedy, MTP verified row by row). Reference hash in
@@ -95,6 +97,8 @@ Read `docs/REFACTOR_PLAN.md` first. In short:
 - Every model-specific part goes into its own module. Core code must not name a model or use a model constant.
 - Use static dispatch in the per-token loop. `dyn` is only for the registry and the HTTP boundary.
 - Keep kernel names and compile-time shapes, so that the launch trace and the code hashes stay identical.
+- A kernel that moves to another file keeps the compile flags of its old file (`kernels/build.list`). After a move, check the
+  code hash of the whole object: removing a kernel from a file can change other kernels of that file.
 - Make small steps. After each step the identity hash, the launch trace and the kernel code hashes must be unchanged.
 
 ## Style

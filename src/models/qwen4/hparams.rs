@@ -259,7 +259,7 @@ impl Hp {
     }
 }
 
-/// IQ4_NL row -> f32 (host reference of kernels/qtypes.h T_IQ4_NL::deq; same expression d * kvalue)
+/// IQ4_NL row -> f32 (host reference of kernels/lib/qtypes.h T_IQ4_NL::deq; same expression d * kvalue)
 pub fn deq_iq4nl(row: &[u8], out: &mut [f32]) {
     const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
     for (bi, b) in row.chunks_exact(18).enumerate() {

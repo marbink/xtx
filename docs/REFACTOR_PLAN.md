@@ -1,7 +1,7 @@
 # xtx refactor plan: model abstraction without a performance loss
 
-Status: proposal, not started. Base: `main` = `origin/main` = `5d959ea` (2026-12-19).
-Scope: plan only. No code in this document is implemented.
+Status: P0 to P4 merged; P5 (kernel tree) done on branch `p5-kernels` except the GPU gate (5.6); P6 not started. The sections
+below are the original plan; the checkboxes in section 4.2 show what is done. Base of the plan: `5d959ea` (2026-12-19).
 
 ---
 
@@ -722,21 +722,54 @@ Deviations from the design above (each one is on purpose):
 
 #### P5 — kernel tree (4 to 6 days, one or two GPU windows; most checks GPU-free)
 
-- [ ] **5.1** `kernels/build.list` and the build/Docker loops read it. Object stems stay the same at first (`q4`,
+Status (branch `p5-kernels`, 2026-12-20): 5.1 to 5.5 done, no GPU used. Every commit keeps all 2284 kernel code hashes and
+resource rows identical, the weight layout hash identical and Tier 0 green (75 passed, 9 ignored). The launch trace and the
+identity hash cannot change by construction (same kernels, same arguments, same code); the GPU gates in 5.6 prove it.
+
+Deviations and open points:
+
+- **`q4_argmax_rows_mb` stays in `q4.hip`.** When it left `q4.hip`, the code of 12 other `q4` kernels changed (`q4_mixer*`,
+  `q4_hc_pre_down`, `q4v_idx_scsel_b1..b5`; one `s_delay_alu` moved, +4 bytes of code). The cause is not understood (the
+  removed kernel holds a lambda; the other three moved kernels are neutral). The step is not a pure move for this kernel, so
+  the rule of 4.3 applied: the kernel stays, the other argmax and sampler kernels moved. Its host loader reads the `q4` object.
+- **Attention templates keep their literals.** `lib/attn.h` holds the flash-attention templates, the KV cache helpers and the
+  merge template as they were. Head dim 256 and 16 query heads are literals in the code, not template parameters, because
+  turning them into parameters is a rewrite that the code hash must prove kernel by kernel. A model with other shapes needs
+  that rewrite (P6 decides). `models/qwen4/attn_q4.hip` instantiates the kernels under the old names (so "instantiated at
+  D=256, NH=16" is true by the literals, not by arguments).
+- **`q4b_up_mix`, `swiglu_b` and the f16-input copies stay in the model.** They use Qwen4 shapes (`DE 2048`, 4 streams,
+  `Q4P_*`), so they live in `models/qwen4/prefill_q4.hip`, not in `core/gemm.hip`.
+- **`lib/gemm.h` and `lib/attn.h` hold templates and macros, not instantiations.** The instantiation lines
+  (`XTX_FOR_TYPES(GEMM_KERNELS)` and so on) are in `core/gemm.hip`; the kernel macros of the attention are in `attn_q4.hip`.
+- `ld_dev` (device-coherent load) moved to `lib/wave.h` because `q4.hip` and `sample.hip` both use it.
+- New code object stems: `gemm`, `attn_q4`, `prefill_q4`, `sample`. The reference `tools/ref/kernel_resources.json` was
+  rewritten after the last move (keys follow the objects, hashes identical).
+- Lint: see 5.5. Before P5: 325 name lines, 60 constant lines in 41 files (the mixed kernel files counted). After P5:
+  `kernels/lib` and `kernels/core` 0 and 0 (3 allow-listed kernel names); 249 and 24 in total (`src/core` 218 and 22; the kernel
+  files that moved into `kernels/models` are no longer scanned, and the quantisation type names `q4_k` are no longer counted).
+
+- [x] **5.1** `kernels/build.list` and the build/Docker loops read it. Object stems stay the same at first (`q4`,
   `prefill`, `big4`, `paged`, `gemv`, `gemv_nt`, `dequant`, `prof`), so resource keys do not change. *Exit:* code hash
-  identical for all kernels. 0.5 d, L.
-- [ ] **5.2** Move files into `kernels/lib`, `kernels/core`, `kernels/models/qwen4` with the same stems and flags; Rust
-  loads `kernels/<stem>.hsaco` as before (output location unchanged). *Exit:* code hash identical. 0.5 d, L.
-- [ ] **5.3** Split `prefill.hip` (`-mllvm` trackers flag on the whole file): GEMM/f32 GEMM/`q8x_quant`/i8 GEMM →
+  identical for all kernels. 0.5 d, L. Done (`kernels/build_kernels.sh` compiles the list; `build.sh` and the Dockerfile call it).
+- [x] **5.2** Move files into `kernels/lib`, `kernels/core`, `kernels/models/qwen4` with the same stems and flags; Rust
+  loads `kernels/<stem>.hsaco` as before (output location unchanged). *Exit:* code hash identical. 0.5 d, L. Done. The build
+  adds the include path `-Ikernels` (no code change).
+- [x] **5.3** Split `prefill.hip` (`-mllvm` trackers flag on the whole file): GEMM/f32 GEMM/`q8x_quant`/i8 GEMM →
   `core/gemm.hip`; attention templates → `lib/attn.h` + `models/qwen4/attn_q4.hip` instantiated at D=256, NH=16; GDN, MoE
   grouping, HC → `models/qwen4/prefill_q4.hip`. All three keep the trackers flag. Rust loads three modules instead of one
   (`PK::load_cfg`, `prefill.rs:206`). *Exit:* code hash identical per kernel (with `--rename prefill:X=gemm:X`), trace
-  identical, quick A/B. 1.5 d, M.
-- [ ] **5.4** Sampler and argmax out of `q4.hip` into `core/sample.hip` (no trackers flag, as `q4.hip`). The paged
+  identical, quick A/B. 1.5 d, M. Done for the code hash (426 kernels, name matching of `kernel_resources.py`); trace and quick
+  A/B wait for the GPU window.
+- [x] **5.4** Sampler and argmax out of `q4.hip` into `core/sample.hip` (no trackers flag, as `q4.hip`). The paged
   multi-slot variants (`sample_b_ms`, ...) stay in `paged.hip` because they read Qwen4's `BatchMeta` layout. *Exit:* code
-  hash identical. 0.5 d, L-M.
-- [ ] **5.5** Lint in enforce mode for `kernels/core`, `kernels/lib`, `src/core`. 0.25 d, L.
-- [ ] **5.6** Phase gate G2.
+  hash identical. 0.5 d, L-M. Done, except `q4_argmax_rows_mb` (see the deviations).
+- [x] **5.5** Lint in enforce mode for `kernels/core`, `kernels/lib`, `src/core`. 0.25 d, L. Done: `tools/model_lint.sh
+  --enforce` (used by `tools/test_all.sh --lint`). `kernels/lib` and `kernels/core` must have 0 lines; `src` files must not go
+  above `tools/ref/model_lint.txt` and a new file must have 0. `src/core` is not at 0 (218 name lines and 22 constant lines remain, see the
+  baseline), so for `src` the enforce mode is a ratchet, not a zero check.
+- [ ] **5.6** Phase gate G2 (GPU windows run by the owner of the machine). Expected: identity `8567fea1`, "TRACE IDENTICAL"
+  for all runs, quick A/B within noise (the GPU code is byte-identical, so only the host loads of three more code objects can
+  show, at start-up).
 
 #### P6 — validation model (5 to 10 days; see section 5)
 
