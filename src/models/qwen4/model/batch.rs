@@ -5,6 +5,8 @@
 //! `smp.hist`, and `PagedKv` `bt[slot]`) via constant device pointers in `BatchMeta` so `hipGraph`s
 //! captured once for each `(B, sampled)` stay valid across arbitrary slot schedules.
 use super::*;
+use super::spec::DHead;
+use crate::core::engine::{BatchRound, BatchStep};
 use crate::core::hip::Event;
 use crate::core::kvpool::MAX_SLOTS;
 use std::collections::HashMap;
@@ -20,31 +22,8 @@ pub fn batch_mtp_nd() -> Option<usize> {
     opts().batch_mtp_nd
 }
 
-/// Descriptor of one active sequence's next decode token for `BatchDecoder::step`.
-pub struct BatchSlotReq<'a> {
-    pub slot: usize,
-    pub tok: i32,
-    pub pos: usize,
-    pub seq: &'a [i32],
-    pub sampled: bool,
-}
-
-/// Descriptor of one active sequence's speculative round for `BatchSpec::round`.
-pub struct BatchSpecReq<'a> {
-    pub slot: usize,
-    pub pending: i32,
-    pub pos: usize,
-    pub hist: &'a [i32],
-    pub sampled: bool,
-}
-
-/// Per-slot result returned by `BatchSpec::round`.
-pub struct BatchSpecOut {
-    pub emitted: Vec<i32>,
-    pub next: i32,
-    pub nacc: usize,
-    pub tok_off: usize,
-}
+/// The request / result types of the multi-slot drivers are the core ones (core::engine), under their old names.
+pub use crate::core::engine::{SlotReq as BatchSlotReq, SpecOut as BatchSpecOut, SpecReq as BatchSpecReq};
 
 /// Pinned + device batch metadata layout read by multi-slot kernels (`272` bytes).
 #[repr(C)]
@@ -647,16 +626,6 @@ pub struct BatchDecoder {
 }
 
 impl BatchDecoder {
-    pub fn new(m: &Q4, h: &Hip, graphs: bool) -> Result<Self> {
-        if m.paged.is_none() { bail!("BatchDecoder requires paged KV pool"); }
-        if m.vb.is_none() { bail!("BatchDecoder requires VBufs allocation"); }
-        Ok(BatchDecoder {
-            meta: BatchMeta::new(h)?,
-            ga: HashMap::new(),
-            gb: HashMap::new(),
-            graphs: graphs && !m.stream,
-        })
-    }
 
     fn ensure(&mut self, m: &Q4, h: &Hip, nb: usize, sampled: bool, ingest_mtp: bool) -> Result<()> {
         if !self.graphs { return Ok(()); }
@@ -676,72 +645,9 @@ impl BatchDecoder {
         Ok(())
     }
 
-    /// Pre-capture `hipGraph`s for `B = 1..=m.max_slots` across greedy/sampled and optional MTP ingest modes.
-    pub fn warmup(&mut self, m: &Q4, h: &Hip) -> Result<usize> {
-        if !self.graphs { return Ok(0); }
-        let mut n = 0usize;
-        let ingests: &[bool] = if m.has_mtp() && batch_mtp_on() { &[false, true] } else { &[false] };
-        for nb in 1..=m.max_slots {
-            for &sampled in &[false, true] {
-                for &ingest_mtp in ingests {
-                    let had_a = self.ga.contains_key(&nb);
-                    let had_b = self.gb.contains_key(&(nb, sampled, ingest_mtp));
-                    self.ensure(m, h, nb, sampled, ingest_mtp)?;
-                    if m.ple_on() && !had_a && self.ga.contains_key(&nb) { n += 1; }
-                    if !had_b && self.gb.contains_key(&(nb, sampled, ingest_mtp)) { n += 1; }
-                }
-            }
-        }
-        Ok(n)
-    }
 
-    /// Execute one batched decode step for all active slot requests without MTP ingest.
-    pub fn step(&mut self, m: &Q4, h: &Hip, reqs: &[BatchSlotReq]) -> Result<Vec<i32>> {
-        self.step_opt(m, h, reqs, false)
-    }
 
-    /// Execute one batched decode step with optional MTP KV/pend ingest for multi-slot transition into `BatchSpec`.
-    pub fn step_opt(&mut self, m: &Q4, h: &Hip, reqs: &[BatchSlotReq], ingest_mtp: bool) -> Result<Vec<i32>> {
-        let nb = reqs.len();
-        let bm = BatchMetaHost::from_plain(reqs, m.max_slots, m.ctx, m.vocab())?;
-        if m.ple_on() && reqs.iter().any(|r| r.seq.is_empty()) {
-            bail!("BatchDecoder: non-empty seq required when PLE is enabled");
-        }
-        for r in reqs {
-            m.ensure_pages(h, r.slot, r.pos + 1)?;
-        }
-        let sampled = reqs.iter().any(|r| r.sampled);
-        let ingest = ingest_mtp && m.has_mtp();
-        self.ensure(m, h, nb, sampled, ingest)?;
-        self.meta.upload_async(h, &bm)?;
-        if !m.ple_on() {
-            match self.gb.get(&(nb, sampled, ingest)) {
-                Some(g) => h.graph_launch(g)?,
-                None => m.batch_verify_part(h, &self.meta, nb, nb, 0, sampled, false, ingest)?,
-            }
-        } else {
-            match self.ga.get(&nb) {
-                Some(g) => h.graph_launch(g)?,
-                None => m.batch_verify_part(h, &self.meta, nb, nb, 1, false, false, false)?,
-            }
-            let seqs: Vec<&[i32]> = reqs.iter().map(|r| r.seq).collect();
-            let dst = unsafe { std::slice::from_raw_parts_mut(m.vb().hrows.ptr as *mut u8, nb * 16 * PLE_ROW) };
-            m.ple.as_ref().unwrap().gather_batch(&m.hp, &seqs, dst)?;
-            match self.gb.get(&(nb, sampled, ingest)) {
-                Some(g) => h.graph_launch(g)?,
-                None => m.batch_verify_part(h, &self.meta, nb, nb, 2, sampled, false, ingest)?,
-            }
-        }
-        h.stream_sync()?;
-        Ok(self.meta.read_out(nb))
-    }
 
-    pub fn destroy(self, h: &Hip) -> Result<()> {
-        h.sync()?;
-        for (_, g) in self.ga { h.graph_destroy(g)?; }
-        for (_, g) in self.gb { h.graph_destroy(g)?; }
-        self.meta.destroy(h)
-    }
 }
 
 /// Batched speculative decode driver (`S = 1..=4`, `B <= 8`, zero VRAM overhead).
@@ -758,36 +664,8 @@ pub struct BatchSpec {
 }
 
 impl BatchSpec {
-    pub fn new(m: &Q4, h: &Hip, graphs: bool) -> Result<Self> {
-        if m.paged.is_none() { bail!("BatchSpec requires paged KV pool"); }
-        if !m.has_mtp() { bail!("BatchSpec requires MTP weights"); }
-        if m.vb.is_none() { bail!("BatchSpec requires VBufs allocation"); }
-        Ok(BatchSpec {
-            meta: BatchMeta::new(h)?,
-            ev: h.event()?,
-            gd: HashMap::new(),
-            gva: HashMap::new(),
-            gvb: HashMap::new(),
-            graphs: graphs && !m.stream,
-            slot_par: [0; MAX_SLOTS],
-            last_tok_off: [0; MAX_SLOTS],
-            last_nd: [0; MAX_SLOTS],
-        })
-    }
 
-    pub fn sync_slot_bank0(&mut self, m: &Q4, h: &Hip, slot: usize) -> Result<()> {
-        if slot < MAX_SLOTS && self.slot_par[slot] != 0 {
-            m.sync_slot_gdn_bank0(h, slot)?;
-            self.slot_par[slot] = 0;
-        }
-        Ok(())
-    }
 
-    pub fn reset_slot_par(&mut self, slot: usize) {
-        if slot < MAX_SLOTS {
-            self.slot_par[slot] = 0;
-        }
-    }
 
     fn draft_part(m: &Q4, h: &Hip, meta: &BatchMeta, ns: usize, nd: usize, dh: Option<&spec::DHead>) -> Result<()> {
         let nb = ns * (1 + nd);
@@ -826,133 +704,9 @@ impl BatchSpec {
         Ok(())
     }
 
-    /// Pre-capture `hipGraph`s for valid `(ns, nd)` pairs (`ns = 1..=cap`, `nd in 1..=2`, `ns*(1+nd) <= BMAX`).
-    pub fn warmup(&mut self, m: &Q4, h: &Hip, dh: Option<&spec::DHead>) -> Result<usize> {
-        if !self.graphs { return Ok(0); }
-        let mut n = 0usize;
-        let cap = m.max_slots.min(MAX_SLOTS);
-        for ns in 1..=cap {
-            for nd in 1..=2 {
-                if ns * (1 + nd) > BMAX { continue; }
-                for &sampled in &[false, true] {
-                    let had_d = self.gd.contains_key(&(ns, nd));
-                    let had_a = self.gva.contains_key(&(ns, nd));
-                    let had_b = self.gvb.contains_key(&(ns, nd, sampled));
-                    self.ensure(m, h, ns, nd, sampled, dh)?;
-                    if !had_d && self.gd.contains_key(&(ns, nd)) { n += 1; }
-                    if m.ple_on() && !had_a && self.gva.contains_key(&(ns, nd)) { n += 1; }
-                    if !had_b && self.gvb.contains_key(&(ns, nd, sampled)) { n += 1; }
-                }
-            }
-        }
-        Ok(n)
-    }
 
-    /// Execute one batched draft + verify + ingest speculative round across `reqs`.
-    pub fn round(&mut self, m: &Q4, h: &Hip, reqs: &[BatchSpecReq], nd: usize, dh: Option<&spec::DHead>) -> Result<Vec<BatchSpecOut>> {
-        let (bm, nb) = BatchMetaHost::from_spec(reqs, nd, &self.slot_par, m.max_slots, m.ctx, m.vocab())?;
-        for r in reqs {
-            m.ensure_pages(h, r.slot, r.pos + 1 + nd)?;
-        }
-        let ns = reqs.len();
-        let sampled = reqs.iter().any(|r| r.sampled);
-        self.ensure(m, h, ns, nd, sampled, dh)?;
-        self.meta.upload_async(h, &bm)?;
-        match self.gd.get(&(ns, nd)) {
-            Some(g) => h.graph_launch(g)?,
-            None => Self::draft_part(m, h, &self.meta, ns, nd, dh)?,
-        }
-        let vt = if m.ple_on() {
-            h.record(&self.ev)?;
-            match self.gva.get(&(ns, nd)) {
-                Some(g) => h.graph_launch(g)?,
-                None => m.batch_verify_part(h, &self.meta, ns, nb, 1, false, true, false)?,
-            }
-            h.event_sync(&self.ev)?;
-            let vt = self.meta.read_toks(nb);
-            let ple = m.ple.as_ref().unwrap();
-            let per = 16 * PLE_ROW;
-            let per_slot = 1 + nd;
-            let np = m.hp.ple_ngram.saturating_sub(1);
-            let dst = unsafe { std::slice::from_raw_parts_mut(m.vb().hrows.ptr as *mut u8, nb * per) };
-            let mut sb = [0i32; 32];
-            for (s, r) in reqs.iter().enumerate() {
-                let off = s * per_slot;
-                let tail = &r.hist[r.hist.len().saturating_sub(np)..];
-                if tail.len() + per_slot > sb.len() {
-                    bail!("BatchSpec PLE gather: {} + {per_slot} > {}", tail.len(), sb.len());
-                }
-                sb[..tail.len()].copy_from_slice(tail);
-                sb[tail.len()..tail.len() + per_slot].copy_from_slice(&vt[off..off + per_slot]);
-                ple.gather_many(&m.hp, &sb[..tail.len() + per_slot], tail.len(), per_slot, &mut dst[off * per..(off + per_slot) * per])?;
-            }
-            match self.gvb.get(&(ns, nd, sampled)) {
-                Some(g) => h.graph_launch(g)?,
-                None => m.batch_verify_part(h, &self.meta, ns, nb, 2, sampled, true, false)?,
-            }
-            h.stream_sync()?;
-            vt
-        } else {
-            match self.gvb.get(&(ns, nd, sampled)) {
-                Some(g) => h.graph_launch(g)?,
-                None => m.batch_verify_part(h, &self.meta, ns, nb, 0, sampled, true, false)?,
-            }
-            h.stream_sync()?;
-            self.meta.read_toks(nb)
-        };
-        let (nexts, naccs) = self.meta.read_spec_out(ns);
-        let per_slot = 1 + nd;
-        let mut outs = Vec::with_capacity(ns);
-        for (s, r) in reqs.iter().enumerate() {
-            let off = s * per_slot;
-            let n = (naccs[s] as usize).min(nd);
-            self.slot_par[r.slot] ^= 1;
-            self.last_tok_off[r.slot] = off;
-            self.last_nd[r.slot] = nd;
-            outs.push(BatchSpecOut {
-                emitted: vt[off..=off + n].to_vec(),
-                next: nexts[s],
-                nacc: n,
-                tok_off: off,
-            });
-        }
-        Ok(outs)
-    }
 
-    /// Rewind GDN bank + pending hidden row + penalty history count when grammar rejects draft token `k_keep < n_acc`.
-    pub fn fixup_slot(&mut self, m: &Q4, h: &Hip, slot: usize, n_acc: usize, k_keep: usize, sampled: bool) -> Result<()> {
-        if k_keep >= n_acc { return Ok(()); }
-        let pg = m.paged.as_ref().context("BatchSpec requires paged KV pool")?;
-        let (b, vb) = (&m.b, m.vb());
-        let mut bm = BatchMetaHost::default();
-        bm.slot_ids[0] = slot as i32;
-        bm.tok_off[0] = self.last_tok_off[slot] as i32;
-        bm.tok_cnt[0] = (1 + self.last_nd[slot]) as i32;
-        bm.par[0] = 1 - self.slot_par[slot];
-        bm.nacc[0] = k_keep as i32;
-        self.meta.upload_async(h, &bm)?;
-        if m.n_gdn > 0 {
-            m.run(h, &pg.k.gdn_replay_ms, (32, m.n_gdn as u32, 1), 256, &mut Args::new()
-                .buf(&b.state).i64(m.state_slot_floats() as i64).i64(m.gstride as i64).i64(GSTATE as i64)
-                .ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.tok_cnt_ptr())
-                .ptr(self.meta.par_ptr()).ptr(self.meta.nacc_ptr()).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
-        }
-        m.run(h, &pg.k.q4_update_pend_ms, (1, 1, 1), 256, &mut Args::new()
-            .buf(&vb.r).ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.nacc_ptr())
-            .i32(1).buf(&vb.pend))?;
-        if sampled {
-            m.rewind_hist_slot(h, slot, n_acc - k_keep)?;
-        }
-        h.stream_sync()
-    }
 
-    pub fn destroy(self, h: &Hip) -> Result<()> {
-        h.sync()?;
-        for (_, g) in self.gd { h.graph_destroy(g)?; }
-        for (_, g) in self.gva { h.graph_destroy(g)?; }
-        for (_, g) in self.gvb { h.graph_destroy(g)?; }
-        self.meta.destroy(h)
-    }
 }
 
 #[cfg(test)]
@@ -1115,5 +869,234 @@ mod tests {
             BatchSpecReq { slot: 1, pending: 2, pos: 300, hist: &h300, sampled: false },
         ];
         assert!(BatchMetaHost::from_spec(&dup, 1, &par, 3, 1024, 1000).is_err());
+    }
+}
+
+/// The multi-slot step driver (core::engine::BatchStep; `step` is the trait's default: step_opt without MTP ingest)
+impl<'g> BatchStep<Q4<'g>> for BatchDecoder {
+    fn new(m: &Q4<'g>, h: &Hip, graphs: bool) -> Result<Self> {
+        if m.paged.is_none() { bail!("BatchDecoder requires paged KV pool"); }
+        if m.vb.is_none() { bail!("BatchDecoder requires VBufs allocation"); }
+        Ok(BatchDecoder {
+            meta: BatchMeta::new(h)?,
+            ga: HashMap::new(),
+            gb: HashMap::new(),
+            graphs: graphs && !m.stream,
+        })
+    }
+    /// Pre-capture `hipGraph`s for `B = 1..=m.max_slots` across greedy/sampled and optional MTP ingest modes.
+    fn warmup(&mut self, m: &Q4<'g>, h: &Hip) -> Result<usize> {
+        if !self.graphs { return Ok(0); }
+        let mut n = 0usize;
+        let ingests: &[bool] = if m.has_mtp() && batch_mtp_on() { &[false, true] } else { &[false] };
+        for nb in 1..=m.max_slots {
+            for &sampled in &[false, true] {
+                for &ingest_mtp in ingests {
+                    let had_a = self.ga.contains_key(&nb);
+                    let had_b = self.gb.contains_key(&(nb, sampled, ingest_mtp));
+                    self.ensure(m, h, nb, sampled, ingest_mtp)?;
+                    if m.ple_on() && !had_a && self.ga.contains_key(&nb) { n += 1; }
+                    if !had_b && self.gb.contains_key(&(nb, sampled, ingest_mtp)) { n += 1; }
+                }
+            }
+        }
+        Ok(n)
+    }
+    /// Execute one batched decode step with optional MTP KV/pend ingest for multi-slot transition into `BatchSpec`.
+    fn step_opt(&mut self, m: &Q4<'g>, h: &Hip, reqs: &[BatchSlotReq], ingest_mtp: bool) -> Result<Vec<i32>> {
+        let nb = reqs.len();
+        let bm = BatchMetaHost::from_plain(reqs, m.max_slots, m.ctx, m.vocab())?;
+        if m.ple_on() && reqs.iter().any(|r| r.seq.is_empty()) {
+            bail!("BatchDecoder: non-empty seq required when PLE is enabled");
+        }
+        for r in reqs {
+            m.ensure_pages(h, r.slot, r.pos + 1)?;
+        }
+        let sampled = reqs.iter().any(|r| r.sampled);
+        let ingest = ingest_mtp && m.has_mtp();
+        self.ensure(m, h, nb, sampled, ingest)?;
+        self.meta.upload_async(h, &bm)?;
+        if !m.ple_on() {
+            match self.gb.get(&(nb, sampled, ingest)) {
+                Some(g) => h.graph_launch(g)?,
+                None => m.batch_verify_part(h, &self.meta, nb, nb, 0, sampled, false, ingest)?,
+            }
+        } else {
+            match self.ga.get(&nb) {
+                Some(g) => h.graph_launch(g)?,
+                None => m.batch_verify_part(h, &self.meta, nb, nb, 1, false, false, false)?,
+            }
+            let seqs: Vec<&[i32]> = reqs.iter().map(|r| r.seq).collect();
+            let dst = unsafe { std::slice::from_raw_parts_mut(m.vb().hrows.ptr as *mut u8, nb * 16 * PLE_ROW) };
+            m.ple.as_ref().unwrap().gather_batch(&m.hp, &seqs, dst)?;
+            match self.gb.get(&(nb, sampled, ingest)) {
+                Some(g) => h.graph_launch(g)?,
+                None => m.batch_verify_part(h, &self.meta, nb, nb, 2, sampled, false, ingest)?,
+            }
+        }
+        h.stream_sync()?;
+        Ok(self.meta.read_out(nb))
+    }
+    fn destroy(self, h: &Hip) -> Result<()> {
+        h.sync()?;
+        for (_, g) in self.ga { h.graph_destroy(g)?; }
+        for (_, g) in self.gb { h.graph_destroy(g)?; }
+        self.meta.destroy(h)
+    }
+}
+
+/// The multi-slot round driver (core::engine::BatchRound)
+impl<'g> BatchRound<Q4<'g>> for BatchSpec {
+    fn new(m: &Q4<'g>, h: &Hip, graphs: bool) -> Result<Self> {
+        if m.paged.is_none() { bail!("BatchSpec requires paged KV pool"); }
+        if !m.has_mtp() { bail!("BatchSpec requires MTP weights"); }
+        if m.vb.is_none() { bail!("BatchSpec requires VBufs allocation"); }
+        Ok(BatchSpec {
+            meta: BatchMeta::new(h)?,
+            ev: h.event()?,
+            gd: HashMap::new(),
+            gva: HashMap::new(),
+            gvb: HashMap::new(),
+            graphs: graphs && !m.stream,
+            slot_par: [0; MAX_SLOTS],
+            last_tok_off: [0; MAX_SLOTS],
+            last_nd: [0; MAX_SLOTS],
+        })
+    }
+    fn sync_slot_bank0(&mut self, m: &Q4<'g>, h: &Hip, slot: usize) -> Result<()> {
+        if slot < MAX_SLOTS && self.slot_par[slot] != 0 {
+            m.sync_slot_gdn_bank0(h, slot)?;
+            self.slot_par[slot] = 0;
+        }
+        Ok(())
+    }
+    fn reset_slot_par(&mut self, slot: usize) {
+        if slot < MAX_SLOTS {
+            self.slot_par[slot] = 0;
+        }
+    }
+    /// Pre-capture `hipGraph`s for valid `(ns, nd)` pairs (`ns = 1..=cap`, `nd in 1..=2`, `ns*(1+nd) <= BMAX`).
+    fn warmup(&mut self, m: &Q4<'g>, h: &Hip, dh: Option<&DHead>) -> Result<usize> {
+        if !self.graphs { return Ok(0); }
+        let mut n = 0usize;
+        let cap = m.max_slots.min(MAX_SLOTS);
+        for ns in 1..=cap {
+            for nd in 1..=2 {
+                if ns * (1 + nd) > BMAX { continue; }
+                for &sampled in &[false, true] {
+                    let had_d = self.gd.contains_key(&(ns, nd));
+                    let had_a = self.gva.contains_key(&(ns, nd));
+                    let had_b = self.gvb.contains_key(&(ns, nd, sampled));
+                    self.ensure(m, h, ns, nd, sampled, dh)?;
+                    if !had_d && self.gd.contains_key(&(ns, nd)) { n += 1; }
+                    if m.ple_on() && !had_a && self.gva.contains_key(&(ns, nd)) { n += 1; }
+                    if !had_b && self.gvb.contains_key(&(ns, nd, sampled)) { n += 1; }
+                }
+            }
+        }
+        Ok(n)
+    }
+    /// Execute one batched draft + verify + ingest speculative round across `reqs`.
+    fn round(&mut self, m: &Q4<'g>, h: &Hip, reqs: &[BatchSpecReq], nd: usize, dh: Option<&DHead>) -> Result<Vec<BatchSpecOut>> {
+        let (bm, nb) = BatchMetaHost::from_spec(reqs, nd, &self.slot_par, m.max_slots, m.ctx, m.vocab())?;
+        for r in reqs {
+            m.ensure_pages(h, r.slot, r.pos + 1 + nd)?;
+        }
+        let ns = reqs.len();
+        let sampled = reqs.iter().any(|r| r.sampled);
+        self.ensure(m, h, ns, nd, sampled, dh)?;
+        self.meta.upload_async(h, &bm)?;
+        match self.gd.get(&(ns, nd)) {
+            Some(g) => h.graph_launch(g)?,
+            None => Self::draft_part(m, h, &self.meta, ns, nd, dh)?,
+        }
+        let vt = if m.ple_on() {
+            h.record(&self.ev)?;
+            match self.gva.get(&(ns, nd)) {
+                Some(g) => h.graph_launch(g)?,
+                None => m.batch_verify_part(h, &self.meta, ns, nb, 1, false, true, false)?,
+            }
+            h.event_sync(&self.ev)?;
+            let vt = self.meta.read_toks(nb);
+            let ple = m.ple.as_ref().unwrap();
+            let per = 16 * PLE_ROW;
+            let per_slot = 1 + nd;
+            let np = m.hp.ple_ngram.saturating_sub(1);
+            let dst = unsafe { std::slice::from_raw_parts_mut(m.vb().hrows.ptr as *mut u8, nb * per) };
+            let mut sb = [0i32; 32];
+            for (s, r) in reqs.iter().enumerate() {
+                let off = s * per_slot;
+                let tail = &r.hist[r.hist.len().saturating_sub(np)..];
+                if tail.len() + per_slot > sb.len() {
+                    bail!("BatchSpec PLE gather: {} + {per_slot} > {}", tail.len(), sb.len());
+                }
+                sb[..tail.len()].copy_from_slice(tail);
+                sb[tail.len()..tail.len() + per_slot].copy_from_slice(&vt[off..off + per_slot]);
+                ple.gather_many(&m.hp, &sb[..tail.len() + per_slot], tail.len(), per_slot, &mut dst[off * per..(off + per_slot) * per])?;
+            }
+            match self.gvb.get(&(ns, nd, sampled)) {
+                Some(g) => h.graph_launch(g)?,
+                None => m.batch_verify_part(h, &self.meta, ns, nb, 2, sampled, true, false)?,
+            }
+            h.stream_sync()?;
+            vt
+        } else {
+            match self.gvb.get(&(ns, nd, sampled)) {
+                Some(g) => h.graph_launch(g)?,
+                None => m.batch_verify_part(h, &self.meta, ns, nb, 0, sampled, true, false)?,
+            }
+            h.stream_sync()?;
+            self.meta.read_toks(nb)
+        };
+        let (nexts, naccs) = self.meta.read_spec_out(ns);
+        let per_slot = 1 + nd;
+        let mut outs = Vec::with_capacity(ns);
+        for (s, r) in reqs.iter().enumerate() {
+            let off = s * per_slot;
+            let n = (naccs[s] as usize).min(nd);
+            self.slot_par[r.slot] ^= 1;
+            self.last_tok_off[r.slot] = off;
+            self.last_nd[r.slot] = nd;
+            outs.push(BatchSpecOut {
+                emitted: vt[off..=off + n].to_vec(),
+                next: nexts[s],
+                nacc: n,
+                tok_off: off,
+            });
+        }
+        Ok(outs)
+    }
+    /// Rewind GDN bank + pending hidden row + penalty history count when grammar rejects draft token `k_keep < n_acc`.
+    fn fixup_slot(&mut self, m: &Q4<'g>, h: &Hip, slot: usize, n_acc: usize, k_keep: usize, sampled: bool) -> Result<()> {
+        if k_keep >= n_acc { return Ok(()); }
+        let pg = m.paged.as_ref().context("BatchSpec requires paged KV pool")?;
+        let (b, vb) = (&m.b, m.vb());
+        let mut bm = BatchMetaHost::default();
+        bm.slot_ids[0] = slot as i32;
+        bm.tok_off[0] = self.last_tok_off[slot] as i32;
+        bm.tok_cnt[0] = (1 + self.last_nd[slot]) as i32;
+        bm.par[0] = 1 - self.slot_par[slot];
+        bm.nacc[0] = k_keep as i32;
+        self.meta.upload_async(h, &bm)?;
+        if m.n_gdn > 0 {
+            m.run(h, &pg.k.gdn_replay_ms, (32, m.n_gdn as u32, 1), 256, &mut Args::new()
+                .buf(&b.state).i64(m.state_slot_floats() as i64).i64(m.gstride as i64).i64(GSTATE as i64)
+                .ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.tok_cnt_ptr())
+                .ptr(self.meta.par_ptr()).ptr(self.meta.nacc_ptr()).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
+        }
+        m.run(h, &pg.k.q4_update_pend_ms, (1, 1, 1), 256, &mut Args::new()
+            .buf(&vb.r).ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.nacc_ptr())
+            .i32(1).buf(&vb.pend))?;
+        if sampled {
+            m.rewind_hist_slot(h, slot, n_acc - k_keep)?;
+        }
+        h.stream_sync()
+    }
+    fn destroy(self, h: &Hip) -> Result<()> {
+        h.sync()?;
+        for (_, g) in self.gd { h.graph_destroy(g)?; }
+        for (_, g) in self.gva { h.graph_destroy(g)?; }
+        for (_, g) in self.gvb { h.graph_destroy(g)?; }
+        self.meta.destroy(h)
     }
 }

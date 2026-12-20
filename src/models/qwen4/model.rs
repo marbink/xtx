@@ -14,6 +14,7 @@ use crate::core::gguf::{Gguf, QType, PLE_TABLE};
 use crate::core::hip::{Args, DevBuf, Graph, Hip, Kernel, Module};
 use crate::core::prefill::{fb, KvFmt, PK};
 use crate::core::prof::{self, Op};
+use crate::core::engine::{Decode, SlotState, SpecDecode};
 use crate::core::quant::gemv::{GemvArgs, QKernels};
 use crate::models::qwen4::hparams::Hp;
 use anyhow::{bail, Context, Result};
@@ -634,28 +635,6 @@ impl<'g> Q4<'g> {
         self.pos_shift.set(0);
         h.sync()
     }
-    /// zero ONLY `slot`'s private recurrent state, sampling state, and paged KV pages without touching other slots
-    pub fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()> {
-        if slot >= self.max_slots { bail!("reset_slot: slot {slot} >= {}", self.max_slots); }
-        h.sync()?;
-        let b = &self.b;
-        h.memset_ptr(self.slot_conv(slot, 0), 0, self.conv_slot_floats() * 4)?;
-        h.memset_ptr(self.slot_state(slot, 0), 0, self.state_slot_floats() * 4)?;
-        h.memset_ptr(self.slot_pring(slot), 0, PRING * HD * 4)?;
-        if self.qsa { h.memset_ptr(self.slot_idxr(slot, 0), 0, self.idxr_slot_elems() * 2)?; }
-        if self.mtp.is_some() { h.memset_ptr(self.slot_pend(slot), 0, sz(HD))?; }
-        let hbytes = self.hist_slot_i32s() * 4;
-        h.memset_ptr(p(self.smp.hist.ptr, slot * hbytes), 0, hbytes)?;
-        self.init_default_sp_slot(h, slot)?;
-        if let Some(pg) = &self.paged { pg.reset_slot(h, slot)?; }
-        if slot == 0 {
-            for bf in [&b.pos, &b.tok, &b.zero, &b.e] { h.memset(bf, 0)?; }
-            if let Some(vb) = &self.vb { h.memset(&vb.par, 0)?; }
-            self.smp_on.set(false);
-            self.pos_shift.set(0);
-        }
-        h.sync()
-    }
     pub fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()> {
         if let Some(pg) = &self.paged { pg.ensure_pages(h, slot, up_to_tokens)?; }
         Ok(())
@@ -739,21 +718,6 @@ impl<'g> Q4<'g> {
         self.run(h, ks, (gx as u32, gy as u32, 1), 256, &mut Args::new().ptr(pool)
             .ptr(qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(scores))
     }
-    /// device regions of the per-sequence state that is not position-indexed: GDN conv rings, the delta-rule states (slot
-    /// 0 only), the PLE conv history ring and, with MTP, the pending hidden row. Saved after a prefill and restored with
-    /// the position, they resume the sequence exactly (KV, MTP KV, indexer and pooled-key caches are position-indexed).
-    /// Slot 0 only: outside speculative decoding the live state is in slot 0 (prefill and decode use it, spec_end moves
-    /// it back); slot 1 (MTP) is written by a verify before it is read (spec_start sets par = 0), so it is not state.
-    /// Full model with MTP: 68 MB instead of 128 MB per snapshot.
-    pub fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        let mut v = vec![(self.slot_conv(slot, 0), self.conv_slot_floats() * 4)];
-        if self.gstride == GSTATE { v.push((self.slot_state(slot, 0), self.state_slot_floats() * 4)); }
-        else { for gi in 0..self.n_gdn.max(1) { v.push((self.slot_state(slot, gi), sz(GSTATE))); } }
-        v.push((self.slot_pring(slot), PRING * HD * 4));
-        if self.qsa { v.push((self.slot_idxr(slot, 0), self.idxr_slot_elems() * 2)); }
-        if self.mtp.is_some() { v.push((self.slot_pend(slot), sz(HD))); }
-        v
-    }
     pub fn sync_slot_gdn_bank0(&self, h: &Hip, slot: usize) -> Result<()> {
         if self.gstride <= GSTATE || self.n_gdn == 0 { return Ok(()); }
         for gi in 0..self.n_gdn {
@@ -764,79 +728,6 @@ impl<'g> Q4<'g> {
         Ok(())
     }
     pub fn state_regions(&self) -> Vec<(*mut c_void, usize)> { self.state_regions_slot(0) }
-    /// host prompt cache (docs/QWEN4.md section 17): the position-indexed caches of positions [0, pos) as device regions
-    /// (address, bytes): per KV layer (trunk attention layers + the MTP layer) and kv head the K and V prefixes (16-key
-    /// tiles, contiguous per head; f16: 512 bytes per key, q8_0: values + scales), with QSA the pooled indexer keys of the
-    /// first ceil(pos / 4) pools (the 8-slot raw tail ring is saved in state_regions). Together with state_regions they are
-    /// the whole per-sequence state of a prefix.
-    /// Bounds: tiles <= ctx (pos <= ctx, ctx a multiple of 256), pools <= ctx / 4.
-    pub fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
-        let b = &self.b;
-        let pos = pos.min(self.ctx);
-        let tiles = (pos.div_ceil(16) * 16).min(self.ctx);
-        let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
-        let mut v = vec![];
-        if let Some(pg) = &self.paged {
-            let pages_n = pos.div_ceil(crate::core::kvpool::PAGE_TOKENS).min(self.ctx / crate::core::kvpool::PAGE_TOKENS);
-            let runs = {
-                let pool = pg.pool.borrow();
-                let pages = pool.slot_pages(slot);
-                if pages.len() >= pages_n {
-                    crate::core::kvpool::KvPool::coalesce_runs(&pages[..pages_n])
-                } else if pages_n > 0 {
-                    // Startup telemetry probes `kv_regions(1024)` before slot 0 has any allocated pages.
-                    vec![(0u32, pages_n as u32)]
-                } else {
-                    vec![]
-                }
-            };
-            let push_runs = |v: &mut Vec<(*mut c_void, usize)>, base: *mut c_void, per_page: usize| {
-                for &(sp, np) in &runs {
-                    v.push((p(base, sp as usize * per_page), np as usize * per_page));
-                }
-            };
-            for l in 0..self.n_attn {
-                for kv in 0..self.hp.n_head_kv {
-                    let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
-                    let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
-                    if self.kv.kq8 {
-                        push_runs(&mut v, kh, 64 * 256);
-                        push_runs(&mut v, p(kh, self.kv_ctx * 256), 64 * 16);
-                    } else {
-                        push_runs(&mut v, kh, 64 * 512);
-                    }
-                    if self.kv.vq8 {
-                        push_runs(&mut v, vh, 64 * 256);
-                        push_runs(&mut v, p(vh, self.kv_ctx * 256), 64 * 16);
-                    } else {
-                        push_runs(&mut v, vh, 64 * 512);
-                    }
-                }
-                if self.qsa {
-                    push_runs(&mut v, p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), 16 * 256);
-                }
-            }
-            return v;
-        }
-        for l in 0..self.n_attn {
-            for kv in 0..self.hp.n_head_kv {
-                let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
-                let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
-                if self.kv.kq8 { v.push((kh, tiles * 256)); v.push((p(kh, self.kv_ctx * 256), tiles * 16)); } else { v.push((kh, tiles * 512)); }
-                if self.kv.vq4 {
-                    v.push((vh, tiles * 128));
-                    for blk in 0..8 { v.push((p(vh, self.kv_ctx * 128 + blk * self.kv_ctx * 2), tiles * 2)); }
-                } else if self.kv.vq8 {
-                    v.push((vh, tiles * 256));
-                    v.push((p(vh, self.kv_ctx * 256), tiles * 16));
-                } else { v.push((vh, tiles * 512)); }
-            }
-            if self.qsa {
-                v.push((p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), pos.div_ceil(4).min(self.ctx / 4) * 256));
-            }
-        }
-        v
-    }
     pub fn kv_regions(&self, pos: usize) -> Vec<(*mut c_void, usize)> { self.kv_regions_slot(0, pos) }
     pub fn page_bytes(&self) -> usize {
         if self.paged.is_none() { return 0; }
@@ -951,23 +842,10 @@ impl<'g> Q4<'g> {
     pub fn total_pages(&self) -> usize {
         self.paged.as_ref().map(|pg| pg.total_pages()).unwrap_or(0)
     }
-    pub fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
-    pub fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> {
-        self.ensure_pages(h, 0, (pos + 1).min(self.ctx))?;
-        h.sync()?;
-        h.h2d(&self.b.pos, &(pos as i32).to_le_bytes())
-    }
     pub fn read_i32(&self, h: &Hip, which: &str) -> Result<i32> {
         let mut v = [0u8; 4];
         h.d2h(&mut v, if which == "pos" { &self.b.pos } else { &self.b.tok })?;
         Ok(i32::from_le_bytes(v))
-    }
-    /// the token written by the last decode step's tail (host-mapped copy; valid after a stream synchronisation)
-    pub fn host_tok(&self) -> i32 { unsafe { *(self.b.htok.ptr as *const i32) } }
-    pub fn logits(&self, h: &Hip) -> Result<Vec<f32>> {
-        let mut v = vec![0u8; self.vocab() * 4];
-        h.d2h(&mut v, &self.b.logits)?;
-        Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
     }
 
     fn block(&self, h: &Hip, i: usize) -> Result<*mut c_void> {
@@ -2087,6 +1965,122 @@ fn eop(role: &'static str, m: &Mat, ids: *mut c_void, sh: &Mat) -> Op {
 /// GDN state read + written per layer (in place) + conv ring
 const GDN_STATE_BYTES: u64 = (8 * GSTATE + 4 * 8192 * 4) as u64;
 
-/// The decode driver is the generic core driver (src/core/engine.rs); Qwen4 implements `Decode` in models/qwen4/engine.rs.
+/// The decode driver is the generic core driver (src/core/engine.rs); Qwen4 implements `Model` and `Decode` in
+/// model/engine.rs.
 pub use crate::core::engine::Decoder;
+mod engine;
+
+/// Per-slot state of snapshots and host swap (core::engine::SlotState)
+impl SlotState for Q4<'_> {
+    /// zero ONLY `slot`'s private recurrent state, sampling state, and paged KV pages without touching other slots
+    fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()> {
+        if slot >= self.max_slots { bail!("reset_slot: slot {slot} >= {}", self.max_slots); }
+        h.sync()?;
+        let b = &self.b;
+        h.memset_ptr(self.slot_conv(slot, 0), 0, self.conv_slot_floats() * 4)?;
+        h.memset_ptr(self.slot_state(slot, 0), 0, self.state_slot_floats() * 4)?;
+        h.memset_ptr(self.slot_pring(slot), 0, PRING * HD * 4)?;
+        if self.qsa { h.memset_ptr(self.slot_idxr(slot, 0), 0, self.idxr_slot_elems() * 2)?; }
+        if self.mtp.is_some() { h.memset_ptr(self.slot_pend(slot), 0, sz(HD))?; }
+        let hbytes = self.hist_slot_i32s() * 4;
+        h.memset_ptr(p(self.smp.hist.ptr, slot * hbytes), 0, hbytes)?;
+        self.init_default_sp_slot(h, slot)?;
+        if let Some(pg) = &self.paged { pg.reset_slot(h, slot)?; }
+        if slot == 0 {
+            for bf in [&b.pos, &b.tok, &b.zero, &b.e] { h.memset(bf, 0)?; }
+            if let Some(vb) = &self.vb { h.memset(&vb.par, 0)?; }
+            self.smp_on.set(false);
+            self.pos_shift.set(0);
+        }
+        h.sync()
+    }
+    /// device regions of the per-sequence state that is not position-indexed: GDN conv rings, the delta-rule states (slot
+    /// 0 only), the PLE conv history ring and, with MTP, the pending hidden row. Saved after a prefill and restored with
+    /// the position, they resume the sequence exactly (KV, MTP KV, indexer and pooled-key caches are position-indexed).
+    /// Slot 0 only: outside speculative decoding the live state is in slot 0 (prefill and decode use it, spec_end moves
+    /// it back); slot 1 (MTP) is written by a verify before it is read (spec_start sets par = 0), so it is not state.
+    /// Full model with MTP: 68 MB instead of 128 MB per snapshot.
+    fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v = vec![(self.slot_conv(slot, 0), self.conv_slot_floats() * 4)];
+        if self.gstride == GSTATE { v.push((self.slot_state(slot, 0), self.state_slot_floats() * 4)); }
+        else { for gi in 0..self.n_gdn.max(1) { v.push((self.slot_state(slot, gi), sz(GSTATE))); } }
+        v.push((self.slot_pring(slot), PRING * HD * 4));
+        if self.qsa { v.push((self.slot_idxr(slot, 0), self.idxr_slot_elems() * 2)); }
+        if self.mtp.is_some() { v.push((self.slot_pend(slot), sz(HD))); }
+        v
+    }
+    /// host prompt cache (docs/QWEN4.md section 17): the position-indexed caches of positions [0, pos) as device regions
+    /// (address, bytes): per KV layer (trunk attention layers + the MTP layer) and kv head the K and V prefixes (16-key
+    /// tiles, contiguous per head; f16: 512 bytes per key, q8_0: values + scales), with QSA the pooled indexer keys of the
+    /// first ceil(pos / 4) pools (the 8-slot raw tail ring is saved in state_regions). Together with state_regions they are
+    /// the whole per-sequence state of a prefix.
+    /// Bounds: tiles <= ctx (pos <= ctx, ctx a multiple of 256), pools <= ctx / 4.
+    fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
+        let b = &self.b;
+        let pos = pos.min(self.ctx);
+        let tiles = (pos.div_ceil(16) * 16).min(self.ctx);
+        let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
+        let mut v = vec![];
+        if let Some(pg) = &self.paged {
+            let pages_n = pos.div_ceil(crate::core::kvpool::PAGE_TOKENS).min(self.ctx / crate::core::kvpool::PAGE_TOKENS);
+            let runs = {
+                let pool = pg.pool.borrow();
+                let pages = pool.slot_pages(slot);
+                if pages.len() >= pages_n {
+                    crate::core::kvpool::KvPool::coalesce_runs(&pages[..pages_n])
+                } else if pages_n > 0 {
+                    // Startup telemetry probes `kv_regions(1024)` before slot 0 has any allocated pages.
+                    vec![(0u32, pages_n as u32)]
+                } else {
+                    vec![]
+                }
+            };
+            let push_runs = |v: &mut Vec<(*mut c_void, usize)>, base: *mut c_void, per_page: usize| {
+                for &(sp, np) in &runs {
+                    v.push((p(base, sp as usize * per_page), np as usize * per_page));
+                }
+            };
+            for l in 0..self.n_attn {
+                for kv in 0..self.hp.n_head_kv {
+                    let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                    let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                    if self.kv.kq8 {
+                        push_runs(&mut v, kh, 64 * 256);
+                        push_runs(&mut v, p(kh, self.kv_ctx * 256), 64 * 16);
+                    } else {
+                        push_runs(&mut v, kh, 64 * 512);
+                    }
+                    if self.kv.vq8 {
+                        push_runs(&mut v, vh, 64 * 256);
+                        push_runs(&mut v, p(vh, self.kv_ctx * 256), 64 * 16);
+                    } else {
+                        push_runs(&mut v, vh, 64 * 512);
+                    }
+                }
+                if self.qsa {
+                    push_runs(&mut v, p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), 16 * 256);
+                }
+            }
+            return v;
+        }
+        for l in 0..self.n_attn {
+            for kv in 0..self.hp.n_head_kv {
+                let kh = p(b.kc.ptr, (l * self.hp.n_head_kv + kv) * hk);
+                let vh = p(b.vc.ptr, (l * self.hp.n_head_kv + kv) * hv);
+                if self.kv.kq8 { v.push((kh, tiles * 256)); v.push((p(kh, self.kv_ctx * 256), tiles * 16)); } else { v.push((kh, tiles * 512)); }
+                if self.kv.vq4 {
+                    v.push((vh, tiles * 128));
+                    for blk in 0..8 { v.push((p(vh, self.kv_ctx * 128 + blk * self.kv_ctx * 2), tiles * 2)); }
+                } else if self.kv.vq8 {
+                    v.push((vh, tiles * 256));
+                    v.push((p(vh, self.kv_ctx * 256), tiles * 16));
+                } else { v.push((vh, tiles * 512)); }
+            }
+            if self.qsa {
+                v.push((p(b.idxp.ptr, l * self.kv_ctx / 4 * 256), pos.div_ceil(4).min(self.ctx / 4) * 256));
+            }
+        }
+        v
+    }
+}
 

@@ -6,9 +6,16 @@
 //!
 //! `Decoder` is the generic decode driver: it captures the graphs of the model's step plan once (on first use or at
 //! warm-up) and replays them; between two graphs it runs the model's host hook (for example a host-side table gather).
+//!
+//! Optional capabilities: `SpecDecode` (speculative rounds with a single-slot round driver `SpecRound`), the multi-slot
+//! drivers `BatchStep` (decode steps) and `BatchRound` (speculative rounds), `DeviceSampling` (sampled serving on the device) and `SlotState` (per-slot state regions for snapshots and host
+//! swap). The drivers are model types; the core gives their interface and the request / result types.
 use crate::core::hip::{Event, Graph, Hip};
 use crate::core::prof;
+use crate::core::shared::spec::Sampling;
+use crate::core::spec::ndpol::CostModel;
 use anyhow::Result;
+use std::ffi::c_void;
 
 /// What every model gives the core.
 pub trait Model {
@@ -43,6 +50,97 @@ pub trait Decode: Model {
     fn host_hook(&self, h: &Hip, hook: u32, seq: &[i32]) -> Result<()>;
     /// profiler label of a host hook (`prof::host_ms`)
     fn hook_name(&self, hook: u32) -> &'static str;
+    /// the input token and position of the next step (host to device)
+    fn set_token(&self, h: &Hip, t: i32) -> Result<()>;
+    fn set_pos(&self, h: &Hip, pos: usize) -> Result<()>;
+    /// logits of the last step or prefill token (device to host, after a synchronisation)
+    fn logits(&self, h: &Hip) -> Result<Vec<f32>>;
+    /// the token of the last step (host-mapped copy, valid after the step is complete)
+    fn host_tok(&self) -> i32;
+}
+
+/// Speculative decoding: draft tokens, verify them in one batch, accept a prefix (exact: the emitted tokens equal plain
+/// decoding). One round = one call of the round driver.
+pub trait SpecDecode: Decode {
+    /// the single-slot round driver (graphs per draft count, draft-count policy, optional n-gram drafts)
+    type Round: SpecRound<Self>;
+    /// a reduced draft head (a smaller LM head for the drafts), when the model has one
+    type Draft;
+    /// round-cost model of the adaptive draft-count policy (core/spec/ndpol.rs)
+    const COST: CostModel;
+    /// the model has the draft block (the speculative paths need it)
+    fn has_mtp(&self) -> bool;
+    /// start of speculative decoding after a prefill or a plain step; end: the state back to the plain-decode layout
+    fn spec_start(&self, h: &Hip) -> Result<()>;
+    fn spec_end(&self, h: &Hip) -> Result<()>;
+    /// grammar correction after a round of nd drafts that accepted n: keep k < n drafts and make `tok` the pending token
+    fn spec_fixup(&self, h: &Hip, nd: usize, n: usize, k: usize, tok: i32) -> Result<()>;
+    /// logits row `row` of the last verify batch
+    fn verify_logits(&self, h: &Hip, row: usize) -> Result<Vec<f32>>;
+    /// (drafted, accepted) since spec_start
+    fn spec_stats(&self, h: &Hip) -> Result<(u64, u64)>;
+}
+/// The single-slot round driver of a model `M`.
+pub trait SpecRound<M: ?Sized>: Sized {
+    fn new(m: &M, h: &Hip, nd: usize, graphs: bool) -> Result<Self>;
+    /// pre-capture the round graphs of every active draft count; returns the number captured
+    fn warmup(&mut self, m: &M, h: &Hip) -> Result<usize>;
+    /// one round after the history `hist` with the pending token `pending` (forced: drafts given by the caller, for
+    /// example n-gram drafts); returns (emitted tokens, the next pending token)
+    fn round(&mut self, m: &M, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>) -> Result<(Vec<i32>, i32)>;
+    fn destroy(self, h: &Hip) -> Result<()>;
+}
+
+/// One active sequence's next decode token of a multi-slot step.
+pub struct SlotReq<'a> { pub slot: usize, pub tok: i32, pub pos: usize, pub seq: &'a [i32], pub sampled: bool }
+/// One active sequence's speculative round of a multi-slot round.
+pub struct SpecReq<'a> { pub slot: usize, pub pending: i32, pub pos: usize, pub hist: &'a [i32], pub sampled: bool }
+/// Per-slot result of a multi-slot round: emitted tokens, next pending token, accepted drafts, first verify row.
+pub struct SpecOut { pub emitted: Vec<i32>, pub next: i32, pub nacc: usize, pub tok_off: usize }
+
+/// The multi-slot (continuous batching) step driver of a model `M`. (A trait `BatchDecode` that names a model's driver
+/// types, as in the plan's sketch, comes with its first generic user, the server engine of phase P4: an unused trait
+/// is a compiler warning.)
+pub trait BatchStep<M: ?Sized>: Sized {
+    fn new(m: &M, h: &Hip, graphs: bool) -> Result<Self>;
+    /// pre-capture the step graphs of every batch size and mode; returns the number captured
+    fn warmup(&mut self, m: &M, h: &Hip) -> Result<usize>;
+    /// one decode step of every request (one token each); returns the next token of each
+    fn step(&mut self, m: &M, h: &Hip, reqs: &[SlotReq]) -> Result<Vec<i32>> { self.step_opt(m, h, reqs, false) }
+    /// as `step`; `ingest_spec`: also feed the draft block (the slots then continue with speculative rounds)
+    fn step_opt(&mut self, m: &M, h: &Hip, reqs: &[SlotReq], ingest_spec: bool) -> Result<Vec<i32>>;
+    fn destroy(self, h: &Hip) -> Result<()>;
+}
+/// The multi-slot speculative round driver of a model `M`.
+pub trait BatchRound<M: SpecDecode + ?Sized>: Sized {
+    fn new(m: &M, h: &Hip, graphs: bool) -> Result<Self>;
+    fn warmup(&mut self, m: &M, h: &Hip, dh: Option<&M::Draft>) -> Result<usize>;
+    /// one round of every request with nd drafts each
+    fn round(&mut self, m: &M, h: &Hip, reqs: &[SpecReq], nd: usize, dh: Option<&M::Draft>) -> Result<Vec<SpecOut>>;
+    /// grammar correction of one slot after a round (see SpecDecode::spec_fixup)
+    fn fixup_slot(&mut self, m: &M, h: &Hip, slot: usize, n_acc: usize, k_keep: usize, sampled: bool) -> Result<()>;
+    /// the slot's recurrent state back to the plain-decode layout; forget the slot's layout
+    fn sync_slot_bank0(&mut self, m: &M, h: &Hip, slot: usize) -> Result<()>;
+    fn reset_slot_par(&mut self, slot: usize);
+    fn destroy(self, h: &Hip) -> Result<()>;
+}
+
+/// Sampled serving on the device (temperature, top-k / top-p / min-p, penalties, grammar resample).
+pub trait DeviceSampling: Model {
+    /// sampling parameters of the slot's next generation; returns whether the slot samples (false: greedy argmax path)
+    fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &Sampling) -> Result<bool>;
+    /// grammar resample: mask the row (None = the decode logits, Some(r) = verify row r) with `bits`, sample at `pos`
+    fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32>;
+}
+
+/// Per-slot state: what a snapshot or a host-RAM copy of a sequence holds.
+pub trait SlotState: Model {
+    /// recurrent state regions of the slot (device pointer, bytes)
+    fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)>;
+    /// position-indexed cache regions of the slot's first `pos` tokens (KV and the model's other caches)
+    fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)>;
+    /// clear the slot (state, position, pages)
+    fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()>;
 }
 
 /// Decode driver for generate / decode-bench / the server: one token per step, hipGraph replay. Graphs are captured per

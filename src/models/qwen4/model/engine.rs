@@ -1,12 +1,14 @@
-//! Qwen4's implementation of the core model traits (src/core/engine.rs). Each method delegates to the existing `Q4`
-//! method; nothing here launches a kernel of its own, so the GPU work and its order stay as before.
+//! Qwen4's implementation of the core traits `Model` and `Decode` (src/core/engine.rs). The other traits are implemented
+//! next to their code: SlotState in model.rs, SpecDecode / DeviceSampling / SpecRound in model/spec.rs, BatchStep /
+//! BatchRound in model/batch.rs. Each method is the old `Q4` method or delegates to one;
+//! nothing here launches a kernel of its own, so the GPU work and its order stay as before.
 //!
 //! Decode step plan: PLE off = one graph (part 0, the whole step); PLE on = graph A (part 1: embedding + the layers
 //! before the PLE layer), the host PLE row gather of the token, graph B (part 2: the PLE layer onwards). Graph variants:
 //! 0 = full QSA, 1 = the QSA short-context path (`qsa_short`).
 use crate::core::engine::{Decode, Model, StepPlan};
 use crate::core::hip::Hip;
-use crate::models::qwen4::model::Q4;
+use super::Q4;
 use anyhow::Result;
 
 impl Model for Q4<'_> {
@@ -35,4 +37,17 @@ impl Decode for Q4<'_> {
     fn host_hook(&self, _h: &Hip, _hook: u32, seq: &[i32]) -> Result<()> { self.ple_rows(seq) }
     #[inline]
     fn hook_name(&self, _hook: u32) -> &'static str { "ple_gather" }
+    fn set_token(&self, h: &Hip, t: i32) -> Result<()> { h.sync()?; h.h2d(&self.b.tok, &t.to_le_bytes()) }
+    fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> {
+        self.ensure_pages(h, 0, (pos + 1).min(self.ctx))?;
+        h.sync()?;
+        h.h2d(&self.b.pos, &(pos as i32).to_le_bytes())
+    }
+    /// the token written by the last decode step's tail (host-mapped copy; valid after a stream synchronisation)
+    fn host_tok(&self) -> i32 { unsafe { *(self.b.htok.ptr as *const i32) } }
+    fn logits(&self, h: &Hip) -> Result<Vec<f32>> {
+        let mut v = vec![0u8; self.vocab() * 4];
+        h.d2h(&mut v, &self.b.logits)?;
+        Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
 }

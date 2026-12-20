@@ -17,6 +17,7 @@
 //! PLE on: the rows of the B tokens are needed in layer 1, so a round is three graphs: D (drafts, copy of vt to host
 //! memory), A (embedding + layer 0 of the verify), B (the rest); the host gathers the rows between D and B while A runs.
 use super::*;
+use crate::core::engine::{DeviceSampling, SpecRound};
 use std::collections::HashMap;
 
 const AMXV: usize = (8 * BMAX + 1) * 16 * 4;
@@ -176,7 +177,6 @@ fn selatt_on() -> bool { opts().selatt }
 
 impl<'g> Q4<'g> {
     pub(super) fn vb(&self) -> &VBufs { self.vb.as_ref().expect("model built without --mtp") }
-    pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
 
     pub(super) fn gemvb(&self, h: &Hip, base: *mut c_void, m: &Mat, xq: *mut c_void, xd: *mut c_void, y: *mut c_void, nb: usize, xtok: usize) -> Result<()> {
         let n = self.ks.gemvb_raw(h, m.q.unwrap(), p(base, m.off), m.k, m.nrows, xq, xd, y, nb, xtok, m.nrows)?;
@@ -928,119 +928,11 @@ impl<'g> Q4<'g> {
         Ok(())
     }
 
-    /// start of speculative decoding after a prefill: vt[0] = the sampled token, dpos = pos, par = 0, stats zero
-    pub fn spec_start(&self, h: &Hip) -> Result<()> {
-        let (b, vb) = (&self.b, self.vb());
-        if host_fast() {
-            // the same four writes as below, in stream order after the work that produced b.tok / b.pos (no host round trip)
-            return self.run(h, &vb.k.start, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.pos).buf(&vb.vt).buf(&vb.dpos).buf(&vb.par).buf(&vb.stats));
-        }
-        h.sync()?;
-        let mut t = [0u8; 4];
-        h.d2h(&mut t, &b.tok)?;
-        h.h2d_at(&vb.vt, 0, &t)?;
-        let mut ps = [0u8; 4];
-        h.d2h(&mut ps, &b.pos)?;
-        h.h2d(&vb.dpos, &ps)?;
-        h.memset(&vb.par, 0)?;
-        h.memset(&vb.stats, 0)?;
-        h.sync()
-    }
-    /// end of speculative decoding: the live GDN state back to slot 0 (decode / prefill use slot 0), b.tok = pending
-    pub fn spec_end(&self, h: &Hip) -> Result<()> {
-        let (b, vb) = (&self.b, self.vb());
-        self.check_err(h, "end of speculative decoding")?;
-        let mut v = [0u8; 4];
-        h.d2h(&mut v, &vb.par)?;
-        if i32::from_le_bytes(v) == 1 {
-            for gi in 0..self.n_gdn { h.d2d_raw(p(b.state.ptr, gi * sz(self.gstride)), p(b.state.ptr, gi * sz(self.gstride) + sz(GSTATE)), sz(GSTATE))?; }
-            h.memset(&vb.par, 0)?;
-        }
-        h.d2h(&mut v, &vb.vt)?;
-        h.h2d(&b.tok, &v)?;
-        h.sync()
-    }
     /// replace the pending token (vt[0]) after spec_start or a round (grammar correction of the next token)
     pub fn set_pending(&self, h: &Hip, tok: i32) -> Result<()> { h.sync()?; h.h2d_at(&self.vb().vt, 0, &tok.to_le_bytes()) }
-    /// grammar correction after a round of nd drafts that accepted n: keep only k < n accepted drafts (commit the pending
-    /// token + k drafts) and make `tok` the pending token. The round's tail is re-run with nacc = k from the state it
-    /// left: pos / parity back to their values before q4_spec_finish, gdn_replay of k + 1 tokens from the base slot (the
-    /// saved operands of the round are intact), q4_spec_finish (pend = verify row k, pos += k + 1, dpos, parity), then
-    /// vt[0] = tok. KV, MTP KV, indexer / pooled keys, GDN conv and PLE rings past the new position are stale and get
-    /// rewritten before any later token reads them (the same argument as for rejected drafts).
-    pub fn spec_fixup(&self, h: &Hip, nd: usize, n: usize, k: usize, tok: i32) -> Result<()> {
-        if k >= n { return self.set_pending(h, tok); }
-        if nd == 0 || n > nd { bail!("spec_fixup: n {n} > nd {nd}"); }
-        let (b, vb) = (&self.b, self.vb());
-        h.sync()?;
-        let rd = |bf: &DevBuf, i: usize| -> Result<i32> { Ok(rd_i32(h, bf, i + 1)?[i]) };
-        let wr = |bf: &DevBuf, i: usize, x: i32| -> Result<()> { h.h2d_at(bf, i * 4, &x.to_le_bytes()) };
-        let par = rd(&vb.par, 0)?;
-        let pos = rd(&b.pos, 0)?;
-        wr(&vb.par, 0, 1 - par)?;
-        wr(&b.pos, 0, pos - n as i32 - 1)?;
-        wr(&vb.nacc, 0, k as i32)?;
-        let nb = nd + 1;
-        if self.n_gdn > 0 {
-            self.run(h, &vb.k.replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64).i64(GSTATE as i64)
-                .buf(&vb.par).buf(&vb.nacc).i32(nb as i32).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
-        }
-        self.run(h, &vb.k.finish, (1, 1, 1), 256, &mut Args::new().buf(&vb.r).buf(&vb.pend).buf(&vb.vt).buf(&vb.st).buf(&vb.nacc)
-            .buf(&b.pos).buf(&vb.dpos).buf(&vb.par))?;
-        h.sync()?;
-        wr(&vb.stats, 1, rd(&vb.stats, 1)? - (n - k) as i32)?;
-        if self.smp_on.get() {
-            // the round pushed vt[0..=n] to the penalty history; only vt[0..=k] stay committed
-            let sm = &self.smp;
-            let cnt = rd(&sm.hist, sm.hmask + 1)?;
-            wr(&sm.hist, sm.hmask + 1, cnt - (n - k) as i32)?;
-        }
-        if xcheck() {
-            let (p2, par2) = (rd(&b.pos, 0)?, rd(&vb.par, 0)?);
-            if p2 != pos - (n - k) as i32 || par2 != par { bail!("XTX_CHECK: spec_fixup pos {p2} (expected {}), parity {par2} (expected {par})", pos - (n - k) as i32); }
-        }
-        self.set_pending(h, tok)
-    }
-    /// logits row t of the last verify batch (test: compared bitwise with the 1-token decode step's logits)
-    pub fn verify_logits(&self, h: &Hip, t: usize) -> Result<Vec<f32>> {
-        let n = self.vocab();
-        let mut v = vec![0u8; n * 4];
-        h.sync()?;
-        h.d2h_ptr(&mut v, p(self.vb().logits.ptr, t * n * 4))?;
-        Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
-    }
-    /// (drafted, accepted) since spec_start
-    pub fn spec_stats(&self, h: &Hip) -> Result<(u64, u64)> {
-        h.sync()?;
-        let mut v = [0u8; 8];
-        h.d2h(&mut v, &self.vb().stats)?;
-        Ok((u32::from_le_bytes(v[0..4].try_into().unwrap()) as u64, u32::from_le_bytes(v[4..8].try_into().unwrap()) as u64))
-    }
 }
 
 impl<'g> Q4<'g> {
-    /// sampling parameters of the next generation (llama-server semantics, crate::core::shared::spec::Sampling); sampled mode = not
-    /// greedy, or greedy with penalties (sample_b applies them before its argmax). Pure greedy keeps the argmax kernels.
-    pub fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
-        if slot >= self.max_slots { bail!("set_sampling_slot: slot {slot} >= {}", self.max_slots); }
-        let sm = &self.smp;
-        let pen = (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0;
-        let on = !s.greedy() || pen;
-        let ring = sm.hmask as i32 + 1;
-        let win = if s.last_n < 0 { ring } else { s.last_n.min(ring) };
-        let mut v = [0f32; 16];
-        v[..12].copy_from_slice(&[if s.greedy() { 1.0 } else { 0.0 }, s.temp, s.top_k as f32, s.top_p, s.min_p, s.rep, s.freq, s.pres,
-                                  win as f32, f32::from_bits(s.seed as u32), f32::from_bits((s.seed >> 32) as u32), 0.0]);
-        let b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        h.sync()?;
-        h.h2d_at(&sm.sp, slot * 64, &b(&v))?;
-        // grammar resample: penalties already applied to the row in place by sample_b; RNG stream 1 (sp[11]), so the
-        // resample draws independently of the rejected sample (llama.cpp: a fresh draw after the grammar is applied)
-        let mut vf = v; vf[5] = 1.0; vf[6] = 0.0; vf[7] = 0.0; vf[8] = 0.0; vf[11] = f32::from_bits(1);
-        h.h2d_at(&sm.spfix, slot * 64, &b(&vf))?;
-        if slot == 0 { self.smp_on.set(on); }
-        Ok(on)
-    }
     pub fn set_sampling(&self, h: &Hip, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
         self.set_sampling_slot(h, 0, s)
     }
@@ -1102,32 +994,6 @@ impl<'g> Q4<'g> {
         self.run(h, &sm.push, (1, 1, 1), 32, &mut Args::new().buf(&sm.vt1).ptr(null()).i32(1).buf(&sm.hist).i32(sm.hmask as i32))?;
         self.run(h, &self.k.copy_i32, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.htok))
     }
-    /// grammar resample in sampled mode (llama.cpp: grammar applied to the logits, then the chain again): tokens whose
-    /// bit is clear get -inf in the row (in place), then the chain without penalties (already applied) with RNG stream
-    /// 1 at position `pos` (the position of the token). row: None = the decode / prefill logits, Some(r) = verify row r.
-    pub fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
-        if slot >= self.max_slots { bail!("masked_sample_slot: slot {slot} >= {}", self.max_slots); }
-        let sm = &self.smp;
-        let n = self.vocab();
-        if bits.len() < n.div_ceil(32) { bail!("grammar mask: {} words < {}", bits.len(), n.div_ceil(32)); }
-        let rp = match row {
-            None => self.b.logits.ptr,
-            Some(r) => { if r >= BMAX { bail!("verify row {r} >= {BMAX}"); } p(self.vb().logits.ptr, r * n * 4) }
-        };
-        h.sync()?;
-        h.h2d(&sm.mbits, &bits[..n.div_ceil(32)].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-        h.h2d(&sm.fpos, &(pos as i32).to_le_bytes())?;
-        self.run(h, &sm.mask, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(rp).buf(&sm.mbits).i32(n as i32))?;
-        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().ptr(rp).i32(n as i32).ptr(p(sm.spfix.ptr, slot * 64))
-            .ptr(p(sm.hist.ptr, slot * (sm.hmask + 2) * 4)).i32(sm.hmask as i32)
-            .buf(&sm.vt1).buf(&sm.fpos).buf(&sm.fout).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt))?;
-        h.sync()?;
-        let mut v = [0u8; 4];
-        h.d2h(&mut v, &sm.fout)?;
-        let t = i32::from_le_bytes(v);
-        if !(0..n as i32).contains(&t) { bail!("masked sample: token {t} outside the vocabulary"); }
-        Ok(t)
-    }
     pub fn masked_sample(&self, h: &Hip, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
         self.masked_sample_slot(h, 0, row, bits, pos)
     }
@@ -1169,33 +1035,10 @@ pub struct Spec {
 impl Spec {
     /// most tokens of a round (pending + drafts); set_truth takes this many
     pub const BMAX: usize = BMAX;
-    pub fn new(m: &Q4, h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
-        if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
-        if m.mtp.is_none() { bail!("model built without the MTP block"); }
-        if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
-        let mut evs = Vec::with_capacity(BMAX);
-        for _ in 0..BMAX { evs.push(h.event()?); }
-        Ok(Spec { nd, pol: crate::core::spec::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, evs, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
-    }
-    /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/core/spec/ndpol.rs) with Qwen4
-    /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
-    /// head) / 1.6 (compact head); from the Q6 window (plain step 6.8 ms, +2.3 ms per draft before the MTP fusions)
+    /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/core/spec/ndpol.rs) with the
+    /// Qwen4 round-cost defaults (SpecDecode::COST) when no cost is given
     pub fn with_policy(mut self, a: &[String], def: &str) -> Result<Self> {
-        let compact = self.dh.is_some();
-        let mut p = crate::core::spec::ndpol::NdPolicy::from_args(a, self.nd, def, compact)?;
-        let given = |f: &str, e: &str| crate::opt(a, f).is_some() || std::env::var(e).is_ok();
-        let custom = if compact { given("--mtp-cost-compact", "XTX_MTP_COST_COMPACT") || given("--mtp-cost", "XTX_MTP_COST") } else { given("--mtp-cost", "XTX_MTP_COST") };
-        // Fitted to RX 7900 XTX Qwen4 round timings (MTP2 7.27/7.84 ms vs MTP3 9.06/9.76 ms at short/32k):
-        // T(nd) = 3.85 + 1.75 * nd + 0.020 * pos/1k (compact) or c1 = 2.20 (full).
-        // Minimum nd = 2 (when max >= 2) so EMA never drops to 1; prior = 0.78 starts at nd=2 and promotes to 3 only
-        // when conditional acceptance exceeds ~88-90%.
-        if !custom { (p.c0, p.c1, p.cpos) = (3.85, if compact { 1.75 } else { 2.20 }, 0.020); }
-        if p.kind == crate::core::spec::ndpol::Kind::Ema {
-            if crate::opt(a, "--mtp-prior").is_none() { p.prior = 0.78; }
-            if crate::opt(a, "--mtp-min").is_none() && self.nd >= 2 { p.min = 2; }
-            p.reset();
-        }
-        self.pol = p;
+        self.pol = crate::core::spec::ndpol::NdPolicy::for_model(a, self.nd, def, self.dh.is_some(), &<Q4 as SpecDecode>::COST)?;
         Ok(self)
     }
     /// start of a generation: the adaptive policy forgets its acceptance history
@@ -1286,71 +1129,6 @@ impl Spec {
             _ => { m.verify_part(h, nb, 0)?; Self::tf_force(m, h, nb, tf)?; m.round_tail(h, nb, false) }
         }
     }
-    /// Pre-capture hipGraphs for all active draft counts (and SuffixDecoding forced verify) without executing them,
-    /// eliminating lazy capture stalls on the first turn of each mode.
-    pub fn warmup(&mut self, m: &Q4, h: &Hip) -> Result<usize> {
-        if !self.graphs { return Ok(0); }
-        let prev_smp = m.smp_on.get();
-        let prev_short = m.qsa_short.get();
-        let mut nds: Vec<usize> = if self.pol.on() { (self.pol.min..=self.nd).collect() } else { vec![self.nd] };
-        if let Some((_, _, d)) = self.tcd { if !nds.contains(&d) { nds.push(d); } }
-        let ng_d = self.ng.as_ref().map(|n| n.d).unwrap_or(0);
-        let parts: &[u32] = if m.ple_on() { &[0, 1, 2] } else { &[0, 3] };
-        let vparts: &[u32] = if m.ple_on() { &[1, 2] } else { &[3] };
-        let shorts: &[bool] = if m.qsa { &[true, false] } else { &[false] };
-        let mut captured = 0usize;
-        for &smp in &[false, true] {
-            m.smp_on.set(smp);
-            for &short in shorts {
-                m.qsa_short.set(short);
-                for &nd in &nds {
-                    for &part in parts {
-                        let key = (nd, short, part, smp);
-                        if !self.g.contains_key(&key) {
-                            h.begin_capture()?;
-                            let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
-                            let g = h.end_capture()?;
-                            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
-                            self.g.insert(key, g);
-                            captured += 1;
-                        }
-                    }
-                }
-                if m.ple_on() && ple_pipe_on() && !smp {
-                    let max_nd = nds.iter().copied().max().unwrap_or(0);
-                    for i in 0..max_nd {
-                        let key = (0, short, 10 + i as u32, false);
-                        if !self.g.contains_key(&key) {
-                            h.begin_capture()?;
-                            let r = Self::part(m, h, 0, 10 + i as u32, self.dh.as_ref(), self.tf);
-                            let g = h.end_capture()?;
-                            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
-                            self.g.insert(key, g);
-                            captured += 1;
-                        }
-                    }
-                }
-                if ng_d > 0 {
-                    for nd in 1..=ng_d {
-                        for &part in vparts {
-                            let key = (nd, short, part, smp);
-                            if !self.g.contains_key(&key) {
-                                h.begin_capture()?;
-                                let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
-                                let g = h.end_capture()?;
-                                if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
-                                self.g.insert(key, g);
-                                captured += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        m.smp_on.set(prev_smp);
-        m.qsa_short.set(prev_short);
-        Ok(captured)
-    }
 
     fn launch(&mut self, m: &Q4, h: &Hip, nd: usize, short: bool, part: u32) -> Result<()> {
         if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref(), self.tf); }
@@ -1376,26 +1154,6 @@ impl Spec {
             self.g.insert(key, g);
         }
         h.graph_launch(&self.g[&key])
-    }
-    /// one round; hist = every token before the pending one (positions 0..pos), pos = hist.len() + pos_shift.
-    /// forced: test mode, these draft tokens replace the MTP drafts (eager). Returns the emitted tokens (pending + the
-    /// accepted drafts); the new pending token is the last target.
-    pub fn round(&mut self, m: &Q4, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>) -> Result<(Vec<i32>, i32)> {
-        // n-gram drafts (idea N1): the gate picks them over the MTP drafts; they take the forced-draft path (host-supplied
-        // drafts, the same exact verify). Test-forced drafts keep their path (and their fixed count).
-        let prop: Option<Vec<i32>> = if forced.is_none() { self.ng.as_mut().and_then(|n| n.propose(hist, pending, m.vocab() as i32)) } else { None };
-        let ng_round = prop.is_some();
-        self.last_ng = ng_round;
-        let forced = prop.as_deref().or(forced);
-        let (out, nx) = self.round_inner(m, h, hist, pending, forced, ng_round)?;
-        if let Some(n) = self.ng.as_mut() {
-            if forced.is_none() || ng_round {
-                let mut after = out[1..].to_vec();
-                after.push(nx);
-                n.observe(&after);
-            }
-        }
-        Ok((out, nx))
     }
 
     fn round_inner(&mut self, m: &Q4, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>, ng_round: bool) -> Result<(Vec<i32>, i32)> {
@@ -1559,7 +1317,254 @@ impl Spec {
         out.extend_from_slice(&res[1..1 + n]);
         Ok((out, res[1 + n]))
     }
-    pub fn destroy(self, h: &Hip) -> Result<()> {
+}
+
+/// Speculative decoding with the MTP block (core::engine::SpecDecode)
+impl<'g> SpecDecode for Q4<'g> {
+    type Round = Spec;
+    type Draft = DHead;
+    /// Fitted to RX 7900 XTX Qwen4 round timings (MTP2 7.27/7.84 ms vs MTP3 9.06/9.76 ms at short/32k):
+    /// T(nd) = 3.85 + 1.75 * nd + 0.020 * pos/1k (compact draft head) or c1 = 2.20 (full head).
+    /// Minimum nd = 2 (when max >= 2) so EMA never drops to 1; prior = 0.78 starts at nd=2 and promotes to 3 only
+    /// when conditional acceptance exceeds ~88-90%.
+    const COST: crate::core::spec::ndpol::CostModel = crate::core::spec::ndpol::CostModel { c0: 3.85, c1_full: 2.20, c1_compact: 1.75, cpos: 0.020, prior: 0.78, min: 2, min_from: 2 };
+    fn has_mtp(&self) -> bool { self.mtp.is_some() }
+    /// start of speculative decoding after a prefill: vt[0] = the sampled token, dpos = pos, par = 0, stats zero
+    fn spec_start(&self, h: &Hip) -> Result<()> {
+        let (b, vb) = (&self.b, self.vb());
+        if host_fast() {
+            // the same four writes as below, in stream order after the work that produced b.tok / b.pos (no host round trip)
+            return self.run(h, &vb.k.start, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.pos).buf(&vb.vt).buf(&vb.dpos).buf(&vb.par).buf(&vb.stats));
+        }
+        h.sync()?;
+        let mut t = [0u8; 4];
+        h.d2h(&mut t, &b.tok)?;
+        h.h2d_at(&vb.vt, 0, &t)?;
+        let mut ps = [0u8; 4];
+        h.d2h(&mut ps, &b.pos)?;
+        h.h2d(&vb.dpos, &ps)?;
+        h.memset(&vb.par, 0)?;
+        h.memset(&vb.stats, 0)?;
+        h.sync()
+    }
+    /// end of speculative decoding: the live GDN state back to slot 0 (decode / prefill use slot 0), b.tok = pending
+    fn spec_end(&self, h: &Hip) -> Result<()> {
+        let (b, vb) = (&self.b, self.vb());
+        self.check_err(h, "end of speculative decoding")?;
+        let mut v = [0u8; 4];
+        h.d2h(&mut v, &vb.par)?;
+        if i32::from_le_bytes(v) == 1 {
+            for gi in 0..self.n_gdn { h.d2d_raw(p(b.state.ptr, gi * sz(self.gstride)), p(b.state.ptr, gi * sz(self.gstride) + sz(GSTATE)), sz(GSTATE))?; }
+            h.memset(&vb.par, 0)?;
+        }
+        h.d2h(&mut v, &vb.vt)?;
+        h.h2d(&b.tok, &v)?;
+        h.sync()
+    }
+    /// grammar correction after a round of nd drafts that accepted n: keep only k < n accepted drafts (commit the pending
+    /// token + k drafts) and make `tok` the pending token. The round's tail is re-run with nacc = k from the state it
+    /// left: pos / parity back to their values before q4_spec_finish, gdn_replay of k + 1 tokens from the base slot (the
+    /// saved operands of the round are intact), q4_spec_finish (pend = verify row k, pos += k + 1, dpos, parity), then
+    /// vt[0] = tok. KV, MTP KV, indexer / pooled keys, GDN conv and PLE rings past the new position are stale and get
+    /// rewritten before any later token reads them (the same argument as for rejected drafts).
+    fn spec_fixup(&self, h: &Hip, nd: usize, n: usize, k: usize, tok: i32) -> Result<()> {
+        if k >= n { return self.set_pending(h, tok); }
+        if nd == 0 || n > nd { bail!("spec_fixup: n {n} > nd {nd}"); }
+        let (b, vb) = (&self.b, self.vb());
+        h.sync()?;
+        let rd = |bf: &DevBuf, i: usize| -> Result<i32> { Ok(rd_i32(h, bf, i + 1)?[i]) };
+        let wr = |bf: &DevBuf, i: usize, x: i32| -> Result<()> { h.h2d_at(bf, i * 4, &x.to_le_bytes()) };
+        let par = rd(&vb.par, 0)?;
+        let pos = rd(&b.pos, 0)?;
+        wr(&vb.par, 0, 1 - par)?;
+        wr(&b.pos, 0, pos - n as i32 - 1)?;
+        wr(&vb.nacc, 0, k as i32)?;
+        let nb = nd + 1;
+        if self.n_gdn > 0 {
+            self.run(h, &vb.k.replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64).i64(GSTATE as i64)
+                .buf(&vb.par).buf(&vb.nacc).i32(nb as i32).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
+        }
+        self.run(h, &vb.k.finish, (1, 1, 1), 256, &mut Args::new().buf(&vb.r).buf(&vb.pend).buf(&vb.vt).buf(&vb.st).buf(&vb.nacc)
+            .buf(&b.pos).buf(&vb.dpos).buf(&vb.par))?;
+        h.sync()?;
+        wr(&vb.stats, 1, rd(&vb.stats, 1)? - (n - k) as i32)?;
+        if self.smp_on.get() {
+            // the round pushed vt[0..=n] to the penalty history; only vt[0..=k] stay committed
+            let sm = &self.smp;
+            let cnt = rd(&sm.hist, sm.hmask + 1)?;
+            wr(&sm.hist, sm.hmask + 1, cnt - (n - k) as i32)?;
+        }
+        if xcheck() {
+            let (p2, par2) = (rd(&b.pos, 0)?, rd(&vb.par, 0)?);
+            if p2 != pos - (n - k) as i32 || par2 != par { bail!("XTX_CHECK: spec_fixup pos {p2} (expected {}), parity {par2} (expected {par})", pos - (n - k) as i32); }
+        }
+        self.set_pending(h, tok)
+    }
+    /// logits row t of the last verify batch (test: compared bitwise with the 1-token decode step's logits)
+    fn verify_logits(&self, h: &Hip, t: usize) -> Result<Vec<f32>> {
+        let n = self.vocab();
+        let mut v = vec![0u8; n * 4];
+        h.sync()?;
+        h.d2h_ptr(&mut v, p(self.vb().logits.ptr, t * n * 4))?;
+        Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+    /// (drafted, accepted) since spec_start
+    fn spec_stats(&self, h: &Hip) -> Result<(u64, u64)> {
+        h.sync()?;
+        let mut v = [0u8; 8];
+        h.d2h(&mut v, &self.vb().stats)?;
+        Ok((u32::from_le_bytes(v[0..4].try_into().unwrap()) as u64, u32::from_le_bytes(v[4..8].try_into().unwrap()) as u64))
+    }
+}
+
+/// Sampled serving on the device (core::engine::DeviceSampling)
+impl DeviceSampling for Q4<'_> {
+    /// sampling parameters of the next generation (llama-server semantics, crate::core::shared::spec::Sampling); sampled mode = not
+    /// greedy, or greedy with penalties (sample_b applies them before its argmax). Pure greedy keeps the argmax kernels.
+    fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
+        if slot >= self.max_slots { bail!("set_sampling_slot: slot {slot} >= {}", self.max_slots); }
+        let sm = &self.smp;
+        let pen = (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0;
+        let on = !s.greedy() || pen;
+        let ring = sm.hmask as i32 + 1;
+        let win = if s.last_n < 0 { ring } else { s.last_n.min(ring) };
+        let mut v = [0f32; 16];
+        v[..12].copy_from_slice(&[if s.greedy() { 1.0 } else { 0.0 }, s.temp, s.top_k as f32, s.top_p, s.min_p, s.rep, s.freq, s.pres,
+                                  win as f32, f32::from_bits(s.seed as u32), f32::from_bits((s.seed >> 32) as u32), 0.0]);
+        let b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        h.sync()?;
+        h.h2d_at(&sm.sp, slot * 64, &b(&v))?;
+        // grammar resample: penalties already applied to the row in place by sample_b; RNG stream 1 (sp[11]), so the
+        // resample draws independently of the rejected sample (llama.cpp: a fresh draw after the grammar is applied)
+        let mut vf = v; vf[5] = 1.0; vf[6] = 0.0; vf[7] = 0.0; vf[8] = 0.0; vf[11] = f32::from_bits(1);
+        h.h2d_at(&sm.spfix, slot * 64, &b(&vf))?;
+        if slot == 0 { self.smp_on.set(on); }
+        Ok(on)
+    }
+    /// grammar resample in sampled mode (llama.cpp: grammar applied to the logits, then the chain again): tokens whose
+    /// bit is clear get -inf in the row (in place), then the chain without penalties (already applied) with RNG stream
+    /// 1 at position `pos` (the position of the token). row: None = the decode / prefill logits, Some(r) = verify row r.
+    fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
+        if slot >= self.max_slots { bail!("masked_sample_slot: slot {slot} >= {}", self.max_slots); }
+        let sm = &self.smp;
+        let n = self.vocab();
+        if bits.len() < n.div_ceil(32) { bail!("grammar mask: {} words < {}", bits.len(), n.div_ceil(32)); }
+        let rp = match row {
+            None => self.b.logits.ptr,
+            Some(r) => { if r >= BMAX { bail!("verify row {r} >= {BMAX}"); } p(self.vb().logits.ptr, r * n * 4) }
+        };
+        h.sync()?;
+        h.h2d(&sm.mbits, &bits[..n.div_ceil(32)].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        h.h2d(&sm.fpos, &(pos as i32).to_le_bytes())?;
+        self.run(h, &sm.mask, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(rp).buf(&sm.mbits).i32(n as i32))?;
+        self.run(h, &sm.sample_b, (sm.g, 1, 1), 1024, &mut Args::new().ptr(rp).i32(n as i32).ptr(p(sm.spfix.ptr, slot * 64))
+            .ptr(p(sm.hist.ptr, slot * (sm.hmask + 2) * 4)).i32(sm.hmask as i32)
+            .buf(&sm.vt1).buf(&sm.fpos).buf(&sm.fout).buf(&sm.pcnt).buf(&sm.gpart).buf(&sm.gcnt))?;
+        h.sync()?;
+        let mut v = [0u8; 4];
+        h.d2h(&mut v, &sm.fout)?;
+        let t = i32::from_le_bytes(v);
+        if !(0..n as i32).contains(&t) { bail!("masked sample: token {t} outside the vocabulary"); }
+        Ok(t)
+    }
+}
+
+/// The single-slot round driver (core::engine::SpecRound)
+impl<'g> SpecRound<Q4<'g>> for Spec {
+    fn new(m: &Q4<'g>, h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
+        if nd + 1 > BMAX { bail!("--mtp {nd}: at most {} drafts", BMAX - 1); }
+        if m.mtp.is_none() { bail!("model built without the MTP block"); }
+        if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
+        let mut evs = Vec::with_capacity(BMAX);
+        for _ in 0..BMAX { evs.push(h.event()?); }
+        Ok(Spec { nd, pol: crate::core::spec::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, evs, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
+    }
+    /// Pre-capture hipGraphs for all active draft counts (and SuffixDecoding forced verify) without executing them,
+    /// eliminating lazy capture stalls on the first turn of each mode.
+    fn warmup(&mut self, m: &Q4<'g>, h: &Hip) -> Result<usize> {
+        if !self.graphs { return Ok(0); }
+        let prev_smp = m.smp_on.get();
+        let prev_short = m.qsa_short.get();
+        let mut nds: Vec<usize> = if self.pol.on() { (self.pol.min..=self.nd).collect() } else { vec![self.nd] };
+        if let Some((_, _, d)) = self.tcd { if !nds.contains(&d) { nds.push(d); } }
+        let ng_d = self.ng.as_ref().map(|n| n.d).unwrap_or(0);
+        let parts: &[u32] = if m.ple_on() { &[0, 1, 2] } else { &[0, 3] };
+        let vparts: &[u32] = if m.ple_on() { &[1, 2] } else { &[3] };
+        let shorts: &[bool] = if m.qsa { &[true, false] } else { &[false] };
+        let mut captured = 0usize;
+        for &smp in &[false, true] {
+            m.smp_on.set(smp);
+            for &short in shorts {
+                m.qsa_short.set(short);
+                for &nd in &nds {
+                    for &part in parts {
+                        let key = (nd, short, part, smp);
+                        if !self.g.contains_key(&key) {
+                            h.begin_capture()?;
+                            let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
+                            let g = h.end_capture()?;
+                            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
+                            self.g.insert(key, g);
+                            captured += 1;
+                        }
+                    }
+                }
+                if m.ple_on() && ple_pipe_on() && !smp {
+                    let max_nd = nds.iter().copied().max().unwrap_or(0);
+                    for i in 0..max_nd {
+                        let key = (0, short, 10 + i as u32, false);
+                        if !self.g.contains_key(&key) {
+                            h.begin_capture()?;
+                            let r = Self::part(m, h, 0, 10 + i as u32, self.dh.as_ref(), self.tf);
+                            let g = h.end_capture()?;
+                            if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
+                            self.g.insert(key, g);
+                            captured += 1;
+                        }
+                    }
+                }
+                if ng_d > 0 {
+                    for nd in 1..=ng_d {
+                        for &part in vparts {
+                            let key = (nd, short, part, smp);
+                            if !self.g.contains_key(&key) {
+                                h.begin_capture()?;
+                                let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
+                                let g = h.end_capture()?;
+                                if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
+                                self.g.insert(key, g);
+                                captured += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m.smp_on.set(prev_smp);
+        m.qsa_short.set(prev_short);
+        Ok(captured)
+    }
+    /// one round; hist = every token before the pending one (positions 0..pos), pos = hist.len() + pos_shift.
+    /// forced: test mode, these draft tokens replace the MTP drafts (eager). Returns the emitted tokens (pending + the
+    /// accepted drafts); the new pending token is the last target.
+    fn round(&mut self, m: &Q4<'g>, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>) -> Result<(Vec<i32>, i32)> {
+        // n-gram drafts (idea N1): the gate picks them over the MTP drafts; they take the forced-draft path (host-supplied
+        // drafts, the same exact verify). Test-forced drafts keep their path (and their fixed count).
+        let prop: Option<Vec<i32>> = if forced.is_none() { self.ng.as_mut().and_then(|n| n.propose(hist, pending, m.vocab() as i32)) } else { None };
+        let ng_round = prop.is_some();
+        self.last_ng = ng_round;
+        let forced = prop.as_deref().or(forced);
+        let (out, nx) = self.round_inner(m, h, hist, pending, forced, ng_round)?;
+        if let Some(n) = self.ng.as_mut() {
+            if forced.is_none() || ng_round {
+                let mut after = out[1..].to_vec();
+                after.push(nx);
+                n.observe(&after);
+            }
+        }
+        Ok((out, nx))
+    }
+    fn destroy(self, h: &Hip) -> Result<()> {
         for (_, g) in self.g { h.graph_destroy(g)?; }
         if let Some(d) = self.dh {
             h.sync()?;

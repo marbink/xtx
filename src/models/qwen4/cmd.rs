@@ -4,6 +4,7 @@
 //!   llama.cpp --ple), --layers, --stream, --ctx, --budget-mb (main.rs model_opts).
 use crate::core::gguf::Gguf;
 use crate::core::hip::Hip;
+use crate::core::engine::{BatchRound, BatchStep, Decode, DeviceSampling, SlotState, SpecDecode, SpecRound};
 use crate::models::qwen4::model::{Decoder, Q4, HD};
 use crate::core::tok::tokenizer::Tokenizer;
 use crate::{flag, opt};

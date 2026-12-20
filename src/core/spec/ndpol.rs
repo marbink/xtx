@@ -14,6 +14,12 @@ use anyhow::{bail, Result};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind { Fixed, Ema, Step }
 
+/// Round-cost model of a model for the adaptive policy: T(nd) = c0 + c1 * nd + cpos * pos / 1k ms (c1_full with the
+/// full draft head, c1_compact with a reduced one), the EMA prior, and the minimum draft count `min` when the maximum
+/// is at least `min_from`. Each model gives its own (SpecDecode::COST); `NdPolicy::for_model` applies it.
+#[derive(Clone, Copy, Debug)]
+pub struct CostModel { pub c0: f64, pub c1_full: f64, pub c1_compact: f64, pub cpos: f64, pub prior: f64, pub min: usize, pub min_from: usize }
+
 #[derive(Clone, Debug)]
 pub struct NdPolicy {
     pub kind: Kind,
@@ -60,6 +66,20 @@ impl NdPolicy {
         if p.min > max { bail!("--mtp-min {} > max drafts {max}", p.min); }
         if max > 7 { bail!("at most 7 drafts"); }
         p.reset();
+        Ok(p)
+    }
+    /// `from_args` with the round-cost model of a model (`cm`) when no cost is given on the command line or in the
+    /// environment, and the model's prior and minimum draft count for the EMA policy when not given
+    pub fn for_model(a: &[String], max: usize, def: &str, compact_head: bool, cm: &CostModel) -> Result<Self> {
+        let mut p = Self::from_args(a, max, def, compact_head)?;
+        let given = |f: &str, e: &str| crate::opt(a, f).is_some() || std::env::var(e).is_ok();
+        let custom = if compact_head { given("--mtp-cost-compact", "XTX_MTP_COST_COMPACT") || given("--mtp-cost", "XTX_MTP_COST") } else { given("--mtp-cost", "XTX_MTP_COST") };
+        if !custom { (p.c0, p.c1, p.cpos) = (cm.c0, if compact_head { cm.c1_compact } else { cm.c1_full }, cm.cpos); }
+        if p.kind == Kind::Ema {
+            if crate::opt(a, "--mtp-prior").is_none() { p.prior = cm.prior; }
+            if crate::opt(a, "--mtp-min").is_none() && max >= cm.min_from { p.min = cm.min; }
+            p.reset();
+        }
         Ok(p)
     }
     pub fn on(&self) -> bool { self.kind != Kind::Fixed }

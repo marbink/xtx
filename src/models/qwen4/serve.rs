@@ -19,6 +19,7 @@ use crate::core::serve::http::*;
 use crate::core::serve::stats;
 use crate::core::chat::grammar::{GVocab, ToolGrammar};
 use crate::core::hip::{DevBuf, Hip};
+use crate::core::engine::{BatchRound, BatchStep, Decode, DeviceSampling, SlotState, SpecDecode, SpecRound};
 use std::ffi::c_void;
 use crate::core::tok::tokenizer::Tokenizer;
 use crate::core::chat::toolparse::ToolsInfo;
