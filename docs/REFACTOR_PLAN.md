@@ -501,22 +501,46 @@ in any launch-trace reference). **The GPU gates (G1/G2: identity, all trace runs
 
 #### P2 — move files, extract constants and options (3 to 4.5 days, one or two GPU windows)
 
-- [ ] **2.1** Pure moves with `git mv` into `src/models/qwen4/` and `src/core/` (layout in 2.1). Replace the `#[path]`
+Status (branch `p2-move-extract`, 2026-12-20): steps 2.1, 2.2, 2.3 and 2.5 are done with CPU evidence only (G0 per
+commit: build, no cargo warning, Tier 0, kernel code hash identical for all 2284 kernels, weight layout identical, every
+kernel name of the launch-trace references exists, host `.text` compared with `main`; each commit also builds and passes
+Tier 0 from a clean export). **The GPU gates (G1/G2: identity, all trace runs, KL, profile, MTP suite, quick and full A/B
+against `out/p0tree` = `51c1412`) are pending** (window script `out/window_p2.sh`, local). Step 2.4 is not started.
+- 2.1: `src/core/` (hip, gguf, prefill, kvpool, prof, trace, shared, quant/gemv, tok, chat, spec, serve) and
+  `src/models/qwen4/` (hparams, model with model/spec.rs, model/batch.rs and model/weights.rs, ple, big4, cmd, chat,
+  grammar, ngram, serve). No `#[path]` is left. `.text` within ±1 % of `main` for each move commit.
+- 2.2: `models/qwen4/consts.rs`, with `check(hp)` / `check_qsa(hp)` at the places of the old checks and a Tier 0 test of
+  the values.
+- 2.3: `models/qwen4/opts.rs` (73 fields: every `XTX_Q4_*` switch of the Qwen4 modules) and `core/opts.rs` (28 fields).
+  Each is read once (`OnceLock`); the accessor functions keep their names and return the field. Tier 0 tests pin the
+  defaults and the `/stats.json` effective list (written before the move). Not moved: `XTX_LAUNCH_TRACE` (set at run
+  time), the profiler switches, the argument + environment fallbacks (`XTX_Q4_NGRAM*`, `XTX_MTP_*`, `XTX_ARG_*`,
+  `LLAMA_*`).
+- 2.5: `weights::plan(g, hp, &PlanCfg) -> WeightPlan`, no GPU. A model-gated Tier 0 test runs it on the real GGUF for the
+  7 loader variants: identical to `layout_hash.py cmp-dump` and to `tools/ref/weight_layout.json`. The new module changes
+  the codegen-unit partition: `.text` -3.1 % in cold serde / JSON / chat code; the hot-path host functions keep their
+  sizes.
+- 2.4 not done: every attention kernel is compiled for head_dim 256, and Qwen4 is the only model. A `head_dim` parameter
+  in `KvFmt` would have no second user before P5, so it goes with the attention templates (P5). The global `KV_FMT`
+  stays until `LoadCfg` exists (P3).
+- Lint baseline rewritten after the moves (`tools/ref/model_lint.txt`: names 427, constants 75, imports 9).
+
+- [x] **2.1** Pure moves with `git mv` into `src/models/qwen4/` and `src/core/` (layout in 2.1). Replace the `#[path]`
   includes (`q4model.rs:562-566`, `server.rs:56,740`) with real modules. No logic change. Make sure `rustfmt`/agents do not
   reformat while moving, so the diff stays a pure rename. *Exit:* G0 plus the binary's `.text` size within ±1 %. G1 at the
   end of the phase. 1 d, L.
-- [ ] **2.2** `models/qwen4/consts.rs`: one definition of `D`, `HC`, `HD`, `RING`, `PRING`, `GSTATE`, `IDXR_RING`,
+- [x] **2.2** `models/qwen4/consts.rs`: one definition of `D`, `HC`, `HD`, `RING`, `PRING`, `GSTATE`, `IDXR_RING`,
   `BMAX`, `QSA_SCR`, `QSA_SHORT_MAX`, `PLE_ROW`, `DRAFT_VOCAB_DEF`, and named constants for the literals of `PX::sizes`,
   `Bufs` and the launches (9216, 12288, 4096, 257, 260, 384, 640, 520). Add a startup `assert` that ties each one to `Hp`.
   Values do not change. *Exit:* G0; trace identical (argument values are recorded). 1 d, L.
-- [ ] **2.3** `qwen4::Opts` and `core::Opts`: every `XTX_Q4_*` read moves into one struct read at load. Keep `OnceLock`
+- [x] **2.3** `qwen4::Opts` and `core::Opts`: every `XTX_Q4_*` read moves into one struct read at load. Keep `OnceLock`
   semantics. The values cannot change at runtime, so caching the per-call readers (`fuse_on`, `hcpf_on`) is safe.
   `stats.rs:366-392` reads `M::effective_flags()`. *Exit:* G0, plus `/stats.json` shows the same flag list (Tier 0 test).
   1 d, L-M (a switch read in the wrong place, for example before `router_bf16_init`, `q4model.rs:248`, changes the default.
   The trace catches it).
 - [ ] **2.4** `KvFmt` takes `head_dim` (`prefill.rs:72-74`). The global `KV_FMT` (`prefill.rs:97-100`) becomes a field of
   `LoadCfg`; `main.rs:59` only parses. 0.5 d, L.
-- [ ] **2.5** Pure weight plan: split `Plan` building out of `Q4::new_with_slots` (`q4model.rs:640-745`) into
+- [x] **2.5** Pure weight plan: split `Plan` building out of `Q4::new_with_slots` (`q4model.rs:640-745`) into
   `qwen4::weights::plan(g, hp, cfg, opts) -> WeightPlan` with no `Hip`. Add a Tier 0 test (with `--model`) that compares
   `layout_hash` with `tools/ref/weight_layout.json`. *Exit:* layout hash identical, trace identical (the upload copies are
   `M h2d` lines in the setup section). 1 d, M.
