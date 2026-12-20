@@ -1161,8 +1161,9 @@ optional `output` (absent here: tied). Shapes are GGUF order (`[row length, rows
 Plan (pure function of the GGUF tensor table, the hyper-parameters and the load configuration, no GPU): one VRAM block per
 layer in the tensor order above, each copy at a 256-byte aligned offset; one head block (`output_norm`, `output` when
 present); one `token_embd` block (also the LM head when tied: no second copy); one block for the global F32 tensors
-(`rope_freqs`). The plan writes layout lines in the format of `tools/layout_hash.py` (`B`, `C`, `M` lines) and a SHA-256
-layout hash; the Tier 0 test with the model compares the hash with `tests/ref/llama32_model.json`. A matrix type without
+(`rope_freqs`). The plan writes layout lines in the format of `tools/layout_hash.py` (`B`, `C`, `M` lines) and an FNV-1a
+layout hash; the Tier 0 test with the model compares the lines and the hash with `tests/ref/llama32_model.json` (19 blocks,
+1252.4 MiB, hash `e198ce1fd37219c4`). A matrix type without
 a GEMV kernel (`QType::kname` is None) is an error of `check`.
 
 ### 10.8 Prefill

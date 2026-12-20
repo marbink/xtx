@@ -11,8 +11,6 @@ pub mod opts;
 pub mod prefill;
 pub mod prof;
 pub mod quant;
-// first user: models/dense (the next commits); until then only the Tier 0 tests call it
-#[allow(dead_code)]
 pub mod rope;
 pub mod serve;
 pub mod shared;
