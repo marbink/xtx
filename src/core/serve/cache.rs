@@ -42,6 +42,8 @@ pub trait PromptKv: SlotState + Decode {
     fn kv_regions_with_tail(&self, full_pages: &[u32], tail_buf: Option<*mut c_void>) -> Vec<(*mut c_void, usize)>;
     /// regions of slot 0 (single-slot mode)
     #[inline]
+    fn state_regions(&self) -> Vec<(*mut c_void, usize)> { self.state_regions_slot(0) }
+    #[inline]
     fn kv_regions(&self, pos: usize) -> Vec<(*mut c_void, usize)> { self.kv_regions_slot(0, pos) }
 }
 

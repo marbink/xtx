@@ -6,17 +6,18 @@
 //! engine needs are in serve_impl.rs.
 use crate::core::serve::http::*;
 use crate::core::serve::stats;
-use crate::core::serve::cache::{PromptCache, Snap, HPAGE};
-use crate::core::serve::engine::{rss_anon_mb, Engine};
+use crate::core::serve::boot::{alloc_prompt_cache, spawn_listener};
+use crate::core::serve::cache::HPAGE;
+use crate::core::serve::engine::{rss_anon_mb, Engine, ServeModel};
+use crate::models::qwen4::ENTRY;
 use crate::core::chat::grammar::{GVocab, ToolGrammar};
-use crate::core::hip::{DevBuf, Hip};
+use crate::core::hip::Hip;
 use crate::core::engine::{BatchRound, BatchStep, SpecDecode, SpecRound};
 use crate::core::tok::tokenizer::Tokenizer;
 use crate::core::chat::toolparse::ToolsInfo;
 use crate::{flag, opt};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -131,17 +132,8 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         flags: crate::models::qwen4::opts::effective_flags });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
-    let listener = TcpListener::bind((host.as_str(), port)).with_context(|| format!("bind {host}:{port}"))?;
-    {
-        let sh = sh.clone();
-        std::thread::spawn(move || {
-            for st in listener.incoming().flatten() {
-                let (tx, sh) = (jtx.clone(), sh.clone());
-                std::thread::spawn(move || { let _ = handle_conn(st, tx, sh); });
-            }
-        });
-    }
-    println!("xtx serve (Qwen4): listening on {host}:{port}, loading {path}");
+    spawn_listener(&host, port, &sh, jtx)?;
+    println!("xtx serve ({}): listening on {host}:{port}, loading {path}", <Q4 as ServeModel>::NAME);
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
@@ -228,33 +220,14 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         if nbsg > 0 { println!("batch mtp: pre-captured {nbsg} hipGraphs (np={np}) in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
         Some(bs)
     } else { None };
-    let page_b = m.page_bytes();
-    let snap_bytes: usize = m.state_regions().iter().map(|r| r.1).sum();
-    let snap_total_bytes = snap_bytes + page_b;
-    let room = budget.saturating_sub(m.plan_mb) << 20;
-    let nsnap = if nsnap * snap_total_bytes > room { let k = room / snap_total_bytes.max(1); println!("prompt cache: --snapshots {nsnap} does not fit --budget-mb {budget}: {k}"); k } else { nsnap };
-    let mut snaps = vec![];
-    for _ in 0..nsnap {
-        let tail_kv = if page_b > 0 { Some(h.alloc(page_b)?) } else { None };
-        snaps.push(Snap { pos: 0, valid: false, buf: h.alloc(snap_bytes)?, tail_kv, toks: vec![], used: 0, kind: SnapKind::End });
-    }
-    let snap_mb = snap_bytes as f64 / 1048576.0;
-    let kv_tok = m.kv_regions(1024).iter().map(|r| r.1).sum::<usize>() as f64 / 1024.0;
-    println!("prompt cache: {nsnap} device snapshots x {snap_mb:.1} MB = {:.1} MB VRAM (GDN conv + state, PLE ring, MTP row); host RAM cache {cache_ram} MB \
-              (KV + indexer caches {:.1} KB per token + {snap_mb:.1} MB state per entry); anchors {}", nsnap as f64 * snap_mb, kv_tok / 1024.0,
-             if ac.on { "on" } else { "off" });
-    // host prompt cache pages: at most --cache-ram MB minus 1/64 (the token lists: 4 B per token, < 1/64 of the >= 256 B
-    // per token of the pages), so the allocated pages + the token lists stay <= --cache-ram MB (hard cap)
-    let host_pages_max = if cache_ram > 0 && kv_tok >= 256.0 { ((cache_ram << 20) - ((cache_ram << 20) >> 6)) / HPAGE } else { 0 };
-    let t = Instant::now();
-    let hpages: Vec<DevBuf> = (0..host_pages_max).map(|_| h.host_pinned(HPAGE)).collect::<Result<_>>()?;
-    if host_pages_max > 0 { println!("prompt cache: {} MB of pinned host RAM ({host_pages_max} pages) in {:.0} ms", host_pages_max * HPAGE >> 20, t.elapsed().as_secs_f64() * 1e3); }
+    let (pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, m.page_bytes(), m.plan_mb, budget, nsnap, cache_ram, ac, tk.id("<|im_start|>"), log,
+        "GDN conv + state, PLE ring, MTP row", "KV + indexer caches")?;
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB", used_load >> 20, (used_load - (total - free0)) >> 20);
     if vram_limit > 0 && (used_load >> 20) > vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {vram_limit}", used_load >> 20); }
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
-    *sh.info.lock().unwrap() = json!({"model": "qwen4", "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
+    *sh.info.lock().unwrap() = json!({"model": ENTRY.family, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": nd, "ctx": ctx, "np": np, "kv_pool": kv_pool, "prefill_chunk": prefill_chunk, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "draft_vocab": spec.as_ref().and_then(|s| s.dh.as_ref()).map(|d| d.n).unwrap_or(0), "draft_vocab_adaptive": dv.is_some(),
@@ -264,18 +237,17 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let protect = crate::core::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
     let prep = Arc::new(Q4PrepCtx::new(k, gv, protect));
     let _ = sh.chat.set(prep.clone());
-    let pc = PromptCache::new(snaps, hpages, host_pages_max, cache_ram << 20, ac, tk.id("<|im_start|>"), snap_mb, log);
     let mut e = Engine::new(&m, &h, &tk, prep, spec, dec, ub, pc, eog, sh.clone(), log, total - free0, used_load, total, dv, dv_prompt);
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
-    *sh.stats.cfg.lock().unwrap() = json!({"arch": "qwen4exp", "ctx": ctx, "np": np, "kv_pool": kv_pool, "prefill_chunk": prefill_chunk,
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": ENTRY.arch, "ctx": ctx, "np": np, "kv_pool": kv_pool, "prefill_chunk": prefill_chunk,
         "ub": ub, "mtp": nd, "mtp_policy": e.spec.as_ref().map(|s| s.pol.describe()),
         "kv": m.kv.describe(), "cache_ram_mb": cache_ram, "snapshots": nsnap, "anchors": e.pc.ac.on, "ngram": e.spec.as_ref().map(|s| s.ng.is_some()).unwrap_or(false),
         "ngram_desc": e.spec.as_ref().and_then(|s| s.ng.as_ref()).map(|n| n.describe()), "host_page_mb": HPAGE >> 20});
     sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);
-    println!("xtx serve (Qwen4): ready (ctx {ctx}, np {np}, kv_pool {kv_pool}, ub {ub}, chunk {prefill_chunk}, mtp {nd}, prompt cache: {nsnap} device snapshots)");
+    println!("xtx serve ({}): ready (ctx {ctx}, np {np}, kv_pool {kv_pool}, ub {ub}, chunk {prefill_chunk}, mtp {nd}, prompt cache: {nsnap} device snapshots)", <Q4 as ServeModel>::NAME);
     if let Some(bd) = bdec {
         return e.run_multi(&jrx, np, prefill_chunk, bd, bspec);
     }

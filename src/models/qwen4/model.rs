@@ -728,7 +728,6 @@ impl<'g> Q4<'g> {
         Ok(())
     }
     pub fn state_regions(&self) -> Vec<(*mut c_void, usize)> { self.state_regions_slot(0) }
-    pub fn kv_regions(&self, pos: usize) -> Vec<(*mut c_void, usize)> { self.kv_regions_slot(0, pos) }
     pub fn page_bytes(&self) -> usize {
         if self.paged.is_none() { return 0; }
         let k_ph = if self.kv.kq8 { 64 * 256 + 64 * 16 } else { 64 * 512 };
