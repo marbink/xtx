@@ -287,7 +287,7 @@ pub fn set_hash(set: &[i32]) -> u64 { set.iter().fold(0xcbf29ce484222325u64, |h,
 /// id). CPU only (tokenizer for the priority ids); prints aggregates only.
 pub fn export_cmd(a: &[String], path: &str) -> Result<()> {
     use crate::opt;
-    let g = crate::gguf::Gguf::open(path)?;
+    let g = crate::core::gguf::Gguf::open(path)?;
     let tk = Tokenizer::from_gguf(&g)?;
     let mut vocab = g.tensor("output.weight")?.dims[1] as usize;
     if let Some(v) = opt(a, "--vocab-limit") { vocab = vocab.min(v.parse()?); }
@@ -364,7 +364,7 @@ fn src_reqs(tk: &Tokenizer, spec: &str, block: usize) -> Result<Vec<Req>> {
 /// drop (coverage-drop trigger), seed (file|none), adaptive (0|1). Prints aggregates only (coverage %), never ids.
 pub fn sim(a: &[String], path: &str) -> Result<()> {
     use crate::opt;
-    let g = crate::gguf::Gguf::open(path)?;
+    let g = crate::core::gguf::Gguf::open(path)?;
     let tk = Tokenizer::from_gguf(&g)?;
     let vocab = g.tensor("output.weight")?.dims[1] as usize;
     let block: usize = opt(a, "--block").map(|v| v.parse()).transpose()?.unwrap_or(4096);

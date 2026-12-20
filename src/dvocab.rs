@@ -15,7 +15,7 @@
 //!   cases:FILE  JSON list of chat bodies whose last message is an assistant message: the tokens of that assistant
 //!               turn as the template renders it after the generation prompt (= what the model emits)
 use crate::chat;
-use crate::gguf::Gguf;
+use crate::core::gguf::Gguf;
 use crate::tokenizer::Tokenizer;
 use crate::{flag, opt};
 use anyhow::{bail, Context, Result};

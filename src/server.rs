@@ -15,11 +15,11 @@
 //! prefill, so that a request sharing only a prefix with the device sequence resumes from the longest live snapshot at or
 //! before the divergence; snapshots are keyed by their token prefix (live while the device KV holds it).
 use crate::chat;
-use crate::gguf::{Gguf, Val};
+use crate::core::gguf::{Gguf, Val};
 use crate::grammar::{GVocab, ToolGrammar};
-use crate::hip::{DevBuf, Hip};
+use crate::core::hip::{DevBuf, Hip};
 use std::ffi::c_void;
-use crate::model::spec::Sampling;
+use crate::core::shared::spec::Sampling;
 use crate::tokenizer::Tokenizer;
 use crate::toolparse::{parse_msg, Msg, ToolsInfo};
 use crate::{flag, opt};

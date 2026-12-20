@@ -6,8 +6,8 @@
 //!   - `XTX_Q4_GDN_PRE8H`:   Balanced 8-token/WG FP16 GDN pre-conv + L2-norm
 //!   - `XTX_Q4_MOE_LPT`:     LPT descending-size persistent MoE tile scan
 
-use crate::gguf::QType;
-use crate::hip::{Args, Hip, Kernel, Module};
+use crate::core::gguf::QType;
+use crate::core::hip::{Args, Hip, Kernel, Module};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;

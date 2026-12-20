@@ -8,7 +8,7 @@
 //!                                                     the gathered + dequantised [n_tokens, 16*128] f32 embedding
 //!   xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--ple FILE]
 //!                                                     row gather latency: O_DIRECT reads (NVMe) and mmap re-reads (page cache)
-use crate::gguf::{Gguf, QType, TensorInfo, PLE_TABLE};
+use crate::core::gguf::{Gguf, QType, TensorInfo, PLE_TABLE};
 use crate::{flag, opt};
 use anyhow::{bail, Context, Result};
 use std::time::Instant;

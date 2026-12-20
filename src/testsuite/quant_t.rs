@@ -2,7 +2,7 @@
 //! of tests/ref/quant_fixtures.json (tools/gen_quant_fixtures.py), every weight type with an engine kernel.
 use super::qref;
 use super::util::{hex_decode, repo};
-use crate::gguf::QType;
+use crate::core::gguf::QType;
 
 fn qtype(name: &str) -> QType {
     match name {

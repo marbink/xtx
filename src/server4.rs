@@ -738,7 +738,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 extra: json!({"n_prompt_tokens": p, "n_ctx": m.ctx}) }));
         }
         if let Some(&bad_id) = r.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) { return Err(bad(format!("invalid token id {bad_id} in prompt"))); }
-        if crate::trace::on() { crate::trace::request(0); }
+        if crate::core::trace::on() { crate::core::trace::request(0); }
         let t0 = Instant::now();
         self.rec = stats::GenRec::default();
         let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
@@ -1215,7 +1215,7 @@ fn publish_telemetry<'a, 'g>(e: &mut Engine4<'a, 'g>, slots: &[Option<ActiveSlot
             "shared_pages": st.shared_pages,
             "cached_pages": st.cached_pages,
             "free_pages": st.free_pages,
-            "page_tokens": crate::kvpool::PAGE_TOKENS,
+            "page_tokens": crate::core::kvpool::PAGE_TOKENS,
             "active_slots": active_cnt,
             "swapped_slots": swapped_cnt,
             "max_slots": slots.len(),
@@ -1309,7 +1309,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             .map(|i| self.snaps[i].pos)
             .max()
             .unwrap_or(0);
-        best / crate::kvpool::PAGE_TOKENS
+        best / crate::core::kvpool::PAGE_TOKENS
     }
 
     fn prepare_active_slot(&mut self, slots: &mut [Option<ActiveSlot>], s: usize) -> Result<()> {
@@ -1326,7 +1326,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         );
         let hits0 = self.cs.hits();
         let (save0, snap0, rest0) = (self.cs.save_ms, self.cs.snap_ms, self.cs.restore_ms);
-        if crate::trace::on() { crate::trace::request(s); }
+        if crate::core::trace::on() { crate::core::trace::request(s); }
         let t_req = Instant::now();
         let reused = self.prepare_slot(s, &prompt, l0)?;
         self.cs.requests += 1;
@@ -1392,8 +1392,8 @@ impl<'a, 'g> Engine4<'a, 'g> {
             .max_by_key(|&i| self.snaps[i].pos);
         let Some(i) = best else { return Ok(0); };
         let sp = self.snaps[i].pos;
-        let full = (sp / crate::kvpool::PAGE_TOKENS) * crate::kvpool::PAGE_TOKENS;
-        if !sp.is_multiple_of(crate::kvpool::PAGE_TOKENS) && self.m.available_pages() < 1 {
+        let full = (sp / crate::core::kvpool::PAGE_TOKENS) * crate::core::kvpool::PAGE_TOKENS;
+        if !sp.is_multiple_of(crate::core::kvpool::PAGE_TOKENS) && self.m.available_pages() < 1 {
             return Ok(0);
         }
         if full > 0 {
@@ -1403,9 +1403,9 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 return Ok(0);
             }
         }
-        if !sp.is_multiple_of(crate::kvpool::PAGE_TOKENS) {
+        if !sp.is_multiple_of(crate::core::kvpool::PAGE_TOKENS) {
             self.m.ensure_pages(self.h, slot, sp)?;
-            let tail_pg = *self.m.slot_pages_snapshot(slot).get(sp / crate::kvpool::PAGE_TOKENS).context("recompute snap missing tail page")?;
+            let tail_pg = *self.m.slot_pages_snapshot(slot).get(sp / crate::core::kvpool::PAGE_TOKENS).context("recompute snap missing tail page")?;
             let tb = self.snaps[i].tail_kv.as_ref().context("missing snapshot tail buffer")?.ptr;
             self.m.copy_page_buf(self.h, tail_pg, tb, false)?;
         }
@@ -1437,7 +1437,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             SlotPhase::SwappedOut { .. } => unreachable!(),
         };
         let seq_len = seq.len();
-        let min_resume_pages = prompt_len.max(seq_len + 1).min(self.m.ctx).div_ceil(crate::kvpool::PAGE_TOKENS);
+        let min_resume_pages = prompt_len.max(seq_len + 1).min(self.m.ctx).div_ceil(crate::core::kvpool::PAGE_TOKENS);
         let kv_regions = if !is_recomputing && seq_len > 0 { self.m.kv_regions_slot(v, seq_len) } else { vec![] };
         let state_regions = if !is_recomputing && seq_len > 0 { self.m.state_regions_slot(v) } else { vec![] };
         let kv_bytes: usize = kv_regions.iter().map(|r| r.1).sum();
@@ -1476,7 +1476,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                          need_hpages * HPAGE >> 20, t0.elapsed().as_secs_f64() * 1e3);
             }
         } else {
-            if valid_vram_len >= crate::kvpool::PAGE_TOKENS {
+            if valid_vram_len >= crate::core::kvpool::PAGE_TOKENS {
                 self.m.register_full_pages(v, &seq[..valid_vram_len]);
             }
             self.m.reset_slot(self.h, v)?;
@@ -1533,7 +1533,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 })();
                 self.hfree.extend(pages);
                 restore_res?;
-                if seq_len >= crate::kvpool::PAGE_TOKENS {
+                if seq_len >= crate::core::kvpool::PAGE_TOKENS {
                     self.m.register_full_pages(s, &seq);
                 }
                 let samp_on = self.m.set_sampling_slot(self.h, s, &samp_cfg)?;
@@ -1700,7 +1700,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                         Some((400, v.to_string()))
                     } else if let Some(&bad_id) = pending[i].prepared.as_ref().unwrap().resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) {
                         Some((400, err_of(400, &format!("invalid token id {bad_id} in prompt"))))
-                    } else if (p + 1).div_ceil(crate::kvpool::PAGE_TOKENS) > self.m.total_pages() {
+                    } else if (p + 1).div_ceil(crate::core::kvpool::PAGE_TOKENS) > self.m.total_pages() {
                         Some((503, err_of(503, "insufficient KV pool capacity")))
                     } else {
                         None
@@ -1734,7 +1734,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                             SlotPhase::SwappedOut { .. } => return None,
                         }
                     };
-                    let target_pages = target_toks.min(self.m.ctx).div_ceil(crate::kvpool::PAGE_TOKENS);
+                    let target_pages = target_toks.min(self.m.ctx).div_ceil(crate::core::kvpool::PAGE_TOKENS);
                     Some(target_pages.saturating_sub(held))
                 }).sum();
                 let raw_avail = self.m.available_pages();
@@ -1742,7 +1742,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                 let pending_needs: Vec<usize> = pending.iter().map(|j| {
                     let prompt = &j.prepared.as_ref().unwrap().resp.req.prompt;
                     let p = prompt.len();
-                    (p + 1).div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.live_shared_prefix_pages(prompt))
+                    (p + 1).div_ceil(crate::core::kvpool::PAGE_TOKENS).saturating_sub(self.live_shared_prefix_pages(prompt))
                 }).collect();
                 let Some((pick_idx, skipped)) = admission_pick_index(
                     &pending_needs, any_resident, effective_avail, head_skips, MAX_HEAD_SKIPS, admit_guard_on(), raw_avail
@@ -2147,12 +2147,12 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                             let p = prompt.len();
                                             let target = if *cut_idx < cuts.len() { cuts[*cut_idx].0 } else { p - 1 };
                                             let end = (*at + chunk).min(target);
-                                            let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
+                                            let need = end.div_ceil(crate::core::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
                                             (end, need)
                                         }
                                         PfKind::Recompute { seq, at, .. } => {
                                             let end = (*at + chunk).min(seq.len());
-                                            let need = end.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
+                                            let need = end.div_ceil(crate::core::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(ps).0);
                                             (end, need)
                                         }
                                     };
@@ -2253,7 +2253,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                             let calc_spec_need = |ss: &[usize], sls: &[Option<ActiveSlot>], nd_v: usize| -> usize {
                                 ss.iter().map(|&s| {
                                     let sl = sls[s].as_ref().unwrap();
-                                    (sl.seq.len() + 1 + nd_v).div_ceil(crate::kvpool::PAGE_TOKENS)
+                                    (sl.seq.len() + 1 + nd_v).div_ceil(crate::core::kvpool::PAGE_TOKENS)
                                         .saturating_sub(self.m.slot_page_counts(s).0)
                                 }).sum()
                             };
@@ -2388,7 +2388,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
                                     SlotPhase::Decoding { .. } => sl.seq.len() + 1,
                                     _ => 0,
                                 };
-                                next_len.div_ceil(crate::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(s).0)
+                                next_len.div_ceil(crate::core::kvpool::PAGE_TOKENS).saturating_sub(self.m.slot_page_counts(s).0)
                             }).sum()
                         };
                         while !dec_slots.is_empty() && calc_need(&dec_slots, &slots) > self.m.available_pages() {

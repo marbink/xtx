@@ -6,7 +6,7 @@
 //!     what each page was written with), also after eviction and reuse of pages;
 //!   - no leak: after releasing every slot, every page is free or cached.
 use super::util::Rng;
-use crate::kvpool::{KvPool, PAGE_TOKENS};
+use crate::core::kvpool::{KvPool, PAGE_TOKENS};
 use std::collections::HashMap;
 
 struct Shadow { slots: Vec<Vec<i32>>, written: HashMap<u32, Vec<i32>> }

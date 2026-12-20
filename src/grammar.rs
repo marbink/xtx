@@ -1471,7 +1471,7 @@ pub fn cmd(a: &[String]) -> Result<()> {
         match request_gbnf(&body)? { Some(g) => print!("{g}"), None => println!("(no grammar)") }
         return Ok(());
     }
-    let g = crate::gguf::Gguf::open(&a[2])?;
+    let g = crate::core::gguf::Gguf::open(&a[2])?;
     let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
     let v = GVocab::new(tk.pieces(), &tk.eog_ids());
     if let Some(f) = opt(a, "--pieces") {

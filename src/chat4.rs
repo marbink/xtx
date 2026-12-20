@@ -414,7 +414,7 @@ pub fn prefill_tokens(tk: &crate::tokenizer::Tokenizer, gen_prompt: &str) -> Vec
 /// tokenizes the prompt (tool-text protection on unless --no-protect)
 pub fn cmd(a: &[String]) -> Result<()> {
     use crate::opt;
-    let g = crate::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
+    let g = crate::core::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
     let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
     let k = Toks4::from_tokenizer(&tk)?;
     let prot = Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
@@ -447,7 +447,7 @@ mod tests {
         V4.get_or_init(|| {
             let path = std::env::var("XTX_Q4_MODEL").unwrap_or_else(|_| "/models/unsloth/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf".into());
             if !std::path::Path::new(&path).exists() { eprintln!("SKIPPED: Qwen4 GGUF {path} not found (set XTX_Q4_MODEL)"); return None; }
-            let g = crate::gguf::Gguf::open(&path).unwrap();
+            let g = crate::core::gguf::Gguf::open(&path).unwrap();
             let tk = Tokenizer::from_gguf(&g).unwrap();
             let k = Toks4::from_tokenizer(&tk).unwrap();
             let p = Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));

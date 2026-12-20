@@ -366,7 +366,7 @@ impl<'g> Q4<'g> {
         let pend = !self.run_layers.is_empty();
         self.mixer_v(h, hb, &self.head_mix, nb, vb.li_a.ptr, vb.r.ptr, if pend { 9 } else { 0 }, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false, None)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head").tok(nb));
-        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
+        let _nr = crate::core::shared::NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, hb, &self.head, vb.mq.ptr, vb.md.ptr, vb.logits.ptr, nb, D)?;
         drop(_nr);
         if self.smp_on.get() {
@@ -435,7 +435,7 @@ impl<'g> Q4<'g> {
         if self.qsa_short.get() {
             // short context: every token over the cache itself (its own position), split count of the scratch: attn_tok's
             // short path for B tokens
-            let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::model::ATT_FPK, vb.posv.ptr));
+            let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::core::shared::ATT_FPK, vb.posv.ptr));
             self.launches.set(self.launches.get() + 1);
             self.fdq_pf_paged(h, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
@@ -491,7 +491,7 @@ impl<'g> Q4<'g> {
                 .i64(self.kv.hsv(QSA_SCR) as i64).i64(va.kts as i64).i64(va.vts as i64))?;
         }
         let selp = p(va.sel.ptr, 4);
-        let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::model::ATT_FPK, selp));
+        let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::core::shared::ATT_FPK, selp));
         self.launches.set(self.launches.get() + 1);
         if selatt {
             self.pk.fdxs_sel(h, self.kv, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr,
@@ -518,7 +518,7 @@ impl<'g> Q4<'g> {
         // dev statistics (OPT-05): XTX_ROUTE_DUMP=FILE appends [kind 0, layer, ntok, ids[ntok * 8]] of every verify batch (eager runs only: --no-graph)
         if route_dump_on() {
             let il = self.layers.iter().position(|l| std::ptr::eq(l, ly)).unwrap_or(0);
-            crate::model::route_dump(h, 0, il, vb.ids.ptr, nb)?;
+            crate::core::shared::route_dump(h, 0, il, vb.ids.ptr, nb)?;
         }
         let ga = |m: &Mat, xs: usize| GemvArgs { w: p(base, m.off), k: m.k, nrows: m.nrows, expert_stride: m.estride, ids: vb.ids.ptr, nslots: 8 * nb, x_stride: xs };
         let ms = &ly.gu_sh;
@@ -665,7 +665,7 @@ impl<'g> Q4<'g> {
         let eb = self.block(h, nl + 1)?;
         let mb = self.block(h, nl + 2)?;
         let h0 = if i == 0 { vb.pend.ptr } else { vb.mr.ptr };
-        let _nm = (!mtp_nt()).then(|| crate::model::NtRole::new(&self.ks.ntrole, "head"));
+        let _nm = (!mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
         let _o = prof::op(|| Op::new("mtp_in"));
         self.run(h, &vb.k.mtp_in, (1, 2 * HC as u32, 1), 256, &mut Args::new().ptr(p(eb, self.embd.off)).ptr(p(vb.vt.ptr, 4 * i)).ptr(h0).ptr(null())
             .ptr(p(mb, mw.enorm)).ptr(p(mb, mw.hnorm)).i64(fb(self.eps)).buf(&vb.cq).buf(&vb.cd).i32(self.hp.n_vocab as i32).buf(&b.err))?;
@@ -683,7 +683,7 @@ impl<'g> Q4<'g> {
             None => (hb, &self.head, null()),
         };
         let _o = prof::op(|| wop("lm_head", head).lt("head"));
-        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
+        let _nr = crate::core::shared::NtRole::new(&self.ks.ntrole, "head");
         self.gemv(h, base, head, b.mq.ptr, b.md.ptr, b.logits.ptr)?;
         drop(_nr);
         let n = head.nrows;
@@ -702,7 +702,7 @@ impl<'g> Q4<'g> {
         let nl = self.hp.n_layer();
         let ly = &self.layers[nl];
         let _ph = prof::phase("ingest");
-        let _nm = (!mtp_nt()).then(|| crate::model::NtRole::new(&self.ks.ntrole, "head"));
+        let _nm = (!mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
         let eb = self.block(h, nl + 1)?;
         let mb = self.block(h, nl + 2)?;
         let _o = prof::op(|| Op::new("mtp_in").tok(nb));
@@ -1034,9 +1034,9 @@ impl<'g> Q4<'g> {
 }
 
 impl<'g> Q4<'g> {
-    /// sampling parameters of the next generation (llama-server semantics, crate::model::spec::Sampling); sampled mode = not
+    /// sampling parameters of the next generation (llama-server semantics, crate::core::shared::spec::Sampling); sampled mode = not
     /// greedy, or greedy with penalties (sample_b applies them before its argmax). Pure greedy keeps the argmax kernels.
-    pub fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::model::spec::Sampling) -> Result<bool> {
+    pub fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
         if slot >= self.max_slots { bail!("set_sampling_slot: slot {slot} >= {}", self.max_slots); }
         let sm = &self.smp;
         let pen = (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0;
@@ -1056,7 +1056,7 @@ impl<'g> Q4<'g> {
         if slot == 0 { self.smp_on.set(on); }
         Ok(on)
     }
-    pub fn set_sampling(&self, h: &Hip, s: &crate::model::spec::Sampling) -> Result<bool> {
+    pub fn set_sampling(&self, h: &Hip, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
         self.set_sampling_slot(h, 0, s)
     }
     /// penalty history = the last ring-size tokens of toks
@@ -1167,8 +1167,8 @@ pub struct Spec {
     graphs: bool,
     g: HashMap<(usize, bool, u32, bool), Graph>,
     pub gather_us: Vec<f64>,
-    ev: crate::hip::Event,
-    evs: Vec<crate::hip::Event>,
+    ev: crate::core::hip::Event,
+    evs: Vec<crate::core::hip::Event>,
     /// draft count of the last round (spec_fixup needs it)
     pub last_nd: usize,
     /// idea N1: host n-gram (prompt lookup) drafts gated against the MTP drafts (XTX_Q4_NGRAM=1); None: MTP drafts only
@@ -1254,7 +1254,7 @@ impl Spec {
     /// (Hip::host_alloc) owned by the caller. Each round, before it starts, set_truth gives the B text tokens that follow the
     /// pending one; after the verify the model's targets st[0..B) are saved (tf_argmax) and replaced by them, so the accept
     /// length = leading drafts equal to the text and the next pending token / position follow the text
-    pub fn with_teacher(mut self, buf: &crate::hip::DevBuf) -> Result<Self> {
+    pub fn with_teacher(mut self, buf: &crate::core::hip::DevBuf) -> Result<Self> {
         if !self.g.is_empty() { bail!("with_teacher after round graphs were captured"); }
         if buf.bytes < 64 { bail!("with_teacher: buffer of {} bytes (64 needed)", buf.bytes); }
         self.tf = Some(buf.ptr as usize);
@@ -1285,8 +1285,8 @@ impl Spec {
         let vb = m.vb();
         // IC policy as the decode step (XTX_Q4_IC=1 + XTX_IC): trunk and MTP weights non-temporal, the LM heads (full / compact draft
         // head) default; XTX_Q4_MTP_NT=0 keeps the MTP block's weights temporal
-        let _nt = crate::model::NtOn::new(&m.ks.nt);
-        let _nr = q4_ic().then(|| crate::model::NtRole::new(&m.ks.ntrole, "w"));
+        let _nt = crate::core::shared::NtOn::new(&m.ks.nt);
+        let _nr = q4_ic().then(|| crate::core::shared::NtRole::new(&m.ks.ntrole, "w"));
         match part {
             // D: drafts (+ the vt copy for the host's PLE gather)
             0 => { for i in 0..nd { m.draft_step(h, i, dh)?; } m.run(h, &vb.k.copy_n, (1, 1, 1), 32, &mut Args::new().buf(&vb.vt).buf(&vb.hvt).i32(nb as i32)) }

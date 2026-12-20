@@ -372,7 +372,7 @@ pub fn switches() -> Value {
     eff.push(("XTX_Q4_HC_F16", flag_s(crate::big4::hc_f16_on())));
     eff.push(("XTX_Q4_MOE_PERSIST", flag_s(crate::big4::moe_persist_on())));
     eff.push(("XTX_Q4_MOE_LPT", flag_s(crate::big4::moe_lpt_on())));
-    let f16epi = crate::prefill::f16epi_mask();
+    let f16epi = crate::core::prefill::f16epi_mask();
     eff.push(("XTX_Q4_F16EPI", (match f16epi { 0 => "off".into(), 7 => "all".into(), m => m.to_string() }, "all")));
     eff.push(("XTX_Q4_SWIGLU_EPI", onoff("XTX_Q4_SWIGLU_EPI")));
     eff.push(("XTX_Q4_QSAFUSE", flag_s(crate::q4model::qsafuse_on())));
@@ -388,7 +388,7 @@ pub fn switches() -> Value {
     // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
     eff.push(("XTX_GDN_CHUNK", (if env("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) {
         format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
-    eff.push(("XTX_Q4_PAGED_KV", (if crate::kvpool::paged_kv_on() { "on" } else { "off" }.to_string(), "off")));
+    eff.push(("XTX_Q4_PAGED_KV", (if crate::core::kvpool::paged_kv_on() { "on" } else { "off" }.to_string(), "off")));
     eff.push(("XTX_Q4_BATCH_MTP", flag_s(crate::q4model::batch_mtp_on())));
     eff.push(("XTX_Q4_ADMIT_GUARD", flag_s(super::q4srv::admit_guard_on())));
     eff.push(("XTX_Q4_DEC_PER_CHUNK", (super::q4srv::decode_per_chunk().to_string(), "4")));

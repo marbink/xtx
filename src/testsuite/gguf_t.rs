@@ -3,7 +3,7 @@
 //! (tests/ref/qwen4_model.json). The fixture is checked against the real GGUF when it is present (model-gated) and is
 //! rewritten only with XTX_REGEN_REF=1.
 use super::util::{model_path, repo, GgufWriter, TempDir, KV};
-use crate::gguf::{split_path, Gguf, QType, Val, PLE_TABLE};
+use crate::core::gguf::{split_path, Gguf, QType, Val, PLE_TABLE};
 use serde_json::{json, Value};
 
 fn small() -> GgufWriter {

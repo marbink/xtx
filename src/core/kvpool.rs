@@ -2,7 +2,7 @@
 //!
 //! Uses `PAGE_TOKENS = 64`, matching both `4` x 16-key KV tiles and `16` x 4-key
 //! QSA pools so no tile or pool crosses a physical page boundary.
-use crate::hip::{DevBuf, Hip, Kernel, Module};
+use crate::core::hip::{DevBuf, Hip, Kernel, Module};
 use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;

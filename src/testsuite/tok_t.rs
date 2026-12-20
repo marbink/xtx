@@ -4,7 +4,7 @@
 //!   - real Qwen4 vocabulary (model-gated: skipped without the GGUF): token ids equal llama.cpp upstream's on the texts
 //!     of tests/ref/tokenizer_cases.json (tools/gen_text_fixtures.py), decode(encode(text)) == text.
 use super::util::{model_path, repo, GgufWriter, TempDir, KV};
-use crate::gguf::Gguf;
+use crate::core::gguf::Gguf;
 use crate::tokenizer::Tokenizer;
 use std::sync::OnceLock;
 

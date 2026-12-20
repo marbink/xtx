@@ -12,7 +12,7 @@
 //! Attribution: segment (graph / eager region), phase, layer, layer type, role, kernel, quant from the tag context
 //! (phase / layer guards + the `op` annotation of the launch site). Bytes / FLOPs of weight-reading kernels come from
 //! the tensor sizes and quant types; roofline targets use the measured read ceiling and WMMA peak (prof-calib).
-use crate::hip::{Args, DevBuf, Hip, Kernel, Module};
+use crate::core::hip::{Args, DevBuf, Hip, Kernel, Module};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -120,7 +120,7 @@ pub const DRAFT: [&str; 6] = ["draft 0", "draft 1", "draft 2", "draft 3", "draft
 
 /// start of a segment (a captured graph or an eager region): one marker stamp is launched (captured when capturing)
 pub fn seg(h: &Hip, label: &str) {
-    if crate::trace::on() { crate::trace::seg(label); }
+    if crate::core::trace::on() { crate::core::trace::seg(label); }
     if !on() { return; }
     let mut g = ST.lock().unwrap();
     let Some(p) = g.as_mut() else { return };
@@ -134,7 +134,7 @@ pub fn seg(h: &Hip, label: &str) {
 }
 /// a segment label is wanted (profiler or launch trace): guards the format! of the per-chunk / per-round labels
 #[inline(always)]
-pub fn seg_on() -> bool { on() || crate::trace::on() }
+pub fn seg_on() -> bool { on() || crate::core::trace::on() }
 /// label under which the inter-segment gaps of the next harvest are filed ("b2b" back-to-back replays, "loop" with the
 /// host round trip, "serve", ...)
 pub fn gap_label(s: &str) {

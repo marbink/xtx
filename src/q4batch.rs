@@ -5,8 +5,8 @@
 //! `smp.hist`, and `PagedKv` `bt[slot]`) via constant device pointers in `BatchMeta` so `hipGraph`s
 //! captured once for each `(B, sampled)` stay valid across arbitrary slot schedules.
 use super::*;
-use crate::hip::Event;
-use crate::kvpool::MAX_SLOTS;
+use crate::core::hip::Event;
+use crate::core::kvpool::MAX_SLOTS;
 use std::collections::HashMap;
 use std::mem::offset_of;
 
@@ -313,7 +313,7 @@ impl<'g> Q4<'g> {
             let nsp = qsa_nsp();
             let selp = p(va.sel.ptr, 4);
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
-            let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::model::ATT_FPK, selp));
+            let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::core::shared::ATT_FPK, selp));
             self.launches.set(self.launches.get() + 1);
             self.pk.fdxs_sel(h, self.kv, vb.q16.ptr, kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx),
                              self.kv_ctx, nb, selp, q4spec::SELS, va.sel.ptr, q4spec::SELS, nsp, va.po.ptr, va.pml.ptr,
@@ -334,7 +334,7 @@ impl<'g> Q4<'g> {
                 .buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
             let pf = att_pf(base, &ly.wo, self.nsplit);
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
-            let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::model::ATT_FPK, pos_ptr));
+            let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::core::shared::ATT_FPK, pos_ptr));
             self.run(h, &pg.k.fdx_ms[self.kv.tag()], (u + pf.2, 2, self.nsplit as u32), 128, &mut Args::new()
                 .buf(&vb.q16).ptr(kcl).ptr(vcl).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                 .i32(self.kv_ctx as i32).i32(nb as i32).ptr(pos_ptr).ptr(slot_ptr).i32(pg.max_pages as i32)
@@ -373,8 +373,8 @@ impl<'g> Q4<'g> {
         } else {
             prof::seg(h, "batch step B");
         }
-        let _nt = crate::model::NtOn::new(&self.ks.nt);
-        let _nr = q4_ic().then(|| crate::model::NtRole::new(&self.ks.ntrole, "w"));
+        let _nt = crate::core::shared::NtOn::new(&self.ks.nt);
+        let _nr = q4_ic().then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "w"));
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
         let range = match part {
             1 => 0..split,
@@ -440,7 +440,7 @@ impl<'g> Q4<'g> {
         let pend = !self.run_layers.is_empty();
         self.mixer_v(h, hb, &self.head_mix, nb, vb.li_a.ptr, vb.r.ptr, if pend { 9 } else { 0 }, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, false, None)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head").tok(nb));
-        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
+        let _nr = crate::core::shared::NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, hb, &self.head, vb.mq.ptr, vb.md.ptr, vb.logits.ptr, nb, D)?;
         drop(_nr);
         if sampled {
@@ -512,7 +512,7 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         let hb = self.block(h, nl)?;
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-        let _nm = (!q4spec::mtp_nt()).then(|| crate::model::NtRole::new(&self.ks.ntrole, "head"));
+        let _nm = (!q4spec::mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
         let _o = prof::op(|| Op::new("mtp_in").tok(ns));
         self.run(h, &pg.k.q4_mtp_in_draft_ms, (ns as u32, 2 * HC as u32, 1), 256, &mut Args::new()
             .ptr(p(eb, self.embd.off)).ptr(meta.tok_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.dtok_ptr())
@@ -535,7 +535,7 @@ impl<'g> Q4<'g> {
             None => (hb, &self.head, null()),
         };
         let _o = prof::op(|| wop("lm_head", head).lt("head").tok(ns));
-        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
+        let _nr = crate::core::shared::NtRole::new(&self.ks.ntrole, "head");
         self.gemvb(h, base, head, vb.mq.ptr, vb.md.ptr, vb.logits.ptr, ns, D)?;
         drop(_nr);
         let g = head.nrows.div_ceil(1024).clamp(1, 64) as u32;
@@ -553,7 +553,7 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         let u = nb as u32;
         let _ph = prof::phase("ingest");
-        let _nm = (!q4spec::mtp_nt()).then(|| crate::model::NtRole::new(&self.ks.ntrole, "head"));
+        let _nm = (!q4spec::mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
         let _o = prof::op(|| Op::new("mtp_in").tok(nb));
         self.run(h, &pg.k.q4_mtp_in_ingest_ms, (u, 2 * HC as u32, 1), 256, &mut Args::new()
             .ptr(p(eb, self.embd.off)).ptr(meta.tok_ptr()).ptr(meta.slot_of_ptr()).buf(&vb.pend).buf(&vb.r)
@@ -798,8 +798,8 @@ impl BatchSpec {
 
     fn draft_part(m: &Q4, h: &Hip, meta: &BatchMeta, ns: usize, nd: usize, dh: Option<&q4spec::DHead>) -> Result<()> {
         let nb = ns * (1 + nd);
-        let _nt = crate::model::NtOn::new(&m.ks.nt);
-        let _nr = q4_ic().then(|| crate::model::NtRole::new(&m.ks.ntrole, "w"));
+        let _nt = crate::core::shared::NtOn::new(&m.ks.nt);
+        let _nr = q4_ic().then(|| crate::core::shared::NtRole::new(&m.ks.ntrole, "w"));
         for step in 0..nd {
             m.batch_mtp_draft_step_ms(h, meta, ns, step, dh)?;
         }

@@ -10,11 +10,11 @@
 //! attention (attn_q|k|v concatenated, 9216 rows, q/k norms, attn_output), MoE (router + shared gate F32 257 rows,
 //! routed gate/up interleaved per expert, down, shared gate|up, shared down) and in layer 1 the PLE weights (ple_key |
 //! ple_value BF16 10240 rows, norms, F16 conv).
-use crate::gguf::{Gguf, QType, PLE_TABLE};
-use crate::hip::{Args, DevBuf, Graph, Hip, Kernel, Module};
-use crate::prefill::{fb, KvFmt, PK};
-use crate::prof::{self, Op};
-use crate::qk::{GemvArgs, QKernels};
+use crate::core::gguf::{Gguf, QType, PLE_TABLE};
+use crate::core::hip::{Args, DevBuf, Graph, Hip, Kernel, Module};
+use crate::core::prefill::{fb, KvFmt, PK};
+use crate::core::prof::{self, Op};
+use crate::core::quant::gemv::{GemvArgs, QKernels};
 use crate::qwen4::Hp;
 use anyhow::{bail, Context, Result};
 use std::cell::Cell;
@@ -247,9 +247,9 @@ pub fn pf_range(base: *mut c_void, m: &Mat) -> (*mut c_void, i64) {
 /// (Infinity Cache prefetch for the attn_out GEMV, as XTX_Q4_GDNPF); 0 = off. Outputs unchanged.
 pub fn attpf() -> u32 { static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ATTPF").ok().and_then(|v| v.parse().ok()).unwrap_or(96)) }
 /// the attention prefetch of matrix m for a grid of nsplit splits (2 kv heads): whole extra workgroup columns
-pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::prefill::Pf {
+pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::core::prefill::Pf {
     let n = attpf();
-    if n == 0 { return crate::prefill::PF_NONE; }
+    if n == 0 { return crate::core::prefill::PF_NONE; }
     let (ptr, n16) = pf_range(base, m);
     (ptr, n16, (n as usize).div_ceil(2 * nsplit.max(1)) as u32)
 }
@@ -384,7 +384,7 @@ struct Bufs {
 /// prefill buffers (layer-major): per token residual streams, token ids and positions; x: the batched path's scratch
 struct PBufs {
     r: DevBuf, tok: DevBuf, pos: DevBuf, rows: DevBuf,
-    hrows: Option<[DevBuf; 2]>, rows_ev: [crate::hip::Event; 2],
+    hrows: Option<[DevBuf; 2]>, rows_ev: [crate::core::hip::Event; 2],
     n: usize, x: Option<PX>,
 }
 
@@ -461,7 +461,7 @@ impl PX {
         let (e, pkv) = (m.take(u * D * 4), m.take(u * (HD + D) * 4));
         let mtp_x16 = bm.ptr;
         let mut bufs = vec![bp, bt, bm];
-        let (xq, xd) = if crate::prefill::q8i8_mask() != 0 {
+        let (xq, xd) = if crate::core::prefill::q8i8_mask() != 0 {
             let b = h.alloc(u * HD + u * (HD / 32) * 4)?;
             let r = (b.ptr, p(b.ptr, u * HD));
             bufs.push(b);
@@ -527,7 +527,7 @@ pub struct Q4<'g> {
     /// sampled serving: the sampler buffers and whether the current request samples (a captured round graph is keyed by it)
     pub smp: Smp,
     pub smp_on: Cell<bool>,
-    pub(crate) paged: Option<crate::kvpool::PagedKv>,
+    pub(crate) paged: Option<crate::core::kvpool::PagedKv>,
 }
 
 /// Sampled serving (docs/QWEN4.md section 16): the Qwen3.6 device sampler chain (kernels/model.hip sample_b: penalties ->
@@ -634,8 +634,8 @@ impl<'g> Q4<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_slots(h: &Hip, g: &'g Gguf, path: &str, run_layers: Option<Vec<usize>>, ctx: usize, stream: bool, budget_mb: usize,
                           ub: usize, ple: Option<bool>, mtp: bool, max_slots: usize, kv_pool_tokens: usize) -> Result<Self> {
-        if max_slots == 0 || max_slots > crate::kvpool::MAX_SLOTS {
-            bail!("max_slots {max_slots} must be in 1..={}", crate::kvpool::MAX_SLOTS);
+        if max_slots == 0 || max_slots > crate::core::kvpool::MAX_SLOTS {
+            bail!("max_slots {max_slots} must be in 1..={}", crate::core::kvpool::MAX_SLOTS);
         }
         let hp = Hp::from_gguf(g)?;
         let nl = hp.n_layer();
@@ -791,12 +791,12 @@ impl<'g> Q4<'g> {
         let weights = if stream {
             used.iter().filter(|&&i| !(pin_embd && i == nl + 1)).map(|&i| plans[i].bytes).max().unwrap() + if pin_embd { plans[nl + 1].bytes } else { 0 }
         } else { used.iter().map(|&i| plans[i].bytes).sum() };
-        let kv = crate::prefill::kv_fmt();
+        let kv = crate::core::prefill::kv_fmt();
         let kv_pool = if kv_pool_tokens == 0 { ctx } else { kv_pool_tokens };
-        let paged_on = crate::kvpool::paged_kv_on() || max_slots > 1 || kv_pool != ctx;
+        let paged_on = crate::core::kvpool::paged_kv_on() || max_slots > 1 || kv_pool != ctx;
         if paged_on {
-            if !ctx.is_multiple_of(crate::kvpool::PAGE_TOKENS) { bail!("XTX_Q4_PAGED_KV: ctx {ctx} must be a multiple of {}", crate::kvpool::PAGE_TOKENS); }
-            if !kv_pool.is_multiple_of(crate::kvpool::PAGE_TOKENS) { bail!("kv_pool_tokens {kv_pool} must be a multiple of {}", crate::kvpool::PAGE_TOKENS); }
+            if !ctx.is_multiple_of(crate::core::kvpool::PAGE_TOKENS) { bail!("XTX_Q4_PAGED_KV: ctx {ctx} must be a multiple of {}", crate::core::kvpool::PAGE_TOKENS); }
+            if !kv_pool.is_multiple_of(crate::core::kvpool::PAGE_TOKENS) { bail!("kv_pool_tokens {kv_pool} must be a multiple of {}", crate::core::kvpool::PAGE_TOKENS); }
             if kv.vq4 { bail!("XTX_Q4_PAGED_KV does not support q4 V cache"); }
             if qsa && crate::big4::idx_wmma_mode() == 0 { bail!("XTX_Q4_PAGED_KV with QSA requires XTX_Q4_IDX_WMMA=1 or 2"); }
             if qsa && !(selatt_dec() && q4spec::selatt_enabled()) {
@@ -812,14 +812,14 @@ impl<'g> Q4<'g> {
         let state_b = max_slots * (n_gdn * (RING * 8192 * 4 + gstride * 4) + PRING * HD * 4) + kv_bytes + idx_bytes;
         let hcpf_f = hcpf_fused();
         let defer = !hcpf_f && hcdefer_on();
-        let fe = crate::prefill::f16epi_mask();
+        let fe = crate::core::prefill::f16epi_mask();
         let has_h_both = |q: Option<QType>| pk.has_h(q, 64) && pk.has_h(q, 128);
         let px_cfg = PxCfg {
-            f16_gate: fe & crate::prefill::F16_GATE != 0 && !hcpf_f && !defer && !mix4v_on()
+            f16_gate: fe & crate::core::prefill::F16_GATE != 0 && !hcpf_f && !defer && !mix4v_on()
                 && run_layers.iter().all(|&il| has_h_both(layers[il].mix_a.up.q) && has_h_both(layers[il].mix_f.up.q))
                 && (!mtp || has_h_both(layers[nl].mix_a.up.q)),
-            f16_gdn: fe & crate::prefill::F16_GDN != 0 && !gdnpre8_on() && run_layers.iter().all(|&il| layers[il].attn || has_h_both(layers[il].qkvz.q)),
-            f16_moe: fe & crate::prefill::F16_MOE != 0 && !defer && !hcpre_lds_on()
+            f16_gdn: fe & crate::core::prefill::F16_GDN != 0 && !gdnpre8_on() && run_layers.iter().all(|&il| layers[il].attn || has_h_both(layers[il].qkvz.q)),
+            f16_moe: fe & crate::core::prefill::F16_MOE != 0 && !defer && !hcpre_lds_on()
                 && run_layers.iter().all(|&il| has_h_both(layers[il].down.q) && has_h_both(layers[il].down_sh.q)),
             swiglu_epi: swiglu_epi_on(),
         };
@@ -882,7 +882,7 @@ impl<'g> Q4<'g> {
             // n_vocab; vocab = head.nrows <= n_vocab), pcnt r * vocab + tok (tok < vocab checked in the kernel), gpart
             // r * G * (2 * 1024 + 1) floats, gcnt[r]; hist entries & hmask, count at hmask + 1
             let rows = q4spec::BMAX;
-            let g = crate::model::spec::sample_wgs(head.nrows);
+            let g = crate::core::shared::spec::sample_wgs(head.nrows);
             let ring = ctx.next_power_of_two();
             let z = |n: usize| -> Result<DevBuf> { let x = h.alloc(n)?; h.memset(&x, 0)?; Ok(x) };
             Smp { sample_b: kk("sample_b")?, mask: kk("mask_logits")?, push: kk("q4_hist_push")?,
@@ -895,8 +895,8 @@ impl<'g> Q4<'g> {
                  crate::big4::idx_wmma_mode(), crate::big4::fdxfuse_on() as u8, pfsel_min(),
                  crate::big4::gdn_pre8h_on() as u8, crate::ngdraft::suffix_on() as u8);
         let paged = if paged_on {
-            let pg = crate::kvpool::PagedKv::new(h, ctx, kv_ctx)?;
-            println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::kvpool::PAGE_TOKENS, crate::kvpool::PAGE_TOKENS, crate::kvpool::paged_perm_on() as u8);
+            let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx)?;
+            println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::paged_perm_on() as u8);
             Some(pg)
         } else { None };
         let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
@@ -994,7 +994,7 @@ impl<'g> Q4<'g> {
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fdq_pf_paged(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
-                                 nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: crate::prefill::Pf) -> Result<()> {
+                                 nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: crate::core::prefill::Pf) -> Result<()> {
         if let Some(pg) = &self.paged {
             if nt == 0 || nt > q4spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", q4spec::BMAX); }
             return h.run(&pg.k.fdx[self.kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
@@ -1093,12 +1093,12 @@ impl<'g> Q4<'g> {
         let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
         let mut v = vec![];
         if let Some(pg) = &self.paged {
-            let pages_n = pos.div_ceil(crate::kvpool::PAGE_TOKENS).min(self.ctx / crate::kvpool::PAGE_TOKENS);
+            let pages_n = pos.div_ceil(crate::core::kvpool::PAGE_TOKENS).min(self.ctx / crate::core::kvpool::PAGE_TOKENS);
             let runs = {
                 let pool = pg.pool.borrow();
                 let pages = pool.slot_pages(slot);
                 if pages.len() >= pages_n {
-                    crate::kvpool::KvPool::coalesce_runs(&pages[..pages_n])
+                    crate::core::kvpool::KvPool::coalesce_runs(&pages[..pages_n])
                 } else if pages_n > 0 {
                     // Startup telemetry probes `kv_regions(1024)` before slot 0 has any allocated pages.
                     vec![(0u32, pages_n as u32)]
@@ -1203,7 +1203,7 @@ impl<'g> Q4<'g> {
         if self.paged.is_none() { return v; }
         let b = &self.b;
         let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
-        let runs = crate::kvpool::KvPool::coalesce_runs(full_pages);
+        let runs = crate::core::kvpool::KvPool::coalesce_runs(full_pages);
         let mut tail_off = 0usize;
         let mut push_sub = |base: *mut c_void, per_page: usize| {
             for &(sp, np) in &runs {
@@ -1237,7 +1237,7 @@ impl<'g> Q4<'g> {
         }
         v
     }
-    pub fn paged_stats(&self) -> Option<crate::kvpool::KvPoolStats> {
+    pub fn paged_stats(&self) -> Option<crate::core::kvpool::KvPoolStats> {
         self.paged.as_ref().map(|pg| pg.stats())
     }
     pub fn slot_page_counts(&self, slot: usize) -> (usize, usize) {
@@ -1490,7 +1490,7 @@ impl<'g> Q4<'g> {
             self.qsa_select(h, base, ly, pos, theta_scale, kcl, vcl, mf, pre)?;
             if self.qsa_short.get() { (kcl, vcl, self.kv_ctx, pos, qsa_nsp()) } else { (b.ks.ptr, b.vs.ptr, QSA_SCR, p(b.sel.ptr, 4), qsa_nsp()) }
         } else { (kcl, vcl, self.kv_ctx, pos, self.nsplit) };
-        let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::model::ATT_FPK, apos));
+        let _o = prof::op(|| Op::new("attn").kv(per_key, 1, crate::core::shared::ATT_FPK, apos));
         self.launches.set(self.launches.get() + 1);
         if self.qsa && !self.qsa_short.get() && self.selatt_direct() {
             self.pk.fdxs_sel(h, self.kv, q16, kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx), self.kv_ctx, 1, apos, 0, b.sel.ptr, 0, ansplit, b.po.ptr, b.pml.ptr,
@@ -1678,7 +1678,7 @@ impl<'g> Q4<'g> {
         if let Some(&last) = self.run_layers.last() { d(format!("l_last-{last}"), r, HD)?; }
         d("result_norm".into(), b.mf.ptr, D)?;
         let _o = prof::op(|| wop("lm_head", &self.head).lt("head"));
-        let _nr = crate::model::NtRole::new(&self.ks.ntrole, "head");
+        let _nr = crate::core::shared::NtRole::new(&self.ks.ntrole, "head");
         self.gemv(h, base, &self.head, b.mq.ptr, b.md.ptr, b.logits.ptr)
     }
 
@@ -1715,8 +1715,8 @@ impl<'g> Q4<'g> {
         } else { prof::seg(h, "decode step B"); }
         // Opt Q4-5 (opt-in, XTX_Q4_IC=1): the Qwen3.6 Infinity Cache policy (XTX_IC groups, default "w,..."): the layer
         // weights stream non-temporally (no IC allocation), the LM head keeps the default policy; same values
-        let _nt = crate::model::NtOn::new(&self.ks.nt);
-        let _nr = q4_ic().then(|| crate::model::NtRole::new(&self.ks.ntrole, "w"));
+        let _nt = crate::core::shared::NtOn::new(&self.ks.nt);
+        let _nr = q4_ic().then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "w"));
         let range = match part { 1 => 0..split, 2 => split..self.run_layers.len(), _ => 0..self.run_layers.len() };
         for ri in range {
             let il = self.run_layers[ri];
@@ -1819,7 +1819,7 @@ impl<'g> Q4<'g> {
             };
             // XTX_Q4_Q8I8: site s of a Q8_0 weight on the int8 GEMM; q8x: quantise the f16 input (k columns, row stride ldx) into x.xq / x.xd;
             // gemm8: the int8 GEMM over x.xq / x.xd (sw: swiglu epilogue, y f16)
-            let i8m = crate::prefill::q8i8_mask();
+            let i8m = crate::core::prefill::q8i8_mask();
             let i8on = |s: u32, m: &Mat| -> bool { i8m & s != 0 && m.q == Some(QType::Q8_0) };
             let q8x = |xin: *mut c_void, ldx: usize, k: usize| -> Result<()> {
                 self.launches.set(self.launches.get() + 1);
@@ -1844,12 +1844,12 @@ impl<'g> Q4<'g> {
             // XTX_Q4_F16EPI: f16 GEMM outputs for DRAM-bound consumers, per site only with the default consumer kernels (else f32).
             // f16g: hc gate -> q4b_mix4_h; f16y: MoE yd + shared ysh -> q4b_hc_pre4w_h (fixed for the chunk: the writer is one
             // layer's MoE, the consumer the next mode-9 hc_pre); f16p (per GDN layer below): qkvz -> gdn_pre_b_h / gdn_ring_b_h / q4b_gdn_out_h
-            let fe = crate::prefill::f16epi_mask();
+            let fe = crate::core::prefill::f16epi_mask();
             let hc_f16 = crate::big4::hc_f16_on() && !self.hcpf_fused && !defer && !hcpre_lds_on() && !mix4v_on() && !has_dump;
             let _dump_r = if !hc_f16 && pb.r.bytes < u * sz(HD) { Some(h.alloc(u * sz(HD))?) } else { None };
             let r_buf = _dump_r.as_ref().unwrap_or(&pb.r);
-            let f16g = fe & crate::prefill::F16_GATE != 0 && !self.hcpf_fused && !defer && !mix4v_on();
-            let f16y = fe & crate::prefill::F16_MOE != 0 && !defer && !hcpre_lds_on()
+            let f16g = fe & crate::core::prefill::F16_GATE != 0 && !self.hcpf_fused && !defer && !mix4v_on();
+            let f16y = fe & crate::core::prefill::F16_MOE != 0 && !defer && !hcpre_lds_on()
                 && self.run_layers.iter().all(|&il| pk.has_h(self.layers[il].down.q, moebm(u)) && pk.has_h(self.layers[il].down_sh.q, bm));
             // combine of the pending block output (mode 0 none / 1 token mixer y / 9 MoE) + RMS -> scs (+ xn16 if nw given)
             let hc_pre_r = |r: *mut c_void, mode: i32, li_prev: *mut c_void, nw: *mut c_void, xn: bool| -> Result<()> {
@@ -1884,7 +1884,7 @@ impl<'g> Q4<'g> {
                 let nr = mx.down.nrows.div_ceil(128) * 128;
                 if nr > 384 { bail!("mixer down rows {} > 384", mx.down.nrows); }
                 let _o = prof::op(|| wop("hc_down", &mx.down).lt("hc").tok(u));
-                if i8on(crate::prefill::I8_HC_DOWN, &mx.down) {
+                if i8on(crate::core::prefill::I8_HC_DOWN, &mx.down) {
                     q8x(x.xn16, HD, mx.down.k)?;
                     gemm8(base, &mx.down, nr, li, 384, 64, false)?;
                 } else {
@@ -1976,7 +1976,7 @@ impl<'g> Q4<'g> {
                 d(&format!("hc_mixed_attn-{il}"), x.mf, D)?;
                 if ly.attn {
                     let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(u));
-                    if i8on(crate::prefill::I8_QKV, &ly.qkv) {
+                    if i8on(crate::core::prefill::I8_QKV, &ly.qkv) {
                         q8x(x.m16, D, ly.qkv.k)?;
                         gemm8(base, &ly.qkv, ly.qkv.nrows, x.proj, ly.qkv.nrows, bm, false)?;
                     } else { gemm(base, &ly.qkv, ly.qkv.nrows, x.m16, D, x.proj, ly.qkv.nrows)?; }
@@ -2036,7 +2036,7 @@ impl<'g> Q4<'g> {
                                     }
                                 } else { None };
                                 if let Some(fk) = fused_k {
-                                    let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
+                                    let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::core::shared::ATT_FPK, selp));
                                     self.run(h, fk, (nt as u32, 2, 1), 128, &mut Args::new()
                                         .ptr(p(x.q16, t0 * 16 * 256 * 2)).ptr(kcl).ptr(vcl)
                                         .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
@@ -2046,10 +2046,10 @@ impl<'g> Q4<'g> {
                                 } else {
                                     let nsp = (u / nt).clamp(1, 8);
                                     {
-                                        let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::model::ATT_FPK, selp));
+                                        let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::core::shared::ATT_FPK, selp));
                                         self.launches.set(self.launches.get() + 1);
                                         pk.fdxs_sel(h, self.kv, p(x.q16, t0 * 16 * 256 * 2), kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx), self.kv_ctx, nt, selp, SELS, x.mask, SELS, nsp,
-                                                    x.po, x.pml, crate::prefill::PF_NONE)?;
+                                                    x.po, x.pml, crate::core::prefill::PF_NONE)?;
                                     }
                                     let _o = prof::op(|| Op::new("attn_merge").tok(nt));
                                     self.run(h, &pk.merge_bs, (16, nt as u32, 1), 256, &mut Args::new().ptr(x.po).ptr(x.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
@@ -2100,7 +2100,7 @@ impl<'g> Q4<'g> {
                             }
                         }
                     }
-                    let _o = prof::op(|| Op::new("attn").kv((self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64, u, crate::model::ATT_FPK, posp));
+                    let _o = prof::op(|| Op::new("attn").kv((self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64, u, crate::core::shared::ATT_FPK, posp));
                     self.launches.set(self.launches.get() + 2);
                     if sel_att {
                     } else if masked {
@@ -2114,14 +2114,14 @@ impl<'g> Q4<'g> {
                         .ptr(x.proj).i32(ly.qkv.nrows as i32).ptr(null()).ptr(x.o16).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
                     }
                     let _o = prof::op(|| wop("attn_out", &ly.wo).tok(u));
-                    if i8on(crate::prefill::I8_WO, &ly.wo) {
+                    if i8on(crate::core::prefill::I8_WO, &ly.wo) {
                         q8x(x.o16, ly.wo.k, ly.wo.k)?;
                         gemm8(base, &ly.wo, ly.wo.nrows, x.y, D, bm, false)?;
                     } else { gemm(base, &ly.wo, ly.wo.nrows, x.o16, ly.wo.k, x.y, D)?; }
                     d(&format!("attn_output-{il}"), x.y, D)?;
                 } else {
                     let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz).tok(u));
-                    let f16p = fe & crate::prefill::F16_GDN != 0 && !gdnpre8_on() && pk.has_h(ly.qkvz.q, bm);
+                    let f16p = fe & crate::core::prefill::F16_GDN != 0 && !gdnpre8_on() && pk.has_h(ly.qkvz.q, bm);
                     if f16p {
                         self.launches.set(self.launches.get() + 1);
                         pk.gemm_h(h, ly.qkvz.q.unwrap(), p(base, ly.qkvz.off), 0, ly.qkvz.k, ly.qkvz.nrows, x.m16, D, null(), x.proj, 12288, u, null(), null(), 0, bm)?;
@@ -2163,7 +2163,7 @@ impl<'g> Q4<'g> {
                     self.run(h, if f16p { &pk.gdn_out_h } else { &self.k.b_gdn_out }, ((u * 32).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.o).ptr(x.proj).i32(12288)
                         .ptr(p(base, ly.ssm_norm)).ptr(x.o16).i64(fb(self.eps)).i32(u as i32))?;
                     let _o = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(u));
-                    if i8on(crate::prefill::I8_SSM_OUT, &ly.ssm_out) {
+                    if i8on(crate::core::prefill::I8_SSM_OUT, &ly.ssm_out) {
                         q8x(x.o16, ly.ssm_out.k, ly.ssm_out.k)?;
                         gemm8(base, &ly.ssm_out, ly.ssm_out.nrows, x.y, D, bm, false)?;
                     } else { gemm(base, &ly.ssm_out, ly.ssm_out.nrows, x.o16, ly.ssm_out.k, x.y, D)?; }
@@ -2209,7 +2209,7 @@ impl<'g> Q4<'g> {
                                    x.a16, 512, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
                     }
                     let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
-                    if i8on(crate::prefill::I8_SH_GU, &ly.gu_sh) {
+                    if i8on(crate::core::prefill::I8_SH_GU, &ly.gu_sh) {
                         q8x(x.m16, D, ly.gu_sh.k)?;
                         gemm8(base, &ly.gu_sh, ly.gu_sh.nrows, x.ash16, 512, bm, true)?;
                     } else {
@@ -2221,7 +2221,7 @@ impl<'g> Q4<'g> {
                     pk.gemm(h, ly.gu.q.unwrap(), p(base, ly.gu.off), ly.gu.estride, ly.gu.k, ly.gu.nrows, x.m16, D, x.sorted,
                             x.gu, 1024, u * 8, x.tiles, x.ntiles, max_tiles, moebm(u))?;
                     let _o = prof::op(|| wop("shexp_gate_up", &ly.gu_sh).lt("shexp").tok(u));
-                    if i8on(crate::prefill::I8_SH_GU, &ly.gu_sh) {
+                    if i8on(crate::core::prefill::I8_SH_GU, &ly.gu_sh) {
                         q8x(x.m16, D, ly.gu_sh.k)?;
                         gemm8(base, &ly.gu_sh, ly.gu_sh.nrows, x.gsh, 1024, bm, false)?;
                     } else { gemm(base, &ly.gu_sh, ly.gu_sh.nrows, x.m16, D, x.gsh, 1024)?; }
@@ -2246,7 +2246,7 @@ impl<'g> Q4<'g> {
                     // XTX_Q4_F16EPI bit 4 takes precedence over XTX_Q4_Q8I8 bit 16 (the int8 GEMM has no f16 output)
                     self.launches.set(self.launches.get() + 1);
                     pk.gemm_h(h, ly.down_sh.q.unwrap(), p(base, ly.down_sh.off), 0, ly.down_sh.k, ly.down_sh.nrows, x.ash16, 512, null(), x.ysh, D, u, null(), null(), 0, bm)?;
-                } else if i8on(crate::prefill::I8_SH_DOWN, &ly.down_sh) {
+                } else if i8on(crate::core::prefill::I8_SH_DOWN, &ly.down_sh) {
                     q8x(x.ash16, 512, ly.down_sh.k)?;
                     gemm8(base, &ly.down_sh, ly.down_sh.nrows, x.ysh, D, bm, false)?;
                 } else { gemm(base, &ly.down_sh, ly.down_sh.nrows, x.ash16, 512, x.ysh, D)?; }
@@ -2323,13 +2323,13 @@ impl<'g> Q4<'g> {
         let b = &self.b;
         let (hk, hv) = (self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx));
         if let Some(pg) = &self.paged {
-            if p0 % crate::kvpool::PAGE_TOKENS != 0 {
-                bail!("--fill-depth with XTX_Q4_PAGED_KV: prompt length must be a multiple of {} (is {p0})", crate::kvpool::PAGE_TOKENS);
+            if p0 % crate::core::kvpool::PAGE_TOKENS != 0 {
+                bail!("--fill-depth with XTX_Q4_PAGED_KV: prompt length must be a multiple of {} (is {p0})", crate::core::kvpool::PAGE_TOKENS);
             }
             self.ensure_pages(h, 0, d)?;
             h.sync()?;
-            let src_pages = p0 / crate::kvpool::PAGE_TOKENS;
-            let dst_pages = d.div_ceil(crate::kvpool::PAGE_TOKENS);
+            let src_pages = p0 / crate::core::kvpool::PAGE_TOKENS;
+            let dst_pages = d.div_ceil(crate::core::kvpool::PAGE_TOKENS);
             let pages: Vec<u32> = pg.pool.borrow().slot_pages(0).to_vec();
             for lp in src_pages..dst_pages {
                 let (sp, dp) = (pages[lp % src_pages] as usize, pages[lp] as usize);
@@ -2413,7 +2413,7 @@ pub struct Decoder {
     /// PLE on: host gather time per step (us); whether part A (embedding + layer 0) was still running on the GPU when the
     /// gather finished (= the gather was hidden behind it); part A GPU time per step (ms, events)
     pub gather_us: Vec<f64>, pub hidden: Vec<bool>, pub a_ms: Vec<f64>,
-    ev: Option<(crate::hip::Event, crate::hip::Event)>, pending_ev: bool,
+    ev: Option<(crate::core::hip::Event, crate::core::hip::Event)>, pending_ev: bool,
 }
 impl Decoder {
     pub fn new(m: &Q4, h: &Hip, graphs: bool) -> Result<Self> {
@@ -2484,7 +2484,7 @@ impl Decoder {
 #[cfg(test)]
 mod layout_dump_tests {
     use super::{layout_lines, Plan};
-    use crate::gguf::Gguf;
+    use crate::core::gguf::Gguf;
     use crate::testsuite::util::{GgufWriter, TempDir};
 
     /// XTX_LAYOUT_DUMP lines of the plan methods (no GPU, synthetic GGUF). The expected lines are the output of the copy of

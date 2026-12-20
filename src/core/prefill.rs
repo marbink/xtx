@@ -1,7 +1,7 @@
 //! Batched kernels (kernels/prefill.hip): WMMA GEMM for quantised weights, f32 GEMM for F32/BF16 weights,
 //! flash attention (prefill + decode), and the batched elementwise / MoE grouping / Gated DeltaNet kernels.
-use crate::gguf::QType;
-use crate::hip::{Args, Hip, Kernel, Module};
+use crate::core::gguf::QType;
+use crate::core::hip::{Args, Hip, Kernel, Module};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -293,7 +293,7 @@ impl PK {
     pub fn gemm(&self, h: &Hip, q: QType, w: *mut c_void, estride: usize, k: usize, nrows: usize, x: *mut c_void, ldx: usize,
                 xrows: *mut c_void, y: *mut c_void, ldy: usize, m: usize, tiles: *mut c_void, ntiles: *mut c_void, max_tiles: usize,
                 bm: u32) -> Result<()> {
-        if crate::qk::is_float(q) { bail!("gemm: use gemmf for {q:?}"); }
+        if crate::core::quant::gemv::is_float(q) { bail!("gemm: use gemmf for {q:?}"); }
         if nrows % 128 != 0 || k % 64 != 0 { bail!("gemm: nrows {nrows} % 128 or K {k} % 64 != 0"); }
         // BM 256 (gemm_*_m256_fd_pl*): dense calls only; bm 128 -> 256 with XTX_Q4_GEMM_BM256; bm 256 without such a kernel -> 128
         // (auto: only grids of >= 384 BM 256 workgroups = 4 rounds of the 96 resident ones, 2 per WGP: small grids lose to the tail)
@@ -345,7 +345,7 @@ impl PK {
     pub fn gemm_sw(&self, h: &Hip, q: QType, w: *mut c_void, estride: usize, k: usize, nrows: usize, x: *mut c_void, ldx: usize,
                    xrows: *mut c_void, y16: *mut c_void, ldy: usize, m: usize, tiles: *mut c_void, ntiles: *mut c_void, max_tiles: usize,
                    bm: u32) -> Result<()> {
-        if crate::qk::is_float(q) { bail!("gemm_sw: no kernel for {q:?}"); }
+        if crate::core::quant::gemv::is_float(q) { bail!("gemm_sw: no kernel for {q:?}"); }
         if nrows % 128 != 0 || k % 64 != 0 || ldy < nrows / 2 { bail!("gemm_sw: nrows {nrows} % 128, K {k} % 64 or ldy {ldy} < nrows / 2"); }
         let kern = self.gemm_sw.get(&(q, bm)).with_context(|| format!("no gemm_sw kernel for {q:?} bm {bm}"))?;
         let gx = if tiles.is_null() { m.div_ceil(bm as usize) } else { max_tiles };

@@ -3,7 +3,7 @@
 //! from vendor/ggml-common.h, the same file the HIP kernels include, so no table is copied by hand.
 //! Checked against gguf-py (tests/ref/quant_fixtures.json) in quant_t.rs; used as the reference of the GPU tests.
 use super::util::{bf16_to_f32, f16_to_f32};
-use crate::gguf::QType;
+use crate::core::gguf::QType;
 use std::sync::OnceLock;
 
 pub struct Tables { pub iq2s: Vec<u64>, pub iq3xxs: Vec<u32>, pub iq3s: Vec<u32>, pub ksigns: Vec<u8>, pub kmask: Vec<u8>, pub kvalues: Vec<i8> }

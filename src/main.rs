@@ -1,8 +1,4 @@
-mod gguf;
-mod hip;
-pub(crate) mod model;
-mod qk;
-mod prefill;
+mod core;
 mod tokenizer;
 mod unicode_data;
 mod chat;
@@ -16,20 +12,19 @@ mod toolparse;
 mod dvocab;
 mod adapt;
 mod ndpol;
-mod prof;
-mod trace;
 mod qwen4;
 mod q4model;
-mod kvpool;
 mod q4ple;
 mod q4cmd;
 mod big4;
 #[cfg(test)]
 mod testsuite;
 use anyhow::{bail, Context, Result};
+use crate::core::{gguf, hip, prefill, prof};
+use crate::core::quant::gemv;
 use gguf::{Gguf, TensorInfo};
 use hip::{DevBuf, Hip};
-use qk::{GemvArgs, QKernels};
+use gemv::{GemvArgs, QKernels};
 use std::collections::BTreeMap;
 
 const USAGE: &str = "usage:
@@ -223,12 +218,12 @@ fn gemv(a: &[String], path: &str, name: &str, xpath: &str, out: &str) -> Result<
     if !experts.is_empty() { h.h2d(&ids, &experts.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<u8>>())?; }
     let dx = h.alloc(x.len() * 4)?; h.h2d(&dx, as_bytes(&x))?;
     let dy = h.alloc(nslots * s.nrows * 4)?;
-    let ga = GemvArgs { w: w.ptr, k: s.k, nrows: s.nrows, expert_stride: s.exp_bytes, ids: if experts.is_empty() { qk::null() } else { ids.ptr },
+    let ga = GemvArgs { w: w.ptr, k: s.k, nrows: s.nrows, expert_stride: s.exp_bytes, ids: if experts.is_empty() { gemv::null() } else { ids.ptr },
                         nslots, x_stride };
     let def = QKernels::default_cfg(t.qtype, s.k);
     let cfg = (opt(a, "--tpr").map(|v| v.parse().unwrap()).unwrap_or(def.0), opt(a, "--nw").map(|v| v.parse().unwrap()).unwrap_or(def.1),
                opt(a, "--variant").map(|v| v.parse().unwrap()).unwrap_or(def.2));
-    if flag(a, "--f32x") || qk::is_float(t.qtype) {
+    if flag(a, "--f32x") || gemv::is_float(t.qtype) {
         ks.gemv_f32x(&h, t.qtype, &ga, &dx, &dy)?;
     } else {
         let xq = ks.alloc_xq(&h, x.len())?;
@@ -259,7 +254,7 @@ fn bench_gemv(a: &[String], path: &str, name: &str) -> Result<()> {
     let t = g.tensor(name)?;
     let s = shape(t);
     let q = t.qtype;
-    let f32x = flag(a, "--f32x") || qk::is_float(q);
+    let f32x = flag(a, "--f32x") || gemv::is_float(q);
     let nslots: usize = if s.nexp > 1 { opt(a, "--experts").map(|v| v.parse().unwrap()).unwrap_or(8) } else { 1 };
     if s.nexp > 1 && (nslots == 0 || s.nexp % nslots != 0) { bail!("--experts must divide n_expert={}", s.nexp); }
     let hot = flag(a, "--hot");
@@ -269,9 +264,9 @@ fn bench_gemv(a: &[String], path: &str, name: &str) -> Result<()> {
     let rep_ms: f64 = opt(a, "--ms").map(|v| v.parse().unwrap()).unwrap_or(40.0);
     let cold_bytes: usize = opt(a, "--cold-mb").map(|v| v.parse::<usize>().unwrap()).unwrap_or(512) << 20;
     let def = QKernels::default_cfg(q, s.k);
-    let tprs: Vec<u32> = match opt(a, "--tpr") { Some("all") => qk::TPRS.to_vec(), Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), None => vec![def.0] };
-    let nws: Vec<u32> = match opt(a, "--nw") { Some("all") => qk::NWS.to_vec(), Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), None => vec![def.1] };
-    let unrs: Vec<u32> = match opt(a, "--variant") { Some("all") => qk::UNRS.to_vec(), Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), None => vec![def.2] };
+    let tprs: Vec<u32> = match opt(a, "--tpr") { Some("all") => gemv::TPRS.to_vec(), Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), None => vec![def.0] };
+    let nws: Vec<u32> = match opt(a, "--nw") { Some("all") => gemv::NWS.to_vec(), Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), None => vec![def.1] };
+    let unrs: Vec<u32> = match opt(a, "--variant") { Some("all") => gemv::UNRS.to_vec(), Some(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), None => vec![def.2] };
     let cfgs: Vec<(u32, u32, u32)> = tprs.iter().flat_map(|&t| nws.iter().flat_map({ let unrs = unrs.clone(); move |&w| unrs.clone().into_iter().map(move |u| (t, w, u)) })).collect();
 
     let h = Hip::new()?;
@@ -310,7 +305,7 @@ fn bench_gemv(a: &[String], path: &str, name: &str) -> Result<()> {
         let pos = i % positions;
         let (c, p) = (pos / nsets, pos % nsets);
         let ga = GemvArgs { w: wptr(c), k: s.k, nrows: s.nrows, expert_stride: s.exp_bytes,
-                            ids: if s.nexp > 1 { unsafe { (ids.ptr as *mut u8).add(p * nslots * 4) as _ } } else { qk::null() }, nslots, x_stride: 0 };
+                            ids: if s.nexp > 1 { unsafe { (ids.ptr as *mut u8).add(p * nslots * 4) as _ } } else { gemv::null() }, nslots, x_stride: 0 };
         if f32x { return ks.gemv_f32x(&h, q, &ga, &dx, &dy); }
         if with_q { ks.quantize(&h, &dx, &xq)?; }
         if nb > 1 { return ks.gemvb_raw_cfg(&h, q, tpr, ga.w, s.k, s.nrows, xq.q.ptr, xq.d.ptr, dy.ptr, nb, s.k, s.nrows).map(|_| ()); }

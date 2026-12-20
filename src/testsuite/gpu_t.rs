@@ -8,9 +8,9 @@
 //! worst error so a drift is visible before it fails.
 use super::qref;
 use super::util::{f16_to_f32, f32_to_f16, Rng};
-use crate::hip::{Args, DevBuf, Hip};
-use crate::prefill::PK;
-use crate::qk::{GemvArgs, QKernels};
+use crate::core::hip::{Args, DevBuf, Hip};
+use crate::core::prefill::PK;
+use crate::core::quant::gemv::{GemvArgs, QKernels};
 use std::sync::Mutex;
 
 // Tolerances: measured worst value on the first run (2026-12-18, RX 7900 XTX, ROCm 10.2) in brackets, limit about 10x above.
@@ -157,9 +157,9 @@ fn gpu_gemv_matches_cpu_reference() {
                 let dids = g.up(&ib(&ids));
                 let dx = g.up(&fb(&x));
                 let dy = g.out(nslots * nrows * 4);
-                let ga = GemvArgs { w: w.ptr, k, nrows, expert_stride: row_bytes * nrows, ids: if ids.is_empty() { crate::qk::null() } else { dids.ptr },
+                let ga = GemvArgs { w: w.ptr, k, nrows, expert_stride: row_bytes * nrows, ids: if ids.is_empty() { crate::core::quant::gemv::null() } else { dids.ptr },
                                     nslots, x_stride: if nslots > 1 { k } else { 0 } };
-                let float = crate::qk::is_float(q);
+                let float = crate::core::quant::gemv::is_float(q);
                 let xq_host: Option<(Vec<i8>, Vec<f32>)>;
                 if float {
                     ks.gemv_f32x(&g.h, q, &ga, &dx, &dy).unwrap();
@@ -226,7 +226,7 @@ fn gpu_gemm_matches_cpu_reference() {
     let pk = PK::load(&g.h).unwrap();
     let mut r = Rng::new(303);
     let (k, nrows) = (512usize, 256usize);
-    for q in crate::prefill::GEMM_TYPES {
+    for q in crate::core::prefill::GEMM_TYPES {
         let (be, bb) = q.block();
         let exp_bytes = nrows * k / be * bb;
         let raw = qref::random_blocks(q, 2 * nrows * k / be, &mut r); // 2 experts
@@ -453,7 +453,7 @@ fn gpu_attn_prep_norm_rope_kv_store() {
         let posb = g.up(&ib(&[pos0 as i32]));
         assert!(pos0 + t <= ctx);
         g.h.run(&pk.prep_b, ((NH + NKV) as u32, t as u32, 1), 256, &mut Args::new().buf(&dq).i32(ld as i32).buf(&dqnw).buf(&dknw).buf(&kc).buf(&vc).buf(&posb)
-            .i32(ctx as i32).buf(&q16).i64(crate::prefill::fb(qscale)).i64(crate::prefill::fb(eps)).i64(crate::prefill::fb(theta_scale)).i32(n_rot as i32)
+            .i32(ctx as i32).buf(&q16).i64(crate::core::prefill::fb(qscale)).i64(crate::core::prefill::fb(eps)).i64(crate::core::prefill::fb(theta_scale)).i32(n_rot as i32)
             .i64(hsk as i64).i64(hsv as i64).i32(0).i32(vq8).i32(0).i32(0)).unwrap();
         let qh: Vec<u16> = g.down(&q16, t * NH * D * 2, "q16").chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let kb = g.down(&kc, NKV * hsk, "k cache");

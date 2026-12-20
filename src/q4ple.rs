@@ -3,7 +3,7 @@
 //! tried with preadv2(RWF_NOWAIT) (served only if the page is cached: ~1 us, no blocking); the misses go to a pool of
 //! reader threads that issue blocking preads in parallel (queue depth = the number of misses, <= 16). No mmap faults
 //! (kernel readahead made a cold fault cost ~9.5 ms per token in ple-bench).
-use crate::gguf::{Gguf, PLE_TABLE};
+use crate::core::gguf::{Gguf, PLE_TABLE};
 use crate::qwen4::Hp;
 use anyhow::{bail, Context, Result};
 use std::os::unix::io::AsRawFd;
@@ -56,7 +56,7 @@ pub struct Gather {
 impl Gather {
     pub fn new(g: &Gguf, path: &str, hp: &Hp) -> Result<Self> {
         let t = g.tensor(PLE_TABLE).context("no PLE table")?;
-        if t.qtype != crate::gguf::QType::IQ4NL || t.dims[0] as usize != hp.ple_dim { bail!("PLE table: IQ4_NL [{}, n] expected", hp.ple_dim); }
+        if t.qtype != crate::core::gguf::QType::IQ4NL || t.dims[0] as usize != hp.ple_dim { bail!("PLE table: IQ4_NL [{}, n] expected", hp.ple_dim); }
         let row_bytes = hp.ple_dim / 32 * 18;
         let fp = g.file_path(t, path).to_string();
         let base = if t.file == 0 { g.data_start } else { g.extra[t.file - 1].2 } as u64 + t.offset;

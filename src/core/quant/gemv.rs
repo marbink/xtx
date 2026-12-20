@@ -1,6 +1,6 @@
 //! Quantised-weight kernels: dequant-to-f32, x -> q8 activation quantisation, batch-1 GEMV (dense and MoE expert slots).
-use crate::gguf::QType;
-use crate::hip::{Args, DevBuf, Hip, Kernel, Module};
+use crate::core::gguf::QType;
+use crate::core::hip::{Args, DevBuf, Hip, Kernel, Module};
 use anyhow::{Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ impl QKernels {
             gemvf.insert(*q, h.kernel(&mg, &format!("gemvf_{n}_t16"))?);
         }
         let quantize = h.kernel(&mg, "quantize_q8")?;
-        let nt_mod = if ["w", "wproj", "wout", "wexp", "head"].iter().any(|g| crate::model::ic_nt(g)) {
+        let nt_mod = if ["w", "wproj", "wout", "wexp", "head"].iter().any(|g| crate::core::shared::ic_nt(g)) {
             println!("qk: non-temporal weight loads for (some of) the main model's GEMVs (XTX_IC groups, kernels/gemv_nt.hsaco)");
             Some(h.load_module(&std::fs::read("kernels/gemv_nt.hsaco").context("kernels/gemv_nt.hsaco (run ./build.sh)")?)?)
         } else { None };

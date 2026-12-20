@@ -1,5 +1,5 @@
 //! Shared Infinity Cache / non-temporal policy helpers, profiler constants, and sampling configuration.
-use crate::hip::Hip;
+use crate::core::hip::Hip;
 use anyhow::Result;
 use std::cell::Cell;
 use std::ffi::c_void;

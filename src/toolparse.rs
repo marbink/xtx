@@ -250,7 +250,7 @@ pub fn parse_fmt(text: &str, thinking: bool, info: Option<&ToolsInfo>, partial: 
 pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     use crate::opt;
     use anyhow::Context;
-    let g = crate::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
+    let g = crate::core::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
     let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
     let body: Value = serde_json::from_str(&std::fs::read_to_string(opt(a, "--body").context("--body")?)?)?;
     let text = std::fs::read_to_string(opt(a, "--text").context("--text")?)?;

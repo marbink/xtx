@@ -2,8 +2,8 @@
 //! `generate` (dispatched from main.rs / gen.rs on the GGUF architecture). Options shared by all:
 //!   --ple on|off|auto (default auto = on if the PLE table is present), --ple-file SHARD (PLE-only GGUF shard, as
 //!   llama.cpp --ple), --layers, --stream, --ctx, --budget-mb (main.rs model_opts).
-use crate::gguf::Gguf;
-use crate::hip::Hip;
+use crate::core::gguf::Gguf;
+use crate::core::hip::Hip;
 use crate::q4model::{Decoder, Q4, HD};
 use crate::tokenizer::Tokenizer;
 use crate::{flag, opt, prof};
@@ -567,7 +567,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
 /// host model of the device sampler chain (kernels/model.hip sample_b): the probability of every candidate token for a
 /// logits row with the penalty window `win` (llama.cpp order: penalties -> top_k (<= 1024) -> top_p -> min_p ->
 /// temperature -> dist). f64 arithmetic: only boundary cases can differ from the device's f32 (statistically invisible)
-pub fn chain_probs(row: &[f32], s: &crate::model::spec::Sampling, win: &[i32]) -> Vec<(i32, f64)> {
+pub fn chain_probs(row: &[f32], s: &crate::core::shared::spec::Sampling, win: &[i32]) -> Vec<(i32, f64)> {
     let mut x = row.to_vec();
     let n = x.len();
     if (s.rep != 1.0 || s.freq != 0.0 || s.pres != 0.0) && s.last_n != 0 {
@@ -653,7 +653,7 @@ pub fn sample_test(a: &[String], path: &str) -> Result<()> {
     let acc = std::cell::Cell::new((0u64, 0u64));
     if nd == 0 { bail!("--mtp N >= 1 (the test compares plain decode with MTP rounds)"); }
     let fl = |k: &str, d: f32| -> Result<f32> { Ok(opt(a, k).map(|v| v.parse()).transpose()?.unwrap_or(d)) };
-    let s = crate::model::spec::Sampling { temp: fl("--temp", 1.0)?, top_k: fl("--top-k", 40.0)? as i32, top_p: fl("--top-p", 0.95)?, min_p: fl("--min-p", 0.05)?,
+    let s = crate::core::shared::spec::Sampling { temp: fl("--temp", 1.0)?, top_k: fl("--top-k", 40.0)? as i32, top_p: fl("--top-p", 0.95)?, min_p: fl("--min-p", 0.05)?,
         rep: fl("--repeat-penalty", 1.0)?, freq: fl("--frequency-penalty", 0.0)?, pres: fl("--presence-penalty", 0.0)?, last_n: fl("--repeat-last-n", 64.0)? as i32, seed: 0 };
     let (layers, ctx, budget) = crate::model_opts(a);
     if p + 8 > ctx { bail!("prompt {p} too long for ctx {ctx}"); }
@@ -1105,9 +1105,9 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
     println!("batch-test: np={np} depths={depths:?} n={n} ctx={ctx} kv_pool={kv_pool} ub={ub} graphs={use_graph} vram_used={vram_used_mb} MB");
 
     let mut dec = Decoder::new(&m, &h, use_graph)?;
-    let run_single_ref = |s: usize, cfg: Option<crate::model::spec::Sampling>, dec: &mut Decoder| -> Result<(Vec<i32>, f64)> {
+    let run_single_ref = |s: usize, cfg: Option<crate::core::shared::spec::Sampling>, dec: &mut Decoder| -> Result<(Vec<i32>, f64)> {
         m.reset(&h)?;
-        let on = if let Some(c) = cfg { m.set_sampling_slot(&h, 0, &c)? } else { m.set_sampling_slot(&h, 0, &crate::model::spec::Sampling::default())? };
+        let on = if let Some(c) = cfg { m.set_sampling_slot(&h, 0, &c)? } else { m.set_sampling_slot(&h, 0, &crate::core::shared::spec::Sampling::default())? };
         let g0 = m.prefill_b_slot(&h, 0, 0, &[], &prompts[s], true, None, None)?
             .with_context(|| format!("ref prefill slot {s} returned None"))?;
         let t0 = if on { m.sample_first_slot(&h, 0, &prompts[s])? } else { g0 };
@@ -1141,10 +1141,10 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
     }
 
     let mixed_cfgs = [
-        crate::model::spec::Sampling::default(),
-        crate::model::spec::Sampling { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, rep: 1.0, freq: 0.0, pres: 0.0, last_n: 64, seed: 1001 },
-        crate::model::spec::Sampling { temp: 0.7, top_k: 50, top_p: 0.90, min_p: 0.0, rep: 1.15, freq: 0.1, pres: 0.1, last_n: 64, seed: 2002 },
-        crate::model::spec::Sampling { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rep: 1.1, freq: 0.0, pres: 0.0, last_n: 64, seed: 3003 },
+        crate::core::shared::spec::Sampling::default(),
+        crate::core::shared::spec::Sampling { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, rep: 1.0, freq: 0.0, pres: 0.0, last_n: 64, seed: 1001 },
+        crate::core::shared::spec::Sampling { temp: 0.7, top_k: 50, top_p: 0.90, min_p: 0.0, rep: 1.15, freq: 0.1, pres: 0.1, last_n: 64, seed: 2002 },
+        crate::core::shared::spec::Sampling { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rep: 1.1, freq: 0.0, pres: 0.0, last_n: 64, seed: 3003 },
     ];
     let mut ref_mixed = Vec::new();
     if run_sampled {
@@ -1167,7 +1167,7 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
         let mut cur = vec![0i32; np];
         let mut pos = vec![0usize; np];
         for s in 0..np {
-            m.set_sampling_slot(&h, s, &crate::model::spec::Sampling::default())?;
+            m.set_sampling_slot(&h, s, &crate::core::shared::spec::Sampling::default())?;
             let t0 = m.prefill_b_slot(&h, s, 0, &[], &prompts[s], true, None, None)?
                 .with_context(|| format!("Test A prefill slot {s} returned None"))?;
             cur[s] = t0;
@@ -1259,7 +1259,7 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
         let mut cur = vec![0i32; np];
         let mut pos = vec![0usize; np];
         for s in 0..np {
-            m.set_sampling_slot(&h, s, &crate::model::spec::Sampling::default())?;
+            m.set_sampling_slot(&h, s, &crate::core::shared::spec::Sampling::default())?;
             let t0 = m.prefill_b_slot(&h, s, 0, &[], &prompts[s], true, None, None)?
                 .with_context(|| format!("Test C prefill slot {s} returned None"))?;
             cur[s] = t0;
@@ -1324,7 +1324,7 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
         let nmg = bspec.warmup(&m, &h, None)?;
         println!("  BatchSpec warmed up {nmg} graphs (max_slots={np}, mtp_nd={mtp_nd})");
 
-        let mut run_spec_test = |label: &str, cfgs: &[crate::model::spec::Sampling], refs: &[Vec<i32>]| -> Result<()> {
+        let mut run_spec_test = |label: &str, cfgs: &[crate::core::shared::spec::Sampling], refs: &[Vec<i32>]| -> Result<()> {
             m.reset(&h)?;
             for s in 0..np { bspec.reset_slot_par(s); }
             let mut on = vec![false; np];
@@ -1393,13 +1393,13 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
             Ok(())
         };
 
-        let greedy_cfgs = vec![crate::model::spec::Sampling::default(); np];
+        let greedy_cfgs = vec![crate::core::shared::spec::Sampling::default(); np];
         run_spec_test("Test D (BatchSpec greedy)", &greedy_cfgs, &ref_greedy)?;
         if run_sampled {
             run_spec_test("Test E (BatchSpec mixed sampled+penalties)", &mixed_cfgs[..np], &ref_mixed)?;
         }
 
-        let mut run_solo_spec = |label: &str, solo_s: usize, cfg: &crate::model::spec::Sampling, expected: &[i32]| -> Result<()> {
+        let mut run_solo_spec = |label: &str, solo_s: usize, cfg: &crate::core::shared::spec::Sampling, expected: &[i32]| -> Result<()> {
             m.reset(&h)?;
             bspec.reset_slot_par(solo_s);
             let on_s = m.set_sampling_slot(&h, solo_s, cfg)?;
