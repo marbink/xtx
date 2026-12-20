@@ -11,63 +11,52 @@ use crate::core::hip::{Args, Hip, Kernel, Module};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use crate::models::qwen4::opts::opts;
 
 /// Store prefill Hyper-Connection residual stream `pb.r` in `_Float16` (default on, `0` = off).
 pub fn hc_f16_on() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_HC_F16").map(|v| v != "0").unwrap_or(true))
+    opts().hc_f16
 }
 
 /// Adaptive 2-bucket (128/64) persistent work-stealing MoE WMMA in prefill (default on, `0` = off).
 pub fn moe_persist_on() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_MOE_PERSIST").map(|v| v != "0").unwrap_or(true))
+    opts().moe_persist
 }
 
 /// Persistent workgroup count for MoE WMMA (default 192 = 2x 96 CUs).
 pub fn moe_persist_wgs() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("XTX_Q4_MOE_WGS").ok().and_then(|v| v.parse().ok()).unwrap_or(192).clamp(32, 768)
-    })
+    opts().moe_wgs
 }
 
 /// WMMA FP16 prefill indexer score (`XTX_Q4_IDX_WMMA`, default 1 = on):
 ///   0 = off (legacy VALU q4b_idx_score5), 1 = 1-pass FP16 WMMA (default, 1.985x faster, bit-identical), 2 = 2-pass (q_hi + q_lo) WMMA.
 pub fn idx_wmma_mode() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_IDX_WMMA").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).min(2))
+    opts().idx_wmma
 }
 
 /// Fused sparse prefill attention (`XTX_Q4_FDXFUSE`, default 1 = on): single-pass 1-token/WG (no po/pml, no attn_merge_bs; `0` = legacy).
 pub fn fdxfuse_on() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_FDXFUSE").map(|v| v != "0").unwrap_or(true))
+    opts().fdxfuse
 }
 
 /// Balanced 8-token/WG FP16 GDN pre-conv + L2-norm (`XTX_Q4_GDN_PRE8H`, default 1 = on; `0` = legacy `gdn_pre_b_h`).
 pub fn gdn_pre8h_on() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_GDN_PRE8H").map(|v| v != "0").unwrap_or(true))
+    opts().gdn_pre8h
 }
 
 /// LPT descending-size tile ordering in persistent MoE scan (`XTX_Q4_MOE_LPT`, default 1 = on; `0` = `moe_scan_adapt`).
 pub fn moe_lpt_on() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_MOE_LPT").map(|v| v != "0").unwrap_or(true))
+    opts().moe_lpt
 }
 
 /// Persistent MoE split threshold (`XTX_Q4_MOE_SPLIT`, default 64): remainder > split_th goes to BM=128, else BM=64.
 pub fn moe_split_th() -> i32 {
-    static V: OnceLock<i32> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_MOE_SPLIT").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(64).clamp(64, 127))
+    opts().moe_split
 }
 
 /// Two-stage parallel WY GDN prefill scan (`XTX_Q4_GDN_WY`, default 1 = on; `0` = legacy `gdn_scan_c`).
 pub fn gdn_wy_on() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_GDN_WY").map(|v| v != "0").unwrap_or(true))
+    opts().gdn_wy
 }
 
 const TYPES: &[(QType, &str)] = &[

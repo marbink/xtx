@@ -10,5 +10,6 @@ pub mod grammar;
 pub mod hparams;
 pub mod model;
 pub mod ngram;
+pub mod opts;
 pub mod ple;
 pub mod serve;

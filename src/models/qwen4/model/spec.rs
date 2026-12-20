@@ -50,25 +50,17 @@ pub(super) struct VBufs {
 /// rx7900xtx-local-llm; the verify is exact for every width, so only speed changes). off (default) | log (verify all drafts as before and
 /// print "mar" lines with the margins and the accepted count of every full round, for tuning) | a number T: verify the second draft only when
 /// its margin is >= T; XTX_Q4_MARGIN_D1=T1: a round whose first margin is < T1 verifies no draft (a plain step).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Margin { Off, Log, Thr(f32, f32) }
-pub fn margin_mode() -> Margin {
-    static B: std::sync::OnceLock<Margin> = std::sync::OnceLock::new();
-    *B.get_or_init(|| match std::env::var("XTX_Q4_MARGIN").ok().as_deref() {
-        None | Some("") | Some("off") | Some("0") => Margin::Off,
-        Some("log") => Margin::Log,
-        Some(t) => Margin::Thr(t.parse().unwrap_or(f32::INFINITY), std::env::var("XTX_Q4_MARGIN_D1").ok().and_then(|v| v.parse().ok()).unwrap_or(f32::NEG_INFINITY)),
-    })
-}
+pub use crate::models::qwen4::opts::Margin;
+pub fn margin_mode() -> Margin { opts().margin }
 /// XTX_Q4_ARGMAX_MB=0: the verify argmax as one workgroup per row (q4_argmax_rows) instead of 64 per row (default 1, OPT-08)
-pub(super) fn argmax_mb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ARGMAX_MB").map(|v| v != "0").unwrap_or(true)) }
+pub(super) fn argmax_mb_on() -> bool { opts().argmax_mb }
 /// XTX_Q4_VATT: the verify's attention (indexer, top-k, gather, attention, merge) as one launch per op for the B tokens
 /// (bit-identical per token to the decode step; docs/QWEN4.md 22). Default on since the 2026-12-06 B1 window;
 /// XTX_Q4_VATT=0: one launch per op and token (the old path)
-pub fn vatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VATT").map(|v| v != "0").unwrap_or(true)) }
+pub fn vatt_on() -> bool { opts().vatt }
 /// XTX_Q4_VGATHER=8: the batched verify gathers with q4_kv_gather's 8-byte V pieces (q4v_kv_gather); default: 16-cell tiles
 /// (q4v_kv_gather16) for B >= 2 (B = 1: q4v_kv_gather, the faster one for a single scratch)
-fn gather16() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VGATHER").map(|v| v != "8").unwrap_or(true)) }
+fn gather16() -> bool { opts().vgather16 }
 /// indexer projection rows [k_raw 128 | 4 query heads x 128]: the k_raw rows (the only ones the MTP ingest keeps)
 pub(super) const IDX_KR: usize = 128;
 
@@ -141,7 +133,7 @@ pub fn draft_prompt(a: &[String]) -> Result<bool> {
 }
 
 /// XTX_Q4_MTP_NT=0: the MTP block's weights keep the default cache policy (else they follow XTX_IC like the trunk)
-pub(super) fn mtp_nt() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MTP_NT").map(|v| v != "0").unwrap_or(true)) }
+pub(super) fn mtp_nt() -> bool { opts().mtp_nt }
 
 fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
@@ -149,7 +141,7 @@ fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect()
 /// drafts and after every round, device guard flags checked every round; a sync after the drafts)
 pub fn xcheck() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_CHECK").map(|v| v == "1").unwrap_or(false)) }
 fn route_dump_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var_os("XTX_ROUTE_DUMP").is_some()) }
-fn ingest_token() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST").map(|v| v == "token").unwrap_or(false)) }
+fn ingest_token() -> bool { opts().ingest_token }
 
 fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
     let mut v = vec![0u8; 4 * n];
@@ -163,27 +155,24 @@ fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {
 /// GDN launch (gdn_bw_q4_abv, bit-identical)
 /// XTX_Q4_HOST_FAST=0: the previous host code of the MTP round (history copy for the PLE gather, device sync + synchronous copies on
 /// n-gram rounds); default 1 (roadmap section 17 W1 / W5; the same device work and results)
-pub(crate) fn host_fast() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_HOST_FAST").map(|v| v != "0").unwrap_or(true)) }
-fn abfuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ABFUSE").map(|v| v != "0").unwrap_or(true)) }
+pub(crate) fn host_fast() -> bool { opts().host_fast }
+fn abfuse_on() -> bool { opts().abfuse }
 /// XTX_Q4_VSCORE=0: the verify pool scores with one workgroup grid per token (q4v_idx_score); default: one pass over the pool for
 /// all tokens, persistent grid of XTX_Q4_VSCORE_G workgroups (q4v_idx_score_b, same arithmetic)
-fn vscore_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VSCORE").map(|v| v != "0").unwrap_or(true)) }
+fn vscore_on() -> bool { opts().vscore }
 pub(crate) fn vscore_enabled() -> bool { vscore_on() }
-static VSCORE_G_CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-#[allow(non_snake_case)]
-fn VSCORE_G_get() -> u32 { *VSCORE_G_CELL.get_or_init(|| std::env::var("XTX_Q4_VSCORE_G").ok().and_then(|v| v.parse().ok()).unwrap_or(384)) }
-pub(crate) fn vscore_g() -> u32 { VSCORE_G_get() }
+pub(crate) fn vscore_g() -> u32 { opts().vscore_g }
 pub(crate) fn selatt_enabled() -> bool { selatt_on() }
 /// XTX_Q4_INGEST_IDXB=0: the MTP ingest projects the indexer queries / keys token by token (default: one batched launch, bit-identical)
 /// XTX_Q4_INGEST_TRIM=0: the batched MTP ingest projects every attn_qkv row (Q, gate, K, V) and every indexer row (k_raw + the 4 query
 /// heads) and stores with attn_prep_b + q4b_idx_raw + q4b_idx_pool. Default: only the rows the ingest keeps (K / V: the last 2 * n_head_kv *
 /// head_dim qkv rows; k_raw: the first 128 indexer rows; per row the same GEMV arithmetic) and, with QSA on an f16 cache, one
 /// q4v_ingest_kv_idx_prep launch (the kv-head and idx_prep code of q4v_attn_idx_prep). K / V / indexer caches bit-identical.
-fn ingest_trim_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST_TRIM").map(|v| v != "0").unwrap_or(true)) }
-fn ingest_idxb_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_INGEST_IDXB").map(|v| v != "0").unwrap_or(true)) }
+fn ingest_trim_on() -> bool { opts().ingest_trim }
+fn ingest_idxb_on() -> bool { opts().ingest_idxb }
 /// XTX_Q4_VSCORE_SPLIT=0: q4v_idx_score_b (one entry point, switch on B) in place of q4v_idx_score_b1..5 (default; same arithmetic)
-fn vscore_split_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_VSCORE_SPLIT").map(|v| v != "0").unwrap_or(true)) }
-fn selatt_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT").map(|v| v != "0").unwrap_or(true)) }
+fn vscore_split_on() -> bool { opts().vscore_split }
+fn selatt_on() -> bool { opts().selatt }
 
 impl<'g> Q4<'g> {
     pub(super) fn vb(&self) -> &VBufs { self.vb.as_ref().expect("model built without --mtp") }
@@ -457,10 +446,10 @@ impl<'g> Q4<'g> {
         {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64).tok(nb));
             if let Some(pg) = &self.paged {
-                self.run(h, &pg.k.q4v_idx_score_bn[nb.clamp(1, BMAX) - 1], (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                self.run(h, &pg.k.q4v_idx_score_bn[nb.clamp(1, BMAX) - 1], (vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
                     .i32(va.lds as i32).i32(nb as i32).ptr(pg.bt_slot_ptr(0)))?;
             } else if vscore_on() {
-                self.run(h, if vscore_split_on() { &va.score_bn[nb.clamp(1, BMAX) - 1] } else { &va.score_b }, (VSCORE_G_get(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
+                self.run(h, if vscore_split_on() { &va.score_bn[nb.clamp(1, BMAX) - 1] } else { &va.score_b }, (vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
                     .i32(va.lds as i32).i32(nb as i32))?;
             } else {
                 self.run(h, &va.score, ((self.ctx / 4).div_ceil(8) as u32, u, 1), 256, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv).buf(&va.scores)
@@ -1147,8 +1136,7 @@ impl<'g> Q4<'g> {
 /// XTX_Q4_PLE_PIPE (default on, 0 = off): stream per-draft hipGraphs and overlap PLE host gather
 /// (pending token + each draft token as its step completes) with Part D drafting and Part A verify.
 pub fn ple_pipe_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_PLE_PIPE").map(|v| v != "0").unwrap_or(true))
+    opts().ple_pipe
 }
 
 /// round driver (graphs per (drafts, QSA short path, part) captured on first use; eager with --stream)
@@ -1215,7 +1203,7 @@ impl Spec {
     /// XTX_Q4_TCDEPTH=D: inside a tool call (after <tool_call>, before </tool_call>) the rounds draft D tokens instead of the
     /// policy's count; the text in a call (names, tags, JSON keys) is more predictable. Default: 3 when nd >= 3 (0 = off).
     pub fn with_tool_depth(mut self, tc: i32, tce: i32) -> Self {
-        let d = match std::env::var("XTX_Q4_TCDEPTH").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let d = match opts().tcdepth {
             Some(v) => v,
             None => if self.nd >= 3 { 3 } else { 0 },
         };
@@ -1457,7 +1445,7 @@ impl Spec {
                     bail!("XTX_CHECK: after the drafts vt {vt:?} (pending {pending}), dpos {dp} (expected {})", pos + nd);
                 }
                 // test aid (draft-path comparisons): XTX_Q4_DRAFT_IDS=1 prints the draft ids of every round
-                if std::env::var("XTX_Q4_DRAFT_IDS").is_ok() { println!("draft ids: {:?}", &vt[1..]); }
+                if opts().draft_ids { println!("draft ids: {:?}", &vt[1..]); }
             }
             vec![]
         };

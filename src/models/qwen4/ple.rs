@@ -24,8 +24,7 @@ const POSIX_FADV_DONTNEED: i32 = 4;
 /// XTX_Q4_PLE_PF (default on, 0 = off): parallel + within-chunk deduplicated + offset-sorted
 /// work-stealing prefill PLE gather with Layer-0 overlap and pinned async H2D.
 pub fn ple_pf_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_PLE_PF").map(|v| v != "0").unwrap_or(true))
+    crate::models::qwen4::opts::opts().ple_pf
 }
 
 struct StealWork {
@@ -61,7 +60,7 @@ impl Gather {
         let fp = g.file_path(t, path).to_string();
         let base = if t.file == 0 { g.data_start } else { g.extra[t.file - 1].2 } as u64 + t.offset;
         let file = std::fs::File::open(&fp).with_context(|| format!("open {fp}"))?;
-        let nt: usize = std::env::var("XTX_PLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).max(1);
+        let nt: usize = crate::models::qwen4::opts::opts().ple_threads;
         let (dtx, drx) = channel::<Result<(), String>>();
         let mut jobs = vec![];
         for _ in 0..nt {

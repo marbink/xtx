@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 
 pub use crate::models::qwen4::consts::*;
+use crate::models::qwen4::opts::opts;
 
 fn p(base: *mut c_void, off: usize) -> *mut c_void { unsafe { (base as *mut u8).add(off) as *mut c_void } }
 fn null() -> *mut c_void { std::ptr::null_mut() }
@@ -38,10 +39,7 @@ struct Plan { bytes: usize, copies: Vec<(usize, usize, usize, usize)>, host: Vec
 /// XTX_LAYOUT_DUMP=FILE (docs/TESTING.md "Weight layout"): Q4::new_with_slots writes the weight plan to FILE in the line
 /// format of tools/layout_hash.py (cmp-dump compares it). Off by default; it runs once at load time, before any weight is
 /// allocated or uploaded, and it does not change the plan, the uploads or the GPU work.
-fn layout_dump_path() -> Option<&'static str> {
-    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    P.get_or_init(|| std::env::var("XTX_LAYOUT_DUMP").ok().filter(|v| !v.is_empty())).as_deref()
-}
+fn layout_dump_path() -> Option<&'static str> { opts().layout_dump.as_deref() }
 
 /// the layout lines of tools/layout_hash.py for the plans in block order (layers 0..nl, LM head, token embedding, MTP
 /// block): `B index label bytes`, then the block's lines in plan order: `C offset tensor offset_in_tensor length` (from the
@@ -167,7 +165,7 @@ impl Plan {
             }
             nrows += t.dims.get(1).map(|v| *v as usize).unwrap_or(1);
         }
-        if std::env::var("XTX_Q4_ROUTER_BF16_LOG").is_ok() { eprintln!("router BF16: {} of {} values change", changed, out.len() / 2); }
+        if opts().router_bf16_log { eprintln!("router BF16: {} of {} values change", changed, out.len() / 2); }
         let off = self.place(out.len());
         let len = out.len();
         self.host.push((off, out));
@@ -228,7 +226,7 @@ impl Plan {
 /// bit-identical, kernels/q4.hip)
 /// XTX_Q4_GDNPF=N: N extra workgroups of the GDN launch read the layer's ssm_out weights while the scan runs (they are then
 /// in the Infinity Cache for the gdn_out GEMV); 0 = off. Default 96. Outputs unchanged (the extra workgroups write nothing).
-pub fn gdnpf() -> u32 { static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_GDNPF").ok().and_then(|v| v.parse().ok()).unwrap_or(96)) }
+pub fn gdnpf() -> u32 { opts().gdnpf }
 /// (pointer, 16-byte units) of a matrix's weights for gdn_pf: the whole matrix, rounded down to 16 bytes
 pub fn pf_range(base: *mut c_void, m: &Mat) -> (*mut c_void, i64) {
     let (be, bb) = m.q.map(|q| q.block()).unwrap_or((1, 4));
@@ -236,7 +234,7 @@ pub fn pf_range(base: *mut c_void, m: &Mat) -> (*mut c_void, i64) {
 }
 /// XTX_Q4_ATTPF=N: about N extra workgroups of the decode / verify attention launch read the layer's attn_output weights
 /// (Infinity Cache prefetch for the attn_out GEMV, as XTX_Q4_GDNPF); 0 = off. Outputs unchanged.
-pub fn attpf() -> u32 { static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_ATTPF").ok().and_then(|v| v.parse().ok()).unwrap_or(96)) }
+pub fn attpf() -> u32 { opts().attpf }
 /// the attention prefetch of matrix m for a grid of nsplit splits (2 kv heads): whole extra workgroup columns
 pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::core::prefill::Pf {
     let n = attpf();
@@ -249,36 +247,36 @@ pub fn att_pf(base: *mut c_void, m: &Mat, nsplit: usize) -> crate::core::prefill
 /// XTX_Q4_SCSEL=1: QSA indexer pool score + top-k select in one launch (q4v_idx_scsel_b<B>, decode, draft step and verify; the
 /// selection of q4_idx_score + q4_idx_select3 / q4v_idx_score_b<B> + q4v_idx_select3, bit for bit; roadmap section 15 #3).
 /// XTX_Q4_SCSEL_G: workgroups of that launch (1024 threads each; default 48 = one per WGP at 169 VGPRs)
-pub(crate) fn scsel_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SCSEL").map(|v| v != "0").unwrap_or(false)) }
-pub(crate) fn scsel_g() -> u32 { static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SCSEL_G").ok().and_then(|v| v.parse().ok()).unwrap_or(48u32).max(5)) }
+pub(crate) fn scsel_on() -> bool { opts().scsel }
+pub(crate) fn scsel_g() -> u32 { opts().scsel_g }
 /// byte offset of the 2 ticket counters in Bufs::gh (after 5 x 2048 histogram bins)
 pub(crate) const SCSEL_CNT: usize = 5 * 2048 * 4;
 /// XTX_Q4_COPYFOLD (default on; 0 = the separate launches): the 4-byte host copies after the decode argmax (q4_copy_i32) and after the
 /// round's q4_spec_finish (q4_copy_n) are done by those kernels (q4_argmax_mb_h, q4_spec_finish_h); one launch boundary less per step /
 /// round (roadmap section 17 W8), the same values
-pub(crate) fn copyfold_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_COPYFOLD").map(|v| v != "0").unwrap_or(true)) }
+pub(crate) fn copyfold_on() -> bool { opts().copyfold }
 /// byte offset of the 2 counters of gdn_bw_q4_abo / gdn_bw_q4_abvo in Bufs::gh
 pub(crate) const GDNO_CNT: usize = SCSEL_CNT + 32;
 /// XTX_Q4_GDNOUT_FUSE=1: the ssm_out GEMV (Q8_0 [4096 -> 2048]) runs in the GDN launch, on the XTX_Q4_GDNPF workgroups after their
 /// prefetch (gdn_bw_q4_abo decode, gdn_bw_q4_abvo verify; bit-identical to the separate GEMV; one launch boundary less per GDN layer).
 /// Needs XTX_Q4_GDNPF >= 1.
-pub(crate) fn gdnout_fuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_GDNOUT_FUSE").map(|v| v != "0").unwrap_or(false)) }
+pub(crate) fn gdnout_fuse_on() -> bool { opts().gdnout_fuse }
 /// the ssm_out matrix the fused GDN kernels can compute (Q8_0, K = 4096, an even row count)
 pub(crate) fn gdnout_ok(m: &Mat) -> bool { gdnout_fuse_on() && gdnpf() > 0 && m.q == Some(QType::Q8_0) && m.k == GDN_INNER && m.nrows % 2 == 0 }
-fn selatt_dec() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SELATT_DEC").map(|v| v != "0").unwrap_or(true)) }
+fn selatt_dec() -> bool { opts().selatt_dec }
 /// XTX_Q4_QSAFUSE=0: attn_prep and idx_prep as two launches (default 1: one launch, q4_attn_idx_prep; bit-identical)
 /// XTX_Q4_SEL2=0: q4_idx_select / q4v_idx_select in place of q4_idx_select2 / q4v_idx_select2 (12-bit histogram + candidates up to 8192
 /// pools = 32k context, the same selection; default 1, OPT-06)
 /// XTX_Q4_SEL3 (default on; needs SEL2): 3-pass 11 / 11 / 10-bit radix select for the rows above 8192 pools (OPT-06)
 pub(crate) fn sel_name(v: bool) -> &'static str {
-    let sel3 = std::env::var("XTX_Q4_SEL3").map(|x| x != "0").unwrap_or(true);
+    let sel3 = opts().sel3;
     match (sel2_on(), sel3, v) { (false, _, false) => "q4_idx_select", (false, _, true) => "q4v_idx_select", (true, false, false) => "q4_idx_select2", (true, false, true) => "q4v_idx_select2", (true, true, false) => "q4_idx_select3", (true, true, true) => "q4v_idx_select3" }
 }
-pub(crate) fn sel2_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SEL2").map(|v| v != "0").unwrap_or(true)) }
-pub(crate) fn qsafuse_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_QSAFUSE").map(|v| v != "0").unwrap_or(true)) }
+pub(crate) fn sel2_on() -> bool { opts().sel2 }
+pub(crate) fn qsafuse_on() -> bool { opts().qsafuse }
 /// XTX_Q4_MIXV_VGPR=1: q4_mixer_vs, the router phase streams its F32 weights one group at a time (60 instead of 138 VGPR, 384 instead of
 /// 240 co-resident workgroups; bit-identical; default off: no measurable gain with B <= 5, docs/OPTIMIZATION_ROADMAP.md OPT-03)
-fn mixvs_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV_VGPR").map(|v| v != "0").unwrap_or(false)) }
+fn mixvs_on() -> bool { opts().mixv_vgpr }
 /// OPT-14a: the 40 MoE routers (ffn_gate_inp + shared gate, 257 x 2048) are stored as BF16 instead of F32 when every value is exactly
 /// representable in BF16 (the case of the Qwen4 GGUF: 0 of 526336 values change, so the result is bit-identical and the router
 /// reads half the bytes). XTX_Q4_ROUTER_BF16=0 turns it off, =1 forces the rounding even if values change (not bit-exact).
@@ -286,7 +284,7 @@ static ROUTER_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub(crate) fn router_bf16_on() -> bool { ROUTER_BF16.get().copied().unwrap_or(false) }
 fn router_bf16_init(g: &Gguf) {
     ROUTER_BF16.get_or_init(|| {
-        match std::env::var("XTX_Q4_ROUTER_BF16").ok().as_deref() { Some("0") => return false, Some(_) => return true, None => {} }
+        match opts().router_bf16 { Some(false) => return false, Some(true) => return true, None => {} }
         let mut any = false;
         for t in &g.tensors {
             if !(t.name.ends_with(".ffn_gate_inp.weight") || t.name.ends_with(".ffn_gate_inp_shexp.weight")) { continue; }
@@ -299,7 +297,7 @@ fn router_bf16_init(g: &Gguf) {
 }
 /// the router is in a type the fused kernels read (F32, or BF16 with XTX_Q4_ROUTER_BF16)
 pub(crate) fn router_fusable(m: &Mat) -> bool { m.q == Some(QType::F32) || (router_bf16_on() && m.q == Some(QType::BF16)) }
-fn mixv_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MIXV").map(|v| v != "0").unwrap_or(true)) }
+fn mixv_on() -> bool { opts().mixv }
 
 /// one hyper-connection mixer: grouped norm [4][2048] F32, down (+ inject) [8192 -> 256 (+4)], up [256 -> 8192]
 #[derive(Clone, Copy, Default)]
@@ -538,52 +536,48 @@ struct MtpW { eh: Mat, enorm: usize, hnorm: usize, head_mix: Mixer }
 
 /// XTX_Q4_IC: apply the XTX_IC cache policy (non-temporal weight GEMVs) to the Qwen4 decode / MTP paths. Default ON since the
 /// 2026-12-13 window (decode-bench plain +0.5..1 % at 4k / 35k, replay TG +0.3 %, TTFT -1.4 %, same text); XTX_Q4_IC=0: off
-pub(crate) fn q4_ic() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_IC").map(|v| v != "0").unwrap_or(true)) }
+pub(crate) fn q4_ic() -> bool { opts().ic }
 
 /// M tile rows of the grouped MoE GEMMs: 128 for ubatches of >= 2048 rows (one weight dequantisation per expert instead of
 /// two for the ~76 rows an expert gets; +0.7 % at 2k .. +4.5 % at 32k prompt tokens, -0.4 % at 1k), else 64. Same results
 /// (bit-identical logits). XTX_Q4_MOEBM=64|128 forces a size.
 fn moebm(u: usize) -> u32 {
-    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    match *V.get_or_init(|| std::env::var("XTX_Q4_MOEBM").ok().and_then(|v| v.parse().ok()).filter(|&v| v == 64 || v == 128)) {
+    match opts().moebm {
         Some(v) => v,
         None => if u >= 2048 { 128 } else { 64 },
     }
 }
 /// XTX_Q4_MOE_TIGHT=1 (default off): grouped MoE GEMM grid of rows / bm + 256 tiles instead of rows / 64 + 256 (same tiles, same results)
-fn moe_tight() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_MOE_TIGHT").map(|v| v == "1").unwrap_or(false)) }
+fn moe_tight() -> bool { opts().moe_tight }
 /// XTX_Q4_SWIGLU_EPI (default on, =0: the gate/up GEMMs to f32 + swiglu_b launches): prefill routed + shared gate/up GEMMs
 /// write f16(silu(g) * u) from their epilogue (gemm_*_sw; same WMMA chains and swiglu_b expression: bit-identical)
-fn swiglu_epi_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SWIGLU_EPI").map(|v| v != "0").unwrap_or(true)) }
+fn swiglu_epi_on() -> bool { opts().swiglu_epi }
 /// XTX_Q4_PLE_BATCH (default on, =0 off): the verify's ple_kv projection of the B tokens in one batched launch
-pub fn ple_batch_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PLE_BATCH").map(|v| v != "0").unwrap_or(true)) }
+pub fn ple_batch_on() -> bool { opts().ple_batch }
 /// OPT-09 XTX_Q4_WMMAF: bf16 WMMA for the prefill f32 projections. 0 scalar GEMM; 1 router + idx_proj with two bf16 terms
 /// of X, ple_kv with one; 2 (default since 2026-12-14) all two terms; 3 all one term. Window 2026-12-14: warm pp +2.4..5.0 %, decode speed and draft
 /// acceptance unchanged on fixed text (xtx spec-tf), KL 0.005..0.0075, NLL never worse. Returns the number of X terms for projection `kind` (0 router, 1 ple_kv, 2 idx_proj)
 fn wmmaf_split(kind: usize) -> Option<i32> {
-    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     // XTX_Q4_WMMAF_MASK (default 7): bit 0 router, bit 1 ple_kv, bit 2 idx_proj; a cleared bit keeps the scalar f32 GEMM for that projection
-    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    if *MASK.get_or_init(|| std::env::var("XTX_Q4_WMMAF_MASK").ok().and_then(|v| v.parse().ok()).unwrap_or(7)) >> kind & 1 == 0 { return None; }
-    match *M.get_or_init(|| std::env::var("XTX_Q4_WMMAF").ok().and_then(|v| v.parse().ok()).unwrap_or(2)) {
+    if opts().wmmaf_mask >> kind & 1 == 0 { return None; }
+    match opts().wmmaf {
         1 => Some(if kind == 1 { 1 } else { 2 }), 2 => Some(2), 3 => Some(1), _ => None,
     }
 }
 /// XTX_Q4_HCPF_UPMIX=fused: up GEMM + mix in one kernel (q4b_up_mix); default split: up GEMM + q4b_mix4
-fn hcpf_fused() -> bool { std::env::var("XTX_Q4_HCPF_UPMIX").map(|v| v == "fused").unwrap_or(false) }
+fn hcpf_fused() -> bool { opts().hcpf_upmix_fused }
 // ---- prefill non-GEMM switches (2026-12-14; every one bit-identical by construction, `xtx pfx-test` compares old vs new kernels)
-fn env_on(v: &'static std::sync::OnceLock<bool>, name: &str, dflt: bool) -> bool { *v.get_or_init(|| std::env::var(name).map(|x| x != "0").unwrap_or(dflt)) }
 /// XTX_Q4_HCDEFER (default off: measured slower or equal in the prefill A/B, needs the split up + mix): the FFN mixer's hc_pre (mode 1) does not store R; its mix
 /// and the next mode-9 hc_pre add the token-mixer output (x.y, inject of x.li_a) themselves (-34 MB of DRAM traffic per layer and ubatch of 2048)
-pub fn hcdefer_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_HCDEFER", false) }
+pub fn hcdefer_on() -> bool { opts().hcdefer }
 /// XTX_Q4_HCPRE_LDS (default off: measured slower or equal in the prefill A/B): the mode-9 hc_pre forms the MoE combine o once per token into LDS (q4b_hc_pre4o) instead of once per stream group
-pub fn hcpre_lds_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_HCPRE_LDS", false) }
+pub fn hcpre_lds_on() -> bool { opts().hcpre_lds }
 /// XTX_Q4_MIX4V (default off: measured slower or equal in the prefill A/B): the prefill hc mix with 16-byte loads (q4b_mix4v); always used with XTX_Q4_HCDEFER
-pub fn mix4v_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_MIX4V", false) }
+pub fn mix4v_on() -> bool { opts().mix4v }
 /// XTX_Q4_IDXS5 (default on): prefill indexer score with the query in scalar registers (q4b_idx_score5) instead of q4b_idx_score4
-pub fn idxs5_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_IDXS5", true) }
+pub fn idxs5_on() -> bool { opts().idxs5 }
 /// XTX_Q4_GDNPRE8 (default off: measured slower or equal in the prefill A/B): GDN prefill conv + norms over 8 tokens per workgroup (q4b_gdn_pre8) instead of gdn_pre_b
-pub fn gdnpre8_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_GDNPRE8", false) }
+pub fn gdnpre8_on() -> bool { opts().gdnpre8 }
 
 mod spec;
 pub use spec::{draft_prompt, Spec};
@@ -592,10 +586,7 @@ mod batch;
 pub use batch::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchMeta, BatchMetaHost, BatchSlotReq, BatchSpec, BatchSpecOut, BatchSpecReq};
 /// splits of the QSA decode / verify attention (default QSA_SCR / 256 = 9; XTX_Q4_QSASPLIT=18|36: more, shorter workgroups,
 /// 18 workgroups of one 96-CU GPU is a low fill; the merge order changes, so results differ at rounding level)
-pub(crate) fn qsa_nsp() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_QSASPLIT").ok().and_then(|v| v.parse().ok()).filter(|&v| (1..=64).contains(&v)).unwrap_or(QSA_SCR / 256))
-}
+pub(crate) fn qsa_nsp() -> usize { opts().qsasplit }
 
 impl<'g> Q4<'g> {
     /// `ple`: Some(true) = require the table, Some(false) = off, None = auto (on if the table is present)
@@ -613,12 +604,14 @@ impl<'g> Q4<'g> {
         if max_slots == 0 || max_slots > crate::core::kvpool::MAX_SLOTS {
             bail!("max_slots {max_slots} must be in 1..={}", crate::core::kvpool::MAX_SLOTS);
         }
+        // the Qwen4 switches (models/qwen4/opts.rs) are read here, once, before any plan, buffer or kernel choice
+        opts();
         let hp = Hp::from_gguf(g)?;
         let nl = hp.n_layer();
         crate::models::qwen4::consts::check(&hp)?;
         if ctx % 256 != 0 || ctx == 0 { bail!("--ctx must be a positive multiple of 256"); }
         let max_dense = hp.idx_top_k + hp.kpool.saturating_sub(1);
-        let qsa = ctx > max_dense && std::env::var("XTX_Q4_QSA").map(|v| v != "0").unwrap_or(true);
+        let qsa = ctx > max_dense && opts().qsa;
         if ctx > max_dense && !qsa { println!("q4: WARNING ctx {ctx} > {max_dense} with XTX_Q4_QSA=0: dense attention, tokens beyond {max_dense} of context differ from the reference model"); }
         if qsa && ctx / 4 > 65536 { bail!("QSA: ctx {ctx} > 262144 (q4_idx_select holds at most 64 pools per thread)"); }
         if qsa { crate::models::qwen4::consts::check_qsa(&hp)?; }
@@ -662,7 +655,7 @@ impl<'g> Q4<'g> {
         // Opt Q4-2: the MTP block's hc mixers (Q4_K) requantised to Q8_0 at load, so the draft step / ingest use the fused
         // Q8_0 mixer kernels (3 launches instead of 5, token-batched). Changes only the drafts (the trunk is untouched);
         // XTX_Q4_MTP_Q8=0: the original Q4_K mixers
-        let mtp_q8 = std::env::var("XTX_Q4_MTP_Q8").map(|v| v != "0").unwrap_or(true);
+        let mtp_q8 = opts().mtp_q8;
         let mixer_q8 = |pl: &mut Plan, norm: &str, down: &str, up: &str| -> Result<Mixer> {
             let norm = pl.raw(g, norm)?;
             let nd = g.tensor(down)?.dims[1] as usize;
@@ -736,7 +729,7 @@ impl<'g> Q4<'g> {
         let mut head = hpl.rows(g, &["output.weight".to_string()])?;
         // XTX_Q4_TEST_VOCAB=V (tests only): keep the first V LM-head rows (logits / argmax over V tokens), so that a
         // resident partial model with the MTP block fits a small VRAM share (graph-mode tests); not the real model
-        if let Some(v) = std::env::var("XTX_Q4_TEST_VOCAB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0 && v < head.nrows) {
+        if let Some(v) = opts().test_vocab.filter(|&v| v > 0 && v < head.nrows) {
             let t = g.tensor("output.weight")?;
             let rb = t.n_bytes() as usize / head.nrows;
             hpl.copies.last_mut().unwrap().3 = v * rb;
@@ -1332,8 +1325,7 @@ impl<'g> Q4<'g> {
     /// XTX_Q4_HCFUSE: 0 = q4_hc_pre, q4_hc_down, q4_up_mix as three launches; 1 = q4_hc_pre_down + q4_up_mix; 2 (default) =
     /// q4_mixer, one launch with two grid barriers; 3 (default) = q4_mixer + the router as its fourth phase (FFN mixers)
     fn hcfuse(mx: &Mixer) -> u8 {
-        static B: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let l = *B.get_or_init(|| std::env::var("XTX_Q4_HCFUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
+        let l = opts().hcfuse;
         if mx.down.nrows.div_ceil(4) < HD / 128 { return 0; }
         if l >= 2 && mx.down.nrows > 512 { 1 } else { l.min(3) }
     }
@@ -2044,7 +2036,7 @@ impl<'g> Q4<'g> {
                                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
                                 self.run(h, &self.k.b_idx_select, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
                                     .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(nw as i32))?;
-                                if std::env::var("XTX_Q4_MASKSTAT").is_ok() {
+                                if opts().maskstat {
                                     // debug: kept 16-key tiles per token pair (the work of fattn_qsa) against the keys one token keeps (<= 2048 + tail)
                                     static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                                     let c = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2360,9 +2352,9 @@ impl<'g> Q4<'g> {
 
 /// XTX_Q4_PFSEL=P (default 2048; "off" = the exact mask path everywhere): a prefill batch whose first position is >= P attends through per-token selection lists (single-pass fused
 /// q4b_fdxs_sel1_fused_hh with XTX_Q4_FDXFUSE=1, or fdxs_sel + attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
-pub fn pfsel_min() -> usize { static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_PFSEL").map(|v| v.parse().unwrap_or(usize::MAX)).unwrap_or(2048)) }
+pub fn pfsel_min() -> usize { opts().pfsel }
 /// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
-pub fn no_short() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_SHORT").map(|v| v == "0").unwrap_or(false)) }
+pub fn no_short() -> bool { opts().no_short }
 
 /// profiler: weight bytes of a matrix (one expert slot for expert tensors)
 fn wbytes(m: &Mat) -> u64 {

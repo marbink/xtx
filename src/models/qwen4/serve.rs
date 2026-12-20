@@ -37,26 +37,17 @@ use std::collections::VecDeque;
 /// XTX_Q4_LAST_DEC (default on, =0 off): evaluate the single trailing prompt token (u = 1) with the captured
 /// decode hipGraph + single-token MTP ingest (~6 ms) instead of the batched WMMA prefill path (~48 ms).
 fn last_dec_on() -> bool {
-    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("XTX_Q4_LAST_DEC").map(|v| v != "0").unwrap_or(true))
+    crate::models::qwen4::opts::opts().last_dec
 }
 
 /// XTX_Q4_ADMIT_GUARD (default on, =0 off): require estimated KV pool room before admitting a concurrent slot.
 pub(crate) fn admit_guard_on() -> bool {
-    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("XTX_Q4_ADMIT_GUARD").map(|v| v != "0").unwrap_or(true))
+    crate::models::qwen4::opts::opts().admit_guard
 }
 
 /// XTX_Q4_DEC_PER_CHUNK (default 4, clamped 1..=32): decode steps executed between concurrent prefill chunks.
 pub(crate) fn decode_per_chunk() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("XTX_Q4_DEC_PER_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4)
-            .clamp(1, 32)
-    })
+    crate::models::qwen4::opts::opts().dec_per_chunk
 }
 
 fn admission_pick_index(
@@ -2698,7 +2689,7 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, prep, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
         host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,
-        test_max_new: std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX), rec: stats::GenRec::default(),
+        test_max_new: crate::models::qwen4::opts::opts().test_max_new, rec: stats::GenRec::default(),
         dv, dv_prompt };
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);

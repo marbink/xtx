@@ -356,43 +356,9 @@ pub fn switches() -> Value {
     let mut set: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("XTX_")).collect();
     set.sort();
     let env = |k: &str| std::env::var(k).ok();
-    let onoff = |k: &str| -> (String, &'static str) { (if env(k).map(|v| v != "0").unwrap_or(true) { "on" } else { "off" }.to_string(), "on") };
-    let flag_s = |b: bool| -> (String, &'static str) { (if b { "on" } else { "off" }.to_string(), "on") };
-    let mut eff = vec![];
-    // q4model.rs wmmaf: XTX_Q4_WMMAF (parse, default 2), XTX_Q4_WMMAF_MASK (default 7)
-    eff.push(("XTX_Q4_WMMAF", (env("XTX_Q4_WMMAF").and_then(|v| v.parse::<i64>().ok()).unwrap_or(2).to_string(), "2")));
-    eff.push(("XTX_Q4_WMMAF_MASK", (env("XTX_Q4_WMMAF_MASK").and_then(|v| v.parse::<i64>().ok()).unwrap_or(7).to_string(), "7")));
-    // q4model.rs pfsel_min: unparsable = off (exact mask path everywhere), default 2048
-    let pfsel = crate::models::qwen4::model::pfsel_min();
-    eff.push(("XTX_Q4_PFSEL", (if pfsel == usize::MAX { "off".into() } else { pfsel.to_string() }, "2048")));
-    eff.push(("XTX_Q4_FDXFUSE", flag_s(crate::models::qwen4::big4::fdxfuse_on())));
-    eff.push(("XTX_Q4_IDX_WMMA", (crate::models::qwen4::big4::idx_wmma_mode().to_string(), "1")));
-    eff.push(("XTX_Q4_GDN_PRE8H", flag_s(crate::models::qwen4::big4::gdn_pre8h_on())));
-    eff.push(("XTX_Q4_GDN_WY", flag_s(crate::models::qwen4::big4::gdn_wy_on())));
-    eff.push(("XTX_Q4_HC_F16", flag_s(crate::models::qwen4::big4::hc_f16_on())));
-    eff.push(("XTX_Q4_MOE_PERSIST", flag_s(crate::models::qwen4::big4::moe_persist_on())));
-    eff.push(("XTX_Q4_MOE_LPT", flag_s(crate::models::qwen4::big4::moe_lpt_on())));
-    let f16epi = crate::core::prefill::f16epi_mask();
-    eff.push(("XTX_Q4_F16EPI", (match f16epi { 0 => "off".into(), 7 => "all".into(), m => m.to_string() }, "all")));
-    eff.push(("XTX_Q4_SWIGLU_EPI", onoff("XTX_Q4_SWIGLU_EPI")));
-    eff.push(("XTX_Q4_QSAFUSE", flag_s(crate::models::qwen4::model::qsafuse_on())));
-    eff.push(("XTX_Q4_INGEST_TRIM", onoff("XTX_Q4_INGEST_TRIM")));
-    eff.push(("XTX_Q4_PLE_PIPE", onoff("XTX_Q4_PLE_PIPE")));
-    eff.push(("XTX_Q4_PLE_PF", flag_s(crate::models::qwen4::ple::ple_pf_on())));
-    eff.push(("XTX_Q4_LAST_DEC", onoff("XTX_Q4_LAST_DEC")));
-    eff.push(("XTX_Q4_IC", onoff("XTX_Q4_IC")));
-    // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
-    eff.push(("XTX_Q4_NGRAM", (if env("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true) { "on" } else { "off" }.to_string(), "on")));
-    eff.push(("XTX_Q4_SUFFIX", flag_s(crate::core::spec::ngdraft::suffix_on())));
-    eff.push(("XTX_Q4_SUFFIX_MINEXT", (env("XTX_Q4_SUFFIX_MINEXT").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).to_string(), "8")));
-    // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
-    eff.push(("XTX_GDN_CHUNK", (if env("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) {
-        format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
-    eff.push(("XTX_Q4_PAGED_KV", (if crate::core::kvpool::paged_kv_on() { "on" } else { "off" }.to_string(), "off")));
-    eff.push(("XTX_Q4_BATCH_MTP", flag_s(crate::models::qwen4::model::batch_mtp_on())));
-    eff.push(("XTX_Q4_ADMIT_GUARD", flag_s(crate::models::qwen4::serve::admit_guard_on())));
-    eff.push(("XTX_Q4_DEC_PER_CHUNK", (crate::models::qwen4::serve::decode_per_chunk().to_string(), "4")));
-    let eff: Vec<Value> = eff.into_iter().map(|(k, (v, d))| json!({"name": k, "value": v, "default": d, "set": env(k).is_some()})).collect();
+    // the effective values come from the model (models/qwen4/opts.rs: the same parsing and defaults as the code that reads them)
+    let eff = crate::models::qwen4::opts::effective_flags();
+    let eff: Vec<Value> = eff.into_iter().map(|(k, v, d)| json!({"name": k, "value": v, "default": d, "set": env(k).is_some()})).collect();
     json!({"set": set.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(), "effective": eff})
 }
 

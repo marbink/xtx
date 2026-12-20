@@ -12,19 +12,12 @@ use std::mem::offset_of;
 
 /// XTX_Q4_BATCH_MTP (default on): enable concurrent multi-slot batched MTP speculative decoding (`BatchSpec`, `S=1..=4`).
 pub fn batch_mtp_on() -> bool {
-    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("XTX_Q4_BATCH_MTP").map(|v| v != "0").unwrap_or(true))
+    opts().batch_mtp
 }
 
 /// Optional override `XTX_Q4_BATCH_MTP_ND=1|2` for concurrent batched MTP draft count.
 pub fn batch_mtp_nd() -> Option<usize> {
-    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("XTX_Q4_BATCH_MTP_ND")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| (1..=2).contains(&v))
-    })
+    opts().batch_mtp_nd
 }
 
 /// Descriptor of one active sequence's next decode token for `BatchDecoder::step`.
