@@ -270,3 +270,10 @@ impl Protect {
 }
 /// the prompt text without marks
 pub fn unmark(s: &str) -> String { s.replace([MARK_OPEN, MARK_CLOSE], "") }
+
+/// The chat format of a model family (docs/REFACTOR_PLAN.md section 2.2): request body (OpenAI chat JSON) -> the prompt
+/// tokens, the tool grammar, the parser setup (core::serve::http::ChatSetup), and whether the first generated token is
+/// forced to a tool call (a test hook). Per request, behind `dyn` (the HTTP boundary; not in the per-token path).
+pub trait ChatFormat: Send + Sync {
+    fn chat_setup(&self, tk: &crate::core::tok::tokenizer::Tokenizer, b: &serde_json::Value) -> anyhow::Result<(crate::core::serve::http::ChatSetup, bool)>;
+}

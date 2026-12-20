@@ -59,6 +59,10 @@ pub struct PK {
     pub gpre_h: Kernel, pub ring_h: Kernel, pub gdn_out_h: Kernel, pub mix4_h: Kernel, pub hc_pre4w_h: Kernel,
 }
 
+/// most query tokens of one decode-attention launch (fdq / fdq_pf: one decode step or one verify batch); the models'
+/// verify batch must not be larger (each model checks its verify batch size against it at compile time)
+pub const DEC_ATT_MAX_ROWS: usize = 8;
+
 /// KV cache format: K / V each f16 or q8_0 (llama.cpp block semantics, see kernels/prefill.hip), plus the Hadamard
 /// rotations llama.cpp applies to quantised caches (K and Q by H_256 when K is q8_0, V by H_64 when V is q8_0)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,7 +395,7 @@ impl PK {
     #[allow(clippy::too_many_arguments)]
     pub fn fdq_pf(&self, h: &Hip, kv: KvFmt, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
                nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
-        if nt == 0 || nt > crate::models::qwen4::model::Spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", crate::models::qwen4::model::Spec::BMAX); }
+        if nt == 0 || nt > DEC_ATT_MAX_ROWS { bail!("decode attention: 1..={} tokens, not {nt}", DEC_ATT_MAX_ROWS); }
         if self.dec_attn == "fdx" {
             return h.run(&self.fdx[kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
                 .ptr(kc).ptr(vc).i64(kv.hsk(ctx) as i64).i64(kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp)
@@ -412,7 +416,7 @@ impl PK {
     #[allow(clippy::too_many_arguments)]
     pub fn fdxs(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, hsk: usize, hsv: usize, ctx: usize, nt: usize,
                 posp: *mut c_void, pst: usize, kts: usize, vts: usize, nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: Pf) -> Result<()> {
-        if nt == 0 || nt > crate::models::qwen4::model::Spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", crate::models::qwen4::model::Spec::BMAX); }
+        if nt == 0 || nt > DEC_ATT_MAX_ROWS { bail!("decode attention: 1..={} tokens, not {nt}", DEC_ATT_MAX_ROWS); }
         h.run(&self.fdxs, (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16).ptr(kc).ptr(vc).i64(hsk as i64).i64(hsv as i64)
             .i32(ctx as i32).i32(nt as i32).ptr(posp).i32(pst as i32).i64(kts as i64).i64(vts as i64).i32(nsplit as i32).ptr(po).ptr(pml)
             .ptr(pf.0).i64(pf.1))

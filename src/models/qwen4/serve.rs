@@ -20,6 +20,7 @@ use crate::core::serve::stats;
 use crate::core::chat::grammar::{GVocab, ToolGrammar};
 use crate::core::hip::{DevBuf, Hip};
 use crate::core::engine::{BatchRound, BatchStep, Decode, DeviceSampling, SlotState, SpecDecode, SpecRound};
+use crate::core::chat::ChatFormat;
 use std::ffi::c_void;
 use crate::core::tok::tokenizer::Tokenizer;
 use crate::core::chat::toolparse::ToolsInfo;
@@ -221,8 +222,11 @@ impl Q4PrepCtx {
             gram_cache: Mutex::new(VecDeque::new()),
         }
     }
+}
 
-    pub(crate) fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
+/// The Qwen4 chat format (core::chat::ChatFormat): chat.rs template + grammar.rs tool grammar + toolparse Qwen4 notation
+impl crate::core::chat::ChatFormat for Q4PrepCtx {
+    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
         // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
         // the first token forced to <tool_call> (generate)
         let forced;
@@ -2553,7 +2557,7 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let defaults = sampling_defaults(a, &g);
     println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
-    let sh = Arc::new(Shared { tk: OnceLock::new(), q4_prep: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
+    let sh = Arc::new(Shared { tk: OnceLock::new(), chat: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), active_slots: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, slots_info: Mutex::new(json!([])),
         dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new(),
         flags: crate::models::qwen4::opts::effective_flags });
@@ -2691,7 +2695,7 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let protect = crate::core::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
     let prep = Arc::new(Q4PrepCtx::new(k, gv, protect));
-    let _ = sh.q4_prep.set(prep.clone());
+    let _ = sh.chat.set(prep.clone());
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, prep, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,
         vram_base: total - free0, vram_peak: used_load, total, n_req: 0, n_fixups: 0, n_rollbacks: 0, n_cancel: 0, n_err: 0,
         host: vec![], host_budget: cache_ram << 20, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, im_start: tk.id("<|im_start|>"), ac, cs: CacheStats::default(), snap_mb, rss_base: 0,

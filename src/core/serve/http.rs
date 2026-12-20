@@ -40,7 +40,7 @@ pub(crate) struct Job { pub(crate) kind: Kind, pub(crate) body: Value, pub(crate
 
 pub(crate) const LOADING: u8 = 0; pub(crate) const READY: u8 = 1; pub(crate) const FATAL: u8 = 2;
 pub(crate) struct Shared {
-    pub(crate) tk: OnceLock<Tokenizer>, pub(crate) q4_prep: OnceLock<Arc<crate::models::qwen4::serve::Q4PrepCtx>>, pub(crate) model_name: String, pub(crate) ctx: usize, pub(crate) np: usize, pub(crate) info: Mutex<Value>, pub(crate) state: AtomicU8,
+    pub(crate) tk: OnceLock<Tokenizer>, pub(crate) chat: OnceLock<Arc<dyn crate::core::chat::ChatFormat>>, pub(crate) model_name: String, pub(crate) ctx: usize, pub(crate) np: usize, pub(crate) info: Mutex<Value>, pub(crate) state: AtomicU8,
     pub(crate) queued: AtomicUsize, pub(crate) active_slots: AtomicUsize, pub(crate) busy: AtomicBool, pub(crate) defaults: Sampling,
     /// Per-slot state snapshot for GET /slots
     pub(crate) slots_info: Mutex<Value>,
@@ -230,7 +230,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
             let kind = if path.contains("chat") { Kind::Chat } else if path == "/v1/completions" || path == "/completions" { Kind::OaiText } else { Kind::Native };
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
-            let job = if let (Some(tk), Some(prep_ctx)) = (sh.tk.get(), sh.q4_prep.get()) {
+            let job = if let (Some(tk), Some(prep_ctx)) = (sh.tk.get(), sh.chat.get()) {
                 let mut force_tc = false;
                 let prep = SlotResponder::prepare(kind, &b, &sh, tk, otx.clone(), &mut |v| {
                     let (cs, ftc) = prep_ctx.chat_setup(tk, v)?;
@@ -375,7 +375,7 @@ impl ChatSetup {
         }
     }
 }
-/// the engine side of the request handlers (Qwen3.6: Engine, Qwen4: crate::models::qwen4::serve::Engine4)
+/// the engine side of the request handlers (implemented by the engine of each model, behind `dyn`)
 pub(crate) trait Eng<'a> {
     fn tk(&self) -> &'a Tokenizer;
     fn sh(&self) -> &Arc<Shared>;

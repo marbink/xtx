@@ -74,6 +74,7 @@ pub const PLE_ROW: usize = 72;
 
 /// largest verify batch (the verify kernels exist as b1..b8 variants)
 pub const BMAX: usize = 8;
+const _: () = assert!(BMAX <= crate::core::prefill::DEC_ATT_MAX_ROWS, "the verify batch is larger than the decode attention launch");
 /// gdn_bw saved operands per token per layer (floats)
 pub const SAV: usize = 32 * 258;
 /// default MTP draft head: the first 32768 rows of the LM head (--draft-vocab N, 0 = the full head; --draft-vocab-file
