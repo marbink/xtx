@@ -10,7 +10,7 @@
 #              256 (expert count, head dim) is not in the list: it is also a generic tile and block size.
 #   imports    "crate::models" in src/core (dependency direction; src/core does not exist yet)
 # Scanned: src/**/*.rs and kernels/**/*.{hip,h}, without the model modules, the tests (src/testsuite) and the generated
-# src/unicode_data.rs. Model modules (allowed to name the model):
+# src/core/tok/unicode_data.rs. Model modules (allowed to name the model):
 #   src/models/**, kernels/models/** (target layout) and today's Qwen4-only files: src/qwen4.rs q4model.rs q4spec.rs
 #   q4batch.rs q4cmd.rs q4ple.rs big4.rs chat4.rs grammar4.rs, kernels/q4.hip big4.hip paged.hip
 # Mixed files (server4.rs, server.rs, prefill.rs, kvpool.rs, qk.rs, stats.rs, model.rs, kernels/model.h, prefill.hip ...) are
@@ -39,7 +39,7 @@ ALLOW=${MODEL_LINT_ALLOW:-tools/model_lint.allow}
 
 files=()
 while IFS= read -r f; do
-  case "$f" in src/models/*|kernels/models/*|src/testsuite/*|src/unicode_data.rs) continue;; esac
+  case "$f" in src/models/*|kernels/models/*|src/testsuite/*|src/core/tok/unicode_data.rs) continue;; esac
   [[ "$MODEL_FILES" == *" $f "* ]] && continue
   files+=("$f")
 done < <(find src kernels -type f \( -name '*.rs' -o -name '*.hip' -o -name '*.h' \) | sort)

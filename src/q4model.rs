@@ -893,7 +893,7 @@ impl<'g> Q4<'g> {
         println!("q4-opt: hc_f16={} moe_persist={} moe_lpt={} idx_wmma={} fdxfuse={} pfsel={} gdn_pre8h={} suffix={}",
                  crate::big4::hc_f16_on() as u8, crate::big4::moe_persist_on() as u8, crate::big4::moe_lpt_on() as u8,
                  crate::big4::idx_wmma_mode(), crate::big4::fdxfuse_on() as u8, pfsel_min(),
-                 crate::big4::gdn_pre8h_on() as u8, crate::ngdraft::suffix_on() as u8);
+                 crate::big4::gdn_pre8h_on() as u8, crate::core::spec::ngdraft::suffix_on() as u8);
         let paged = if paged_on {
             let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx)?;
             println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::paged_perm_on() as u8);

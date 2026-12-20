@@ -16,7 +16,7 @@
 //!     tokenizes them as ordinary text (docs/QWEN4.md section 22). The unmarked prompt text is unchanged.
 //! The grammar (non-lazy, prefilled with the generation-prompt tokens) comes from grammar4.rs, the output parser is
 //! toolparse.rs in its Qwen4 mode. Checked against the upstream oracle by tools/check_q4_chat.py.
-use crate::chat::{tojson, unmark, Protect};
+use crate::core::chat::{tojson, unmark, Protect};
 use crate::grammar4::{parse_tool_choice, tool_call_gbnf4, Choice, Toks4};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
@@ -398,7 +398,7 @@ fn apply_protected_inner(body: &Value, k: &Toks4, prot: Option<&Protect>, cache:
 
 /// prefill tokens of the grammar (common_sampler_init): the generation prompt tokenized without BOS, with special
 /// tokens; a first token whose piece starts with whitespace is skipped when the generation prompt does not
-pub fn prefill_tokens(tk: &crate::tokenizer::Tokenizer, gen_prompt: &str) -> Vec<i32> {
+pub fn prefill_tokens(tk: &crate::core::tok::tokenizer::Tokenizer, gen_prompt: &str) -> Vec<i32> {
     let ids = tk.encode(gen_prompt, true);
     let mut out = vec![];
     for (i, &t) in ids.iter().enumerate() {
@@ -415,7 +415,7 @@ pub fn prefill_tokens(tk: &crate::tokenizer::Tokenizer, gen_prompt: &str) -> Vec
 pub fn cmd(a: &[String]) -> Result<()> {
     use crate::opt;
     let g = crate::core::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
-    let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
     let k = Toks4::from_tokenizer(&tk)?;
     let prot = Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
     let prot = if crate::flag(a, "--no-protect") { None } else { Some(&prot) };
@@ -437,7 +437,7 @@ mod tests {
     //! tool-text protection on the real Qwen4 vocabulary and template (CPU, GGUF metadata only): the GGUF is
     //! $XTX_Q4_MODEL or the default /models path of the dev container; the tests are skipped (with a note) without it
     use super::*;
-    use crate::tokenizer::Tokenizer;
+    use crate::core::tok::tokenizer::Tokenizer;
     use serde_json::json;
     use std::sync::OnceLock;
 
@@ -466,7 +466,7 @@ mod tests {
     fn clean(v: &V, x: &Value) -> Value {
         assert!(v.p.all.iter().all(|p| p.starts_with('<') && p.matches('<').count() == 1));
         match x {
-            Value::String(s) => Value::String(s.replace([crate::chat::MARK_OPEN, crate::chat::MARK_CLOSE], "").replace('<', "[")),
+            Value::String(s) => Value::String(s.replace([crate::core::chat::MARK_OPEN, crate::core::chat::MARK_CLOSE], "").replace('<', "[")),
             Value::Array(a) => Value::Array(a.iter().map(|y| clean(v, y)).collect()),
             Value::Object(o) => Value::Object(o.iter().map(|(k, y)| (clean(v, &Value::String(k.clone())).as_str().unwrap().to_string(), clean(v, y))).collect()),
             y => y.clone(),
@@ -478,7 +478,7 @@ mod tests {
 
     /// the hostile forms of one protected string p
     fn forms(p: &str) -> Vec<String> {
-        let (o, c) = (crate::chat::MARK_OPEN, crate::chat::MARK_CLOSE);
+        let (o, c) = (crate::core::chat::MARK_OPEN, crate::core::chat::MARK_CLOSE);
         let h = p.len() / 2;
         vec![p.into(), format!("x{p}y"), format!("{p}{p}{p}"), format!("{{\"result\": \"{p}\", \"ok\": true}}"), format!("  {p}\n\n{p} "),
              format!("<{p}>"), format!("{}{p}", &p[..h]), format!("{p}{}", &p[h..]), format!("{c}{p}{o}"), format!("{o}{p}{c}"), format!("{}{c}{}", &p[..h], &p[h..]),
@@ -542,7 +542,7 @@ mod tests {
                     assert_eq!(n_special(v, &prot), n_special(v, &clean_toks), "special token from content: {x:?} in {b}");
                     // the protected tokens spell the same prompt text, which is the upstream (unprotected) text
                     assert_eq!(v.tk.decode(&prot), text);
-                    if !x.contains([crate::chat::MARK_OPEN, crate::chat::MARK_CLOSE]) { assert_eq!(text, apply(&b, &v.k).unwrap().prompt); }
+                    if !x.contains([crate::core::chat::MARK_OPEN, crate::core::chat::MARK_CLOSE]) { assert_eq!(text, apply(&b, &v.k).unwrap().prompt); }
                     if n_special(v, &plain) > n_special(v, &clean_toks) { bites += 1; }
                     n += 1;
                 }

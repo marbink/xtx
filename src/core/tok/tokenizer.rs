@@ -6,7 +6,7 @@
 //!   3. GPT-2 byte-to-unicode encoding of each word, BPE merges by rank (lowest rank first, ties: leftmost);
 //!   4. symbol -> token id, unknown symbols fall back to single-byte tokens.
 use crate::core::gguf::{Gguf, Val};
-use crate::unicode_data::{RANGES, WHITESPACE};
+use crate::core::tok::unicode_data::{RANGES, WHITESPACE};
 use anyhow::{bail, Context, Result};
 use std::collections::{BinaryHeap, HashMap};
 

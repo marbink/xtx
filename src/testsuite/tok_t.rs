@@ -5,7 +5,7 @@
 //!     of tests/ref/tokenizer_cases.json (tools/gen_text_fixtures.py), decode(encode(text)) == text.
 use super::util::{model_path, repo, GgufWriter, TempDir, KV};
 use crate::core::gguf::Gguf;
-use crate::tokenizer::Tokenizer;
+use crate::core::tok::tokenizer::Tokenizer;
 use std::sync::OnceLock;
 
 /// GPT-2 bytes_to_unicode (independent copy for the synthetic vocabulary)

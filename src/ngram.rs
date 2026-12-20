@@ -59,7 +59,7 @@ impl Idx {
 
 pub fn cmd(a: &[String]) -> Result<()> {
     let g = crate::core::gguf::Gguf::open(opt(a, "--model").context("--model GGUF (tokenizer)")?)?;
-    let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
     let set: Value = serde_json::from_str(&std::fs::read_to_string(opt(a, "--set").context("--set REPLAY.json")?)?)?;
     let tools = set.get("tools").and_then(|t| t.as_array()).cloned().unwrap_or_default();
     let items = set.get("items").and_then(|t| t.as_array()).context("replay set: no items")?;

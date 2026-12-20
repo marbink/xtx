@@ -5,7 +5,7 @@
 //! which makes them "opaque" for the matcher (grammar.rs). The sampler feeds the generation-prompt tokens to the grammar
 //! before the first sampled token (common/sampling.cpp prefill). Checked against the upstream oracle
 //! (tools/llama_chat_oracle_up.sh apply / mask, tools/check_q4_chat.py).
-use crate::grammar::*;
+use crate::core::chat::grammar::*;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[derive(Clone, Copy, Debug)]
 pub struct Toks4 { pub tc: u32, pub tce: u32, pub think: u32, pub think_end: u32 }
 impl Toks4 {
-    pub fn from_tokenizer(tk: &crate::tokenizer::Tokenizer) -> Result<Self> {
+    pub fn from_tokenizer(tk: &crate::core::tok::tokenizer::Tokenizer) -> Result<Self> {
         let id = |s: &str| tk.id(s).map(|i| i as u32).with_context(|| format!("token {s} missing"));
         Ok(Toks4 { tc: id("<tool_call>")?, tce: id("</tool_call>")?, think: id("<think>")?, think_end: id("</think>")? })
     }

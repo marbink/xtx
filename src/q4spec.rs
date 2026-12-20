@@ -653,7 +653,7 @@ impl<'g> Q4<'g> {
             None => DRAFT_VOCAB_DEF,
         };
         let k: usize = crate::opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0);
-        let ids = crate::opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
+        let ids = crate::opt(a, "--draft-vocab-file").map(crate::core::spec::dvocab::load_ids).transpose()?;
         if draft_prompt(a)? { self.draft_head_mixed(h, n, ids.as_deref(), k) } else { self.draft_head(h, n, ids.as_deref(), k) }
     }
 
@@ -1161,7 +1161,7 @@ pub struct Spec {
     pub nd: usize,
     /// draft count per round (Qwen3.6 Opt 7 NdPolicy; fixed nd unless --mtp-adaptive): the verify is exact for every
     /// draft count, so the policy changes only speed; deterministic (a function of this generation's acceptance)
-    pub pol: crate::ndpol::NdPolicy,
+    pub pol: crate::core::spec::ndpol::NdPolicy,
     /// compact draft head (None: the full head)
     pub dh: Option<DHead>,
     graphs: bool,
@@ -1172,7 +1172,7 @@ pub struct Spec {
     /// draft count of the last round (spec_fixup needs it)
     pub last_nd: usize,
     /// idea N1: host n-gram (prompt lookup) drafts gated against the MTP drafts (XTX_Q4_NGRAM=1); None: MTP drafts only
-    pub ng: Option<crate::ngdraft::NgDraft>,
+    pub ng: Option<crate::core::spec::ngdraft::NgDraft>,
     /// idea 7 (XTX_Q4_TCDEPTH=D): (<tool_call> id, </tool_call> id, D): rounds inside an open tool call draft D tokens (D > nd)
     pub tcd: Option<(i32, i32, usize)>,
     /// teacher-forced benchmark (spec-tf, with_teacher): address of a host-mapped buffer [truth: BMAX ints | model argmax:
@@ -1191,14 +1191,14 @@ impl Spec {
         if xcheck() { println!("XTX_CHECK=1: MTP guard mode (host validation of token / position lists and device flags every round)"); }
         let mut evs = Vec::with_capacity(BMAX);
         for _ in 0..BMAX { evs.push(h.event()?); }
-        Ok(Spec { nd, pol: crate::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, evs, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
+        Ok(Spec { nd, pol: crate::core::spec::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, evs, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
     }
     /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
     /// head) / 1.6 (compact head); from the Q6 window (plain step 6.8 ms, +2.3 ms per draft before the MTP fusions)
     pub fn with_policy(mut self, a: &[String], def: &str) -> Result<Self> {
         let compact = self.dh.is_some();
-        let mut p = crate::ndpol::NdPolicy::from_args(a, self.nd, def, compact)?;
+        let mut p = crate::core::spec::ndpol::NdPolicy::from_args(a, self.nd, def, compact)?;
         let given = |f: &str, e: &str| crate::opt(a, f).is_some() || std::env::var(e).is_ok();
         let custom = if compact { given("--mtp-cost-compact", "XTX_MTP_COST_COMPACT") || given("--mtp-cost", "XTX_MTP_COST") } else { given("--mtp-cost", "XTX_MTP_COST") };
         // Fitted to RX 7900 XTX Qwen4 round timings (MTP2 7.27/7.84 ms vs MTP3 9.06/9.76 ms at short/32k):
@@ -1206,7 +1206,7 @@ impl Spec {
         // Minimum nd = 2 (when max >= 2) so EMA never drops to 1; prior = 0.78 starts at nd=2 and promotes to 3 only
         // when conditional acceptance exceeds ~88-90%.
         if !custom { (p.c0, p.c1, p.cpos) = (3.85, if compact { 1.75 } else { 2.20 }, 0.020); }
-        if p.kind == crate::ndpol::Kind::Ema {
+        if p.kind == crate::core::spec::ndpol::Kind::Ema {
             if crate::opt(a, "--mtp-prior").is_none() { p.prior = 0.78; }
             if crate::opt(a, "--mtp-min").is_none() && self.nd >= 2 { p.min = 2; }
             p.reset();
@@ -1240,7 +1240,7 @@ impl Spec {
     }
     /// XTX_Q4_NGRAM=1 / --ngram (src/ngdraft.rs): n-gram drafts of up to D <= BMAX - 1 tokens, verified like the MTP drafts
     pub fn with_ngram(mut self, a: &[String]) -> Result<Self> {
-        self.ng = crate::ngdraft::NgDraft::from_env(a, BMAX - 1)?;
+        self.ng = crate::core::spec::ngdraft::NgDraft::from_env(a, BMAX - 1)?;
         if let Some(n) = &self.ng { println!("{}", n.describe()); }
         Ok(self)
     }

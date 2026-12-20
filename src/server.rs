@@ -14,14 +14,14 @@
 //! Opt 10: anchor snapshots (end of the system/tools message, divergence points, optional intervals) taken during the
 //! prefill, so that a request sharing only a prefix with the device sequence resumes from the longest live snapshot at or
 //! before the divergence; snapshots are keyed by their token prefix (live while the device KV holds it).
-use crate::chat;
+use crate::core::chat;
 use crate::core::gguf::{Gguf, Val};
-use crate::grammar::{GVocab, ToolGrammar};
+use crate::core::chat::grammar::{GVocab, ToolGrammar};
 use crate::core::hip::{DevBuf, Hip};
 use std::ffi::c_void;
 use crate::core::shared::spec::Sampling;
-use crate::tokenizer::Tokenizer;
-use crate::toolparse::{parse_msg, Msg, ToolsInfo};
+use crate::core::tok::tokenizer::Tokenizer;
+use crate::core::chat::toolparse::{parse_msg, Msg, ToolsInfo};
 use crate::{flag, opt};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -371,7 +371,7 @@ impl ChatSetup {
     fn parse(&self, text: &str, partial: bool) -> Msg {
         match &self.q4_prefix {
             None => parse_msg(text, self.thinking, self.info.as_ref(), partial),
-            Some(pre) => crate::toolparse::parse_fmt(&format!("{pre}{text}"), true, self.info.as_ref(), partial, &crate::toolparse::QWEN4).untext(),
+            Some(pre) => crate::core::chat::toolparse::parse_fmt(&format!("{pre}{text}"), true, self.info.as_ref(), partial, &crate::core::chat::toolparse::QWEN4).untext(),
         }
     }
 }

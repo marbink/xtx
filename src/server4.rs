@@ -200,13 +200,13 @@ fn fnv_bytes2(a: &[u8], b: &[u8]) -> u64 {
 pub(super) struct Q4PrepCtx {
     pub(super) k: Toks4,
     pub(super) gv: GVocab,
-    pub(super) protect: crate::chat::Protect,
+    pub(super) protect: crate::core::chat::Protect,
     gbnf_cache: crate::chat4::GbnfCache,
     gram_cache: Mutex<VecDeque<(u64, String, String, ToolGrammar)>>,
 }
 
 impl Q4PrepCtx {
-    pub(super) fn new(k: Toks4, gv: GVocab, protect: crate::chat::Protect) -> Self {
+    pub(super) fn new(k: Toks4, gv: GVocab, protect: crate::core::chat::Protect) -> Self {
         Self {
             k,
             gv,
@@ -277,7 +277,7 @@ pub(super) struct Engine4<'a, 'g> {
     /// this request's numbers for /stats (host integers, set by generate)
     rec: stats::GenRec,
     /// Opt 6: adaptive draft vocabulary (persisted to --draft-vocab-state / XTX_ARG_DRAFT_VOCAB_STATE)
-    dv: Option<crate::adapt::Adapt>,
+    dv: Option<crate::core::spec::adapt::Adapt>,
     dv_prompt: bool,
 }
 
@@ -821,7 +821,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
             for &t in &emit {
                 if stops.contains(&t) { finish = "stop"; break 'outer; }
                 out.push(t);
-                if r.q4text { crate::toolparse::q4_push(self.tk, &self.k, t, &mut bytes); } else { bytes.extend(self.tk.token_bytes(t)); }
+                if r.q4text { crate::core::chat::toolparse::q4_push(self.tk, &self.k, t, &mut bytes); } else { bytes.extend(self.tk.token_bytes(t)); }
                 if out.len() >= max_new { break; }
             }
             let old_len = dec.text.len();
@@ -965,7 +965,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         dv.rebuilds += 1;
         if self.log || reason != "periodic" {
             println!("draft vocab: rebuild #{}, {reason} (rank {rank_ms:.1} ms, upload {ms:.1} ms, fnv {:016x})",
-                     dv.rebuilds, crate::adapt::set_hash(&dv.set));
+                     dv.rebuilds, crate::core::spec::adapt::set_hash(&dv.set));
         }
         Ok(())
     }
@@ -987,7 +987,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
         let r = (|| -> Result<()> {
             if kind == Kind::DvReload {
                 let f = b.get("file").and_then(|v| v.as_str()).ok_or_else(|| bad("\"file\" (ranked u32 id list) is required"))?;
-                let ids = crate::dvocab::load_ids(f).map_err(|e| bad(format!("{e:#}")))?;
+                let ids = crate::core::spec::dvocab::load_ids(f).map_err(|e| bad(format!("{e:#}")))?;
                 self.dv.as_mut().unwrap().set_seed(Some((&ids, f.to_string())));
                 self.dv_rebuild("reload")?;
             } else {
@@ -1114,7 +1114,7 @@ fn process_emitted(slot: &mut ActiveSlot, new_toks: &[i32], tk: &Tokenizer, k: &
     for &t in new_toks {
         if stops.contains(&t) { eog_hit = true; break; }
         slot.out.push(t);
-        if slot.resp.req.q4text { crate::toolparse::q4_push(tk, k, t, &mut slot.bytes); } else { slot.bytes.extend(tk.token_bytes(t)); }
+        if slot.resp.req.q4text { crate::core::chat::toolparse::q4_push(tk, k, t, &mut slot.bytes); } else { slot.bytes.extend(tk.token_bytes(t)); }
         if slot.out.len() >= max_new { break; }
     }
     let old_len = slot.utf8.text.len();
@@ -1140,7 +1140,7 @@ fn process_emitted(slot: &mut ActiveSlot, new_toks: &[i32], tk: &Tokenizer, k: &
     None
 }
 
-fn check_stop_sig(dv: &mut Option<crate::adapt::Adapt>) {
+fn check_stop_sig(dv: &mut Option<crate::core::spec::adapt::Adapt>) {
     if STOP.load(Ordering::SeqCst) {
         if let Some(dv) = dv.as_mut() {
             if dv.cfg.state.is_some() {
@@ -2589,12 +2589,12 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         None => crate::q4model::DRAFT_VOCAB_DEF,
     };
     let adaptive = match argv(a, &["--draft-adaptive"]).as_deref() { None | Some("on") => true, Some("off") => false, Some(x) => bail!("--draft-adaptive {x}: on|off") };
-    let mut dv: Option<crate::adapt::Adapt> = None;
+    let mut dv: Option<crate::core::spec::adapt::Adapt> = None;
     let spec = if nd > 0 {
         let dh = if dvn > 0 && dvn < m.vocab() && adaptive {
             let fnum = |n: &str, d: f64| -> Result<f64> { Ok(argv(a, &[n]).map(|v| v.parse::<f64>()).transpose().with_context(|| n.to_string())?.unwrap_or(d)) };
-            let d = crate::adapt::Cfg::default();
-            let cfg = crate::adapt::Cfg {
+            let d = crate::core::spec::adapt::Cfg::default();
+            let cfg = crate::core::spec::adapt::Cfg {
                 n: dvn, adaptive: true,
                 halflife: fnum("--draft-halflife", d.halflife)?.max(1.0),
                 rebuild_every: fnum("--draft-rebuild-every", d.rebuild_every)?.max(1.0),
@@ -2604,8 +2604,8 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
                 save_every: fnum("--draft-state-every", d.save_every)?.max(1.0),
                 state: argv(a, &["--draft-vocab-state"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB_STATE").ok().filter(|s| !s.is_empty())),
             };
-            let seed = argv(a, &["--draft-vocab-file"]).map(|f| crate::dvocab::load_ids(&f).map(|v| (v, f))).transpose()?;
-            let mut ad = crate::adapt::Adapt::new(cfg, m.vocab(), crate::adapt::builtin_prio(&tk, m.vocab()), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
+            let seed = argv(a, &["--draft-vocab-file"]).map(|f| crate::core::spec::dvocab::load_ids(&f).map(|v| (v, f))).transpose()?;
+            let mut ad = crate::core::spec::adapt::Adapt::new(cfg, m.vocab(), crate::core::spec::adapt::builtin_prio(&tk, m.vocab()), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
             if let Some(sp_path) = ad.cfg.state.clone() {
                 match ad.load(&sp_path) {
                     Ok(true) => println!("draft vocab: state loaded from {sp_path} ({} distinct ids, {:.0} counted tokens)", ad.distinct(), ad.clock),
@@ -2623,7 +2623,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
             let bytes = dh.as_ref().map(|x| x.bytes).unwrap_or(0);
             ad.install(set, 0.0, rank_ms);
             println!("draft vocabulary: adaptive top {dvn} (prompt_mix={}, seed {}, {} priority ids), compact head {:.1} MB, half-life {} tokens, re-rank every {} gen tokens; load set fnv {:016x}",
-                     dv_prompt as u8, ad.seed_name, ad.info()["priority_ids"], bytes as f64 / 1e6, ad.cfg.halflife, ad.cfg.rebuild_every, crate::adapt::set_hash(&ad.set));
+                     dv_prompt as u8, ad.seed_name, ad.info()["priority_ids"], bytes as f64 / 1e6, ad.cfg.halflife, ad.cfg.rebuild_every, crate::core::spec::adapt::set_hash(&ad.set));
             *sh.dv.lock().unwrap() = ad.info();
             dv = Some(ad);
             dh
@@ -2678,7 +2678,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         "draft_vocab_prompt": dv_prompt, "mtp_adaptive": spec.as_ref().map(|s| s.pol.describe()),
         "kv": m.kv.describe(),
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
-    let protect = crate::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
+    let protect = crate::core::chat::Protect::new(&tk, g.get_s("tokenizer.chat_template").unwrap_or(""));
     let prep = Arc::new(Q4PrepCtx::new(k, gv, protect));
     let _ = sh.q4_prep.set(prep.clone());
     let mut e = Engine4 { m: &m, h: &h, tk: &tk, k, prep, spec, dec, ub, cur: vec![], snaps, clock: 0, eog, sh: sh.clone(), log, force_tc: false,

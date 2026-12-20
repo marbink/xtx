@@ -26,14 +26,14 @@ impl ToolsInfo {
         for t in tools {
             let Some(f) = t.get("function") else { continue };
             let Some(name) = f.get("name").and_then(|n| n.as_str()) else { continue };
-            let params = crate::grammar::param_kinds(f.get("parameters")).unwrap_or_default().into_iter()
+            let params = crate::core::chat::grammar::param_kinds(f.get("parameters")).unwrap_or_default().into_iter()
                 .map(|(n, k, r, ty)| Param { name: n, kind: match k { 0 => Kind::Str, 1 => Kind::Json, _ => Kind::Mixed }, required: r, types: ty }).collect();
             out.push(Tool { name: name.to_string(), params });
         }
         Some(ToolsInfo { tools: out, parallel })
     }
     /// Qwen4: the schemas read with the llama.cpp master JSON-schema rules (boolean schemas)
-    pub fn from_request_q4(body: &Value) -> Option<ToolsInfo> { crate::grammar::with_upstream(|| Self::from_request(body)) }
+    pub fn from_request_q4(body: &Value) -> Option<ToolsInfo> { crate::core::chat::grammar::with_upstream(|| Self::from_request(body)) }
     /// Qwen4: only the tools tool_choice allows (empty = all) are parsed
     pub fn retain(mut self, allowed: &[String]) -> Self { if !allowed.is_empty() { self.tools.retain(|t| allowed.contains(&t.name)); } self }
 }
@@ -47,7 +47,7 @@ pub const TEXT_TAGS: Fmt = Fmt { tc: "<tool_call>", tce: "</tool_call>", te: "</
 pub const QWEN4: Fmt = Fmt { tc: "\u{FDD2}", tce: "\u{FDD3}", te: "\u{FDD5}", name_nl: false };
 const Q4_THINK: &str = "\u{FDD4}";
 
-pub fn q4_push(tk: &crate::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, t: i32, b: &mut Vec<u8>) {
+pub fn q4_push(tk: &crate::core::tok::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, t: i32, b: &mut Vec<u8>) {
     let s = match t as u32 { x if x == k.tc => QWEN4.tc, x if x == k.tce => QWEN4.tce, x if x == k.think_end => QWEN4.te, x if x == k.think => Q4_THINK, _ => "" };
     if s.is_empty() { b.extend(tk.token_bytes(t)); } else { b.extend(s.as_bytes()); }
 }
@@ -251,7 +251,7 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     use crate::opt;
     use anyhow::Context;
     let g = crate::core::gguf::Gguf::open(opt(a, "--model").context("--model")?)?;
-    let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
     let body: Value = serde_json::from_str(&std::fs::read_to_string(opt(a, "--body").context("--body")?)?)?;
     let text = std::fs::read_to_string(opt(a, "--text").context("--text")?)?;
     if crate::flag(a, "--q4") {
@@ -278,7 +278,7 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     let info = ToolsInfo::from_request(&body);
-    let prompt = crate::chat::render(&body, true)?;
+    let prompt = crate::core::chat::render(&body, true)?;
     let thinking = prompt.ends_with("<think>\n");
     let ids = tk.encode(&text, true);
     let mut bytes = vec![];

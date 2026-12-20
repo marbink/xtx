@@ -1,7 +1,7 @@
 //! Tier 0: n-gram / suffix drafter (ngdraft.rs) against a brute-force reference on random token streams (small
 //! alphabets, so matches are frequent), grown one token at a time and edited (rebuild path).
 use super::util::Rng;
-use crate::ngdraft::{NgCost, NgDraft};
+use crate::core::spec::ngdraft::{NgCost, NgDraft};
 
 /// the plain prompt-lookup rule: for k = kmax..kmin, the most recent earlier occurrence of the last k tokens of ctx
 /// (ending at most at len - 2); the proposal = up to d tokens after it

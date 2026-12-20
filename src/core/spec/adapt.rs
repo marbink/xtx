@@ -14,8 +14,8 @@
 //! written atomically (tmp + rename). No text or token sequence is stored or logged.
 //!
 //! `xtx draft-vocab-sim`: offline simulation of the same code on token streams (convergence, defaults); see sim().
-use crate::chat;
-use crate::tokenizer::Tokenizer;
+use crate::core::chat;
+use crate::core::tok::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -89,7 +89,7 @@ pub struct Adapt {
 /// strings whose tokens are always in the draft vocabulary (as Opt 5)
 pub fn builtin_prio(tk: &Tokenizer, vocab: usize) -> Vec<u32> {
     let mut v: Vec<i32> = (0..vocab as i32).filter(|&i| tk.is_special(i)).collect();
-    for s in crate::dvocab::PRIO_TEXT { v.extend(tk.encode(s, true)); }
+    for s in crate::core::spec::dvocab::PRIO_TEXT { v.extend(tk.encode(s, true)); }
     // one tool-call conversation through the chat template (template / tool-call framing tokens)
     let body = json!({"messages": [
         {"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "List the files."},
@@ -296,7 +296,7 @@ pub fn export_cmd(a: &[String], path: &str) -> Result<()> {
     let prior: f64 = opt(a, "--draft-prior").map(|v| v.parse()).transpose()?.unwrap_or(d.prior);
     let state = opt(a, "--state").context("--state FILE")?;
     let out = opt(a, "--out").context("--out IDS.bin")?;
-    let seed = opt(a, "--draft-vocab-file").map(|f| crate::dvocab::load_ids(f).map(|v| (v, f.to_string()))).transpose()?;
+    let seed = opt(a, "--draft-vocab-file").map(|f| crate::core::spec::dvocab::load_ids(f).map(|v| (v, f.to_string()))).transpose()?;
     let cfg = Cfg { n, prior, ..d };
     let mut ad = Adapt::new(cfg, vocab, builtin_prio(&tk, vocab), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
     if !ad.load(state)? { bail!("{state}: no such state file"); }
@@ -333,13 +333,13 @@ fn src_reqs(tk: &Tokenizer, spec: &str, block: usize) -> Result<Vec<Req>> {
         }
         "json" => {
             let mut o = vec![];
-            crate::dvocab::ids_of_json(&serde_json::from_str(&std::fs::read_to_string(p)?)?, &mut o);
+            crate::core::spec::dvocab::ids_of_json(&serde_json::from_str(&std::fs::read_to_string(p)?)?, &mut o);
             o.into_iter().map(|g| Req { prompt: vec![], gen: g }).collect()
         }
         // chat cases: prompt = the rendered conversation before the target, gen = the assistant target
         "cases" => {
             let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(p)?)?;
-            let tg = crate::dvocab::case_targets(tk, p)?;
+            let tg = crate::core::spec::dvocab::case_targets(tk, p)?;
             cases.iter().zip(tg).map(|(c, g)| {
                 let mut pre = c.clone();
                 let m = c["messages"].as_array().unwrap();
@@ -349,7 +349,7 @@ fn src_reqs(tk: &Tokenizer, spec: &str, block: usize) -> Result<Vec<Req>> {
         }
         // text files by path: blocks of `block` tokens, the last quarter = generation, the rest = prompt
         "text" => {
-            let toks = crate::dvocab::file_tokens(tk, &p.replace('+', ","))?;
+            let toks = crate::core::spec::dvocab::file_tokens(tk, &p.replace('+', ","))?;
             toks.chunks(block).filter(|b| b.len() == block).map(|b| Req { prompt: b[..block * 3 / 4].to_vec(), gen: b[block * 3 / 4..].to_vec() }).collect()
         }
         k => bail!("unknown source kind {k}"),
@@ -379,7 +379,7 @@ pub fn sim(a: &[String], path: &str) -> Result<()> {
         println!("source {name}: learn {} requests ({gl} generated, {pl} prompt tokens), eval {} requests ({ge} generated)", l.len(), e.len());
         srcs.push((name.to_string(), l, e));
     }
-    let seed_ids = opt(a, "--seed-file").map(crate::dvocab::load_ids).transpose()?;
+    let seed_ids = opt(a, "--seed-file").map(crate::core::spec::dvocab::load_ids).transpose()?;
     let prio = builtin_prio(&tk, vocab);
     println!("priority ids: {}", prio.len());
     // learning stream

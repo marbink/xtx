@@ -3,7 +3,7 @@
 //! keys of every response kind (chat stream / non-stream, OpenAI text, llama-server native), as clients parse them.
 //! Included from server.rs (#[cfg(test)] #[path] mod) because the types under test are private to that module.
 use super::*;
-use crate::toolparse::ToolsInfo;
+use crate::core::chat::toolparse::ToolsInfo;
 use std::sync::mpsc::channel;
 
 fn defaults() -> Sampling { Sampling { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, rep: 1.0, freq: 0.0, pres: 0.0, last_n: 64, seed: 1 } }

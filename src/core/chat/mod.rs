@@ -9,6 +9,8 @@
 //!     then "<|im_start|>assistant\n<think>\n" + reasoning [+ "\n</think>\n\n" + content].
 //! Supported content: strings, typed parts with text/image/video, null. Checked against llama-server
 //! /apply-template by tools/check_chat.py. Input = the OpenAI-style request body {messages, tools, chat_template_kwargs}.
+pub mod grammar;
+pub mod toolparse;
 use anyhow::{bail, Result};
 use serde_json::Value;
 
@@ -205,7 +207,7 @@ pub struct Protect { pub all: Vec<String>, pub ctrl: Vec<String> }
 impl Protect {
     /// server_tool_text_protected: CONTROL / UNKNOWN token texts, plus USER_DEFINED ones the template uses (all);
     /// CONTROL / UNKNOWN only (ctrl). Whitespace-only texts skipped; longest first, then lexicographic.
-    pub fn new(tk: &crate::tokenizer::Tokenizer, template: &str) -> Self {
+    pub fn new(tk: &crate::core::tok::tokenizer::Tokenizer, template: &str) -> Self {
         let mut all = vec![]; let mut ctrl = vec![];
         for (i, t) in tk.tokens.iter().enumerate() {
             let ty = tk.types[i];
@@ -243,7 +245,7 @@ impl Protect {
         }
     }
     /// tool_text_tokenize: the marked prompt -> ids (marked strings as ordinary text, cut after their first character)
-    pub fn encode(&self, tk: &crate::tokenizer::Tokenizer, prompt: &str) -> Vec<i32> {
+    pub fn encode(&self, tk: &crate::core::tok::tokenizer::Tokenizer, prompt: &str) -> Vec<i32> {
         let mut out = vec![];
         let mut rest = prompt;
         while let Some(o) = rest.find(MARK_OPEN) {

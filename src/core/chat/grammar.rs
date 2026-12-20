@@ -1472,7 +1472,7 @@ pub fn cmd(a: &[String]) -> Result<()> {
         return Ok(());
     }
     let g = crate::core::gguf::Gguf::open(&a[2])?;
-    let tk = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
     let v = GVocab::new(tk.pieces(), &tk.eog_ids());
     if let Some(f) = opt(a, "--pieces") {
         let txt = std::fs::read_to_string(f)?;

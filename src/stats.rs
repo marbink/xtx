@@ -383,7 +383,7 @@ pub fn switches() -> Value {
     eff.push(("XTX_Q4_IC", onoff("XTX_Q4_IC")));
     // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
     eff.push(("XTX_Q4_NGRAM", (if env("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true) { "on" } else { "off" }.to_string(), "on")));
-    eff.push(("XTX_Q4_SUFFIX", flag_s(crate::ngdraft::suffix_on())));
+    eff.push(("XTX_Q4_SUFFIX", flag_s(crate::core::spec::ngdraft::suffix_on())));
     eff.push(("XTX_Q4_SUFFIX_MINEXT", (env("XTX_Q4_SUFFIX_MINEXT").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).to_string(), "8")));
     // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
     eff.push(("XTX_GDN_CHUNK", (if env("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) {

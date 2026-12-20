@@ -5,7 +5,7 @@
 use crate::core::gguf::Gguf;
 use crate::core::hip::Hip;
 use crate::q4model::{Decoder, Q4, HD};
-use crate::tokenizer::Tokenizer;
+use crate::core::tok::tokenizer::Tokenizer;
 use crate::{flag, opt, prof};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
@@ -273,7 +273,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let mtps = mtp_list(a)?;
     // --draft-variants V1,V2,..: V = N[@K] (draft vocabulary N, 0 = full head; K full-head draft steps), each measured
     // with its own Spec (compact head + round graphs) on the same prompt; default: one variant from the DRAFT flags
-    let dfile = opt(a, "--draft-vocab-file").map(crate::dvocab::load_ids).transpose()?;
+    let dfile = opt(a, "--draft-vocab-file").map(crate::core::spec::dvocab::load_ids).transpose()?;
     // V = [p]N[@K]: p = prompt-mixed head (13.6); without --draft-variants: --draft-vocab-prompt (default on)
     let variants: Vec<(bool, usize, usize)> = match opt(a, "--draft-variants") {
         Some(v) => v.split(',').map(|x| {
