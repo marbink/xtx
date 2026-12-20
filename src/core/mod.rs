@@ -3,6 +3,7 @@
 //! host speculative-decoding policies and shared policy helpers. Some files still hold Qwen4 parts
 //! (mixed modules: prefill, kvpool, shared); later phases move them to src/models/.
 pub mod chat;
+pub mod engine;
 pub mod gguf;
 pub mod hip;
 pub mod kvpool;
