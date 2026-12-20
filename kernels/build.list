@@ -7,7 +7,9 @@
 #   section 3.3). If a new file must mix kernels with different flags, split it.
 # - "#" starts a comment. Do not put spaces around "|".
 q4|kernels/models/qwen4/q4.hip|
-prefill|kernels/models/qwen4/prefill.hip|-mllvm -amdgpu-use-amdgpu-trackers
+gemm|kernels/core/gemm.hip|-mllvm -amdgpu-use-amdgpu-trackers
+attn_q4|kernels/models/qwen4/attn_q4.hip|-mllvm -amdgpu-use-amdgpu-trackers
+prefill_q4|kernels/models/qwen4/prefill_q4.hip|-mllvm -amdgpu-use-amdgpu-trackers
 big4|kernels/models/qwen4/big4.hip|-mllvm -amdgpu-use-amdgpu-trackers
 paged|kernels/models/qwen4/paged.hip|-mllvm -amdgpu-use-amdgpu-trackers
 gemv|kernels/core/gemv.hip|

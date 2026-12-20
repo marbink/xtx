@@ -1,5 +1,6 @@
-//! Batched kernels (kernels/prefill.hip): WMMA GEMM for quantised weights, f32 GEMM for F32/BF16 weights,
-//! flash attention (prefill + decode), and the batched elementwise / MoE grouping / Gated DeltaNet kernels.
+//! Batched kernels in three code objects: kernels/gemm.hsaco (core/gemm.hip: WMMA GEMM for quantised weights, f32 GEMM for
+//! F32/BF16 weights, int8 GEMM), kernels/attn_q4.hsaco (models/qwen4/attn_q4.hip: flash attention, prefill + decode) and
+//! kernels/prefill_q4.hsaco (models/qwen4/prefill_q4.hip: batched elementwise, MoE grouping, Gated DeltaNet, hc mixer).
 use crate::core::opts::opts;
 use crate::core::gguf::QType;
 use crate::core::hip::{Args, Hip, Kernel, Module};
@@ -12,7 +13,8 @@ pub type Pf = (*mut c_void, i64, u32);
 pub const PF_NONE: Pf = (std::ptr::null_mut(), 0, 0);
 
 pub struct PK {
-    _m: Module,
+    /// the code objects (gemm, attn_q4, prefill_q4); they must stay loaded while the kernels are used
+    _m: (Module, Module, Module),
     gemm: HashMap<(QType, u32), Kernel>,
     /// gemm_*_sw: gate/up GEMM + swiglu epilogue (XTX_Q4_SWIGLU_EPI)
     gemm_sw: HashMap<(QType, u32), Kernel>,
@@ -189,7 +191,11 @@ impl PK {
     /// as load_fd; pipe: Some(m) = gemm_pl_impl kernels with mask m (m = 0: the split baseline) for PL_TYPES, Some(u32::MAX) =
     /// none, None = from XTX_Q4_GEMM_PIPE / XTX_GEMM_PROBE
     pub fn load_cfg(h: &Hip, fd: Option<bool>, pipe: Option<u32>) -> Result<Self> {
-        let m = h.load_module(&std::fs::read("kernels/prefill.hsaco").context("kernels/prefill.hsaco (run ./build.sh)")?)?;
+        let load = |stem: &str| -> Result<Module> {
+            let path = format!("kernels/{stem}.hsaco");
+            h.load_module(&std::fs::read(&path).with_context(|| format!("{path} (run ./build.sh)"))?)
+        };
+        let (mg, ma, mp) = (load("gemm")?, load("attn_q4")?, load("prefill_q4")?);
         let (mut gemm, mut gemm_sw, mut gemm_h) = (HashMap::new(), HashMap::new(), HashMap::new());
         // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
         // current one (registers double buffered); same arithmetic, same results
@@ -209,38 +215,40 @@ impl PK {
                     None => (format!("gemm_{kn}_m{bm}{pf}{fds}"), format!("gemm_{kn}_m{bm}{pf}_sw{fds}")),
                 };
                 let g = match probe { Some(c) if bm == 128 => format!("gemm_{kn}_m128_fd_x{c}"), _ => g };
-                gemm.insert((q, bm), h.kernel(&m, &g)?);
-                gemm_sw.insert((q, bm), h.kernel(&m, &gs)?);
+                gemm.insert((q, bm), h.kernel(&mg, &g)?);
+                gemm_sw.insert((q, bm), h.kernel(&mg, &gs)?);
             }
             // XTX_Q4_F16EPI: f16-output kernels exist for the default configuration (fast dequantisation + pipelining mask 1)
             if pl == Some(1) && probe.is_none() {
-                for bm in [64u32, 128] { gemm_h.insert((q, bm), h.kernel(&m, &format!("gemm_{}_m{bm}_fd_pl1_h", q.kname().unwrap()))?); }
+                for bm in [64u32, 128] { gemm_h.insert((q, bm), h.kernel(&mg, &format!("gemm_{}_m{bm}_fd_pl1_h", q.kname().unwrap()))?); }
             }
             // the 256-row tile with 64 x 64 wave tiles (plain GEMM; masks 1, 3, 11): used by PK::gemm, see gemm_bm256
-            if let Some(v @ (1 | 3 | 11)) = pl { gemm.insert((q, 256), h.kernel(&m, &format!("gemm_{}_m256_fd_pl{v}", q.kname().unwrap()))?); }
+            if let Some(v @ (1 | 3 | 11)) = pl { gemm.insert((q, 256), h.kernel(&mg, &format!("gemm_{}_m256_fd_pl{v}", q.kname().unwrap()))?); }
         }
         let mut gemmf = HashMap::new();
-        gemmf.insert(QType::F32, h.kernel(&m, "gemmf_f32")?);
-        gemmf.insert(QType::BF16, h.kernel(&m, "gemmf_bf16")?);
-        gemmf.insert(QType::F16, h.kernel(&m, "gemmf_f16")?);
+        gemmf.insert(QType::F32, h.kernel(&mg, "gemmf_f32")?);
+        gemmf.insert(QType::BF16, h.kernel(&mg, "gemmf_bf16")?);
+        gemmf.insert(QType::F16, h.kernel(&mg, "gemmf_f16")?);
         let mut gemmw = HashMap::new();
-        gemmw.insert(QType::F32, h.kernel(&m, "gemmw_f32")?);
-        gemmw.insert(QType::BF16, h.kernel(&m, "gemmw_bf16")?);
-        let k = |n: &str| h.kernel(&m, n);
+        gemmw.insert(QType::F32, h.kernel(&mg, "gemmw_f32")?);
+        gemmw.insert(QType::BF16, h.kernel(&mg, "gemmw_bf16")?);
+        let ka = |n: &str| h.kernel(&ma, n);
+        let kp = |n: &str| h.kernel(&mp, n);
+        let kg = |n: &str| h.kernel(&mg, n);
         let (mut fattn, mut fattn_t, mut fdq, mut fdw, mut fdx) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         for tag in ["hh", "qh", "hq", "qq"] {
-            fattn.insert(tag, k(&format!("fattn_{tag}"))?);
-            fattn_t.insert(tag, k(&format!("fattn_{tag}_t"))?);
-            if tag == "hh" { fattn.insert("chunk", k("fattn_chunk")?); fattn_t.insert("chunk", k("fattn_chunk_t")?); }
-            fdw.insert(tag, k(&format!("fdw_{tag}"))?);
-            fdx.insert(tag, k(&format!("fdx_{tag}"))?);
-            for nt in 1..=5 { fdq.insert((tag, nt), k(&format!("fdq_{tag}_{nt}"))?); }
+            fattn.insert(tag, ka(&format!("fattn_{tag}"))?);
+            fattn_t.insert(tag, ka(&format!("fattn_{tag}_t"))?);
+            if tag == "hh" { fattn.insert("chunk", ka("fattn_chunk")?); fattn_t.insert("chunk", ka("fattn_chunk_t")?); }
+            fdw.insert(tag, ka(&format!("fdw_{tag}"))?);
+            fdx.insert(tag, ka(&format!("fdx_{tag}"))?);
+            for nt in 1..=5 { fdq.insert((tag, nt), ka(&format!("fdq_{tag}_{nt}"))?); }
         }
         // q4 V caches (OPT-14b): prefill, QSA and the default decode attention (fdx) only; no fdq / fdw variants
         for tag in ["hp", "qp"] {
-            fattn.insert(tag, k(&format!("fattn_{tag}"))?);
-            fattn_t.insert(tag, k(&format!("fattn_{tag}_t"))?);
-            fdx.insert(tag, k(&format!("fdx_{tag}"))?);
+            fattn.insert(tag, ka(&format!("fattn_{tag}"))?);
+            fattn_t.insert(tag, ka(&format!("fattn_{tag}_t"))?);
+            fdx.insert(tag, ka(&format!("fdx_{tag}"))?);
         }
         let mut fattn_qsa = HashMap::new();
         let mut fdxs_sel = HashMap::new();
@@ -253,22 +261,22 @@ impl PK {
                 ("hh", Some("3")) => "fattn_qsa_ptfr".to_string(), ("hh", _) => "fattn_qsa_pt".to_string(),
                 _ => format!("fattn_qsa{sfx}"),
             };
-            fattn_qsa.insert(tag, (k(&hot)?, k(&format!("fattn_qsa_t{sfx}"))?));
-            fdxs_sel.insert(tag, k(&format!("fdxs_sel_{tag}"))?);
+            fattn_qsa.insert(tag, (ka(&hot)?, ka(&format!("fattn_qsa_t{sfx}"))?));
+            fdxs_sel.insert(tag, ka(&format!("fdxs_sel_{tag}"))?);
         }
         Ok(Self {
             fattn_qsa, fdxs_sel,
-            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: opts().dec_attn.clone(), merge: k("attn_merge2")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, prep_b: k("attn_prep_b")?,
-            swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
-            scan: k("moe_scan")?, scatter: k("moe_scatter")?, ring: k("gdn_ring_b")?, gpre: k("gdn_pre_b")?,
-            gscan: k("gdn_scan_b")?, gscan_c: k("gdn_scan_c")?,
+            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: opts().dec_attn.clone(), merge: ka("attn_merge2")?, fdxs: ka("fdxs_hh")?, merge_bs: ka("attn_merge_bs")?, prep_b: ka("attn_prep_b")?,
+            swiglu: kp("swiglu_b")?, q4_up_mix: kp("q4b_up_mix")?, route: kp("moe_route_b")?, count: kp("moe_count")?,
+            scan: kp("moe_scan")?, scatter: kp("moe_scatter")?, ring: kp("gdn_ring_b")?, gpre: kp("gdn_pre_b")?,
+            gscan: kp("gdn_scan_b")?, gscan_c: kp("gdn_scan_c")?,
             gdn_chunk_min: if opts().gdn_chunk { opts().gdn_chunk_min } else { usize::MAX },
-            q8x_quant: k("q8x_quant")?,
+            q8x_quant: kg("q8x_quant")?,
             gemm_i8: [((64, false), "gemm_q8_0_m64_i8"), ((128, false), "gemm_q8_0_m128_i8"), ((64, true), "gemm_q8_0_m64_sw_i8"), ((128, true), "gemm_q8_0_m128_sw_i8")]
-                .iter().map(|(key, n)| Ok((*key, k(n)?))).collect::<Result<HashMap<_, _>>>()?,
-            gemm_h, gpre_h: k("gdn_pre_b_h")?, ring_h: k("gdn_ring_b_h")?, gdn_out_h: k("q4b_gdn_out_h")?, mix4_h: k("q4b_mix4_h")?,
-            hc_pre4w_h: k("q4b_hc_pre4w_h")?,
-            _m: m,
+                .iter().map(|(key, n)| Ok((*key, kg(n)?))).collect::<Result<HashMap<_, _>>>()?,
+            gemm_h, gpre_h: kp("gdn_pre_b_h")?, ring_h: kp("gdn_ring_b_h")?, gdn_out_h: kp("q4b_gdn_out_h")?, mix4_h: kp("q4b_mix4_h")?,
+            hc_pre4w_h: kp("q4b_hc_pre4w_h")?,
+            _m: (mg, ma, mp),
         })
     }
 

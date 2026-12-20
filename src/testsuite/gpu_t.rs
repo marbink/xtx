@@ -37,7 +37,7 @@ static GPU_LOCK: Mutex<()> = Mutex::new(());
 struct G { h: Hip }
 impl G {
     fn new() -> G {
-        for f in ["kernels/dequant.hsaco", "kernels/gemv.hsaco", "kernels/prefill.hsaco", "kernels/q4.hsaco"] {
+        for f in ["kernels/dequant.hsaco", "kernels/gemv.hsaco", "kernels/gemm.hsaco", "kernels/attn_q4.hsaco", "kernels/prefill_q4.hsaco", "kernels/q4.hsaco"] {
             assert!(std::path::Path::new(f).exists(), "{f} missing: build the kernels first (./build.sh)");
         }
         let h = Hip::new().expect("HIP init failed (no GPU / no ROCm runtime?)");
