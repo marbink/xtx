@@ -231,7 +231,7 @@ XTX_FOR_FLOAT_TYPES(GEMVF_KERNELS)
 GEMVF_KERNELS(f16, T_F16)
 
 
-// ---------------------------------------------------------------- batched dense GEMV (MTP verify, NB = 2..5 tokens; 5: Opt 7)
+// ---------------------------------------------------------------- batched dense GEMV (speculative verify, NB = 2..5 tokens; 5: Opt 7)
 // Same lane/unit mapping, accumulation order and row reduction as gemv_q8_impl, so the result for every token is
 // bit-identical to the batch-1 kernel of the same (T, TPR); the weight unit is loaded once and dotted with the NB
 // activation vectors (token b: xq + b*xtok, xd + b*xtok/32, y + b*ytok).
@@ -295,7 +295,7 @@ GEMVB8(q8_0, T_Q8_0, 16, 2, 1)
 GEMVB8(q8_0, T_Q8_0, 32, 4, 2)
 GEMVB(q8_0, T_Q8_0, 16, 4, 2)
 GEMVB(q8_0, T_Q8_0, 8, 4, 2)
-// Qwen4 types at their src/qk.rs default configurations (MTP verify batches, up to BMAX=8)
+// types at their host default configurations (verify batches, up to BMAX=8)
 GEMVB8(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)
 GEMVB8(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
 GEMVB8(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
@@ -335,15 +335,15 @@ static __device__ __forceinline__ void gemv_fused_impl(
 #define GEMVFU8(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) GEMVFU(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW) \
     GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) \
     GEMVFU_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8)
-// combinations of src/qk.rs default_cfg that occur in Qwen3.6 (routed gate/up + shared gate/up, routed down + shared down)
+// combinations of src/qk.rs default_cfg that occur in the MoE models (routed gate/up + shared gate/up, routed down + shared down)
 GEMVFU(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFU(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFU(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFU(iq3_s_x2, T_IQ3_S_X2, 8, 1, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFU(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFU(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
-// Qwen4 shared expert (Q8_0): down K = 512 runs at NW = 4 inside the routed kernel's workgroup (its stand-alone config is
-// (16, 2, 1)); the per-row work depends only on TPR / UNR, so the rows are those of gemv_q8_0_t16_w2_u1 (src/qk.rs, XTX_Q4_MOEFUSE=1)
+// shared expert (Q8_0): down K = 512 runs at NW = 4 inside the routed kernel's workgroup (its stand-alone config is
+// (16, 2, 1)); the per-row work depends only on TPR / UNR, so the rows are those of gemv_q8_0_t16_w2_u1 (src/core/quant/gemv.rs, MoE fuse switch)
 GEMVFU8(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)
 GEMVFU8(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
 GEMVFU8(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
@@ -428,7 +428,7 @@ GEMVD(iq3_s_x2, T_IQ3_S_X2, 8, 4, 1)
 GEMVD(iq4_xs, T_IQ4_XS, 16, 4, 2)
 GEMVD(q2_k_x4, T_Q2_K_X4, 16, 4, 1)
 GEMVD(q3_k_x4, T_Q3_K_X4, 4, 4, 1)
-GEMVD(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)     // Qwen4 routed experts (MTP verify)
+GEMVD(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 4, 1)     // routed experts (verify)
 GEMVD(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
 GEMVD(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
 // fused with the shared-expert GEMV over NB tokens (as gemvfu, Opt 1): routed part deduplicated
@@ -465,7 +465,7 @@ GEMVFD(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFD(iq3_s_x2, T_IQ3_S_X2, 8, 1, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(iq4_xs, T_IQ4_XS, 16, 2, q6_k, T_Q6_K, 16, 1, 4)
 GEMVFD(q3_k_x4, T_Q3_K_X4, 4, 1, q6_k, T_Q6_K, 16, 1, 4)
-GEMVFD8(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)     // Qwen4 down + shared Q8_0 (see GEMVFU)
+GEMVFD8(iq3_s_x2, T_IQ3_S_X2, 8, 1, q8_0, T_Q8_0, 16, 1, 4)     // down + shared Q8_0 (see GEMVFU)
 GEMVFD8(q4_k_x4, T_Q4_K_X4, 4, 1, q8_0, T_Q8_0, 16, 1, 4)
 GEMVFD8(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 16, 1, 4)
 
@@ -575,11 +575,11 @@ static __device__ __forceinline__ void gemv_fused_act_impl(
     GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) \
     GEMVFA_ONE(u, false, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 6) \
     GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 7) GEMVFA_ONE(d, true, nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, 8)
-// the gate/up combinations (routed K = 2048, shared Q6_K gate+up)
+// the gate/up combinations (routed K as the model, shared Q6_K gate+up)
 GEMVFA(iq2_s_x2, T_IQ2_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFA(iq3_s_x2, T_IQ3_S_X2, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
 GEMVFA(q2_k_x4, T_Q2_K_X4, 16, 1, q6_k, T_Q6_K, 32, 2, 4)
-// Qwen4 gate/up (routed K = 2048) + shared Q8_0 gate/up (default config (32, 4, 2))
+// gate/up (routed) + shared Q8_0 gate/up (default config (32, 4, 2))
 GEMVFA8(iq3_xxs_x2, T_IQ3_XXS_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)
 GEMVFA8(iq4_xs, T_IQ4_XS, 16, 2, q8_0, T_Q8_0, 32, 2, 4)
 GEMVFA8(iq3_s_x2, T_IQ3_S_X2, 16, 1, q8_0, T_Q8_0, 32, 2, 4)

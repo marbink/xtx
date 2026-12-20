@@ -20,14 +20,14 @@
 // multiplied by the orthonormal Walsh-Hadamard matrix H_256 (whole head) when K is q8_0, V by H_64 per 64 dims when V is
 // q8_0 and the attention output by H_64 again (H^2 = I) before the output gate.
 #define QLD 264
-// Pool-contiguous 4-key K / V cache layout: 1024 elements per 4-key pool (f16: 2048 B, q8: 1024 B),
-// eliminating 4x V-tile and 16x V-scale HBM bandwidth amplification under QSA sparse pool selection.
+// Pool-contiguous 4-key K / V cache layout: 1024 elements per 4-key pool (f16: 2 KiB, q8: 1 KiB),
+// eliminating 4x V-tile and 16x V-scale HBM bandwidth amplification under sparse pool selection.
 static __device__ __forceinline__ long long k_off(int j, int d) { return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((j & 3) << 4) + (d & 15); }
 static __device__ __forceinline__ long long v_off(int j, int d) { return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((d & 15) << 2) + (j & 3); }
 static __device__ __forceinline__ long long v_sc_off(int j, int d) { return ((long long)(j >> 2) << 5) + ((d >> 5) << 2) + (j & 3); }
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 // 4 signed int8 (one dword) -> two half2 (exact): (q ^ 0x80) = q + 128 is placed in the mantissa of 1024.0 (0x6400),
-// then 1152 is subtracted (all values are integers <= 2048: exact in f16)
+// then 1152 is subtracted (all values are integers <= 2^11: exact in f16)
 static __device__ __forceinline__ void i8x4_to_h(uint32_t x, h2 & a, h2 & b) {
     const uint32_t y = x ^ 0x80808080u;
     const uint32_t lo = __builtin_amdgcn_perm(0x64646464u, y, 0x04010400u);   // bytes [y0, 0x64, y1, 0x64]
@@ -104,7 +104,7 @@ static __device__ __forceinline__ h16x16 frag_v(const uint8_t * vc, int ctx, int
         return frag_mine(make_uint4(pa.x, pa.y, pb.x, pb.y), hi);
     }
 }
-// FR: f16 caches read with full-row loads (XTX_Q4_FATTN_PT bit 1)
+// FR: f16 caches read with full-row loads (host switch, hot-pass variant)
 template <bool Q8, bool FR>
 static __device__ __forceinline__ h16x16 frag_k2(const uint8_t * kc, int ctx, int kt, int dt, int col, int hi) {
     if constexpr (FR && !Q8) return frag_x16f((const _Float16 *) kc + ((long long)(kt * 4 + (col >> 2)) << 10) + (dt << 6) + ((col & 3) << 4));
@@ -137,9 +137,9 @@ static __device__ __forceinline__ int fa_span(int total, int nsplit) {
 // Outputs per split: po[((sp*T + t)*16 + h)*256 + d] (unnormalised), pml[..*2] = (max, sum).
 // Keys are processed in blocks of 64; ctx must be a multiple of 64 (keys past the end are masked).
 // one 64-key block of fattn_impl (QK^T, mask, online softmax, PV); MASKED: the Opt 10 per-token V masking (see there)
-// QSA (Qwen4 prefill): qm = per-token pool bitmask row of the lane's token (null: none); keys of unselected complete pools
+// Pool mask (sparse prefill): qm = per-token pool bitmask row of the lane's token (null: none); keys of unselected complete pools
 // (pool j / 4 < nvis = (pcol + 1) / 4 with its bit clear) are masked like keys past the position
-static __device__ __forceinline__ bool qsa_keep(const unsigned * __restrict__ qm, int pcol, int j) {
+static __device__ __forceinline__ bool pool_keep(const unsigned * __restrict__ qm, int pcol, int j) {
     const int g = j >> 2;
     return g >= ((pcol + 1) >> 2) || ((qm[g >> 5] >> (g & 31)) & 1u);
 }
@@ -159,7 +159,7 @@ static __device__ __forceinline__ void fa_block(const int jb, const _Float16 * _
                     s[pt] = wmma(a, b, s[pt]);
                 }
             }
-            // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi); QM: qsa_keep from the
+            // mask + online softmax (column = lane's query; rows = keys jb + pt*16 + 2v + hi); QM: pool_keep from the
             // block's 16 pool bits (jb % 64 == 0: one mask word; pool of key j = jb / 4 + 4 pt + v / 2)
             const int tailp = (pcol + 1) >> 2;
             const unsigned bits = QM ? (qm[(jb >> 2) >> 5] >> ((jb >> 2) & 31)) & 0xffffu : 0u;
@@ -240,7 +240,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
         int nsplit, float * __restrict__ po, float * __restrict__ pml, int jlo, int jhi, int cont, float * __restrict__ plh,
         const unsigned * __restrict__ qmask = nullptr, int qnw = 0) {
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    // QM (QSA prefill): the workgroups are launched from the last token tile to the first (the tiles with the most keys first), so
+    // QM (sparse prefill): the workgroups are launched from the last token tile to the first (the tiles with the most keys first), so
     // the short tiles fill the tail; which workgroup computes which tile does not change any arithmetic
     const int bx = QM ? (int) gridDim.x - 1 - (int) blockIdx.x : (int) blockIdx.x;
     const int ct = bx * cw + w % cw, sp = blockIdx.z * (4 / cw) + w / cw, kv = blockIdx.y;
@@ -347,7 +347,7 @@ static __device__ __forceinline__ void fattn_impl(const _Float16 * __restrict__ 
             for (int v = 0; v < 8; ++v) {
                 const int j = jb + pt * 16 + 2 * v + hi;
                 if (j > pcol || j >= j1) s[pt][v] = -INFINITY;
-                // qsa_keep from the block's 16 pool bits (g - g0 = 4 pt + v / 2 < 16: the same mask word, no load per key)
+                // pool_keep from the block's 16 pool bits (g - g0 = 4 pt + v / 2 < 16: the same mask word, no load per key)
                 if constexpr (QM) { if (j <= pcol && !((j >> 2) >= tailp || ((bits >> (4 * pt + v / 2)) & 1u))) s[pt][v] = -INFINITY; }
                 mx = fmaxf(mx, s[pt][v]);
             }
@@ -563,13 +563,13 @@ static __device__ __forceinline__ void fdw_impl(const _Float16 * __restrict__ q,
 // w accumulates O for the dim tiles 4w..4w+3 over pt = 0..3 in order (its V fragments loaded at block start). Tiles past
 // the token's position are skipped (their scores are -inf in fdw_impl, their V operand all zero: o + 0 = o, and the merge
 // cannot see a sign-of-zero difference since it sums onto +0). Same outputs (po, pml) bit for bit; grid (T, 2, nsplit).
-// TS (MTP verify over per-token QSA scratch caches, docs/QWEN4.md 22): token tok reads the caches kc + tok kts / vc + tok vts
+// TS (verify over per-token scratch caches): token tok reads the caches kc + tok kts / vc + tok vts
 // (bytes) at position posp[tok * pst]; everything else as TS = false.
-// SEL (MTP verify without the gather launch): token tok reads the ORIGINAL caches (kc / vc of the layer, head strides hsk / hsv)
+// SEL (verify without the gather launch): token tok reads the ORIGINAL caches (kc / vc of the layer, head strides hsk / hsv)
 // through its selection list sel + tok sels (sel[0] = group count, groups from sel[2]): compact key j lives in cell
-// 4 sel[2 + j / 4] + j % 4, i.e. the cell q4v_kv_gather16 copies to scratch cell j (groups past the list read group 0: those
+// 4 sel[2 + j / 4] + j % 4, i.e. the cell the gather kernel copies to scratch cell j (groups past the list read group 0: those
 // keys lie past the token's position and are masked like the stale scratch cells; positions posp[tok pst] as TS).
-// Workgroups with blockIdx.x >= T (XTX_Q4_ATTPF; launched only when pf is set): read the weights [pf, pf + 16 pf16) of
+// Workgroups with blockIdx.x >= T (weight prefetch; launched only when pf is set): read the weights [pf, pf + 16 pf16) of
 // the GEMV that follows the attention (attn_output) once, so that it finds them in the Infinity Cache; they write nothing.
 static __device__ __forceinline__ void fdx_pf(const uint4 * __restrict__ pf, long long pf16, int T, float * __restrict__ sink) {
     const long long wg = ((long long) (blockIdx.x - T) * gridDim.y + blockIdx.y) * gridDim.z + blockIdx.z;
@@ -765,7 +765,7 @@ static __device__ __forceinline__ void fdx_impl(const _Float16 * __restrict__ q,
 
 // decode attention (1..NT query tokens at positions pos0..pos0+NT-1), memory-streaming version: workgroup = (split, kv
 // head), 256 threads, keys in blocks of 64, the next block's K and V loaded into registers while the current one is
-// computed (two register sets, loop unrolled by 2). Every block is loaded ONCE for all NT tokens (MTP verify batch);
+// computed (two register sets, loop unrolled by 2). Every block is loaded ONCE for all NT tokens (verify batch);
 // each token's arithmetic is exactly the 1-token computation (fdec_block per token, its own split range and masking),
 // so batch-1 decode and the verify batch are bit-identical by construction.
 // Scores: thread (key tid/4, dim quarter tid%4) for the 8 q heads with v_dot2_f32_f16 (Q and K f16, f32 accumulation);
@@ -1022,7 +1022,7 @@ static __device__ __forceinline__ void q8_store(float x, int8_t * dst, _Float16 
 static __device__ __forceinline__ long long v4_off(int j, int d) { return ((long long)((j >> 4) * 16 + (d >> 4)) << 7) + (d & 15) * 8 + ((j & 15) >> 1); }
 // q4 V store (OPT-14b): scale d = amax / 7 per 32 dims of the key, n = round(x / d) + 8 in 1..15; the two keys that share a byte are
 // written by different tokens, so the nibble is set with atomics on its 32-bit word
-static __device__ __forceinline__ void q4_store_v(float x, uint8_t * vh, int pos, int t, int ctx) {
+static __device__ __forceinline__ void store_v4(float x, uint8_t * vh, int pos, int t, int ctx) {
     const float amax = warp_max(fabsf(x));
     const float d = amax / 7.f;
     const float id = d != 0.f ? 1.f / d : 0.f;

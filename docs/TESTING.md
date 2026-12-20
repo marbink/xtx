@@ -432,7 +432,7 @@ Do these steps after each step of the refactor. Stop at the first failure and fi
 2. Kernel resources and code hash (no GPU): `tools/test_all.sh --code-hash`. A FAIL line names the kernel. If the step
    moves or renames kernels, give the map (see "Kernel code hash").
 3. Weight layout and model lint (no GPU): `tools/test_all.sh --layout --lint`. The layout must be "WEIGHT LAYOUT
-   IDENTICAL". The lint counts must not increase in a generic file.
+   IDENTICAL". `tools/test_all.sh --lint` runs the lint in enforce mode: a count must not go up, and `kernels/lib` and `kernels/core` stay at 0.
 4. Stop the service that holds the GPU.
 5. Identity gate: `tools/ident_gate.sh` (or `--quick`, run A only, 2.5 min).
 6. Launch trace: `tools/trace_gate.sh check` (the `decode` run). If the step changes the multi-slot path, the sampler, the
@@ -655,6 +655,8 @@ Verification (2026-12-19, in the dev container):
 | `out/headtree` (e6f3dfb, same kernel source as `main`) | 2345 of 2345 hashes identical |
 | all `q4` kernels after a new kernel before them, and `dequant` + `prof` built as one new file | 0 FAIL, 155 kernels "moved" with identical hash; for 6 `q4` kernels the raw code bytes are different (PC-relative offsets), but the hash is identical |
 | one constant changed in one kernel (`xtx_wmma_peak`) | only that kernel: FAIL, its resources identical |
+| P5 (2026-12-20): `prefill.hip` split into `gemm`, `attn_q4`, `prefill_q4`; sampler and argmax moved from `q4` to `sample` | 2284 of 2284 hashes identical; 433 kernels "moved" with identical code and resources (name matching, no rename map needed: all names are unique) |
+| P5: `q4_argmax_rows_mb` removed from `q4.hip` (not committed) | 12 other `q4` kernels FAIL (`s_delay_alu` moved, +4 bytes): removing a kernel from a file can change the code of other kernels of that file. Check the hash of the whole object after each move |
 | build c844031 | 351 of 1727 common kernels changed; 270 of them with no resource change other than the code size |
 
 What the code hash does not prove: it does not see the launch (grid, block, arguments: the launch trace sees these), and
@@ -715,37 +717,42 @@ dump above also proves that `Q4::new_with_slots` uploads that plan.
 
 ### Model lint
 
-Command: `tools/model_lint.sh [--list] [--strict] [--write-baseline]` (bash and grep, no container).
+Command: `tools/model_lint.sh [--list] [--enforce] [--strict] [--write-baseline]` (bash and grep, no container).
 
 The lint counts the lines that name a model or contain a model constant in the files that are not model modules:
 
-- names: `qwen`, `XTX_Q4_`, `q4_`/`q4b_`/`q4v_`, `PLE`, `ple_`, `QSA`, `indexer`, hyper-connection, `hc_`, `nextn`, `MTP`,
-  and the Qwen4 types and modules (`Q4`, `q4model`, `q4spec`, `q4batch`, `q4cmd`, `q4ple`, `big4`, `chat4`, `grammar4`,
-  `server4`, `Engine4`, `Toks4`);
+- names: `qwen`, `XTX_Q4_`, `q4_`/`q4b_`/`q4v_` (not the quantisation types `q4_k`, `q4_0`, `q4_1`), `PLE`, `ple_`, `QSA`,
+  `indexer`, hyper-connection, `hc_`, `nextn`, `MTP`, and the Qwen4 types and modules (`Q4`, `q4model`, `q4spec`, `q4batch`,
+  `q4cmd`, `q4ple`, `big4`, `chat4`, `grammar4`, `server4`, `Engine4`, `Toks4`);
 - constants: 2048, 8192, 12288, 9216, 257, 260, 384, 640, 520 (whole numbers). The tool does not count 256 because it is
   also a generic tile and block size;
 - imports: `crate::models` in `src/core`.
 
-Model modules: `src/models/`, `kernels/models/` and the Qwen4-only kernel files of today (`kernels/q4.hip`, `big4.hip`,
-`paged.hip`). The tool does not scan them. One exception: the tool scans `src/models/qwen4/serve.rs`. After phase P4 this file holds only model glue.
-It stays in the report, so that the numbers stay comparable with the earlier baselines. The tests (`src/testsuite/`)
-and `src/core/tok/unicode_data.rs` are not scanned.
+Model modules: `src/models/` and `kernels/models/`. The tool does not scan them. One exception: the tool scans
+`src/models/qwen4/serve.rs`. After phase P4 this file holds only model glue. It stays in the report, so that the numbers stay
+comparable with the earlier baselines. The tests (`src/testsuite/`) and `src/core/tok/unicode_data.rs` are not scanned.
+The generic kernel directories are `kernels/lib` (templates and helpers, no kernels) and `kernels/core` (model-free kernels).
 
-The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. Baseline (2026-12-20, after
-P4): 41 files scanned, 28 with hits, 325 name lines, 60 constant lines, 0 import lines (after P3: 363, 70, 0; after P2: 427, 75, 9). The names
-include the 30 lines of `src/core/opts.rs`: generic GEMM, KV pool and drafter switches that keep their old `XTX_Q4_`
-names. The imports are the uses of `crate::models` in `src/core`. Phase P3 removed all of them (the model registry, the
-`ChatFormat` trait and the core constant `DEC_ATT_MAX_ROWS`).
-The counts go down during the refactor. The target is 0 in
-`src/core`, `kernels/core` and `kernels/lib`.
+The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. History of the totals (name
+lines, constant lines): before P2 427, 75 (9 imports); after P3 363, 70; after P4 325, 60; after P5 the number is in
+`tools/ref/model_lint.txt` (the kernel files that moved into `kernels/models` are no longer scanned, and the quantisation
+type names `q4_k` are no longer counted). The `src/core/opts.rs` lines are generic GEMM, KV pool and drafter switches that
+keep their old `XTX_Q4_` names. Phase P3 removed all imports of `crate::models` from `src/core`.
 
 | Mode | Exit |
 |---|---|
 | report (default) | always 0 |
-| `--strict` | 1 when a scanned file has a count above 0 (use it from the end of P4 for `src/core`, and from the end of P5 for `kernels/`) |
+| `--enforce` | 1 when a file under `kernels/` (that is `kernels/lib` or `kernels/core`) has a count above 0; when a file under `src/` has a count above its value in the baseline, or has hits and no baseline entry; or when `src/core` imports `crate::models`. This mode runs in `tools/test_all.sh --lint`. |
+| `--strict` | 1 when any scanned file has a count above 0 (the final target; `src` is not there yet) |
 
-An entry in `tools/model_lint.allow` (`path:text # reason`) removes a line that is correct (for example `2048` as a default
-of a command-line option). Give the reason for each entry.
+The enforce mode is a ratchet for `src`: a count can go down, never up. After a change that lowers a count, run
+`tools/model_lint.sh --write-baseline` and commit the new baseline with the reason. `kernels/lib` and `kernels/core` are
+already at 0.
+
+An entry in `tools/model_lint.allow` (`path:text # reason`) removes a line that is correct (for example a kernel name that
+the launch trace and the host loaders use, such as `q4_argmax_rows` in `kernels/core/sample.hip`, or `2048` as a default of
+a command-line option). Give the reason for each entry. A kernel name must not change, so it gets an entry instead of a
+rename.
 
 ### A/B comparison
 

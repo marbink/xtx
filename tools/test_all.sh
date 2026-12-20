@@ -11,8 +11,9 @@
 #             container: llvm-objdump). A changed instruction in any kernel is a failure. No GPU, about 20 s.
 #   --layout  weight-layout hash (tools/layout_hash.py check against tools/ref/weight_layout.json, from the model fixture;
 #             with --model also from the GGUF header of $XTX_Q4_MODEL). No GPU, about 1 s (15 s with --model).
-#   --lint    model lint in report mode (tools/model_lint.sh: model names and constants outside the model modules, change
-#             against tools/ref/model_lint.txt). Never fails. No GPU, no container, less than 1 s.
+#   --lint    model lint in enforce mode (tools/model_lint.sh --enforce: model names and constants outside the model modules;
+#             kernels/lib and kernels/core must have 0, src counts must not go above tools/ref/model_lint.txt). Fails when a
+#             count goes up. No GPU, no container, less than 1 s.
 #   --gpu     Tier 1: GPU kernel parity tests (small buffers, about 300 MiB of VRAM). About 30 s.
 #   --gate    Tier 2: greedy identity gate (tools/ident_gate.sh, full model). About 5 min.
 #   --trace   launch trace check (tools/trace_gate.sh check against tools/ref/launch_trace.json, full model). About 1.5 min.
@@ -78,7 +79,7 @@ tier1() {
 mkdir -p out/test
 [ $BUILD -eq 1 ] && step "build" ./build.sh
 [ $T0 -eq 1 ] && step "Tier 0 CPU tests" tier0
-[ $TN -eq 1 ] && step "model lint (report)" tools/model_lint.sh
+[ $TN -eq 1 ] && step "model lint (enforce)" tools/model_lint.sh --enforce
 [ $TR -eq 1 ] && step "kernel resource check" python3 tools/kernel_resources.py check
 [ $TC -eq 1 ] && step "kernel code hash check" code_hash
 [ $TL -eq 1 ] && step "weight layout check" layout

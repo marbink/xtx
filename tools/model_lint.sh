@@ -12,6 +12,7 @@
 # Scanned: src/**/*.rs and kernels/**/*.{hip,h}, without the model modules, the tests (src/testsuite) and the generated
 # src/core/tok/unicode_data.rs. Model modules (allowed to name the model):
 #   src/models/** and kernels/models/**
+# Generic kernels: kernels/lib and kernels/core must have 0 hits (the kernel names that must stay are in the allow-list).
 #   Exception: src/models/qwen4/serve.rs (ex server4.rs) is scanned. After phase P4 it holds only model glue (chat setup,
 #   load sequence); it stays in the report so that the numbers stay comparable with the earlier baselines.
 # Mixed files (core/serve/http.rs, core/serve/stats.rs, core/prefill.rs, core/kvpool.rs, core/quant/gemv.rs, core/shared.rs,
@@ -22,18 +23,22 @@
 #
 # Modes:
 #   (default)         report: the counts per file and the change against the baseline. Exit 0.
-#   --strict          exit 1 when a scanned file has a count above 0 (use from the end of P4 for src/core, P5 for kernels)
+#   --strict          exit 1 when a scanned file has a count above 0 (the final target for all scanned files)
+#   --enforce         exit 1 when (a) a file under kernels/ has a count above 0, (b) a file under src/ has a count above its
+#                     baseline value, or has hits and no baseline entry (a new file), (c) an import of crate::models is in
+#                     src/core. This is the mode of tools/test_all.sh --lint: counts in src can only go down (then write
+#                     the baseline), kernels/lib and kernels/core stay at 0.
 #   --list            also print each counted line (file:line:text)
 #   --write-baseline  write the counts to the baseline (explicit only)
 #   --ref FILE        baseline file (default tools/ref/model_lint.txt: "names constants imports path" per line)
 set -o pipefail
 cd "$(dirname "$0")/.."
-STRICT=0; LIST=0; WRITE=0; REF=tools/ref/model_lint.txt
+STRICT=0; ENFORCE=0; LIST=0; WRITE=0; REF=tools/ref/model_lint.txt
 while [ $# -gt 0 ]; do case "$1" in
-  --strict) STRICT=1;; --list) LIST=1;; --write-baseline) WRITE=1;; --ref) REF=$2; shift;;
-  -h|--help) sed -n 2,30p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+  --strict) STRICT=1;; --enforce) ENFORCE=1;; --list) LIST=1;; --write-baseline) WRITE=1;; --ref) REF=$2; shift;;
+  -h|--help) sed -n 2,34p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 
-PAT='qwen|Qwen|qwen4exp|XTX_Q4_|\bq4[bv]?_|\bPLE\b|\bple_|\bQSA\b|indexer|hyper.?conn|\bhc_|nextn|\bMTP\b'
+PAT='qwen|Qwen|qwen4exp|XTX_Q4_|\bq4[bv]?_(?!(k(?![a-z])|0|1))|\bPLE\b|\bple_|\bQSA\b|indexer|hyper.?conn|\bhc_|nextn|\bMTP\b'
 PAT="$PAT"'|\bQ4\b|\bq4(model|spec|batch|cmd|ple)\b|\b(big4|chat4|grammar4|server4)\b|Engine4|Toks4'
 CONST='\b(2048|8192|12288|9216|257|260|384|640|520)\b'
 SCAN_IN_MODELS=' src/models/qwen4/serve.rs '
@@ -48,7 +53,7 @@ done < <(find src kernels -type f \( -name '*.rs' -o -name '*.hip' -o -name '*.h
 
 # hits FILE PATTERN: the matching lines (file:line:text), without the allow-listed ones
 hits() {
-  local out; out=$(grep -nHE "$2" "$1" 2>/dev/null)
+  local out; out=$(grep -nHP "$2" "$1" 2>/dev/null)
   if [ -n "$out" ] && [ -f "$ALLOW" ]; then  # drop a hit when "path:text" of an entry matches (path equal, text contained)
     out=$(printf '%s\n' "$out" | awk 'NR == FNR { if ($0 ~ /^[ \t]*#/ || $0 !~ /:/) next; sub(/[ \t]+#.*$/, ""); i = index($0, ":");
                                                   ap[++n] = substr($0, 1, i - 1); at[n] = substr($0, i + 1); next }
@@ -62,7 +67,7 @@ declare -A OLD
 if [ -f "$REF" ]; then
   while read -r n c i p; do [[ "$n" =~ ^[0-9]+$ ]] && OLD[$p]="$n $c $i"; done < "$REF"
 fi
-TN=0; TC=0; TI=0; NF=0; rows=()
+TN=0; TC=0; TI=0; NF=0; rows=(); VIOL=()
 printf '%-28s %6s %6s %6s   %s\n' "file" "names" "consts" "import" "change vs baseline (names consts imports)"
 for f in "${files[@]}"; do
   hn=$(hits "$f" "$PAT"); hc=$(hits "$f" "$CONST"); hi=""
@@ -72,6 +77,16 @@ for f in "${files[@]}"; do
   TN=$((TN + n)); TC=$((TC + c)); TI=$((TI + i))
   [ $((n + c + i)) -gt 0 ] && NF=$((NF + 1))
   d=""
+  if [ $ENFORCE -eq 1 ]; then
+    if [[ "$f" == kernels/* ]]; then
+      [ $((n + c + i)) -gt 0 ] && VIOL+=("$f: $n names, $c constants (kernels/lib and kernels/core must have 0)")
+    elif [ -n "${OLD[$f]+x}" ]; then
+      read -r on oc oi <<< "${OLD[$f]}"
+      { [ "$n" -gt "$on" ] || [ "$c" -gt "$oc" ] || [ "$i" -gt "$oi" ]; } && VIOL+=("$f: $n $c $i above the baseline $on $oc $oi")
+    elif [ $((n + c + i)) -gt 0 ]; then VIOL+=("$f: new file with $n names, $c constants, $i imports")
+    fi
+    [ "$i" -gt 0 ] && VIOL+=("$f: $i import(s) of crate::models in src/core")
+  fi
   if [ -n "${OLD[$f]+x}" ]; then
     read -r on oc oi <<< "${OLD[$f]}"
     [ "$on $oc $oi" != "$n $c $i" ] && d="$((n - on)) $((c - oc)) $((i - oi))"
@@ -96,6 +111,13 @@ if [ $WRITE -eq 1 ]; then
     echo "# names constants imports path"
     printf '%s\n' "${rows[@]}"; } > "$REF"
   echo "baseline written: $REF"
+fi
+if [ $ENFORCE -eq 1 ]; then
+  if [ ${#VIOL[@]} -gt 0 ]; then
+    printf '  %s\n' "${VIOL[@]}" | sort -u
+    echo "MODEL LINT FAIL (--enforce): a count went up, or a generic kernel file names a model (see --list)"; exit 1
+  fi
+  echo "MODEL LINT PASS (--enforce): kernels/lib and kernels/core at 0, src counts not above the baseline"; exit 0
 fi
 if [ $STRICT -eq 1 ] && [ $((TN + TC + TI)) -gt 0 ]; then
   echo "MODEL LINT FAIL (--strict): model names or constants outside the model modules (see --list)"; exit 1

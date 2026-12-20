@@ -74,7 +74,7 @@ template <> struct FDQ<T_Q6_K> {
 // IQ3_XXS: old = f16(db * g * (+-1)), db = d * (0.5 + s) * 0.5 = d * (2s + 1) / 4 (f32, 11 + 5 bits: exact), g a grid
 // byte in {4, 12, .., 62}: the f32 multiplication is exact, old = d * (2s + 1) / 4 * (+-g) rounded once. New: LDS grid as f16
 // and the 128 sign patterns (ksigns_iq2xs, with the parity bit) as 8 f16 sign masks each; (+-g) * ((2s + 1) / 4) is
-// exact in f16 (odd part <= 31 * 31 < 2048, value in [1, 480.5]), then one v_pk_mul_f16 by d = the same exact multiplication
+// exact in f16 (odd part <= 31 * 31 < 2^11, value in [1, 480.5]), then one v_pk_mul_f16 by d = the same exact multiplication
 // rounded once (also for subnormal / overflowing results; sign of zero: both = sign(d) xor sign).
 template <> struct FDQ<T_IQ3_XXS> {
     static constexpr bool ON = true; static constexpr int LT = 256;    // [0, 128): grid 256 x 4 f16, [128, 256): signs
@@ -200,7 +200,7 @@ template <> struct FDQ<T_Q4_K> {
 // BM/2 x 32 outputs. N must be a multiple of 128, K of 64.
 #define GBK 64
 #define GLDK (GBK + 8)
-// SW (XTX_Q4_SWIGLU_EPI): W = [gate rows 0..H-1 | up rows H..2H-1] (H = gridDim.y * 64); the tile of blockIdx.y holds gate rows
+// SW (swiglu epilogue switch): W = [gate rows 0..H-1 | up rows H..2H-1] (H = gridDim.y * 64); the tile of blockIdx.y holds gate rows
 // d0 .. d0+63 and up rows H+d0 .. H+d0+63 (d0 = blockIdx.y * 64): LDS weight row s = wn*32 + j*16 + c gets weight row
 // j*H + d0 + wn*16 + c, so lane (lane & 15) = c of wave wn holds gate (j = 0) and up (j = 1) of output d0 + wn*16 + c in
 // acc[i][0] / acc[i][1]. Only the B columns a WMMA uses change (and c = d % 16, the column inside the 16-wide WMMA, is the
@@ -378,7 +378,7 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
         const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_impl<T, 128, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
 // the same kernels with the fast dequantisation (FD, FDQ above): gemm_<type>_m{64,128}[p][_sw]_fd, chosen at run time by
-// XTX_Q4_DEQ_FAST (src/prefill.rs); outputs bit-identical to the kernels without _fd
+// the fast-dequantisation switch (src/core/prefill.rs); outputs bit-identical to the kernels without _fd
 #define GEMM_FD_KERNELS(name, T) \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd(const uint8_t * W, long long es, int K, \
         const _Float16 * X, int ldx, const int * xr, float * Y, int ldy, int M, const int * tl, const int * nt) { \
@@ -580,7 +580,7 @@ template <class V> static __device__ __forceinline__ void opaque(V & v) {
     __builtin_memcpy(&v, w, sizeof(V));
 }
 // gemm_pl_impl: the FD GEMM of gemm_impl (same tile, roles, K steps, WMMA order and accumulation: bit-identical outputs) with
-// PL (bit mask, XTX_Q4_GEMM_PIPE):
+// PL (bit mask, GEMM pipelining switch):
 //   1: software pipelining: the global loads of step k0 + GBK (FDS<T>::load, raw bytes, and the X tile) are issued after the
 //      LDS store of step k0 and before its WMMA; their dequantisation and store follow the WMMA, so the load latency is
 //      covered by the MMA phase (the wait for them comes after it)
@@ -589,7 +589,7 @@ template <class V> static __device__ __forceinline__ void opaque(V & v) {
 // dequantised again every step), 2 (b) no WMMA (fragments read and consumed by an empty asm), 3 (c) the fragments of kk = 0
 // only, reused by all 32 WMMA, 4 (d) all fragments of two sub-steps read before their 16 WMMA, 5 (e) no barrier before
 // the LDS store.
-// YH (XTX_Q4_F16EPI): plain epilogue stores f16 (Y is a _Float16 array, row stride ldy halves; values saturated to +-65504)
+// YH (f16 output switch): plain epilogue stores f16 (Y is a _Float16 array, row stride ldy halves; values saturated to +-65504)
 template <class T, int BM, bool SW, int PR, int PL, int WMV = 2, bool YH = false>
 static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__ W, long long estride, int K,
         const _Float16 * __restrict__ X, int ldx, const int * __restrict__ xrows, float * __restrict__ Y, int ldy, int M,
@@ -828,7 +828,7 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
         gemm_pl_impl<T, 256, false, 0, P, 4>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
 #define GEMM_PL_W4_ALL(name, T) GEMM_PL_W4(name, T, 1) GEMM_PL_W4(name, T, 3) GEMM_PL_W4(name, T, 11)
 #define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
-// XTX_Q4_F16EPI: the default (PL 1) GEMMs with an f16 output (Y f16 [rows][ldy]); same WMMA chains, the f32 result rounded once
+// f16 output switch: the default (PL 1) GEMMs with an f16 output (Y f16 [rows][ldy]); same WMMA chains, the f32 result rounded once
 #define GEMM_PL_H(name, T) \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd_pl1_h(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_pl_impl<T, 64, false, 0, 1, 2, true>(W, es, K, X, ldx, xr, (float *) Y, ldy, M, tl, nt); } \
@@ -891,7 +891,7 @@ static __device__ __forceinline__ void gemmf_impl(const uint8_t * __restrict__ W
         for (int j = 0; j < 4; ++j) { const int n = n0 + tx * 4 + j; if (n < N) Y[(long long) r * ldy + n] = acc[i][j]; }
     }
 }
-// OPT-09: bf16 WMMA GEMM for the f32-activation projections (router, ple_kv, idx_proj). The weights are bf16 (or f32 holding
+// OPT-09: bf16 WMMA GEMM for the f32-activation projections (router and other small f32-activation projections). The weights are bf16 (or f32 holding
 // exactly bf16 values: the high half is taken), so W enters v_wmma_f32_16x16x16_bf16 without rounding. The f32 activation is
 // X = Xh + Xl (two bf16 terms, ~16 mantissa bits) with split = 2, or Xh alone with split = 1. Tile 64 tokens x 64 outputs,
 // 4 waves of 16 tokens x 64 outputs, K step 64. K must be a multiple of 64.
@@ -964,7 +964,7 @@ static __device__ __forceinline__ void gemmw_impl(const uint8_t * __restrict__ W
             if (t < M && n < N) Y[(long long) t * ldy + n] = acc[j][v];
         }
 }
-// ==================================================================== int8 WMMA path for the Q8_0 GEMMs (XTX_Q4_Q8I8, opt-in, NOT bit-identical)
+// ==================================================================== int8 WMMA path for the Q8_0 GEMMs (int8 switch, opt-in, NOT bit-identical)
 // Y[r][n] = sum_b (dw[n][b] * dx[r][b]) * sum_{k in block b} qw[n][k] * qx[r][k]: Q8_0 weights as stored (int8 q, f16 scale d per 32),
 // activations quantised per (row, 32-block) by q8x_quant (Q8_1-like: dx = amax / 127, qx = round(x / dx) in [-127, 127], dx f32).
 // The 32 multiplications of one block are summed exactly in i32 by two v_wmma_i32_16x16x16_iu8 (|sum| <= 32 * 127 * 128 < 2^20, so the

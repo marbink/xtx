@@ -179,7 +179,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float * __re
         float v = row[NH * 2 * D + 2 * D + kv * D + t];
         if (vrot) v = fwht<64>(v, shr);
         uint8_t * vh = vc + kv * hsv;
-        if (vq8 == 2) q4_store_v(v, vh, pos, t, ctx);
+        if (vq8 == 2) store_v4(v, vh, pos, t, ctx);
         else if (vq8) q8_store(v, (int8_t *) vh + v_off(pos, t), (_Float16 *)(vh + (long long) ctx * 256) + v_sc_off(pos, t));
         else ((_Float16 *) vh)[v_off(pos, t)] = (_Float16) v;
     }

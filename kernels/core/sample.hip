@@ -2,9 +2,9 @@
 // and the per-row argmax of a verify batch), the sampler sample_b (penalties, top-k, top-p, min-p, temperature, distribution),
 // the penalty-history push and the grammar mask. Moved out of q4.hip and model.h in P5 step 5.4; the code is unchanged and
 // the kernel names are unchanged (the launch trace and the host loaders use them). Built without -mllvm trackers, as q4.hip.
-// The multi-slot variants (sample_b_ms, ...) stay in models/qwen4/paged.hip: they read the model's batch metadata layout.
-// q4_argmax_rows_mb stays in models/qwen4/q4.hip: moving it changes the code of 12 other q4 kernels (q4_mixer*, q4_hc_pre_down,
-// q4v_idx_scsel_b*; one more s_delay_alu), so the move is not bit-exact (docs/REFACTOR_PLAN.md, P5 deviations).
+// The multi-slot variants (sample_b_ms, ...) stay in the paged code object of the model: they read the model's batch layout.
+// One per-row argmax variant stays in the q4 code object of the model: moving it changes the code of 12 other kernels there
+// (one more s_delay_alu), so that move is not bit-exact (docs/REFACTOR_PLAN.md, P5 deviations).
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include "lib/wave.h"
@@ -52,7 +52,7 @@ extern "C" __global__ void __launch_bounds__(256) argmax_mb(const float * __rest
     if (t == 0) { tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1; }
 }
 // argmax_mb plus the top-2 margin (best minus second-best logit, 0 for a tie) written to margin[0] (host-mapped for the draft steps of an
-// MTP round): the draft head's confidence, used to decide how many drafts a round verifies. Same token result as argmax_mb;
+// speculative round): the draft head's confidence, used to decide how many drafts a round verifies. Same token result as argmax_mb;
 // part2[G] holds the second-best value of each workgroup (the winner's workgroup contributes its own second best).
 extern "C" __global__ void __launch_bounds__(256) argmax_mb_m(const float * __restrict__ x, int n, int * __restrict__ tok,
         int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map,
@@ -135,8 +135,8 @@ extern "C" __global__ void __launch_bounds__(1024) q4_argmax_rows(const float * 
         if (t == 0) out[r] = idx;
     }
 }
-// argmax_mb (kernels/model.hip, the same reduction) + the copy of the token to host-mapped htok (the q4_copy_i32 launch after the
-// decode step's argmax; W8, XTX_Q4_COPYFOLD). map: as argmax_mb
+// argmax_mb (the same reduction) + the copy of the token to host-mapped htok (the copy launch after the decode
+// step's argmax, folded into this kernel). map: as argmax_mb
 extern "C" __global__ void __launch_bounds__(256) q4_argmax_mb_h(const float * __restrict__ x, int n, int * __restrict__ tok,
         int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map, int * __restrict__ htok) {
     __shared__ float bv[8];

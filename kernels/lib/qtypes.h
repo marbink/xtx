@@ -1,5 +1,5 @@
-// Per-type device code for the GGML quantisation formats used by Qwen3.6-35B-A3B UD-IQ3_XXS:
-// Q8_0, Q2_K, Q3_K, Q6_K, IQ2_S, IQ3_S, IQ4_XS; and by Qwen4-35B-A3B UD-IQ3_XXS: IQ3_XXS, Q4_K, IQ4_NL, F16.
+// Per-type device code for the GGML quantisation formats: Q8_0, Q2_K, Q3_K, Q6_K, IQ2_S, IQ3_S, IQ4_XS, IQ3_XXS, Q4_K,
+// IQ4_NL, F16.
 //
 // Block layouts, lookup tables and the element order follow ggml (vendor/ggml-common.h, MIT, (c) the ggml authors,
 // see vendor/LICENSE.ggml). The integer dot-product decompositions are adapted from llama.cpp
@@ -577,7 +577,7 @@ struct Wide : T {
 };
 
 // X-macro over all supported types: X(name, trait)
-// Qwen4 (qwen4exp) adds IQ3_XXS (expert gate/up), Q4_K (MTP block), IQ4_NL (token / PLE embeddings) and F16 (PLE conv)
+// IQ3_XXS (expert gate/up), Q4_K (draft block), IQ4_NL (token / per-layer embeddings) and F16 (conv weights) are also listed
 #define XTX_FOR_TYPES(X) X(q8_0, T_Q8_0) X(q2_k, T_Q2_K) X(q3_k, T_Q3_K) X(q6_k, T_Q6_K) \
                          X(iq2_s, T_IQ2_S) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) \
                          X(iq3_xxs, T_IQ3_XXS) X(q4_k, T_Q4_K) X(iq4_nl, T_IQ4_NL)

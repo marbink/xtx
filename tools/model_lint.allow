@@ -1,0 +1,5 @@
+# Allow-list of tools/model_lint.sh: "path:text # reason". A line of that file that contains the text is not counted.
+# Give the reason for each entry. Keep the list short.
+kernels/core/sample.hip:void q4_hist_push( # kernel name: the launch trace and the host loader use it, so it keeps its name
+kernels/core/sample.hip:void __launch_bounds__(1024) q4_argmax_rows( # kernel name, as above
+kernels/core/sample.hip:void __launch_bounds__(256) q4_argmax_mb_h( # kernel name, as above

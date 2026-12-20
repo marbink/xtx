@@ -1,4 +1,4 @@
-// Dequantisation to f32 for all Qwen3.6 and Qwen4 weight types (correctness reference path; prefill will get its own kernels).
+// Dequantisation to f32 for all supported weight types (correctness reference path; prefill will get its own kernels).
 // Layouts and tables from ggml (vendor/ggml-common.h, MIT, (c) the ggml authors, see vendor/LICENSE.ggml).
 // One thread per contiguous group of 32 output elements; kernel name dequant_<type>(w, y, n_groups).
 #include "lib/qtypes.h"
