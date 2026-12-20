@@ -22,10 +22,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor vendor
 COPY kernels kernels
-RUN set -e; H="hipcc --offload-arch=${GPU_ARCH} --genco -O3 -Ivendor"; T="-mllvm -amdgpu-use-amdgpu-trackers"; \
-    { for k in kernels/*.hip; do X=""; { [ "$k" = kernels/prefill.hip ] || [ "$k" = kernels/big4.hip ] || [ "$k" = kernels/paged.hip ]; } && X="$T"; echo "$H $X -o ${k%.hip}.hsaco $k"; done; \
-      echo "$H -DXTX_NT_WEIGHTS -o kernels/gemv_nt.hsaco kernels/gemv.hip"; } \
-    | xargs -P "$(nproc)" -I{} sh -c "{}"
+RUN GPU_ARCH=${GPU_ARCH} sh kernels/build_kernels.sh
 COPY src src
 RUN cargo build --release --locked
 

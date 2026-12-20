@@ -1,0 +1,16 @@
+# Kernel code objects. kernels/build_kernels.sh reads this list; ./build.sh and the Dockerfile run that script.
+# One line per code object: STEM|SOURCE|EXTRA FLAGS (the flags can be empty).
+# - The output is always kernels/STEM.hsaco. The Rust host loads that path. The STEM is also the first part of the
+#   resource key ("STEM:kernel") in tools/ref/kernel_resources.json.
+# - Common flags (in the script): --offload-arch=gfx1100 --genco -O3 -Ivendor.
+# - A kernel that moves to another file keeps the flags of its old file, or its code changes (see docs/REFACTOR_PLAN.md,
+#   section 3.3). If a new file must mix kernels with different flags, split it.
+# - "#" starts a comment. Do not put spaces around "|".
+q4|kernels/q4.hip|
+prefill|kernels/prefill.hip|-mllvm -amdgpu-use-amdgpu-trackers
+big4|kernels/big4.hip|-mllvm -amdgpu-use-amdgpu-trackers
+paged|kernels/paged.hip|-mllvm -amdgpu-use-amdgpu-trackers
+gemv|kernels/gemv.hip|
+gemv_nt|kernels/gemv.hip|-DXTX_NT_WEIGHTS
+dequant|kernels/dequant.hip|
+prof|kernels/prof.hip|
