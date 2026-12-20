@@ -178,8 +178,8 @@ Set an environment variable to change or disable a feature:
 
 ## Repository Layout and Acknowledgements
 
-- `src/core/` contains the Rust host parts that do not depend on a model: the HIP loader, the GGUF reader, the GEMV and GEMM launchers, the paged KV allocator, the tokenizer, the grammar and output parser, the draft policies, the HTTP server, the `/stats` UI and the profiler. Some of these files still contain Qwen4 parts.
-- `src/models/qwen4/` contains the Qwen4 model: the hyperparameters, the weights, the forward pass, the speculative and multi-slot decoders, the PLE gather, the chat template, the tool grammar and the server engine.
+- `src/core/` contains the Rust host parts that do not depend on a model: the HIP loader, the GGUF reader, the GEMV and GEMM launchers, the paged KV allocator, the tokenizer, the grammar and output parser, the draft policies, the HTTP server, the `/stats` UI, the profiler and the core switches (`opts.rs`). Some of these files still contain Qwen4 parts.
+- `src/models/qwen4/` contains the Qwen4 model: the hyperparameters, the fixed shapes (`consts.rs`), the `XTX_Q4_*` switches (`opts.rs`), the weight plan (`model/weights.rs`), the forward pass, the speculative and multi-slot decoders, the PLE gather, the chat template, the tool grammar and the server engine.
 - `kernels/` contains the HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `paged.hip`, `dequant.hip`, `prof.hip`).
 - `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
 - AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.
