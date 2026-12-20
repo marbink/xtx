@@ -1,6 +1,7 @@
 # xtx refactor plan: model abstraction without a performance loss
 
-Status: P0 to P4 merged; P5 (kernel tree) merged, GPU gate passed; P6 not started. The sections
+Status: P0 to P4 merged; P5 (kernel tree) merged, GPU gate passed; P6 stage 1 (no GPU) on branch `p6-dense`, design in
+section 10. The sections
 below are the original plan; the checkboxes in section 4.2 show what is done. Base of the plan: `5d959ea` (2026-12-19).
 
 ---
@@ -774,6 +775,8 @@ Deviations and open points:
 
 #### P6 — validation model (5 to 10 days; see section 5)
 
+The design, the core additions and the order of the work are in section 10.
+
 - [ ] **6.1** Download the validation GGUF and build its references with llama.cpp (`LLAMA_BIN`): greedy text, logits for
   KL, tokenizer cases, template cases.
 - [ ] **6.2** `models/dense/` with its tensor map, plan, decode/prefill recording through core GEMV/GEMM and
@@ -1002,3 +1005,245 @@ Day 2
 ## 9. Decisions (taken)
 
 D1 coarse traits; D2 modules plus a grep lint (workspace optional at the end of P4); D3 remove the legacy switches before moving code and keep the tuning knobs; D4 Llama-3.2-1B-Instruct Q8_0 first, then Qwen3.8-27B; D5 shared family module for GDN/MTP only when a second user exists; D6 no-GPU checks on every commit, GPU gate every 1-4 commits, full gate per phase. Identity reference: `tools/ref/ident_gate.ref` now holds `8567fea1` (the old `e61f4aad` file is replaced).
+
+## 10. P6 design: a dense model behind the model interface
+
+Status (branch `p6-dense`, 2026-12-20): stage 1 (no GPU). This section is the design of step 6.2. It says what a dense
+model implements, what it takes from the core, which core changes it needs, and in which order the work is done.
+Section 10.11 lists what is not verified.
+
+### 10.1 The validation model and the long-term target
+
+Validation model: Llama-3.2-1B-Instruct, GGUF `Q8_0` (bartowski). Facts from the GGUF header (read with gguf-py in the dev
+container; the 147 tensors and all metadata keys):
+
+| Item | Value |
+|---|---|
+| `general.architecture` | `llama` |
+| layers, hidden size, FFN size | 16, 2048, 8192 |
+| query heads, KV heads, head dim (K and V) | 32, 8 (GQA 4:1), 64 |
+| RoPE | `rope.dimension_count` 64, `rope.freq_base` 500000, tensor `rope_freqs.weight` (F32, 32 values: 15 x 1.0, 1.651, 3.292, 9.667, 14 x 32.0): the llama3 frequency factors. RoPE type "norm" (adjacent pairs; llama.cpp `LLAMA_ROPE_TYPE_NORM` for `llama`) |
+| RMSNorm epsilon | 1e-5 |
+| vocabulary, training context | 128256, 131072 |
+| LM head | no `output.weight`: the LM head is `token_embd.weight` (tied embeddings) |
+| tensor types | all matrices `Q8_0`; norms and `rope_freqs` `F32` |
+| weights | 1252.4 MiB (16 x 61.6 MiB per layer, 266 MiB embedding) |
+| tokenizer | `gpt2` BPE, `tokenizer.ggml.pre` = `llama-bpe`, 128000 normal and 256 control tokens, BOS 128000, EOS 128009, end-of-generation ids 128001, 128008, 128009 |
+| chat template | Llama 3.x: system header with "Cutting Knowledge Date" and "Today Date" (`date_string`, else `strftime_now`), header tokens per turn, `<|eot_id|>`, tools as JSON in the first user message |
+| KV per token | 16 layers x 8 heads x 64 x 2 bytes x 2 = 32 KiB (f16) |
+
+Long-term target of the owner: Muse-Glimmer-1.5-30B. It is dense: 52 layers, a cycle of 3 sliding-window layers (window
+2048) and 1 global layer, GQA 32:2 (16:1), head dim 128, gated attention (a sigmoid gate on the attention output). Its
+vision encoder is out of scope. The design must not block these items:
+
+| Muse-Glimmer item | How the design keeps it open |
+|---|---|
+| attention type per layer (window or global) | the hyper-parameters hold one `LayerHp` per layer (`window: Option<usize>`); the attention kernels take the window as a run-time argument (0 = global) |
+| KV size per layer | the KV layout is a table of per-layer offsets and lengths (`kv_ctx` per layer), not `n_layer x ctx` |
+| head dim 128, GQA 16:1 | the dense attention kernels are templates over the head dim `D` and the group size `G`, instantiated per shape that a supported model uses (64/4 for Llama 3.2 1B, 128/16 for Muse-Glimmer) |
+| gated attention | a template flag of the attention merge (Qwen4 has the same kind of gate in `lib/attn.h`) |
+| per-layer weights that differ | the weight plan works per tensor name; a missing optional tensor is a per-layer flag |
+
+### 10.2 One dense family, not one module per architecture
+
+`models/dense/` is a family module: the reference dense decoder of decision D1. It serves `llama` now. A later dense
+architecture (Muse-Glimmer) becomes a second `ModelEntry` of the same module when its graph is a dense decoder with
+per-layer options, or a module of its own when it is not. Inside the module, `Hp` describes the model with per-layer
+options, and the kernels in `kernels/models/dense/` are templates instantiated at the shapes of the supported models
+(compile-time literals, as section 3.1 requires; no shape becomes a run-time argument of a kernel that a model uses at a
+fixed shape).
+
+Files of the module:
+
+| File | Content | Stage |
+|---|---|---|
+| `src/models/dense/mod.rs` | `ENTRY` (arch `llama`, family `dense`, commands, `serve`) | 1 |
+| `src/models/dense/hparams.rs` | `Hp` and `LayerHp` from the GGUF metadata, the expected tensor map, `check` | 1 |
+| `src/models/dense/weights.rs` | the pure weight plan (blocks, 256-byte aligned copies, matrix descriptors, layout lines and hash) | 1 |
+| `src/models/dense/chat.rs` | the Llama 3 template (`render`), the `ChatFormat` impl | 1 |
+| `src/models/dense/model.rs` | buffers, KV cache, `Model`, `Decode`, `SlotState` impls, forward recording | 2 |
+| `src/models/dense/cmd.rs` | `dense-forward` (logits dump for KL), `generate`, `decode-bench` | 2 |
+| `src/models/dense/serve.rs` | the `ServeModel` glue (needs core addition C6) | 3 |
+| `kernels/models/dense/dense.hip` | the dense kernels (10.4), one code object `dense` | 2 |
+
+### 10.3 What the dense model implements
+
+| Core interface (`src/core/engine.rs`, `src/core/serve/`, `src/core/chat/`) | Dense model |
+|---|---|
+| `ModelEntry` | arch `llama`, family `dense`. Commands: `dense-check` and `dense-chat` (stage 1); `dense-forward`, `generate`, `decode-bench` (stage 2; the names `generate` and `decode-bench` also exist in the Qwen4 entry: `find_command` selects the entry from the architecture of the model file, so the tools can call the same command names) |
+| `Model::graphs_ok` | true (false in an eager debug mode) |
+| `Decode` | `VARIANTS = 1`, `step_plan() = StepPlan { a: 0, hook: None }`, `warmup_variants() = [0]`, `begin_step`: checks the position against the context (no pages in stage 2), `record(0)`: all launches of one step (embedding, 16 layers, final norm, LM head, argmax), no host hook, `set_token` / `set_pos`: host-to-device copies, `logits`, `host_tok` |
+| prefill | stage 2a: a loop of decode steps (the decode graph, one token per step). Stage 2b: batched prefill (core GEMM + a prefill attention kernel). See 10.8 |
+| `SlotState` | `state_regions_slot` = none (no recurrent state); `kv_regions_slot(slot, pos)` = per layer the K and V ranges of the first `pos` tokens; `reset_slot` sets the position to 0 |
+| `PromptKv` (server) | stage 3: single slot, contiguous KV (`paged() = false`), prefix reuse by the generic snapshot code through `kv_regions_slot`; paged KV later |
+| `SpecDecode`, `SpecRound`, `DraftVocab` | not implemented (no draft head). The server needs core addition C6 (10.5) |
+| `DeviceSampling` | stage 3: the core sampler kernels (`sample_b`, `mask_logits`) on the logits row (n = 128256) |
+| `ChatFormat` | `LlamaChat`: Llama 3 template, BOS added by the format (the tokenizer never adds it), `ChatSetup { thinking: false, info: None, grammar: None, q4_prefix: None }`. A request with tools is refused in stage 1 to 3 (the template renders tools, but the tool grammar and the JSON tool-call parser are not written); see 10.9 |
+
+Stub interfaces for speculative decoding: a dense model does not implement `SpecDecode`. The engine keeps
+`spec: Option<M::Spec>` as `None`. For this, C6 splits `ServeModel` into the required part (`PromptKv + Decode +
+DeviceSampling`, chat side, prefill) and an optional part with a constant `M::SPEC: bool` (as the `Caps` sketch of
+section 2.2). For `SPEC = false` the core gives a zero-sized `NoSpec<M>` type that implements `SpecRound` / `ServeSpec`
+with unreachable bodies (never built, because the engine branches on the constant). `DraftVocab` becomes an optional
+method set behind the same constant. The branches are compile-time constants, so the Qwen4 path is the same code after
+monomorphisation; the launch trace of the server run proves it (GPU).
+
+### 10.4 Kernels: what is reused and what is new
+
+| Need | Existing kernel | Generic? | Plan |
+|---|---|---|---|
+| matrix-vector multiplication, Q8_0 (Q, K, V, O, gate, up, down, LM head) | `core/gemv.hip` `gemv_q8_0_*`, activation quantisation `quantize_q8` | yes: run-time K and rows; `QKernels::default_cfg` selects by type and K only | reuse (K 2048 and 8192, rows 512 to 128256) |
+| gate and up in one launch | `gemvfu*` (two matrices, one launch) | yes | optional (speed) |
+| matrix-matrix multiplication, Q8_0 (batched prefill) | `core/gemm.hip` `gemm_q8_0_m64/m128`, `_fd`, `_sw` (SwiGLU epilogue) | yes: run-time K, N, M; tile sizes are model-free | reuse in stage 2b |
+| argmax of the logits | `core/sample.hip` `argmax_mb` (map and flip null; `pos += 1` on the device) | yes | reuse |
+| sampler | `sample_b`, `mask_logits` | yes (run-time n) | reuse in stage 3 |
+| dequantisation | `core/dequant.hip` | yes, but the token id must come from the device in a graph | embedding gets its own kernel |
+| attention (decode, prefill) | `lib/attn.h` | **no**: head dim 256, 16 query heads, GQA 8:1, a 16x16-tile KV layout and the gate epilogue are literals | new templates (C7) |
+| RMSNorm, RoPE, SwiGLU, residual add, embedding, KV store | only fused Qwen4 kernels (`q4.hip`, `prefill_q4.hip`) at Qwen4 shapes | no | new, in `kernels/models/dense/` |
+
+New kernels in `kernels/models/dense/dense.hip` (prefix `dn_`; f32 activations, f16 KV):
+
+1. `dn_embed_q8_0`: token id from device memory, one row of `token_embd` dequantised to f32.
+2. `dn_rmsnorm`: `y = x / sqrt(mean(x^2) + eps) * w`, one workgroup per row (llama.cpp order: the norm, then the weight).
+3. `dn_rope_kv<D>`: RoPE "norm" (pairs `2i`, `2i+1`) on Q and K with `theta = pos * base^(-2i/D) / freq_factor[i]`, and the
+   store of K and V at the position (position from device memory).
+4. `dn_attn_dec<D, G>` and `dn_attn_merge<D, GATE>`: split-K flash decode over the f16 cache, one workgroup per (KV
+   head, split), the `G` query heads of a KV head together; window as an argument (0 = global).
+5. `dn_swiglu`, `dn_add` (or a residual add fused into a GEMV epilogue later).
+6. Stage 2b: `dn_attn_pre<D, G>` (WMMA prefill attention, causal, window).
+
+The forward pass of one decode step: `dn_embed` -> per layer [`dn_rmsnorm` -> `quantize_q8` -> 3 GEMV (Q, K, V) ->
+`dn_rope_kv` -> `dn_attn_dec` + merge -> `quantize_q8` -> GEMV O -> `dn_add` -> `dn_rmsnorm` -> `quantize_q8` -> 2 GEMV
+(gate, up) -> `dn_swiglu` -> `quantize_q8` -> GEMV down -> `dn_add`] -> `dn_rmsnorm` -> `quantize_q8` -> GEMV LM head ->
+`argmax_mb`. About 15 launches per layer, 250 per step, in one hipGraph. Fusions (norm + quantisation, gate + up) come after
+the first KL pass.
+
+### 10.5 Core additions
+
+Each core addition is its own commit. Each one must keep Qwen4 bit-exact: all Qwen4 kernel code hashes identical
+(`kernel_resources.py check --code`), launch trace, layout hash and model lint unchanged or better, `cargo test` green.
+
+| # | Addition | Why a dense model needs it | Qwen4 proof | Status |
+|---|---|---|---|---|
+| C1 | pre-tokenizer registry: `Pre` (qwen35, llama3), table `PRE_NAMES` (`qwen35`, `qwen4`, `llama3`, `llama-v3`, `llama-bpe`), the llama3 splitter (`unicode_regex_split_custom_llama3`), `bos` / `add_bos` fields, `<|eom_id|>` in the end-of-generation texts | `tokenizer.ggml.pre = llama-bpe`; Llama adds a BOS; `<|eom_id|>` is an end-of-generation token of Llama 3 | host code only; the Qwen4 tokenizer and chat fixtures (Tier 0, with the model) are unchanged; the Qwen4 vocabulary has no `<|eom_id|>` (test) | done (stage 1) |
+| C2 | `core/rope.rs`: the llama3 frequency factors (`llama3_freq_factors`) and the RoPE angle step | a GGUF without `rope_freqs.weight` and the check of the tensor against the formula | new file, host only | done (stage 1) |
+| C3 | head dim in `KvFmt` (open item of 2.4): `head_bytes_d`, `hsk_d`, `hsv_d`; the old functions are the D = 256 layout of `lib/attn.h` | KV sizes at head dim 64 / 128 | host only; the old functions give the same values (Tier 0 test) | done (stage 1) |
+| C4 | model default of the KV format | the process default is K f16 + V q8_0 with Hadamard rotations (a Qwen4 tuning). The dense kernels support f16 / f16 first | no change for Qwen4 (its default stays) | stage 2: the dense model refuses another format with a clear message; a model default comes with C6 |
+| C5 | tools for a second model: `tools/profiles/<model>.sh`, `kl_compare.py --vocab`, `ident_gate.sh` / `trace_gate.sh` / `perf_gate.sh` with a profile | the tools hard-code the Qwen4 file, `--ple`, `--mtp`, the vocabulary size 248320 and the trace focus labels | tools only; the Qwen4 references are not touched | stage 2 |
+| C6 | optional speculative capability of `ServeModel` (see 10.3) | the server requires `SpecDecode + DraftVocab` today | compile-time constant; server launch trace identical (GPU), MTP server check | stage 3 |
+| C7 | attention templates over head dim and group size | `lib/attn.h` is fixed at D = 256, 16 heads | see below | stage 2 |
+| C8 | a core weight plan and upload helper | `Plan` is private to `models/qwen4` (`pub(super)`); dense has its own copy in stage 1 | Qwen4 layout hash identical (Tier 0 plan test with the model, `layout_hash.py`) | later, optional |
+
+C7, the recommendation: do not rewrite `lib/attn.h`. A rewrite of its literals into template parameters must give
+identical code for about 400 Qwen4 attention kernels, and the 16x16-tile KV layout and the 256-thread mapping are built
+into the code. Write the dense attention as new templates (`kernels/models/dense/attn_dense.h`: `<int D, int G, bool
+GATE>`, linear f16 KV layout first). They change no Qwen4 object, so the Qwen4 code hashes stay identical by construction.
+Move them to `kernels/lib/attn_gqa.h` when a model outside the dense family uses them (decision D5 applied to kernels). If
+the owner wants one attention library, the migration of Qwen4 onto it is a later step with its own code-hash proof.
+
+### 10.6 KV layout
+
+Stage 2: per layer, K and V each `[n_kv_head][kv_ctx][D]` f16, linear (no tiles), one buffer with a per-layer offset
+table. `kv_ctx` is per layer: `ctx` for a global layer, `min(ctx, window)` for a window layer (ring index `pos % window`,
+Muse-Glimmer). Bytes per layer = `2 * n_kv_head * kv_ctx * D * 2`. Llama 3.2 1B at ctx 8192: 256 MiB; at 131072: 4 GiB.
+`kv_regions_slot(slot, pos)` returns `2 * n_layer` ranges (or `2 * n_layer * n_kv_head` when the layout is per head). A
+ring layer cannot give a prefix of `pos` tokens when `pos > window`; the snapshot code then saves the whole ring and the
+position (stage 3 decides; Llama has no window layer). Paged KV (`PAGE_TOKENS = 64`) and q8_0 KV come later; q8_0 needs the
+template and the rotations of C7.
+
+### 10.7 Weight plan
+
+Tensor names of the GGUF (per layer `blk.N.`): `attn_norm` F32 [2048], `attn_q` Q8_0 [2048, 2048], `attn_k` and `attn_v`
+Q8_0 [2048, 512], `attn_output` Q8_0 [2048, 2048], `ffn_norm` F32 [2048], `ffn_gate` and `ffn_up` Q8_0 [2048, 8192],
+`ffn_down` Q8_0 [8192, 2048]. Global: `token_embd` Q8_0 [2048, 128256], `output_norm` F32 [2048], `rope_freqs` F32 [32],
+optional `output` (absent here: tied). Shapes are GGUF order (`[row length, rows]`).
+
+Plan (pure function of the GGUF tensor table, the hyper-parameters and the load configuration, no GPU): one VRAM block per
+layer in the tensor order above, each copy at a 256-byte aligned offset; one head block (`output_norm`, `output` when
+present); one `token_embd` block (also the LM head when tied: no second copy); one block for the global F32 tensors
+(`rope_freqs`). The plan writes layout lines in the format of `tools/layout_hash.py` (`B`, `C`, `M` lines) and a SHA-256
+layout hash; the Tier 0 test with the model compares the hash with `tests/ref/llama32_model.json`. A matrix type without
+a GEMV kernel (`QType::kname` is None) is an error of `check`.
+
+### 10.8 Prefill
+
+Stage 2a: prefill is a loop of decode steps through the captured decode graph (one token per step, the argmax of the
+intermediate steps is not used). It is slow (about the decode speed), but it uses no new kernel, and its logits are
+the reference of the batched path. For a 1B model, 1000 tokens take less than 2 s. Stage 2b: batched prefill in chunks
+of `ub` tokens: `dn_rmsnorm` over T rows, the core GEMM (`gemm_q8_0_*`, f16 activations), `dn_rope_kv` over T
+tokens, `dn_attn_pre<D, G>`, the SwiGLU epilogue GEMM. The KL against stage 2a must be within the f16-epilogue noise
+(KL < 0.002).
+
+### 10.9 Chat format and tokenizer
+
+The Llama 3 template is written by hand in `models/dense/chat.rs` (the same method as Qwen4): system message (trimmed),
+"Cutting Knowledge Date: December 2023", "Today Date: " + `date_string` (from `chat_template_kwargs`, else today as
+`%d %b %Y`, as llama.cpp's `strftime_now`), tools in the first user message (`tools_in_user_message`, default true) or in
+the system message, assistant tool calls as `{"name": ..., "parameters": ...}`, tool results under the `ipython` header
+(strings as JSON strings), `developer` as `system`, a trailing assistant message as a continuation (content not trimmed,
+no `<|eot_id|>`), the generation prompt. Prompt tokens = BOS + the tokens of the text (special tokens parsed). The tests
+compare text, generation prompt, token ids and the grammar prefill tokens with llama.cpp upstream for 20 request bodies.
+The tool grammar (lazy, triggers `{"name":` and `{"type": "function",`) and the JSON tool-call parser are a later stage
+(the output parser of the core is not pluggable yet, see 10.12).
+
+### 10.10 Test assets (section 5.3)
+
+| Asset | File | Made by | Status |
+|---|---|---|---|
+| tokenizer cases (59 texts: the Qwen4 texts and 21 llama-bpe cases), BOS, EOS, end-of-generation ids | `tests/ref/llama32_tokenizer_cases.json` | `tools/gen_dense_fixtures.py` (llama.cpp upstream oracle, CPU, vocabulary only) | done |
+| chat cases (20 bodies, 1 error; fixed `date_string`) | `tests/ref/llama32_chat_cases.json` | same | done |
+| greedy text (5 chat prompts, 3 raw prompts, 64 tokens, top-1/top-2 gap per step) | `tools/ref/llama32/greedy_ref.json` | `tools/gen_dense_refs.py` (`LLAMA_BIN`, CPU, `tools/llama_ref.sh gen`) | done |
+| teacher-forced logits (273 tokens, last 64 positions: top-1, top-5, NLL) | `tools/ref/llama32/kl_ref.json`; full logits local in `out/dense_ref/kl/` | same (`tools/llama_ref.sh run`) | done |
+| model description (hyper-parameters, tensor map, layout hash) | `tests/ref/llama32_model.json` | `XTX_REGEN_REF=1 cargo test dense_model_description` | done |
+| identity reference of xtx, KL of xtx, perf baseline, launch trace, kernel resources of `dense` | `tools/ref/llama32/*`, `tools/ref/kernel_resources.json` | the gate tools with a profile (C5) | stage 2 |
+
+The greedy reference has steps with a small top-1/top-2 gap (0.011 to 0.14 logits). A correct GPU build can choose the
+other token there. So the stage 2 check against llama.cpp is: KL and top-1 agreement on the teacher-forced logits, and
+the greedy text equal up to the first step with a gap below 0.1; the identity gate of xtx compares xtx with itself.
+
+### 10.11 Work order
+
+Stage 1 (no GPU, this branch): (1) this design; (2) references; (3) C1 pre-tokenizer registry; (4) C2 RoPE factors;
+(5) C3 head dim in `KvFmt`; (6) `models/dense`: hyper-parameters, tensor map, weight plan, registry line, `dense-check`;
+(7) Llama 3 chat format, `dense-chat`; (8) test documentation.
+
+Stage 2 (GPU kernels and the forward pass; every step also runs the full no-GPU set):
+
+| Step | Work | GPU check |
+|---|---|---|
+| 2.1 | `kernels/models/dense/dense.hip` with `dn_embed`, `dn_rmsnorm`, `dn_rope_kv<64>`, `dn_swiglu`, `dn_add`; one line in `kernels/build.list` | Tier 1 tests against CPU references (guarded buffers); Qwen4 code hashes identical, the `dense` kernels added to the resource reference |
+| 2.2 | `dn_attn_dec<64, 4>` + merge, f16 KV | Tier 1 test against a CPU attention (random Q, K, V, positions 1 to 4096) |
+| 2.3 | `DenseModel::load` (weight upload from the plan), eager forward, `dense-forward --dump` | KL against `out/dense_ref/kl` (C5 `kl_compare.py --vocab 128256`): KL < 0.01, top-1 >= 98 %; layout dump = plan |
+| 2.4 | `Decode` impl, graph capture through the core `Decoder`, `generate`, `decode-bench` | greedy text against `greedy_ref.json` (rule of 10.10); graph and eager runs bit-identical; decode tok/s recorded |
+| 2.5 | tools profile (C5), xtx references of the dense model | `ident_gate`, `trace_gate capture`, `kl_gate capture`, `perf_gate --write-baseline` with the dense profile |
+| 2.6 | batched prefill (2b) | KL against 2a < 0.002; prefill tok/s |
+| 2.7 | Qwen4 G1 after the dense kernels exist | identity `8567fea1`, trace identical, quick A/B (the Qwen4 objects did not change; the new object adds load time only) |
+
+Stage 3 (server): C6 (Qwen4 server trace and MTP server check), `DeviceSampling` (sampled test), `PromptKv` single slot,
+`ServeModel` glue, `xtx serve` of the dense model (server smoke, greedy identity through HTTP). Stage 4: tool grammar and
+parser, paged KV, multi-slot batch, q8_0 KV, Muse-Glimmer (window layers, D 128, G 16, gate). Step 6.3 (the diff proof)
+and 6.4 (Qwen4 G2) close P6.
+
+### 10.12 Abstraction problems found in the core
+
+1. `src/core/chat/mod.rs` holds the Qwen3.6 template renderer, and `ChatSetup::parse` (`core/serve/http.rs`) selects
+   between two Qwen output notations (`q4_prefix`). A model cannot give its own output parser. A dense model works with
+   `q4_prefix: None` and `thinking: false` (the Qwen3.6 parser then returns the text as content), but a JSON tool-call
+   parser needs a parser hook in `ChatFormat`.
+2. `ServeModel` requires `SpecDecode + DraftVocab` (C6).
+3. `KvFmt` is process-wide and its default (V q8_0 with rotations) is a Qwen4 choice; its byte functions assume head dim
+   256 (C3 adds the head-dim forms, the callers in `models/qwen4` keep the old ones).
+4. `PK` (`core/prefill.rs`) loads the Qwen4 objects `attn_q4` and `prefill_q4`; a second model cannot use `PK` without them.
+   The dense model loads its own `dense` object and uses only `QKernels` (GEMV) and the GEMM kernels of `gemm.hsaco`.
+5. `kvpool.rs` holds the QSA indexer pool and `PAGE_TOKENS` follows the Qwen4 pools; the dense model starts with
+   contiguous KV.
+6. The weight `Plan` type and its upload are private to `models/qwen4` (C8).
+7. `tools/kl_compare.py` (`V = 248320`), `ident_gate.sh`, `trace_gate.sh`, `perf_gate.sh` and `layout_hash.py` are Qwen4
+   tools (C5).
+8. The CLI help of `main.rs` and `docs/TESTING.md` describe Qwen4 defaults (`--mtp`, `--ple`).
+
+What is not verified in stage 1: the GPU kernels and their speed; that the core GEMV at K 2048 / rows 128256 is fast
+(the `default_cfg` row for Q8_0 at K 2048 is the generic fall-back); that the Qwen3.6 output parser returns Llama text
+unchanged in every case (tested only in stage 3); the exact `strftime_now` behaviour of llama.cpp for the date (time zone);
+the continuation rule for an assistant message with leading white space; Muse-Glimmer's GGUF metadata keys and tensor
+names (no file on disk), so the per-layer options are an assumption from its model card.
