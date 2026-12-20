@@ -1,6 +1,6 @@
 # xtx refactor plan: model abstraction without a performance loss
 
-Status: P0 to P4 merged; P5 (kernel tree) done on branch `p5-kernels` except the GPU gate (5.6); P6 not started. The sections
+Status: P0 to P4 merged; P5 (kernel tree) merged, GPU gate passed; P6 not started. The sections
 below are the original plan; the checkboxes in section 4.2 show what is done. Base of the plan: `5d959ea` (2026-12-19).
 
 ---
@@ -767,7 +767,8 @@ Deviations and open points:
   --enforce` (used by `tools/test_all.sh --lint`). `kernels/lib` and `kernels/core` must have 0 lines; `src` files must not go
   above `tools/ref/model_lint.txt` and a new file must have 0. `src/core` is not at 0 (218 name lines and 22 constant lines remain, see the
   baseline), so for `src` the enforce mode is a ratchet, not a zero check.
-- [ ] **5.6** Phase gate G2 (GPU windows run by the owner of the machine). Expected: identity `8567fea1`, "TRACE IDENTICAL"
+- [x] **5.6** Phase gate G2 (GPU windows run by the owner of the machine). Expected: identity `8567fea1`, "TRACE IDENTICAL"
+  Done: identity 8567fea1, 7 traces identical, KL 0, MTP suite, server check, quick and full A/B within noise, load A/B over 5 rounds (c1, c2, c5 within 1 %; c3 has two modes, prefix-cache hit or miss, in both builds).
   for all runs, quick A/B within noise (the GPU code is byte-identical, so only the host loads of three more code objects can
   show, at start-up).
 
