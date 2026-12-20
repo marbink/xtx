@@ -1,0 +1,104 @@
+# AGENTS.md
+
+Instructions for AI coding agents and for people who work on this repository.
+`xtx` is a single-GPU LLM inference engine (Rust host, HIP kernels) for the AMD RX 7900 XTX (`gfx1100`).
+It runs Qwen4-35B-A3B (`qwen4exp`, GGUF `UD-IQ3_XXS`). The README describes what the engine does. This file describes how to
+work on it without breaking speed or output.
+
+## Hard rules
+
+1. **Do not stop or restart a service that uses the GPU** unless the owner of the machine said so. A live inference
+   service can run on the same GPU. Every GPU command must go through `tools/gpu_wait.sh` (the gate scripts do this). Exit
+   code 3 means "GPU busy": stop and report it. Do not retry in a loop.
+2. **A GPU page fault can freeze the machine.** Start with small sizes. Use a timeout on every GPU process.
+3. **The text path must stay bit-exact and must not lose speed.** Any change to `src/` or `kernels/` must pass the gates in
+   "Check order" below. Report numbers, not feelings.
+4. **No personal data in the repository, in commits or in outside requests.** A hook (`.git/hooks/pre-push`,
+   `xtx-privacy-check`) rejects added lines with private names, host paths with user names, some reserved words, files
+   over 200 KB and `*.json.gz`. If a word is rejected, use a neutral word ("main", "reference build").
+   Never use `--no-verify`.
+5. **Never deploy or replace a running binary without an explicit "yes" from the owner.**
+6. **Never touch `xtx-engine`** (a private archive next to this repository), and never touch `git stash` entries.
+7. Work in `main` only through small commits that build, pass `cargo test` and have no compiler warnings.
+8. A push of a **new** remote branch makes the privacy hook scan the whole history and report old lines. Create the
+   remote ref first at an existing commit (`gh api repos/<owner>/<repo>/git/refs -f ref=refs/heads/<name> -f sha=<sha>`),
+   then push.
+
+## Build and run
+
+The Rust toolchain and `hipcc` live in a dev container. Do not install them on the host.
+
+- `tools/env.sh` has the shared settings (image, model path, render node). Put machine settings in `tools/env.local.sh`
+  (not tracked).
+- `./build.sh` builds the kernels (`kernels/*.hip` to `.hsaco`) and the Rust binary (`target/release/xtx`).
+- `./run.sh <command...>` runs a command in the container with the GPU and the models directory (read-only).
+- Models: `XTX_Q4_MODEL` is the model path inside the container.
+- Kernels are loaded from `kernels/` relative to the working directory. A second build tree (for example a git worktree
+  under `out/`) needs its own `kernels/`, its own `tools/env.local.sh` and a real copy (not a symlink) of
+  `out/q6w/ids128k.txt`. `tools/tree_lib.sh` prepares this.
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `src/` | Rust host: `hip.rs` (HIP wrappers, graphs), `q4model.rs`/`q4spec.rs`/`q4batch.rs` (Qwen4 forward, speculative decode, batching), `server.rs`/`server4.rs` (HTTP, scheduler), `kvpool.rs`, `qk.rs`, `prefill.rs`, `trace.rs`, `prof.rs` |
+| `kernels/` | HIP kernels. `qtypes.h`, `dequant`, `gemv` and the WMMA GEMMs are generic. `q4.hip`, `big4.hip`, `paged.hip` use Qwen4 shapes |
+| `src/testsuite/`, `tests/ref/` | Tier 0 and Tier 1 tests and their fixtures |
+| `tools/` | Gates, benchmarks, comparison tools. `tools/ref/` holds the saved references |
+| `docs/TESTING.md` | All test tiers and gates (read it before you change code) |
+| `docs/REFACTOR_PLAN.md` | Plan to move model-specific code behind a model interface, phase by phase |
+| `out/` | Local results and extra build trees. Not tracked |
+
+## Check order for a change
+
+Run them from the cheapest to the most costly. Details and exit codes are in `docs/TESTING.md`.
+
+1. `cargo test` in the container: Tier 0 (no GPU, about 10 s). No warnings.
+2. No-GPU checks: `tools/test_all.sh --res --code-hash --layout --lint`.
+   - kernel resources and code hash: each remaining kernel must have the same code bytes unless you changed it on purpose;
+   - weight layout hash;
+   - model lint (counts of model names and constants outside model modules; report only today).
+3. GPU, free GPU only:
+   - Tier 1 kernel parity: `tools/test_all.sh --gpu`;
+   - identity gate: `tools/ident_gate.sh` (21 prompts, greedy, MTP verified row by row). Reference hash in
+     `tools/ref/ident_gate.ref`;
+   - launch trace: `tools/trace_gate.sh check --runs all` (decode, PLE off, n-gram, batch, sampled batch, server).
+     "TRACE IDENTICAL" means the GPU runs the same work;
+   - KL gate: `tools/kl_gate.sh check`;
+   - profile gate: `tools/prof_gate.sh` (one run, it can show noise: confirm with an A/B).
+4. Speed:
+   - `tools/ab_compare.sh --ref-tree <reference tree> --quick|--full --rounds 3`: alternating builds, one table per
+     depth (4k, 35k, 130k).
+   - `tools/perf_gate.sh`: compares to `tools/ref/perf_baseline.json`.
+5. MTP suite before a merge: `tools/mtp_gate.sh` (generated text, teacher-forced text, server checks) and
+   `tools/mtp_compare.py` between two builds.
+
+A change that keeps the identity hash, the launch trace and the kernel code hashes unchanged cannot lose GPU speed. Host
+overhead is checked by the A/B.
+
+## How to report a measurement
+
+- Always show: prefill speed cold and warm (tok/s), decode speed plain and with MTP (tok/s), TTFT (seconds), at the three
+  depths (4k, 35k, 130k), before and after, with the difference in percent.
+- Use medians of 2 to 3 alternating rounds. Cold prefill and TTFT are noisy (4 to 27 %): they only warn. Warm prefill and
+  decode fail at -3 % (warn at -1.5 %).
+- For MTP compare **ms per round**, not tok/s: tok/s changes with the generated text.
+- If a numerical change is intended, show the KL and the output replay next to the speed.
+- Say clearly what you did not measure.
+
+## Rules for the model refactor
+
+Read `docs/REFACTOR_PLAN.md` first. In short:
+
+- Every model-specific part goes into its own module. Core code must not name a model or use a model constant.
+- Use static dispatch in the per-token loop. `dyn` is only for the registry and the HTTP boundary.
+- Keep kernel names and compile-time shapes, so that the launch trace and the code hashes stay identical.
+- Make small steps. After each step the identity hash, the launch trace and the kernel code hashes must be unchanged.
+
+## Style
+
+- Documentation for users (README, `docs/TESTING.md`) uses Simplified Technical English (ASD-STE100): short sentences,
+  one idea per sentence, active voice, no idioms.
+- Commit messages: a short subject, then the reason. Keep generated files and logs out of git.
+- Keep new environment switches rare and name them `XTX_*`. A switch that stays must be read once (not in a hot loop) and
+  must be documented.
