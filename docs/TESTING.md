@@ -203,7 +203,7 @@ arguments to `decode-bench`, `--no-compare` only writes `perf.json`.
 Command: `tools/prof_gate.sh` (or `tools/test_all.sh --prof`). Time: 3 min (3 runs of 60 s). Needs the full GPU.
 
 Each run is one `xtx decode-bench --profile` process: a 4096-token prompt, one profiled prefill, 64 plain decode steps
-and MTP2 rounds with 2 drafts. The integrated profiler (`src/prof.rs`) adds a small stamp kernel after each kernel.
+and MTP2 rounds with 2 drafts. The integrated profiler (`src/core/prof.rs`) adds a small stamp kernel after each kernel.
 It is off by default. When it is off, it costs one atomic load per launch. No new code hook is necessary.
 
 The tool adds the GPU time of each group:
@@ -486,7 +486,7 @@ Commands:
 - `python3 tools/trace_compare.py compare A B [--run NAME]`: compare two traces or two summaries (no GPU).
 - `python3 tools/trace_compare.py runs FILE`: show the entries of a reference file and its size.
 
-The trace is in the engine (`src/trace.rs`). The environment variable `XTX_LAUNCH_TRACE=FILE` starts it. It is off by
+The trace is in the engine (`src/core/trace.rs`). The environment variable `XTX_LAUNCH_TRACE=FILE` starts it. It is off by
 default. When it is off, each hook costs one relaxed atomic load. The trace does not change the GPU work.
 
 Trace runs (option `--runs`, a comma-separated list of names or groups; the default is `decode`):
@@ -521,7 +521,7 @@ Each line of the trace is one operation, in the order that the host sends it:
 | `L kernel gx,gy,gz bx,by,bz lds args` | kernel launch: grid, block, dynamic LDS bytes, one item per argument (`p` = an address) |
 | `M kind bytes` | copy (`h2d`, `d2h`, `d2d`, with `a` = asynchronous) or memset (`set`) |
 | `Y kind` | host synchronisation (`stream`, `device`, `event`) |
-| `R n slot` | start of server request n on a slot (`src/server4.rs`). This is not an operation. It is not in a hash |
+| `R n slot` | start of server request n on a slot (`src/models/qwen4/serve.rs`). This is not an operation. It is not in a hash |
 
 The decode steps and the MTP rounds run as hipGraphs. The trace records the launches at capture time. The stream is
 linear, so the capture order is the node order of the graph. The compare tool replaces each `G id` with the operations of
@@ -672,7 +672,7 @@ Commands (no GPU, no model):
 - `--model GGUF`: read the GGUF header (all splits) and the router tensors instead of the fixture
   `tests/ref/qwen4_model.json`. `tools/test_all.sh --layout --model` does this with `$XTX_Q4_MODEL`.
 
-The tool contains a copy of the weight plan of `Q4::new_with_slots` (`src/q4model.rs`): the order of the blocks (layers,
+The tool contains a copy of the weight plan of `Q4::new_with_slots` (`src/models/qwen4/model.rs`): the order of the blocks (layers,
 LM head, token embedding, MTP block), the 256-byte alignment, the concatenated and interleaved tensors, the padding rows of
 the mixers (260 to 384), the swapped `ssm_beta_alpha` copy, the BF16 router and the Q8_0 MTP mixers. For each block it writes
 one line per copy (device offset, tensor name, offset in the tensor, length), per host conversion and per matrix
@@ -690,7 +690,7 @@ conversions and matrix descriptors as the reference. With `--model`, the GGUF on
 What it does not prove: the tool does not run the Rust loader. The layout dump of the engine does (see below). The tool
 does not check the tensor bytes, the activation buffers, the KV cache or the prefill scratch.
 
-Layout dump of the engine (GPU, model): `XTX_LAYOUT_DUMP=FILE` makes `Q4::new_with_slots` (`src/q4model.rs`) write the
+Layout dump of the engine (GPU, model): `XTX_LAYOUT_DUMP=FILE` makes `Q4::new_with_slots` (`src/models/qwen4/model.rs`) write the
 weight plan to FILE in the line format of the tool (`B`, `C`, `H` and `M` lines). The engine writes FILE after the plan is
 complete and before it allocates or uploads a weight. The dump does not change the plan, the uploads or the GPU work. It
 is off by default. Compare the dump with the copy of the plan in the tool:
@@ -702,7 +702,7 @@ is off by default. Compare the dump with the copy of the plan in the tool:
 2. `python3 tools/layout_hash.py cmp-dump out/layout/main.txt [--variant NAME]`. The result must be "WEIGHT LAYOUT DUMP
    IDENTICAL". A FAIL line gives the line number, the block and the two lines.
 
-A Tier 0 test (`layout_dump_lines_match_layout_hash_py` in `src/q4model.rs`) checks the dump lines of each plan function on
+A Tier 0 test (`layout_dump_lines_match_layout_hash_py` in `src/models/qwen4/model.rs`) checks the dump lines of each plan function on
 a small synthetic GGUF against the output of the tool.
 
 ### Model lint
@@ -718,9 +718,10 @@ The lint counts the lines that name a model or contain a model constant in the f
   also a generic tile and block size;
 - imports: `crate::models` in `src/core`.
 
-Model modules: `src/models/`, `kernels/models/` and the Qwen4-only files of today (`src/qwen4.rs`, `q4model.rs`, `q4spec.rs`,
-`q4batch.rs`, `q4cmd.rs`, `q4ple.rs`, `big4.rs`, `chat4.rs`, `grammar4.rs`, `kernels/q4.hip`, `big4.hip`, `paged.hip`). The
-tests (`src/testsuite/`) and `src/unicode_data.rs` are not scanned.
+Model modules: `src/models/`, `kernels/models/` and the Qwen4-only kernel files of today (`kernels/q4.hip`, `big4.hip`,
+`paged.hip`). The tool does not scan them. One exception: the tool scans `src/models/qwen4/serve.rs`. This file still holds
+the generic scheduler, snapshot and host-cache code that phase P4 moves to `src/core/serve/`. The tests (`src/testsuite/`)
+and `src/core/tok/unicode_data.rs` are not scanned.
 
 The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. Baseline (2026-12-19): 27 files
 scanned, 25 with hits, 415 name lines, 103 constant lines. The counts go down during the refactor. The target is 0 in

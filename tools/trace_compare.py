@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch trace tool (XTX_LAUNCH_TRACE, src/trace.rs; tools/trace_gate.sh; docs/TESTING.md "Refactor safety").
+"""Launch trace tool (XTX_LAUNCH_TRACE, src/core/trace.rs; tools/trace_gate.sh; docs/TESTING.md "Refactor safety").
 
   trace_compare.py summarize TRACE OUT.json [FULL] [--run NAME] [--focus RE,..] [--mode full|graphs]
         write the summary (hashes, per-kernel counts of each segment and graph). FULL = the path of the local full trace
@@ -23,7 +23,7 @@ Model of a trace:
   - segment instance: the run stream from one `S label` line to the next. For each label the instances are grouped by
     content (variants). The most frequent variant is the steady state of the label (for example the graph replay of a
     decode step, not the first eager step). The focus labels of each run (RUN_FOCUS) are listed first.
-  - request: the run stream from one `R n slot` line (start of a server request, src/server4.rs) to the next. For each
+  - request: the run stream from one `R n slot` line (start of a server request, src/models/qwen4/serve.rs) to the next. For each
     request the tool counts the segment instances per label (decode steps, MTP rounds, prefill chunks). R lines are not
     operations: they are not in any hash, so a trace without them (an older build) has the same hashes.
   An operation is compared on: kind, kernel name, grid, block, dynamic LDS and the non-address argument values (the

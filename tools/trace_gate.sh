@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Launch trace gate (refactor safety, docs/TESTING.md): proves that a change did not change what runs on the GPU, and if
-# it did, names the kernel. An xtx process with XTX_LAUNCH_TRACE (src/trace.rs) records every kernel launch (name, grid,
+# it did, names the kernel. An xtx process with XTX_LAUNCH_TRACE (src/core/trace.rs) records every kernel launch (name, grid,
 # block, dynamic LDS, non-address arguments), copy, memset, host synchronisation, graph capture and graph replay.
 # tools/trace_compare.py expands the graph replays (execution order) and compares the graphs, the steady-state instance of
 # each segment (decode step, q4 mtp2 round, batch step, prefill chunks), the per-request segment counts (server) and the
@@ -36,7 +36,7 @@
 #   --tree DIR     build tree of the new build (default: this repository); binary DIR/--bin, kernels DIR/kernels, the
 #                  process runs with DIR as working directory (DIR/run.sh, DIR/tools/env.local.sh as in tools/mtp_gate.sh)
 #   --bin PATH     binary inside the tree (default target/release/xtx)
-#   --ref-tree DIR build tree of the reference build. It must contain the trace hook (src/trace.rs): an older build writes
+#   --ref-tree DIR build tree of the reference build. It must contain the trace hook (src/core/trace.rs): an older build writes
 #                  no trace and the tool stops with exit 2.
 #   --trace FILE   no GPU run for the new build: use this raw trace (check / capture; one run only)
 #   --bench-args   extra decode-bench arguments of both builds, runs decode and decode-pleoff only (default: none)
@@ -118,7 +118,7 @@ trace_run() {
   grep -qi 'out of memory' "$log" && { echo "hipMalloc out of memory: the GPU is busy (another process), not an engine bug" >&2; return 3; }
   [ $rc -eq 124 ] && { echo "$run: timeout after 600 s, see $log" >&2; return 2; }
   [ $rc -eq 0 ] || { echo "$run failed (rc $rc), see $log" >&2; tail -3 "$log" >&2; return 2; }
-  [ -s "$out" ] || { echo "no trace written by $tree/$BIN: the build has no launch trace hook (src/trace.rs, XTX_LAUNCH_TRACE)" >&2; return 2; }
+  [ -s "$out" ] || { echo "no trace written by $tree/$BIN: the build has no launch trace hook (src/core/trace.rs, XTX_LAUNCH_TRACE)" >&2; return 2; }
   local info
   case "$run" in
     decode*) info=$(grep -o 'identity vs plain greedy.*' "$log" | head -1);;

@@ -11,10 +11,12 @@
 #   imports    "crate::models" in src/core (dependency direction; src/core does not exist yet)
 # Scanned: src/**/*.rs and kernels/**/*.{hip,h}, without the model modules, the tests (src/testsuite) and the generated
 # src/core/tok/unicode_data.rs. Model modules (allowed to name the model):
-#   src/models/**, kernels/models/** (target layout) and today's Qwen4-only files: src/qwen4.rs q4model.rs q4spec.rs
-#   q4batch.rs q4cmd.rs q4ple.rs big4.rs chat4.rs grammar4.rs, kernels/q4.hip big4.hip paged.hip
-# Mixed files (server4.rs, server.rs, prefill.rs, kvpool.rs, qk.rs, stats.rs, model.rs, kernels/model.h, prefill.hip ...) are
-# counted: these counts are the work that remains (the target is 0 in src/core, kernels/core and kernels/lib).
+#   src/models/**, kernels/models/** and the Qwen4-only kernel files of today: kernels/q4.hip big4.hip paged.hip
+#   Exception: src/models/qwen4/serve.rs (ex server4.rs) is scanned. It still holds the generic scheduler, snapshot and
+#   host-cache code that plan phase P4 moves to src/core/serve/, so its counts stay part of the remaining work.
+# Mixed files (core/serve/http.rs, core/serve/stats.rs, core/prefill.rs, core/kvpool.rs, core/quant/gemv.rs, core/shared.rs,
+# kernels/model.h, prefill.hip ...) are counted: these counts are the work that remains (the target is 0 in src/core,
+# kernels/core and kernels/lib).
 # Optional allow-list tools/model_lint.allow: one entry per line, "path:text" (text is a fixed string; a line of that file that
 # contains it is not counted), then " # reason". Lines that start with "#" are comments.
 #
@@ -34,12 +36,14 @@ while [ $# -gt 0 ]; do case "$1" in
 PAT='qwen|Qwen|qwen4exp|XTX_Q4_|\bq4[bv]?_|\bPLE\b|\bple_|\bQSA\b|indexer|hyper.?conn|\bhc_|nextn|\bMTP\b'
 PAT="$PAT"'|\bQ4\b|\bq4(model|spec|batch|cmd|ple)\b|\b(big4|chat4|grammar4|server4)\b|Engine4|Toks4'
 CONST='\b(2048|8192|12288|9216|257|260|384|640|520)\b'
-MODEL_FILES=' src/qwen4.rs src/q4model.rs src/q4spec.rs src/q4batch.rs src/q4cmd.rs src/q4ple.rs src/big4.rs src/chat4.rs src/grammar4.rs kernels/q4.hip kernels/big4.hip kernels/paged.hip '
+MODEL_FILES=' kernels/q4.hip kernels/big4.hip kernels/paged.hip '
+SCAN_IN_MODELS=' src/models/qwen4/serve.rs '
 ALLOW=${MODEL_LINT_ALLOW:-tools/model_lint.allow}
 
 files=()
 while IFS= read -r f; do
-  case "$f" in src/models/*|kernels/models/*|src/testsuite/*|src/core/tok/unicode_data.rs) continue;; esac
+  case "$f" in src/testsuite/*|src/core/tok/unicode_data.rs) continue;; esac
+  case "$f" in src/models/*|kernels/models/*) [[ "$SCAN_IN_MODELS" == *" $f "* ]] || continue;; esac
   [[ "$MODEL_FILES" == *" $f "* ]] && continue
   files+=("$f")
 done < <(find src kernels -type f \( -name '*.rs' -o -name '*.hip' -o -name '*.h' \) | sort)

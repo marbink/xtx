@@ -72,7 +72,7 @@ Measured hardware limits on `gfx1100`:
 - `xtx serve` pre-captures all active `hipGraph` objects at startup (`Spec::warmup` and `Decoder::warmup`) to prevent first-turn stalls.
 - A fast decode path handles single trailing prompt tokens (`XTX_Q4_LAST_DEC=1`), reducing multi-turn TTFT by 15–34%.
 - Fused `attn_idx_prep` kernels (`XTX_Q4_QSAFUSE`) run on `f16/f16`, hybrid `f16/q8_0`, and `q8_0/q8_0` caches with a pool-contiguous 4-key layout.
-- Exact speculative decoding combines calibrated adaptive `MTPa3`, SuffixDecoding (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`, up to 7 draft tokens on matches >= 8 tokens), and an adaptive prompt-mixed draft vocabulary (`src/adapt.rs`).
+- Exact speculative decoding combines calibrated adaptive `MTPa3`, SuffixDecoding (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`, up to 7 draft tokens on matches >= 8 tokens), and an adaptive prompt-mixed draft vocabulary (`src/core/spec/adapt.rs`).
 - A 16-thread `preadv2` pool reads the 10.7 GiB SSD PLE table and overlaps row gathers with per-draft GPU steps (`XTX_Q4_PLE_PIPE=1`).
 
 ### Prefill (`kernels/prefill.hip`, `kernels/big4.hip`, `kernels/q4.hip`)
@@ -85,12 +85,12 @@ Measured hardware limits on `gfx1100`:
 - Sparse prefill attention uses a single-pass fused selection-list kernel with wave-local `expf`, double-buffered LDS, and pool-contiguous KV tiles (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
 - A 16-slot per-layer raw indexer ring (`44 KB` total) and default-aware FP16 prefill scratch (`453 MB` at `ub 2048`) keep memory use low.
 
-### Continuous Batching and Paged KV (`kernels/paged.hip`, `src/kvpool.rs`, `src/q4batch.rs`)
+### Continuous Batching and Paged KV (`kernels/paged.hip`, `src/core/kvpool.rs`, `src/models/qwen4/model/batch.rs`)
 
 - A dynamic 64-token physical page pool (`KvPool`) manages shared KV and QSA indexer caches across `1..=4` slots with automatic 64-token Copy-on-Write (`CoW`) prefix sharing.
 - `BatchDecoder` and `BatchSpec` pre-capture multi-slot `hipGraph` objects indexed by fixed `BatchMeta` pointers to run concurrent plain decode or batched speculative decode across active slots.
 - Dedicated multi-slot HIP kernels in `kernels/paged.hip` execute parallel GDN state scans `(32, S)` and replays, per-slot PLE rings, per-slot sampling/penalty histories, and batched MTP draft/ingest steps.
-- An iteration-level scheduler in `src/server4.rs` interleaves `--prefill-chunk` prefill steps with active decode steps, and evicts idle or victim slot state to pinned host RAM (`--cache-ram`) or recomputes on demand when VRAM pages are exhausted.
+- An iteration-level scheduler in `src/models/qwen4/serve.rs` interleaves `--prefill-chunk` prefill steps with active decode steps, and evicts idle or victim slot state to pinned host RAM (`--cache-ram`) or recomputes on demand when VRAM pages are exhausted.
 
 ### Server (`xtx serve`)
 
@@ -178,7 +178,8 @@ Set an environment variable to change or disable a feature:
 
 ## Repository Layout and Acknowledgements
 
-- `src/` contains the Rust host runtime, GGUF reader, HIP loader, Paged KV allocator, model and multi-slot speculative drivers, HTTP server, `/stats` UI, tokenizer, chat template, grammar, and profiler.
+- `src/core/` contains the Rust host parts that do not depend on a model: the HIP loader, the GGUF reader, the GEMV and GEMM launchers, the paged KV allocator, the tokenizer, the grammar and output parser, the draft policies, the HTTP server, the `/stats` UI and the profiler. Some of these files still contain Qwen4 parts.
+- `src/models/qwen4/` contains the Qwen4 model: the hyperparameters, the weights, the forward pass, the speculative and multi-slot decoders, the PLE gather, the chat template, the tool grammar and the server engine.
 - `kernels/` contains the HIP C++ kernels (`gemv.hip`, `prefill.hip`, `q4.hip`, `big4.hip`, `paged.hip`, `dequant.hip`, `prof.hip`).
 - `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
 - AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.

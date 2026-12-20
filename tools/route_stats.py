@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt 4: expert-dedup statistics from XTX_ROUTE_DUMP files (src/model.rs route_dump).
+"""Opt 4: expert-dedup statistics from XTX_ROUTE_DUMP files (src/core/shared.rs route_dump).
 Records: i32 kind (0 verify batch, 1 prefill ubatch), layer, ntok, ids[ntok*8].
 Verify batches: distinct experts per layer per round vs 8*B slots. Prefill ubatches: sliding windows of B consecutive
 tokens (the fully accepted case). Bytes per expert from the qwen35moe UD-IQ3_XXS layout (gate+up, down).

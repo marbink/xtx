@@ -8,7 +8,7 @@ use std::ptr::null_mut;
 type Err = c_int;
 pub struct Hip { lib: Library, pub stream: *mut c_void, pad: Option<(Module, Kernel, DevBuf)> }
 /// instantiated graph; `seg` / `words`: profiler segment and stamp-log words per replay (profiled captures only)
-/// `tid`: launch-trace id of the capture (src/trace.rs; 0 = not traced)
+/// `tid`: launch-trace id of the capture (src/core/trace.rs; 0 = not traced)
 pub struct Graph { exec: *mut c_void, seg: Option<u32>, words: u64, tid: u32 }
 pub struct Module(*mut c_void);
 /// kernel handle + its name (profiler attribution)

@@ -10,7 +10,7 @@ Sections (units):
   prefill   one profiled 4096-token prefill, ms per prefill (segments "prefill ub ...")
   decode    plain greedy decode, ms per token (segments "decode step A" + "decode step B")
   mtp2      MTP2 verify round with 2 drafts, ms per round (segment "q4 mtp2 round")
-Groups come from the role tag of each launch (src/prof.rs Op::new(role)); a second table groups by kernel family (kernel
+Groups come from the role tag of each launch (src/core/prof.rs Op::new(role)); a second table groups by kernel family (kernel
 name prefix). Each group time is the sum of its launch times, and every launch time includes one launch boundary (the
 profiler's method). Extra rows: "boundaries" = launches x calibrated boundary (already inside the groups, information
 only) and "idle" = unprofiled wall time - sum of launch times (host gaps and idle GPU; plain decode and prefill only).

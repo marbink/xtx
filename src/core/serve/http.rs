@@ -48,7 +48,7 @@ pub(crate) struct Shared {
     pub(crate) dv: Mutex<Value>,
     /// profiler status (GET /profile), updated by the engine thread
     pub(crate) prof: Mutex<Value>,
-    /// GET /stats, /stats.json: per-request ring and engine numbers (src/stats.rs)
+    /// GET /stats, /stats.json: per-request ring and engine numbers (src/core/serve/stats.rs)
     pub(crate) stats: stats::Stats,
 }
 
@@ -861,7 +861,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     let _nd = if argv(a, &["--spec-type"]).as_deref() == Some("none") { 0 } else { nd };
     let log = flag(a, "--log-requests") || flag(a, "--log-prompts");
     let g = Gguf::open(&path)?;
-    // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/server4.rs)
+    // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/models/qwen4/serve.rs)
     if g.get_s("general.architecture") == Some("qwen4exp") {
         drop(g);
         return crate::models::qwen4::serve::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac, np, kv_pool, prefill_chunk);

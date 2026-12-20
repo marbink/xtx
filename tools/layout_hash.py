@@ -8,7 +8,7 @@ SOURCE: --fixture FILE (default tests/ref/qwen4_model.json: the metadata and the
 --model GGUF (the GGUF header of the first split and of the other splits next to it; also reads the router tensors to
 decide the BF16 router as the engine does). Default --ref: tools/ref/weight_layout.json.
 
-What it computes. A Python copy of the weight plan of `Q4::new_with_slots` (src/q4model.rs, `Plan::place/rows/experts/
+What it computes. A Python copy of the weight plan of `Q4::new_with_slots` (src/models/qwen4/model.rs, `Plan::place/rows/experts/
 raw/rows_q8/rows_bf16/rows_swapped`, the `mixer` padding rows, the block order: layers 0..n-1, LM head, token embedding,
 MTP block). For each block it lists, in order:
   B  block index, label, total bytes
@@ -24,7 +24,7 @@ What it proves: the tensor table of the model (names, types, shapes) and the lay
 offsets, padding, conversions and matrix descriptors as the reference. With `check --model` it also proves that the GGUF on
 disk still has the tensor table of the fixture.
 What it does NOT prove: it does not run the Rust loader. A Rust refactor of the plan code is checked only when the engine
-writes the same lines (planned: XTX_LAYOUT_DUMP=FILE in src/q4model.rs, step 0.4 of docs/REFACTOR_PLAN.md) and this
+writes the same lines (planned: XTX_LAYOUT_DUMP=FILE in src/models/qwen4/model.rs, step 0.4 of docs/REFACTOR_PLAN.md) and this
 tool compares them (`layout_hash.py cmp-dump FILE`). It does not check the tensor bytes, the activation buffers, the KV
 cache or the prefill scratch (the launch trace and the VRAM line of perf.json cover those).
   layout_hash.py cmp-dump FILE [SOURCE] [--variant NAME]           compare a layout dump (same line format) with this copy
@@ -38,7 +38,7 @@ import struct
 import sys
 
 PLE_TABLE = "per_layer_token_embd.weight"
-# ggml type id -> (name as in tests/ref/qwen4_model.json, elements per block, bytes per block)  (src/gguf.rs QType)
+# ggml type id -> (name as in tests/ref/qwen4_model.json, elements per block, bytes per block)  (src/core/gguf.rs QType)
 GGML = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 30: ("BF16", 1, 2), 8: ("Q8_0", 32, 34), 10: ("Q2K", 256, 84),
         11: ("Q3K", 256, 110), 12: ("Q4K", 256, 144), 13: ("Q5K", 256, 176), 14: ("Q6K", 256, 210), 19: ("IQ1S", 256, 50),
         29: ("IQ1M", 256, 56), 16: ("IQ2XXS", 256, 66), 17: ("IQ2XS", 256, 74), 22: ("IQ2S", 256, 82),
@@ -138,7 +138,7 @@ class Model:
         return h.hexdigest()[:16]
 
     def router_bf16_auto(self):
-        """src/q4model.rs router_bf16_init: BF16 when every router value is exactly a BF16 (low 16 bits 0)"""
+        """src/models/qwen4/model.rs router_bf16_init: BF16 when every router value is exactly a BF16 (low 16 bits 0)"""
         names = [n for n in self.t if n.endswith(".ffn_gate_inp.weight") or n.endswith(".ffn_gate_inp_shexp.weight")]
         if not names or any(self.t[n][1] != "F32" for n in names): return False
         if self.reader is None: return None  # unknown without the tensor bytes

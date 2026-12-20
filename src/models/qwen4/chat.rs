@@ -247,7 +247,7 @@ fn template(msgs: &[Value], tools: &[Value], effort: &str, preserve: bool, add_g
 }
 
 /// the whole conversation of a request body rendered with thinking off and no generation prompt (every assistant turn
-/// as "<|im_start|>assistant\n<think></think>{content}{tool calls}<|im_end|>"); the n-gram probe (src/ngram.rs) appends
+/// as "<|im_start|>assistant\n<think></think>{content}{tool calls}<|im_end|>"); the n-gram probe (src/models/qwen4/ngram.rs) appends
 /// the recorded reply as the last message
 pub fn render_conversation(msgs: &[Value], tools: &[Value]) -> Result<String> {
     template(&norm_msgs(msgs)?, &norm_tools(tools)?, "off", true, false, None)

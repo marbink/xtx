@@ -1193,7 +1193,7 @@ impl Spec {
         for _ in 0..BMAX { evs.push(h.event()?); }
         Ok(Spec { nd, pol: crate::core::spec::ndpol::NdPolicy::fixed(nd), dh: None, graphs: graphs && !m.stream, g: HashMap::new(), gather_us: vec![], ev: h.event()?, evs, last_nd: 0, ng: None, tcd: None, tf: None, last_ng: false })
     }
-    /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/ndpol.rs) with Qwen4
+    /// --mtp-adaptive off|on|step [--mtp-min N] [--mtp-cost c0,c1,cpos] [--mtp-cost-compact ..] (src/core/spec/ndpol.rs) with Qwen4
     /// round-cost defaults when no cost is given: T(nd) = 7.0 + c1 * nd + 0.006 * pos / 1k ms, c1 = 2.0 (full draft
     /// head) / 1.6 (compact head); from the Q6 window (plain step 6.8 ms, +2.3 ms per draft before the MTP fusions)
     pub fn with_policy(mut self, a: &[String], def: &str) -> Result<Self> {
@@ -1238,7 +1238,7 @@ impl Spec {
         for &t in hist.iter().rev().take(8192) { if t == tc { return true; } if t == tce { return false; } }
         false
     }
-    /// XTX_Q4_NGRAM=1 / --ngram (src/ngdraft.rs): n-gram drafts of up to D <= BMAX - 1 tokens, verified like the MTP drafts
+    /// XTX_Q4_NGRAM=1 / --ngram (src/core/spec/ngdraft.rs): n-gram drafts of up to D <= BMAX - 1 tokens, verified like the MTP drafts
     pub fn with_ngram(mut self, a: &[String]) -> Result<Self> {
         self.ng = crate::core::spec::ngdraft::NgDraft::from_env(a, BMAX - 1)?;
         if let Some(n) = &self.ng { println!("{}", n.describe()); }

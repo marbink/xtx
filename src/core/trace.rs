@@ -14,7 +14,7 @@
 //!                                deterministic and are not recorded), else the decimal slot value
 //!   M kind bytes                 copy (h2d, d2h, d2d; suffix a = asynchronous on the stream) or memset (set)
 //!   Y kind                       host synchronisation (stream, device, event)
-//!   R n slot                     start of server request n (1, 2, ... per process) on slot (src/server4.rs); not a GPU
+//!   R n slot                     start of server request n (1, 2, ... per process) on slot (src/models/qwen4/serve.rs); not a GPU
 //!                                operation: the compare tool splits the run stream into requests at these lines
 use std::ffi::c_void;
 use std::fmt::Write as _;

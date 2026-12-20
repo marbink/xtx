@@ -51,7 +51,7 @@ if '--qwen4' in sys.argv:
     ]
 quick = '--quick' in sys.argv
 only = sys.argv[sys.argv.index('--only') + 1] if '--only' in sys.argv else None  # e.g. --only Q6_K
-# kernel variants: (label, extra xtx args), see src/qk.rs: variant = base + 100*wide; base 1|2|4 direct kernel with that
+# kernel variants: (label, extra xtx args), see src/core/quant/gemv.rs: variant = base + 100*wide; base 1|2|4 direct kernel with that
 # unroll, 11|13 LDS-staged pipelined kernel (prefetch 1|3); wide 1 = 128-weight units, 2 = 64-weight units (IQ2_S/IQ3_S);
 # --wgs 7 forces many (slot, row group) items per workgroup of the pipelined kernel
 def q8_variants(tn, k):

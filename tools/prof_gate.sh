@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tier 4: quick profile regression check with the integrated profiler (src/prof.rs, decode-bench --profile).
+# Tier 4: quick profile regression check with the integrated profiler (src/core/prof.rs, decode-bench --profile).
 # One run = one decode-bench process: 4096-token prompt (real text, out/q6w/ids128k.txt), one profiled prefill, 64 plain
 # greedy decode steps, MTP2 rounds with 2 drafts profiled (--profile-nd 2). Why this shape: 4096 tokens is the shortest
 # depth where every prefill ub kind runs (two ub 2048 chunks) and the QSA indexer selects (depth > top-k); 64 steps give
