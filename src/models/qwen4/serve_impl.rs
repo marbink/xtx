@@ -18,6 +18,9 @@ use std::ffi::c_void;
 impl PromptKv for Q4<'_> {
     #[inline] fn paged(&self) -> bool { self.paged.is_some() }
     #[inline] fn ctx(&self) -> usize { self.ctx }
+    #[inline] fn total_pages(&self) -> usize { Q4::total_pages(self) }
+    #[inline] fn slot_page_counts(&self, slot: usize) -> (usize, usize) { Q4::slot_page_counts(self, slot) }
+    #[inline] fn slot_reclaimable_pages(&self, slot: usize) -> usize { Q4::slot_reclaimable_pages(self, slot) }
     #[inline] fn reset_all(&self, h: &Hip) -> Result<()> { Q4::reset(self, h) }
     #[inline] fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()> { Q4::ensure_pages(self, h, slot, up_to_tokens) }
     #[inline] fn available_pages(&self) -> usize { Q4::available_pages(self) }
@@ -51,6 +54,9 @@ impl<'g> ServeSpec<Q4<'g>> for Spec {
     #[inline] fn ngram_stats(&self) -> Option<String> { self.ng.as_ref().map(|n| n.stats()) }
     #[inline] fn ngram_tot(&self) -> Option<[u64; 4]> { self.ng.as_ref().map(|n| n.tot) }
     #[inline] fn draft_mut(&mut self) -> Option<&mut DHead> { self.dh.as_mut() }
+    #[inline] fn draft(&self) -> Option<&DHead> { self.dh.as_ref() }
+    const BMAX: usize = Spec::BMAX;
+    #[inline] fn max_draft(&self) -> usize { self.nd }
 }
 
 /// The device regather of the adaptive draft vocabulary: the existing `draft_head_*` methods.
@@ -74,4 +80,10 @@ impl<'g> ServeModel for Q4<'g> {
     fn read_tok(&self, h: &Hip) -> Result<i32> { self.read_i32(h, "tok") }
     #[inline]
     fn ingest_last_tok(&self, h: &Hip, tok: i32, pos: usize) -> Result<()> { Q4::ingest_last_tok(self, h, tok, pos) }
+    #[inline]
+    fn prefill_slot(&self, h: &Hip, slot: usize, pos0: usize, hist: &[i32], toks: &[i32], want_last: bool) -> Result<()> {
+        self.prefill_b_slot(h, slot, pos0, hist, toks, want_last, None, None).map(|_| ())
+    }
+    #[inline]
+    fn batch_mtp_nd() -> Option<usize> { crate::models::qwen4::model::batch_mtp_nd() }
 }

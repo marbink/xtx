@@ -174,6 +174,8 @@ pub trait DeviceSampling: Model {
     fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &Sampling) -> Result<bool>;
     /// grammar resample: mask the row (None = the decode logits, Some(r) = verify row r) with `bits`, sample at `pos`
     fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32>;
+    /// penalty history of the slot = the last tokens of `toks`
+    fn set_hist_slot(&self, h: &Hip, slot: usize, toks: &[i32]) -> Result<()>;
     /// after the prefill of the whole prompt: the first token from the prefill logits (window = prompt); returns it
     fn sample_first_slot(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<i32>;
     /// plain decode, sampled: before the step keep the input token for the penalty window; after the step sample the logits

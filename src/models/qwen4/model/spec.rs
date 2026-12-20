@@ -1464,6 +1464,7 @@ impl DeviceSampling for Q4<'_> {
         if !(0..n as i32).contains(&t) { bail!("masked sample: token {t} outside the vocabulary"); }
         Ok(t)
     }
+    #[inline] fn set_hist_slot(&self, h: &Hip, slot: usize, toks: &[i32]) -> Result<()> { Q4::set_hist_slot(self, h, slot, toks) }
     #[inline] fn sample_first_slot(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<i32> { Q4::sample_first_slot(self, h, slot, prompt) }
     #[inline] fn sample_pre(&self, h: &Hip) -> Result<()> { Q4::sample_pre(self, h) }
     #[inline] fn sample_tok(&self, h: &Hip) -> Result<()> { Q4::sample_tok(self, h) }

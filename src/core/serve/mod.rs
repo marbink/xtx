@@ -1,7 +1,10 @@
-//! HTTP server: request parsing, handlers, SSE and the `Eng` engine boundary (http.rs, ex server.rs) and the /stats page
-//! (stats.rs). The Qwen4 engine behind it is src/models/qwen4/serve.rs (P4 moves its generic scheduler parts here).
+//! The server: the HTTP layer (http.rs, ex server.rs), the /stats page (stats.rs), and the generic engine behind it:
+//! `engine.rs` (the model traits, `Engine<M>`, the single-slot path), `sched.rs` (multi-slot scheduler, swap), `cache.rs`
+//! (snapshot pool and host-RAM cache), `policy.rs` (pure policies with their tests). A model implements the traits and
+//! gives its load sequence (src/models/<model>/serve.rs); everything else is shared.
 pub mod cache;
 pub mod engine;
 pub mod http;
 pub mod policy;
+pub mod sched;
 pub mod stats;

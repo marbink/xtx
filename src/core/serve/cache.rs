@@ -22,6 +22,10 @@ pub trait PromptKv: SlotState + Decode {
     fn paged(&self) -> bool;
     /// context length of one slot
     fn ctx(&self) -> usize;
+    fn total_pages(&self) -> usize;
+    /// (pages the slot holds, of them shared)
+    fn slot_page_counts(&self, slot: usize) -> (usize, usize);
+    fn slot_reclaimable_pages(&self, slot: usize) -> usize;
     /// zero the recurrent state, the caches and the positions of all slots
     fn reset_all(&self, h: &Hip) -> Result<()>;
     fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()>;

@@ -61,6 +61,11 @@ pub trait ServeSpec<M: SpecDecode + ?Sized>: SpecRound<M> {
     fn ngram_tot(&self) -> Option<[u64; 4]>;
     /// the reduced draft head (for the adaptive draft vocabulary)
     fn draft_mut(&mut self) -> Option<&mut M::Draft>;
+    fn draft(&self) -> Option<&M::Draft>;
+    /// most tokens of a round (the pending token and the drafts)
+    const BMAX: usize;
+    /// the draft count of a round (the maximum with an adaptive policy)
+    fn max_draft(&self) -> usize;
 }
 
 /// A model that the server can run: paged KV and slot state (`PromptKv`), decode, speculative decode, device sampling and
@@ -77,6 +82,10 @@ pub trait ServeModel: PromptKv + Decode + SpecDecode + DeviceSampling + DraftVoc
     fn read_tok(&self, h: &Hip) -> Result<i32>;
     /// feed the draft block with the last prompt token evaluated by the decode graph
     fn ingest_last_tok(&self, h: &Hip, tok: i32, pos: usize) -> Result<()>;
+    /// batched prefill of `toks` after `hist` at position `pos0` into `slot`; `want_last`: keep the logits of the last token
+    fn prefill_slot(&self, h: &Hip, slot: usize, pos0: usize, hist: &[i32], toks: &[i32], want_last: bool) -> Result<()>;
+    /// the override of the draft count of concurrent batched rounds, when the model has one
+    fn batch_mtp_nd() -> Option<usize>;
 }
 
 /// anonymous resident memory of this process (RssAnon of /proc/self/status, kB -> MB): the host prompt cache lives there
