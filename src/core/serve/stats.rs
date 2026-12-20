@@ -498,4 +498,43 @@ SwapFree:       16788072 kB
         assert_eq!(v2["ram_available_mb"], json!(256));
         assert_eq!(v2["ram_used_mb"], json!(768));
     }
+
+    /// /stats.json "effective": the list of switches, their effective values and defaults (plan step 2.3 keeps it identical
+    /// when the switches move into the options structs). Only with no XTX_* variable in the test environment.
+    #[test]
+    fn stats_effective_switches_default_list() {
+        if std::env::vars().any(|(k, _)| k.starts_with("XTX_")) { eprintln!("SKIPPED: XTX_* variables are set"); return; }
+        let got: Vec<String> = switches()["effective"].as_array().unwrap().iter()
+            .map(|e| format!("{}={}|{}|{}", e["name"].as_str().unwrap(), e["value"].as_str().unwrap(), e["default"].as_str().unwrap(), e["set"])).collect();
+        let want = EFFECTIVE_DEFAULT;
+        assert_eq!(got, want, "effective switch list: {got:#?}");
+    }
+    const EFFECTIVE_DEFAULT: &[&str] = &[
+        "XTX_Q4_WMMAF=2|2|false",
+        "XTX_Q4_WMMAF_MASK=7|7|false",
+        "XTX_Q4_PFSEL=2048|2048|false",
+        "XTX_Q4_FDXFUSE=on|on|false",
+        "XTX_Q4_IDX_WMMA=1|1|false",
+        "XTX_Q4_GDN_PRE8H=on|on|false",
+        "XTX_Q4_GDN_WY=on|on|false",
+        "XTX_Q4_HC_F16=on|on|false",
+        "XTX_Q4_MOE_PERSIST=on|on|false",
+        "XTX_Q4_MOE_LPT=on|on|false",
+        "XTX_Q4_F16EPI=all|all|false",
+        "XTX_Q4_SWIGLU_EPI=on|on|false",
+        "XTX_Q4_QSAFUSE=on|on|false",
+        "XTX_Q4_INGEST_TRIM=on|on|false",
+        "XTX_Q4_PLE_PIPE=on|on|false",
+        "XTX_Q4_PLE_PF=on|on|false",
+        "XTX_Q4_LAST_DEC=on|on|false",
+        "XTX_Q4_IC=on|on|false",
+        "XTX_Q4_NGRAM=on|on|false",
+        "XTX_Q4_SUFFIX=on|on|false",
+        "XTX_Q4_SUFFIX_MINEXT=8|8|false",
+        "XTX_GDN_CHUNK=on (min 64)|on (min 64)|false",
+        "XTX_Q4_PAGED_KV=off|off|false",
+        "XTX_Q4_BATCH_MTP=on|on|false",
+        "XTX_Q4_ADMIT_GUARD=on|on|false",
+        "XTX_Q4_DEC_PER_CHUNK=4|4|false",
+    ];
 }
