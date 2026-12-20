@@ -42,7 +42,7 @@ The Rust toolchain and `hipcc` live in a dev container. Do not install them on t
 | Path | Content |
 |---|---|
 | `src/core/` | Model-free Rust host: `hip.rs` (HIP wrappers, graphs), `quant/gemv.rs` (GEMV, dequant), `prefill.rs` (GEMM, attention launchers), `kvpool.rs`, `trace.rs`, `prof.rs`, `gguf.rs`, `tok/`, `chat/` (GBNF, parser), `spec/` (n-gram, draft policies), `serve/` (`http.rs`, `stats.rs`). `prefill.rs`, `kvpool.rs`, `shared.rs` and `serve/` still hold Qwen4 parts |
-| `src/models/qwen4/` | Qwen4: `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/spec.rs` and `model/batch.rs` (forward, speculative decode, batching), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (HTTP engine, scheduler) |
+| `src/models/qwen4/` | Qwen4: `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/spec.rs`, `model/batch.rs` and `model/weights.rs` (forward, speculative decode, batching, the pure weight plan), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (HTTP engine, scheduler) |
 | `kernels/` | HIP kernels. `qtypes.h`, `dequant`, `gemv` and the WMMA GEMMs are generic. `q4.hip`, `big4.hip`, `paged.hip` use Qwen4 shapes |
 | `src/testsuite/`, `tests/ref/` | Tier 0 and Tier 1 tests and their fixtures |
 | `tools/` | Gates, benchmarks, comparison tools. `tools/ref/` holds the saved references |

@@ -672,7 +672,7 @@ Commands (no GPU, no model):
 - `--model GGUF`: read the GGUF header (all splits) and the router tensors instead of the fixture
   `tests/ref/qwen4_model.json`. `tools/test_all.sh --layout --model` does this with `$XTX_Q4_MODEL`.
 
-The tool contains a copy of the weight plan of `Q4::new_with_slots` (`src/models/qwen4/model.rs`): the order of the blocks (layers,
+The tool contains a copy of the weight plan `weights::plan` (`src/models/qwen4/model/weights.rs`): the order of the blocks (layers,
 LM head, token embedding, MTP block), the 256-byte alignment, the concatenated and interleaved tensors, the padding rows of
 the mixers (260 to 384), the swapped `ssm_beta_alpha` copy, the BF16 router and the Q8_0 MTP mixers. For each block it writes
 one line per copy (device offset, tensor name, offset in the tensor, length), per host conversion and per matrix
@@ -687,8 +687,8 @@ The total of each variant agrees with the "weights N MB" line of the engine: `ma
 What it proves: the tensor table (names, types, shapes) and the layout rules of the tool give the same offsets, padding,
 conversions and matrix descriptors as the reference. With `--model`, the GGUF on disk has the tensor table of the fixture.
 
-What it does not prove: the tool does not run the Rust loader. The layout dump of the engine does (see below). The tool
-does not check the tensor bytes, the activation buffers, the KV cache or the prefill scratch.
+What it does not prove: the tool does not run the Rust loader. The Rust plan test and the layout dump of the engine do
+(see below). The tool does not check the tensor bytes, the activation buffers, the KV cache or the prefill scratch.
 
 Layout dump of the engine (GPU, model): `XTX_LAYOUT_DUMP=FILE` makes `Q4::new_with_slots` (`src/models/qwen4/model.rs`) write the
 weight plan to FILE in the line format of the tool (`B`, `C`, `H` and `M` lines). The engine writes FILE after the plan is
@@ -702,8 +702,15 @@ is off by default. Compare the dump with the copy of the plan in the tool:
 2. `python3 tools/layout_hash.py cmp-dump out/layout/main.txt [--variant NAME]`. The result must be "WEIGHT LAYOUT DUMP
    IDENTICAL". A FAIL line gives the line number, the block and the two lines.
 
-A Tier 0 test (`layout_dump_lines_match_layout_hash_py` in `src/models/qwen4/model.rs`) checks the dump lines of each plan function on
-a small synthetic GGUF against the output of the tool.
+A Tier 0 test (`layout_dump_lines_match_layout_hash_py` in `src/models/qwen4/model/weights.rs`) checks the dump lines of each plan
+function on a small synthetic GGUF against the output of the tool.
+
+The plan is a pure function (`weights::plan`: GGUF, hyperparameters and load configuration in; blocks and matrix
+descriptors out; no GPU). The model-gated Tier 0 test `weight_plan_of_the_model_matches_layout_hash_py` (same file) runs
+it on the real GGUF for each of the 7 variants and compares the lines with `layout_hash.py cmp-dump` (the fixture). The
+result must be "WEIGHT LAYOUT DUMP IDENTICAL" for each variant (about 3 s). It runs with `tools/test_all.sh --tier0
+--model`; without the model it is skipped with a note. It proves the layout of the Rust plan without a GPU; the engine
+dump above also proves that `Q4::new_with_slots` uploads that plan.
 
 ### Model lint
 

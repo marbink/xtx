@@ -8,9 +8,9 @@ SOURCE: --fixture FILE (default tests/ref/qwen4_model.json: the metadata and the
 --model GGUF (the GGUF header of the first split and of the other splits next to it; also reads the router tensors to
 decide the BF16 router as the engine does). Default --ref: tools/ref/weight_layout.json.
 
-What it computes. A Python copy of the weight plan of `Q4::new_with_slots` (src/models/qwen4/model.rs, `Plan::place/rows/experts/
-raw/rows_q8/rows_bf16/rows_swapped`, the `mixer` padding rows, the block order: layers 0..n-1, LM head, token embedding,
-MTP block). For each block it lists, in order:
+What it computes. A Python copy of the weight plan `weights::plan` (src/models/qwen4/model/weights.rs, `Plan::place/rows/
+experts/raw/rows_q8/rows_bf16/rows_swapped`, the `mixer` padding rows, the block order: layers 0..n-1, LM head, token
+embedding, MTP block). For each block it lists, in order:
   B  block index, label, total bytes
   C  device offset, tensor name, byte offset in the tensor, length      (a copy from the GGUF)
   H  device offset, conversion, tensor name, length                     (a host-converted tensor: Q4_K->Q8_0, F32->BF16)
@@ -23,9 +23,9 @@ the gates), and one variant per switch that changes the layout.
 What it proves: the tensor table of the model (names, types, shapes) and the layout rules written here give the same
 offsets, padding, conversions and matrix descriptors as the reference. With `check --model` it also proves that the GGUF on
 disk still has the tensor table of the fixture.
-What it does NOT prove: it does not run the Rust loader. A Rust refactor of the plan code is checked only when the engine
-writes the same lines (planned: XTX_LAYOUT_DUMP=FILE in src/models/qwen4/model.rs, step 0.4 of docs/REFACTOR_PLAN.md) and this
-tool compares them (`layout_hash.py cmp-dump FILE`). It does not check the tensor bytes, the activation buffers, the KV
+What it does NOT prove: it does not run the Rust loader. A Rust refactor of the plan code is checked when the Rust plan
+writes the same lines and this tool compares them (`layout_hash.py cmp-dump FILE`): the model-gated Tier 0 test
+weight_plan_of_the_model_matches_layout_hash_py (no GPU, all variants) and the engine dump XTX_LAYOUT_DUMP=FILE. It does not check the tensor bytes, the activation buffers, the KV
 cache or the prefill scratch (the launch trace and the VRAM line of perf.json cover those).
   layout_hash.py cmp-dump FILE [SOURCE] [--variant NAME]           compare a layout dump (same line format) with this copy
 Exit: 0 pass, 1 a hash differs, 2 bad input. Standard library only.
