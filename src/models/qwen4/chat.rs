@@ -17,7 +17,7 @@
 //! The grammar (non-lazy, prefilled with the generation-prompt tokens) comes from grammar4.rs, the output parser is
 //! toolparse.rs in its Qwen4 mode. Checked against the upstream oracle by tools/check_q4_chat.py.
 use crate::core::chat::{tojson, unmark, Protect};
-use crate::grammar4::{parse_tool_choice, tool_call_gbnf4, Choice, Toks4};
+use crate::models::qwen4::grammar::{parse_tool_choice, tool_call_gbnf4, Choice, Toks4};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;

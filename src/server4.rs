@@ -16,8 +16,8 @@
 //! later request that extends it is restored from there instead of prefilled again. Host entries live in pinned pages
 //! reserved at load (DMA both ways, no staging copy; section 19).
 use super::*;
-use crate::grammar4::Toks4;
-use crate::q4model::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq, Decoder, Spec as Spec4, Q4};
+use crate::models::qwen4::grammar::Toks4;
+use crate::models::qwen4::model::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq, Decoder, Spec as Spec4, Q4};
 use std::collections::VecDeque;
 
 /// XTX_Q4_LAST_DEC (default on, =0 off): evaluate the single trailing prompt token (u = 1) with the captured
@@ -201,7 +201,7 @@ pub(super) struct Q4PrepCtx {
     pub(super) k: Toks4,
     pub(super) gv: GVocab,
     pub(super) protect: crate::core::chat::Protect,
-    gbnf_cache: crate::chat4::GbnfCache,
+    gbnf_cache: crate::models::qwen4::chat::GbnfCache,
     gram_cache: Mutex<VecDeque<(u64, String, String, ToolGrammar)>>,
 }
 
@@ -227,7 +227,7 @@ impl Q4PrepCtx {
         } else { b };
         // tool-text protection (as the Qwen3.6 path): special-token strings inside tool results / assistant text / history
         // tool calls stay ordinary text
-        let ap = crate::chat4::apply_protected_cached(b, &self.k, Some(&self.protect), &self.gbnf_cache).map_err(|x| bad(format!("{x:#}")))?;
+        let ap = crate::models::qwen4::chat::apply_protected_cached(b, &self.k, Some(&self.protect), &self.gbnf_cache).map_err(|x| bad(format!("{x:#}")))?;
         let prompt = self.protect.encode(tk, &ap.marked);
         let info = if ap.choice_none { None } else { ToolsInfo::from_request_q4(b).map(|i| i.retain(&ap.allowed)) };
         let grammar = match &ap.grammar {
@@ -249,7 +249,7 @@ impl Q4PrepCtx {
                     None => {
                         let mut g = ToolGrammar::new(gb, -1).map_err(|x| bad(format!("{x:#}")))?;
                         g.awaiting = false;
-                        for t in crate::chat4::prefill_tokens(tk, &ap.gen_prompt) { g.accept(&self.gv, t)?; }
+                        for t in crate::models::qwen4::chat::prefill_tokens(tk, &ap.gen_prompt) { g.accept(&self.gv, t)?; }
                         let mut guard = self.gram_cache.lock().unwrap();
                         if !guard.iter().any(|e| e.0 == h && e.1 == *gb && e.2 == ap.gen_prompt) {
                             if guard.len() >= 16 { guard.pop_back(); }
@@ -2535,7 +2535,7 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     // resident host memory follows the cache's own accounting (glibc M_MMAP_THRESHOLD = -3)
     extern "C" { fn mallopt(param: i32, value: i32) -> i32; }
     unsafe { mallopt(-3, 1 << 20); }
-    let g = crate::q4cmd::open(a, path)?;
+    let g = crate::models::qwen4::cmd::open(a, path)?;
     let tk = Tokenizer::from_gguf(&g)?;
     let k = Toks4::from_tokenizer(&tk)?;
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty())).unwrap_or_else(|| std::path::Path::new(path).file_name().unwrap().to_string_lossy().into_owned());
@@ -2565,9 +2565,9 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let layers = opt(a, "--layers").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect());
     let multi_mode = !(np == 1 && kv_pool == ctx);
     let m = if !multi_mode {
-        Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0)?
+        Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::models::qwen4::cmd::ple_mode(a)?, nd > 0)?
     } else {
-        Q4::new_with_slots(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::q4cmd::ple_mode(a)?, nd > 0, np, kv_pool)?
+        Q4::new_with_slots(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, ub, crate::models::qwen4::cmd::ple_mode(a)?, nd > 0, np, kv_pool)?
     };
     let graphs = !m.stream && !flag(a, "--no-graph");
     let mut dec = Decoder::new(&m, &h, graphs)?;
@@ -2583,10 +2583,10 @@ pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
         if nbg > 0 { println!("batch decode: pre-captured {nbg} hipGraphs (np={np}) in {:.0} ms", tw.elapsed().as_secs_f64() * 1e3); }
         Some(bd)
     } else { None };
-    let dv_prompt = crate::q4model::draft_prompt(a)?;
+    let dv_prompt = crate::models::qwen4::model::draft_prompt(a)?;
     let dvn: usize = match argv(a, &["--draft-vocab"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB").ok().filter(|s| !s.is_empty())) {
         Some(v) => v.parse().context("--draft-vocab / XTX_ARG_DRAFT_VOCAB")?,
-        None => crate::q4model::DRAFT_VOCAB_DEF,
+        None => crate::models::qwen4::model::DRAFT_VOCAB_DEF,
     };
     let adaptive = match argv(a, &["--draft-adaptive"]).as_deref() { None | Some("on") => true, Some("off") => false, Some(x) => bail!("--draft-adaptive {x}: on|off") };
     let mut dv: Option<crate::core::spec::adapt::Adapt> = None;
@@ -2832,10 +2832,10 @@ mod tests {
                 }
             }]
         });
-        let cache = crate::chat4::GbnfCache::default();
-        let fresh = crate::chat4::apply_protected(&body, &k, None).unwrap();
-        let hit1 = crate::chat4::apply_protected_cached(&body, &k, None, &cache).unwrap();
-        let hit2 = crate::chat4::apply_protected_cached(&body, &k, None, &cache).unwrap();
+        let cache = crate::models::qwen4::chat::GbnfCache::default();
+        let fresh = crate::models::qwen4::chat::apply_protected(&body, &k, None).unwrap();
+        let hit1 = crate::models::qwen4::chat::apply_protected_cached(&body, &k, None, &cache).unwrap();
+        let hit2 = crate::models::qwen4::chat::apply_protected_cached(&body, &k, None, &cache).unwrap();
         assert_eq!(hit1.grammar, fresh.grammar);
         assert_eq!(hit2.grammar, fresh.grammar);
 

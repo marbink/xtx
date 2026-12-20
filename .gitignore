@@ -5,7 +5,7 @@ rust-home/
 __pycache__/
 # all run outputs: logs, dumps, window results, replay JSON, learned states, rankings
 out/
-models/
+/models/
 # binary dumps, draft-vocabulary rankings (u32 id lists) and learned count/state files
 *.f32
 *.bin

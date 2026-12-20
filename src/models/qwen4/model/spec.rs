@@ -111,16 +111,16 @@ impl VBufs {
         };
         let mut v = v;
         if let (Some((hsk, hsv)), true) = (qsa, vatt_on() || max_slots > 1) {
-            let nsp = crate::q4model::qsa_nsp();
+            let nsp = crate::models::qwen4::model::qsa_nsp();
             let need_scr = !selatt_on();
-            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=BMAX).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: (1..=BMAX).map(|b| kk(&format!("q4v_idx_score_b{b}"))).collect::<Result<Vec<_>>>()?, select: kk(crate::models::qwen4::model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(bm * sz(ctx / 4))?, sel: a(bm * 4 * SELS)?,
                             ks: a(if need_scr { bm * 2 * hsk } else { 4 })?, vs: a(if need_scr { bm * 2 * hsv } else { 4 })?,
                             po: a(bm * sz(nsp * 16 * 256))?, pml: a(bm * sz(nsp * 16 * 2))?, lds: ctx / 4, kts: 2 * hsk, vts: 2 * hsv };
             for b in [&va.sel, &va.ks, &va.vs] { h.memset(b, 0)?; }
             v.va = Some(va);
         } else if qsa.is_none() && max_slots > 1 {
-            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: vec![], select: kk(crate::q4model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
+            let va = VAtt { prep: kk("q4v_idx_prep")?, prep_f: kk("q4v_attn_idx_prep")?, ingest_f: kk("q4v_ingest_kv_idx_prep")?, score: kk("q4v_idx_score")?, score_b: kk("q4v_idx_score_b")?, score_bn: vec![], select: kk(crate::models::qwen4::model::sel_name(true))?, gather: kk("q4v_kv_gather")?, gather16: kk("q4v_kv_gather16")?,
                             scores: a(4)?, sel: a(4)?, ks: a(4)?, vs: a(4)?,
                             po: a(bm * sz(nsplit * 16 * 256))?, pml: a(bm * sz(nsplit * 16 * 2))?, lds: 0, kts: 0, vts: 0 };
             v.va = Some(va);
@@ -208,7 +208,7 @@ impl<'g> Q4<'g> {
         let vb = self.vb();
         let u = nb as u32;
         if !pre_only && Self::hcfuse(mx) >= 2 {
-            let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && crate::q4model::router_fusable(&ly.router));
+            let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && crate::models::qwen4::model::router_fusable(&ly.router));
             let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), vb.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc").tok(nb));
             // Keep grid_barrier co-resident: single launch for nb <= 5 (unchanged), chunks of <= 4 tokens for nb > 5.
@@ -278,7 +278,7 @@ impl<'g> Q4<'g> {
             let na = if ri > 0 { 9 } else { 0 };
             if let Some(pl) = &ly.ple {
                 self.mixer_v(h, base, &ly.mix_a, nb, vb.li_a.ptr, vb.r.ptr, na, vb.y.ptr, vb.ysh.ptr, 8 * D, vb.wts.ptr, vb.li_f.ptr, true, None)?;
-                if crate::q4model::ple_batch_on() && nb > 1 && pl.kv.q.is_some() {
+                if crate::models::qwen4::model::ple_batch_on() && nb > 1 && pl.kv.q.is_some() {
                     // the ple_kv projection (BF16 [D -> HD + D], 42 MB) of all nb tokens in one batched launch (the same per-token arithmetic as the
                     // single-token GEMV), then the per-token blocks in order (they update the ring)
                     for t in 0..nb { self.ple_deq_to(h, p(vb.hrows.ptr, t * 16 * PLE_ROW), p(vb.pe.ptr, t * sz(D)))?; }
@@ -303,7 +303,7 @@ impl<'g> Q4<'g> {
                 let kvl = ly.kv_idx;
                 let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
                 let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";
-                let fuse = qsa_v && crate::q4model::qsafuse_on() && !self.kv.vq4;
+                let fuse = qsa_v && crate::models::qwen4::model::qsafuse_on() && !self.kv.vq4;
                 if !fuse {
                     let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                     self.launches.set(self.launches.get() + 1);
@@ -329,18 +329,18 @@ impl<'g> Q4<'g> {
                 if abfuse_on() {
                     if nb > BMAX { bail!("MTP verify: {nb} tokens > {BMAX}"); }
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES + (nb * SAV * 4) as u64).tok(nb));
-                    let npf = crate::q4model::gdnpf();
-                    let (pfp, pf16) = if npf > 0 { crate::q4model::pf_range(base, &ly.ssm_out) } else { (null(), 0) };
+                    let npf = crate::models::qwen4::model::gdnpf();
+                    let (pfp, pf16) = if npf > 0 { crate::models::qwen4::model::pf_range(base, &ly.ssm_out) } else { (null(), 0) };
                     let args = Args::new().buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
                         .ptr(p(base, ly.convw)).ptr(p(base, ly.dt))
                         .ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm)).ptr(p(b.conv.ptr, gi * sz(RING * 8192))).ptr(p(b.state.ptr, gi * sz(self.gstride)))
                         .buf(&vb.par).i64(GSTATE as i64).buf(&b.pos).i32(nb as i32).ptr(null()).buf(&vb.oq).buf(&vb.od)
                         .ptr(p(vb.sav.ptr, gi * sz(BMAX * SAV))).i64(fb(self.eps)).i32(0).ptr(pfp).i64(pf16);
-                    if crate::q4model::gdnout_ok(&ly.ssm_out) {
+                    if crate::models::qwen4::model::gdnout_ok(&ly.ssm_out) {
                         // GDN scan + ssm_out GEMV of the nb tokens in one launch (bit-identical to the gemvb below)
                         let _o2 = prof::op(|| wop("gdn_out", &ly.ssm_out).tok(nb));
                         self.run(h, &vb.k.gdn_abvo, (32 + npf, 1, 1), 1024, &mut args.ptr(p(base, ly.ssm_out.off)).buf(&vb.ya).i32(ly.ssm_out.k as i32)
-                            .i32(ly.ssm_out.nrows as i32).ptr(p(b.gh.ptr, crate::q4model::GDNO_CNT)).buf(&b.err))?;
+                            .i32(ly.ssm_out.nrows as i32).ptr(p(b.gh.ptr, crate::models::qwen4::model::GDNO_CNT)).buf(&b.err))?;
                         gdn_out_done = true;
                     } else {
                         self.run(h, &vb.k.gdn_abv, (32 + npf, 1, 1), 1024, &mut { args })?;
@@ -401,7 +401,7 @@ impl<'g> Q4<'g> {
             let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(base, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
             self.launches.set(self.launches.get() + n);
         }
-        let (raw, pool) = (p(self.b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(self.b.idxp.ptr, kvl * ctx / 4 * 256));
+        let (raw, pool) = (p(self.b.idxr.ptr, kvl * crate::models::qwen4::model::IDXR_RING * 256), p(self.b.idxp.ptr, kvl * ctx / 4 * 256));
         if fuse {
             // attn_prep + idx_prep in one launch (q4v_attn_idx_prep, bit-identical)
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
@@ -429,7 +429,7 @@ impl<'g> Q4<'g> {
                     .buf(&vb.posv).buf(&vb.qidx).i64(fb(self.eps)).i64(fb(theta_scale)).i32(self.hp.n_rot as i32))?;
             }
         }
-        let nsp = crate::q4model::qsa_nsp();
+        let nsp = crate::models::qwen4::model::qsa_nsp();
         let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
         let ldg = ly.qkv.nrows;
         if self.qsa_short.get() {
@@ -437,24 +437,24 @@ impl<'g> Q4<'g> {
             // short path for B tokens
             let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::core::shared::ATT_FPK, vb.posv.ptr));
             self.launches.set(self.launches.get() + 1);
-            self.fdq_pf_paged(h, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
+            self.fdq_pf_paged(h, vb.q16.ptr, kcl, vcl, ctx, nb, vb.posv.ptr, nsp, va.po.ptr, va.pml.ptr, crate::models::qwen4::model::att_pf(base, &ly.wo, nsp))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             return self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new().buf(&va.po).buf(&va.pml).i32(nsp as i32).buf(&vb.posv).i32(0)
                 .buf(&vb.proj).i32(ldg as i32).buf(&vb.of).ptr(null()).buf(&vb.oq).buf(&vb.od).i32(self.kv.vrot as i32));
         }
         let topk = self.hp.idx_top_k / self.hp.kpool;
         if topk + 3 > SELS { bail!("QSA top-k {topk} > {}", SELS - 3); }
-        if crate::q4model::scsel_on() && nb <= 5 {
+        if crate::models::qwen4::model::scsel_on() && nb <= 5 {
             // score + select in one launch (bit-identical to the two launches below with the default kernels)
             let _o = prof::op(|| Op::new("idx_scsel").lt("qsa").bytes(256 * 64).tok(nb));
             let gh = &self.b.gh;
             if let Some(pg) = &self.paged {
-                self.run(h, &pg.k.q4v_idx_scsel[nb.clamp(1, 5) - 1], (crate::q4model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
-                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::q4model::SCSEL_CNT))
+                self.run(h, &pg.k.q4v_idx_scsel[nb.clamp(1, 5) - 1], (crate::models::qwen4::model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
+                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::models::qwen4::model::SCSEL_CNT))
                     .buf(&self.b.err).ptr(pg.bt_slot_ptr(0)))?;
             } else {
-                self.run(h, &self.k.scsel[nb.clamp(1, 5) - 1], (crate::q4model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
-                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::q4model::SCSEL_CNT))
+                self.run(h, &self.k.scsel[nb.clamp(1, 5) - 1], (crate::models::qwen4::model::scsel_g(), 1, 1), 1024, &mut Args::new().ptr(pool).buf(&vb.qidx).buf(&vb.posv)
+                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&va.sel).i32(SELS as i32).buf(gh).ptr(p(gh.ptr, crate::models::qwen4::model::SCSEL_CNT))
                     .buf(&self.b.err))?;
             }
         } else {
@@ -495,10 +495,10 @@ impl<'g> Q4<'g> {
         self.launches.set(self.launches.get() + 1);
         if selatt {
             self.pk.fdxs_sel(h, self.kv, vb.q16.ptr, kcl, vcl, self.kv.hsk(ctx), self.kv.hsv(ctx), ctx, nb, selp, SELS, va.sel.ptr, SELS, nsp, va.po.ptr, va.pml.ptr,
-                             crate::q4model::att_pf(base, &ly.wo, nsp))?;
+                             crate::models::qwen4::model::att_pf(base, &ly.wo, nsp))?;
         } else {
             self.pk.fdxs(h, vb.q16.ptr, va.ks.ptr, va.vs.ptr, self.kv.hsk(QSA_SCR), self.kv.hsv(QSA_SCR), QSA_SCR, nb, selp, SELS, va.kts, va.vts, nsp,
-                         va.po.ptr, va.pml.ptr, crate::q4model::att_pf(base, &ly.wo, nsp))?;
+                         va.po.ptr, va.pml.ptr, crate::models::qwen4::model::att_pf(base, &ly.wo, nsp))?;
         }
         let _o = prof::op(|| Op::new("attn_merge").tok(nb));
         self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new().buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(SELS as i32)
@@ -509,7 +509,7 @@ impl<'g> Q4<'g> {
     pub(super) fn moe_v(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize, routed: bool) -> Result<()> {
         let vb = self.vb();
         let u = nb as u32;
-        if !crate::q4model::router_fusable(&ly.router) { bail!("MTP verify: F32 router expected"); }
+        if !crate::models::qwen4::model::router_fusable(&ly.router) { bail!("MTP verify: F32 router expected"); }
         if !routed {
             let _o = prof::op(|| wop("router", &ly.router).lt("moe").tok(nb));
             self.run(h, &self.k.router, (257usize.div_ceil(4) as u32, u, 1), 128, &mut Args::new().ptr(p(base, ly.router.off)).buf(&vb.mf)
@@ -712,7 +712,7 @@ impl<'g> Q4<'g> {
         let kvl = ly.kv_idx;
         let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-        let (raw, pool) = (p(self.b.idxr.ptr, kvl * crate::q4model::IDXR_RING * 256), p(self.b.idxp.ptr, kvl * self.kv_ctx / 4 * 256));
+        let (raw, pool) = (p(self.b.idxr.ptr, kvl * crate::models::qwen4::model::IDXR_RING * 256), p(self.b.idxp.ptr, kvl * self.kv_ctx / 4 * 256));
         // batched (Q8_0 MTP mixers, the default): the fused mixer, the qkv GEMV and the K / V store over the nb tokens at
         // once (the verify kernels: per token the decode step's arithmetic), the indexer projections per token, then the
         // raw indexer keys and the pools completed by the batch with the batched prefill kernels. K / V + indexer keys only.
@@ -829,7 +829,7 @@ impl<'g> Q4<'g> {
             }
         }
         let u = nb as u32;
-        let fuse = crate::q4model::qsafuse_on() && !self.kv.vq4;
+        let fuse = crate::models::qwen4::model::qsafuse_on() && !self.kv.vq4;
         if let (true, Some(va)) = (fuse, vb.va.as_ref()) {
             // K / V of the 2 kv heads + idx_prep in one launch (grid 3 x nb)
             let _o = prof::op(|| Op::new("attn_prep").tok(nb));
@@ -884,7 +884,7 @@ impl<'g> Q4<'g> {
             self.run(h, &vb.k.replay, (32, self.n_gdn as u32, 1), 256, &mut Args::new().buf(&b.state).i64((2 * GSTATE) as i64).i64(GSTATE as i64)
                 .buf(&vb.par).buf(&vb.nacc).i32(nb as i32).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
         }
-        if crate::q4model::copyfold_on() {
+        if crate::models::qwen4::model::copyfold_on() {
             return self.run(h, &vb.k.finish_h, (1, 1, 1), 256, &mut Args::new().buf(&vb.r).buf(&vb.pend).buf(&vb.vt).buf(&vb.st).buf(&vb.nacc)
                 .buf(&b.pos).buf(&vb.dpos).buf(&vb.par).buf(&vb.res).buf(&vb.hres).i32(nb as i32 + 1));
         }

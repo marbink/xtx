@@ -141,7 +141,7 @@ fn qtype_id(s: &str) -> u32 {
 
 /// the description the engine derives from a GGUF: hparams (Debug), expected tensor map, PLE rows of PLE_TOKENS
 fn describe(g: &Gguf) -> Value {
-    let hp = crate::qwen4::Hp::from_gguf(g).unwrap();
+    let hp = crate::models::qwen4::hparams::Hp::from_gguf(g).unwrap();
     let ple_rows = g.tensor(PLE_TABLE).ok().map(|t| t.dims[1]);
     let exp: Vec<Value> = hp.expected(ple_rows).into_iter().map(|(n, d)| json!([n, d])).collect();
     let ple: Vec<Vec<u32>> = if hp.ple_layers.is_empty() { vec![] } else { hp.ple_rows_seq(&PLE_TOKENS) };
@@ -200,7 +200,7 @@ fn model_description_from_fixture_metadata() {
     // the expected map covers the real tensor table exactly (names and shapes), as `xtx q4-check` requires
     let mut exp: Vec<(String, Vec<u64>)> = serde_json::from_value::<Vec<(String, Vec<u64>)>>(got["expected"].clone()).unwrap();
     exp.sort();
-    let mut real: Vec<(String, Vec<u64>)> = f["tensors"].as_array().unwrap().iter().filter(|t| t[0] != crate::qwen4::PLE_SCALE)
+    let mut real: Vec<(String, Vec<u64>)> = f["tensors"].as_array().unwrap().iter().filter(|t| t[0] != crate::models::qwen4::hparams::PLE_SCALE)
         .map(|t| (t[0].as_str().unwrap().to_string(), t[1].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect())).collect();
     real.sort();
     assert_eq!(exp, real, "expected tensor map != real tensor table");
@@ -209,7 +209,7 @@ fn model_description_from_fixture_metadata() {
     let covered: std::collections::BTreeSet<String> = super::qref::MODEL_TYPES.iter().map(|&q| qname(q)).collect();
     for t in &types { assert!(covered.contains(*t), "model type {t} not in qref::MODEL_TYPES"); }
     // ple_rows_into (the allocation-free decode path) equals ple_rows(ple_ctx())
-    let hp = crate::qwen4::Hp::from_gguf(&g).unwrap();
+    let hp = crate::models::qwen4::hparams::Hp::from_gguf(&g).unwrap();
     let np = hp.ple_ngram - 1;
     let seq = hp.ple_rows_seq(&PLE_TOKENS);
     for i in 0..PLE_TOKENS.len() {

@@ -4,7 +4,7 @@
 //! reader threads that issue blocking preads in parallel (queue depth = the number of misses, <= 16). No mmap faults
 //! (kernel readahead made a cold fault cost ~9.5 ms per token in ple-bench).
 use crate::core::gguf::{Gguf, PLE_TABLE};
-use crate::qwen4::Hp;
+use crate::models::qwen4::hparams::Hp;
 use anyhow::{bail, Context, Result};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

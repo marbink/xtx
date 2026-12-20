@@ -3,8 +3,8 @@
 //! need no model (the template is written out by hand in chat4.rs); prompt token ids and grammar prefill tokens are
 //! checked with the real vocabulary (model-gated).
 use super::util::repo;
-use crate::chat4;
-use crate::grammar4::Toks4;
+use crate::models::qwen4::chat;
+use crate::models::qwen4::grammar::Toks4;
 use serde_json::Value;
 
 fn cases() -> Vec<Value> {
@@ -20,7 +20,7 @@ fn chat4_prompt_text_matches_llama_cpp() {
     let mut bad = vec![];
     let cs = cases();
     for (i, c) in cs.iter().enumerate() {
-        match (chat4::apply(&c["body"], &TOKS), c.get("error")) {
+        match (chat::apply(&c["body"], &TOKS), c.get("error")) {
             (Ok(_), Some(e)) => bad.push(format!("case {i}: xtx accepted, llama.cpp: {e}")),
             (Err(e), None) => bad.push(format!("case {i}: xtx error {e:#}, llama.cpp accepted")),
             (Err(_), Some(_)) => {}
@@ -41,10 +41,10 @@ fn chat4_prompt_tokens_match_llama_cpp() {
     let k = Toks4::from_tokenizer(tk).unwrap();
     for (i, c) in cases().iter().enumerate() {
         if c.get("error").is_some() { continue; }
-        let ap = chat4::apply(&c["body"], &k).unwrap();
+        let ap = chat::apply(&c["body"], &k).unwrap();
         let ids = |v: &Value| -> Vec<i32> { v.as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect() };
         assert_eq!(tk.encode(&ap.prompt, true), ids(&c["prompt_tokens"]), "case {i}: prompt tokens");
-        assert_eq!(chat4::prefill_tokens(tk, &ap.gen_prompt), ids(&c["prefill"]), "case {i}: grammar prefill tokens");
+        assert_eq!(chat::prefill_tokens(tk, &ap.gen_prompt), ids(&c["prefill"]), "case {i}: grammar prefill tokens");
     }
 }
 
@@ -56,9 +56,9 @@ fn chat4_render_is_deterministic_and_prefix_stable() {
     let mut b0 = b1.clone();
     let msgs = b0["messages"].as_array_mut().unwrap();
     msgs.truncate(2);
-    let p0 = chat4::apply(&b0, &TOKS).unwrap();
-    let p1 = chat4::apply(b1, &TOKS).unwrap();
+    let p0 = chat::apply(&b0, &TOKS).unwrap();
+    let p1 = chat::apply(b1, &TOKS).unwrap();
     let head = p0.prompt.strip_suffix(&p0.gen_prompt).unwrap();
     assert!(p1.prompt.starts_with(head), "history is not a prefix");
-    assert_eq!(chat4::apply(b1, &TOKS).unwrap().prompt, p1.prompt);
+    assert_eq!(chat::apply(b1, &TOKS).unwrap().prompt, p1.prompt);
 }

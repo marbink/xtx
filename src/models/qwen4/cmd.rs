@@ -4,9 +4,10 @@
 //!   llama.cpp --ple), --layers, --stream, --ctx, --budget-mb (main.rs model_opts).
 use crate::core::gguf::Gguf;
 use crate::core::hip::Hip;
-use crate::q4model::{Decoder, Q4, HD};
+use crate::models::qwen4::model::{Decoder, Q4, HD};
 use crate::core::tok::tokenizer::Tokenizer;
-use crate::{flag, opt, prof};
+use crate::{flag, opt};
+use crate::core::prof;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -279,7 +280,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         Some(v) => v.split(',').map(|x| {
             let (pm, x) = match x.strip_prefix('p') { Some(r) => (true, r), None => (false, x) };
             let (n, k) = x.split_once('@').unwrap_or((x, "0")); Ok((pm, n.parse()?, k.parse()?)) }).collect::<Result<_>>()?,
-        None => vec![(crate::q4model::draft_prompt(a)?, opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(crate::q4model::DRAFT_VOCAB_DEF),
+        None => vec![(crate::models::qwen4::model::draft_prompt(a)?, opt(a, "--draft-vocab").map(|v| v.parse()).transpose()?.unwrap_or(crate::models::qwen4::model::DRAFT_VOCAB_DEF),
                       opt(a, "--draft-full-steps").map(|v| v.parse()).transpose()?.unwrap_or(0))],
     };
     let cfgs: Vec<((usize, bool), (bool, usize, usize))> = mtps.iter().flat_map(|&x| variants.iter().map(move |&v| (x, v))).collect();
@@ -288,7 +289,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         let mut dh = if dvp { m.draft_head_mixed(&h, dvn, dfile.as_deref(), dvk)? } else { m.draft_head(&h, dvn, dfile.as_deref(), dvk)? };
         m.draft_head_prompt(&h, dh.as_mut(), &prompt)?;
         let mut vtag = match &dh { Some(d) => format!(" [draft head {} @{}, {:.1} MB]", d.label, d.full_steps, d.bytes as f64 / 1e6), None => String::new() };
-        let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?.with_policy(a, if adaptive { "on" } else { "off" })?;
+        let mut sp = crate::models::qwen4::model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dh)?.with_policy(a, if adaptive { "on" } else { "off" })?;
         if sp.pol.on() { vtag += &format!(" [adaptive: {}]", sp.pol.describe()); }
         let lab = if adaptive { format!("MTPa{nd}") } else { format!("MTP{nd}") };
         let mut runs = vec![];
@@ -362,7 +363,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
             let s = feed(&m)?;
             let mut dhp = m.draft_head_args(&h, a)?;
             m.draft_head_prompt(&h, dhp.as_mut(), &prompt)?;
-            let mut sp = crate::q4model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dhp)?;
+            let mut sp = crate::models::qwen4::model::Spec::new(&m, &h, nd, use_graph)?.with_draft(dhp)?;
             let (mut hist, mut pending) = (s[..s.len() - 1].to_vec(), *s.last().unwrap());
             m.spec_start(&h)?;
             prof::enable(true);
@@ -444,7 +445,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let mut spec = if nd > 0 {
         let dh = m.draft_head_args(&h, a)?;
         if let Some(d) = &dh { println!("draft head: {} ids, full head in draft steps < {}, {:.1} MB", d.label, d.full_steps, d.bytes as f64 / 1e6); }
-        let sp = crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?;
+        let sp = crate::models::qwen4::model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?.with_ngram(a)?;
         if sp.pol.on() { println!("mtp policy: {}", sp.pol.describe()); }
         Some(sp)
     } else { None };
@@ -661,7 +662,7 @@ pub fn sample_test(a: &[String], path: &str) -> Result<()> {
     let m = Q4::new(&h, &g, path, layers, ctx, flag(a, "--stream"), budget, p.min(512), ple_mode(a)?, true)?;
     let mut dec = Decoder::new(&m, &h, !m.stream)?;
     let dh = m.draft_head_args(&h, a)?;
-    let mut sp = crate::q4model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?;
+    let mut sp = crate::models::qwen4::model::Spec::new(&m, &h, nd, !m.stream && !flag(a, "--no-graph"))?.with_draft(dh)?.with_policy(a, "off")?;
     m.draft_head_prompt(&h, sp.dh.as_mut(), &toks)?;
     println!("q4-sample-test: prompt {p} tokens, {ns} samples per mode, MTP {nd}; temperature {} top_k {} top_p {} min_p {} repeat {} presence {} frequency {} last_n {}",
              s.temp, s.top_k, s.top_p, s.min_p, s.rep, s.pres, s.freq, s.last_n);
@@ -688,7 +689,7 @@ pub fn sample_test(a: &[String], path: &str) -> Result<()> {
     // one seeded generation of 3 tokens from the snapshot (mtp: MTP rounds, else plain decode steps)
     // force: Some(reference continuation) = MTP rounds whose drafts are that continuation with every 3rd draft replaced
     // (accepted and rejected drafts under sampling, as --mtp-force of generate); the output must equal the reference
-    let gen = |seed: u64, mtp: bool, sp: &mut crate::q4model::Spec, dec: &mut Decoder, rows: Option<&mut Vec<f32>>, force: Option<&[i32]>| -> Result<Vec<i32>> {
+    let gen = |seed: u64, mtp: bool, sp: &mut crate::models::qwen4::model::Spec, dec: &mut Decoder, rows: Option<&mut Vec<f32>>, force: Option<&[i32]>| -> Result<Vec<i32>> {
         copy(false)?;
         m.set_pos(&h, p - 1)?;
         let mut ss = s; ss.seed = seed;
@@ -823,7 +824,7 @@ fn fnv(v: impl IntoIterator<Item = i32>) -> u64 {
 /// drafter quality (accept histogram) on identical text. Runs: the first is a warmup (graph capture) when --runs > 1;
 /// the state after the prefill is snapshotted once per depth and restored before every run.
 pub fn spec_tf(a: &[String], path: &str) -> Result<()> {
-    use crate::q4model::Spec;
+    use crate::models::qwen4::model::Spec;
     use serde_json::json;
     let bm = Spec::BMAX;
     let g = open(a, path)?;
@@ -856,9 +857,9 @@ pub fn spec_tf(a: &[String], path: &str) -> Result<()> {
              if envs.is_empty() { "(none)".into() } else { envs.join(" ") });
     let tfbuf = h.host_alloc(64)?;
     // <tool_call> / </tool_call> ids for XTX_Q4_TCDEPTH (as the server)
-    let tcids = Tokenizer::from_gguf(&g).ok().and_then(|tk| crate::grammar4::Toks4::from_tokenizer(&tk).ok()).map(|k| (k.tc as i32, k.tce as i32));
+    let tcids = Tokenizer::from_gguf(&g).ok().and_then(|tk| crate::models::qwen4::grammar::Toks4::from_tokenizer(&tk).ok()).map(|k| (k.tc as i32, k.tce as i32));
     let regions = m.state_regions();
-    let mut dec = crate::q4model::Decoder::new(&m, &h, use_graph)?;
+    let mut dec = crate::models::qwen4::model::Decoder::new(&m, &h, use_graph)?;
     let (e0, e1) = (h.event()?, h.event()?);
     let mut jres = vec![];
     let med = |v: &[f64]| -> f64 { pct(v, 0.5) };
@@ -1037,7 +1038,7 @@ pub fn spec_tf(a: &[String], path: &str) -> Result<()> {
 
 /// Multi-slot batched decode concurrency & parity gate (M2).
 pub fn batch_test(a: &[String], path: &str) -> Result<()> {
-    use crate::q4model::{BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq};
+    use crate::models::qwen4::model::{BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq};
     use std::time::Instant;
     let np: usize = opt(a, "--np").or_else(|| opt(a, "-np")).map(|v| v.parse().unwrap()).unwrap_or(3);
     if np == 0 || np > 4 { bail!("--np must be in 1..=4, got {np}"); }
@@ -1348,7 +1349,7 @@ pub fn batch_test(a: &[String], path: &str) -> Result<()> {
             let t_start = Instant::now();
             while !active.is_empty() {
                 if active.len() >= 2 {
-                    let nd_cur = mtp_nd.min((crate::q4model::Spec::BMAX / active.len()).saturating_sub(1)).min(2);
+                    let nd_cur = mtp_nd.min((crate::models::qwen4::model::Spec::BMAX / active.len()).saturating_sub(1)).min(2);
                     let reqs: Vec<BatchSpecReq> = active.iter().map(|&s| BatchSpecReq {
                         slot: s, pending: cur[s], pos: hist[s].len(), hist: &hist[s], sampled: on[s],
                     }).collect();

@@ -15,7 +15,7 @@ use crate::core::hip::{Args, DevBuf, Graph, Hip, Kernel, Module};
 use crate::core::prefill::{fb, KvFmt, PK};
 use crate::core::prof::{self, Op};
 use crate::core::quant::gemv::{GemvArgs, QKernels};
-use crate::qwen4::Hp;
+use crate::models::qwen4::hparams::Hp;
 use anyhow::{bail, Context, Result};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -94,7 +94,7 @@ fn f32_to_f16(x: f32) -> u16 {
 
 /// ggml dequantize_row_q4_K (blocks of 256: d, dmin f16, 12 bytes of 6-bit scales / mins, 128 bytes of nibbles)
 fn deq_q4k(src: &[u8]) -> Vec<f32> {
-    let f16 = |b: &[u8]| crate::qwen4::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+    let f16 = |b: &[u8]| crate::models::qwen4::hparams::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
     let mut y = Vec::with_capacity(src.len() / 144 * 256);
     for blk in src.chunks_exact(144) {
         let (d, dmin, sc, qs) = (f16(&blk[0..2]), f16(&blk[2..4]), &blk[4..16], &blk[16..144]);
@@ -144,7 +144,7 @@ impl Plan {
         if x.len() != k * n { bail!("{name}: dequantised {} values, expected {}", x.len(), k * n); }
         let q = quant_q8_0(&x);
         let back: Vec<f32> = q.chunks_exact(34).flat_map(|b| {
-            let d = crate::qwen4::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            let d = crate::models::qwen4::hparams::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
             b[2..].iter().map(move |&v| d * (v as i8) as f32)
         }).collect();
         let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -480,7 +480,7 @@ pub struct Q4<'g> {
     pub hp: Hp,
     pub ks: QKernels,
     pub pk: PK,
-    pub b4: crate::big4::Big4K,
+    pub b4: crate::models::qwen4::big4::Big4K,
     k: K,
     _m: Module,
     layers: Vec<Layer>,
@@ -504,7 +504,7 @@ pub struct Q4<'g> {
     pub n_attn: usize,
     pub plan_mb: usize,
     /// PLE: on (table present and not --ple off), the host gather
-    pub ple: Option<crate::q4ple::Gather>,
+    pub ple: Option<crate::models::qwen4::ple::Gather>,
     ple_layer: usize,
     eps: f32,
     /// prefill hc mixers (always: MoE combine token-major, down GEMM in 64-row tiles, up GEMM + token-major mix):
@@ -523,7 +523,7 @@ pub struct Q4<'g> {
     gstride: usize,
     /// MTP block (blk.n_layer: layers[n_layer], weights in plans[n_layer + 2]) and the speculative buffers
     mtp: Option<MtpW>,
-    vb: Option<q4spec::VBufs>,
+    vb: Option<spec::VBufs>,
     /// sampled serving: the sampler buffers and whether the current request samples (a captured round graph is keyed by it)
     pub smp: Smp,
     pub smp_on: Cell<bool>,
@@ -596,13 +596,11 @@ pub fn idxs5_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::Onc
 /// XTX_Q4_GDNPRE8 (default off: measured slower or equal in the prefill A/B): GDN prefill conv + norms over 8 tokens per workgroup (q4b_gdn_pre8) instead of gdn_pre_b
 pub fn gdnpre8_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); env_on(&B, "XTX_Q4_GDNPRE8", false) }
 
-#[path = "q4spec.rs"]
-mod q4spec;
-pub use q4spec::{draft_prompt, Spec};
-#[path = "q4batch.rs"]
-mod q4batch;
+mod spec;
+pub use spec::{draft_prompt, Spec};
+mod batch;
 #[allow(unused_imports)]
-pub use q4batch::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchMeta, BatchMetaHost, BatchSlotReq, BatchSpec, BatchSpecOut, BatchSpecReq};
+pub use batch::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchMeta, BatchMetaHost, BatchSlotReq, BatchSpec, BatchSpecOut, BatchSpecReq};
 /// default MTP draft head: the first 32768 rows of the LM head (--draft-vocab N, 0 = the full head; --draft-vocab-file
 /// takes the top N of a ranked id list instead). Window 2026-12-05: fastest head at 2k / 32k / 128k for MTP1/2/3 and
 /// adaptive; outputs never change (the verify uses the full head). On Qwen4's own outputs the first 32768 ids cover
@@ -659,7 +657,7 @@ impl<'g> Q4<'g> {
         router_bf16_init(g);
         let ks = QKernels::load(h)?;
         let pk = PK::load(h)?;
-        let b4 = crate::big4::Big4K::load(h)?;
+        let b4 = crate::models::qwen4::big4::Big4K::load(h)?;
         let m = h.load_module(&std::fs::read("kernels/q4.hsaco").context("kernels/q4.hsaco (run ./build.sh)")?)?;
         let kk = |n: &str| h.kernel(&m, n);
         let k = K {
@@ -695,7 +693,7 @@ impl<'g> Q4<'g> {
             let nd = g.tensor(down)?.dims[1] as usize;
             let (dm, e1) = pl.rows_q8(g, down, nd.div_ceil(128) * 128)?;
             let (um, e2) = pl.rows_q8(g, up, 0)?;
-            if q4spec::xcheck() { println!("q4: MTP mixer {down} / {up} -> Q8_0, max |error| / max |w| = {e1:.2e} / {e2:.2e}"); }
+            if spec::xcheck() { println!("q4: MTP mixer {down} / {up} -> Q8_0, max |error| / max |w| = {e1:.2e} / {e2:.2e}"); }
             Ok(Mixer { norm, down: dm, up: um })
         };
         let (mut plans, mut layers) = (vec![], vec![]);
@@ -798,14 +796,14 @@ impl<'g> Q4<'g> {
             if !ctx.is_multiple_of(crate::core::kvpool::PAGE_TOKENS) { bail!("XTX_Q4_PAGED_KV: ctx {ctx} must be a multiple of {}", crate::core::kvpool::PAGE_TOKENS); }
             if !kv_pool.is_multiple_of(crate::core::kvpool::PAGE_TOKENS) { bail!("kv_pool_tokens {kv_pool} must be a multiple of {}", crate::core::kvpool::PAGE_TOKENS); }
             if kv.vq4 { bail!("XTX_Q4_PAGED_KV does not support q4 V cache"); }
-            if qsa && crate::big4::idx_wmma_mode() == 0 { bail!("XTX_Q4_PAGED_KV with QSA requires XTX_Q4_IDX_WMMA=1 or 2"); }
-            if qsa && !(selatt_dec() && q4spec::selatt_enabled()) {
+            if qsa && crate::models::qwen4::big4::idx_wmma_mode() == 0 { bail!("XTX_Q4_PAGED_KV with QSA requires XTX_Q4_IDX_WMMA=1 or 2"); }
+            if qsa && !(selatt_dec() && spec::selatt_enabled()) {
                 bail!("XTX_Q4_PAGED_KV with QSA requires direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)");
             }
         }
         let kv_ctx = if paged_on { kv_pool } else { ctx };
         let kv_bytes = n_attn * hp.n_head_kv * (kv.hsk(kv_ctx) + kv.hsv(kv_ctx));
-        if qsa && (kv.kq8 || kv.vq8 || kv.vq4) && !(selatt_dec() && q4spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
+        if qsa && (kv.kq8 || kv.vq8 || kv.vq4) && !(selatt_dec() && spec::selatt_enabled()) { bail!("QSA sparse attention with a q8_0 KV cache needs the direct selection attention (XTX_Q4_SELATT_DEC / XTX_Q4_SELATT not 0)"); }
         let need_dec_scr = qsa && !selatt_dec();
         let idx_bytes = if qsa { n_attn * (max_slots * IDXR_RING * 256 + kv_ctx / 4 * 256) + ctx + if need_dec_scr { 2 * (kv.hsk(QSA_SCR) + kv.hsv(QSA_SCR)) } else { 0 } } else { 0 };
         let gstride = if mtp { 2 * GSTATE } else { GSTATE };
@@ -823,7 +821,7 @@ impl<'g> Q4<'g> {
                 && run_layers.iter().all(|&il| has_h_both(layers[il].down.q) && has_h_both(layers[il].down_sh.q)),
             swiglu_epi: swiglu_epi_on(),
         };
-        let r_f16 = crate::big4::hc_f16_on() && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on();
+        let r_f16 = crate::models::qwen4::big4::hc_f16_on() && !hcpf_f && !defer && !hcpre_lds_on() && !mix4v_on();
         let r_row_b = HD * if r_f16 { 2 } else { 4 };
         let pbytes = if ub > 0 { ub * (r_row_b + 8 + 16 * PLE_ROW) + { let (a, b2, c2) = PX::sizes(ub, ctx, px_cfg); a + b2 + c2 } } else { 0 };
         let extra_b = if max_slots > 1 && !mtp { 16 << 20 } else { 0 } + (max_slots - 1) * (ctx.next_power_of_two() + 1) * 4;
@@ -873,15 +871,15 @@ impl<'g> Q4<'g> {
             n: ub,
             x: Some(PX::new(h, ub, ctx, px_cfg)?),
         }) } else { None };
-        let gather = if ple_on { Some(crate::q4ple::Gather::new(g, path, &hp)?) } else { None };
+        let gather = if ple_on { Some(crate::models::qwen4::ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp || max_slots > 1 {
-            Some(q4spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
+            Some(spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
         } else { None };
         let smp = {
             // bounds: sample_b reads / writes rows r < rows of `vocab` floats (logits: vb.logits holds BMAX x n_vocab, b.logits
             // n_vocab; vocab = head.nrows <= n_vocab), pcnt r * vocab + tok (tok < vocab checked in the kernel), gpart
             // r * G * (2 * 1024 + 1) floats, gcnt[r]; hist entries & hmask, count at hmask + 1
-            let rows = q4spec::BMAX;
+            let rows = spec::BMAX;
             let g = crate::core::shared::spec::sample_wgs(head.nrows);
             let ring = ctx.next_power_of_two();
             let z = |n: usize| -> Result<DevBuf> { let x = h.alloc(n)?; h.memset(&x, 0)?; Ok(x) };
@@ -891,9 +889,9 @@ impl<'g> Q4<'g> {
                   fpos: z(16)?, fout: z(16)?, vt1: z(64)?, g }
         };
         println!("q4-opt: hc_f16={} moe_persist={} moe_lpt={} idx_wmma={} fdxfuse={} pfsel={} gdn_pre8h={} suffix={}",
-                 crate::big4::hc_f16_on() as u8, crate::big4::moe_persist_on() as u8, crate::big4::moe_lpt_on() as u8,
-                 crate::big4::idx_wmma_mode(), crate::big4::fdxfuse_on() as u8, pfsel_min(),
-                 crate::big4::gdn_pre8h_on() as u8, crate::core::spec::ngdraft::suffix_on() as u8);
+                 crate::models::qwen4::big4::hc_f16_on() as u8, crate::models::qwen4::big4::moe_persist_on() as u8, crate::models::qwen4::big4::moe_lpt_on() as u8,
+                 crate::models::qwen4::big4::idx_wmma_mode(), crate::models::qwen4::big4::fdxfuse_on() as u8, pfsel_min(),
+                 crate::models::qwen4::big4::gdn_pre8h_on() as u8, crate::core::spec::ngdraft::suffix_on() as u8);
         let paged = if paged_on {
             let pg = crate::core::kvpool::PagedKv::new(h, ctx, kv_ctx)?;
             println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::paged_perm_on() as u8);
@@ -996,7 +994,7 @@ impl<'g> Q4<'g> {
     pub(crate) fn fdq_pf_paged(&self, h: &Hip, q16: *mut c_void, kc: *mut c_void, vc: *mut c_void, ctx: usize, nt: usize, posp: *mut c_void,
                                  nsplit: usize, po: *mut c_void, pml: *mut c_void, pf: crate::core::prefill::Pf) -> Result<()> {
         if let Some(pg) = &self.paged {
-            if nt == 0 || nt > q4spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", q4spec::BMAX); }
+            if nt == 0 || nt > spec::BMAX { bail!("decode attention: 1..={} tokens, not {nt}", spec::BMAX); }
             return h.run(&pg.k.fdx[self.kv.tag()], (nt as u32 + pf.2, 2, nsplit as u32), 128, &mut Args::new().ptr(q16)
                 .ptr(kc).ptr(vc).i64(self.kv.hsk(ctx) as i64).i64(self.kv.hsv(ctx) as i64).i32(ctx as i32).i32(nt as i32).ptr(posp)
                 .i32(nsplit as i32).ptr(po).ptr(pml).ptr(pf.0).i64(pf.1).ptr(pg.bt_slot_ptr(0)));
@@ -1043,11 +1041,11 @@ impl<'g> Q4<'g> {
     fn b_idx_score_run_slot(&self, h: &Hip, slot: usize, pool: *mut c_void, qidx: *mut c_void, t0: usize, nt: usize, npool: usize, lds: usize, scores: *mut c_void) -> Result<()> {
         let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nt));
         if let Some(pg) = &self.paged {
-            let ks = if crate::big4::idx_wmma_mode() == 2 { &pg.k.q4b_idx_score_wmma2 } else { &pg.k.q4b_idx_score_wmma1 };
+            let ks = if crate::models::qwen4::big4::idx_wmma_mode() == 2 { &pg.k.q4b_idx_score_wmma2 } else { &pg.k.q4b_idx_score_wmma1 };
             return self.run(h, ks, (npool.div_ceil(128) as u32, nt.div_ceil(32) as u32, 1), 256, &mut Args::new().ptr(pool)
                 .ptr(qidx).i32(t0 as i32).i32(nt as i32).i32(npool as i32).i32(lds as i32).ptr(scores).ptr(pg.bt_slot_ptr(slot)));
         }
-        let (ks, gx, gy) = match crate::big4::idx_wmma_mode() {
+        let (ks, gx, gy) = match crate::models::qwen4::big4::idx_wmma_mode() {
             1 => (&self.b4.b_idx_score_wmma1, npool.div_ceil(128), nt.div_ceil(32)),
             2 => (&self.b4.b_idx_score_wmma2, npool.div_ceil(128), nt.div_ceil(32)),
             _ => (if idxs5_on() { &self.k.b_idx_score5 } else { &self.k.b_idx_score3 }, npool.div_ceil(96), nt.div_ceil(32)),
@@ -1453,10 +1451,10 @@ impl<'g> Q4<'g> {
         } else {
             let _o = prof::op(|| Op::new("idx_score").lt("qsa").bytes(256 * 64));
             if let Some(pg) = &self.paged {
-                self.run(h, &pg.k.q4v_idx_score_bn[0], (q4spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores)
+                self.run(h, &pg.k.q4v_idx_score_bn[0], (spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores)
                     .i32(0).i32(1).ptr(pg.bt_slot_ptr(0)))?;
-            } else if q4spec::vscore_enabled() {
-                self.run(h, &self.k.idx_score_b1, (q4spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(1))?;
+            } else if spec::vscore_enabled() {
+                self.run(h, &self.k.idx_score_b1, (spec::vscore_g(), 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores).i32(0).i32(1))?;
             } else {
                 self.run(h, &self.k.idx_score, ((ctx / 4).div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(pool).buf(&b.qidx).ptr(pos).buf(&b.scores))?;
             }
@@ -1767,7 +1765,7 @@ impl<'g> Q4<'g> {
         let pk = &self.pk;
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
         let mut done = 0;
-        let ple_pf = self.ple.is_some() && crate::q4ple::ple_pf_on();
+        let ple_pf = self.ple.is_some() && crate::models::qwen4::ple::ple_pf_on();
         let chunks: Vec<&[i32]> = toks.chunks(pb.n).collect();
         // PLE rows of the next chunk are gathered on the host while the GPU runs the current one
         let gather_into = |seq: &[i32], start: usize, n: usize, dst: &mut [u8]| -> Result<()> {
@@ -1845,7 +1843,7 @@ impl<'g> Q4<'g> {
             // f16g: hc gate -> q4b_mix4_h; f16y: MoE yd + shared ysh -> q4b_hc_pre4w_h (fixed for the chunk: the writer is one
             // layer's MoE, the consumer the next mode-9 hc_pre); f16p (per GDN layer below): qkvz -> gdn_pre_b_h / gdn_ring_b_h / q4b_gdn_out_h
             let fe = crate::core::prefill::f16epi_mask();
-            let hc_f16 = crate::big4::hc_f16_on() && !self.hcpf_fused && !defer && !hcpre_lds_on() && !mix4v_on() && !has_dump;
+            let hc_f16 = crate::models::qwen4::big4::hc_f16_on() && !self.hcpf_fused && !defer && !hcpre_lds_on() && !mix4v_on() && !has_dump;
             let _dump_r = if !hc_f16 && pb.r.bytes < u * sz(HD) { Some(h.alloc(u * sz(HD))?) } else { None };
             let r_buf = _dump_r.as_ref().unwrap_or(&pb.r);
             let f16g = fe & crate::core::prefill::F16_GATE != 0 && !self.hcpf_fused && !defer && !mix4v_on();
@@ -2027,7 +2025,7 @@ impl<'g> Q4<'g> {
                                     }
                                 }
                                 let selp = p(x.mask, 4);
-                                let fused_k = if crate::big4::fdxfuse_on() && !self.kv.vq4 {
+                                let fused_k = if crate::models::qwen4::big4::fdxfuse_on() && !self.kv.vq4 {
                                     match (self.kv.kq8, self.kv.vq8) {
                                         (false, false) => Some(&self.b4.b_fdxs_sel1_fused_hh),
                                         (false, true) => Some(&self.b4.b_fdxs_sel1_fused_hq),
@@ -2133,7 +2131,7 @@ impl<'g> Q4<'g> {
                     let gdn_state = self.slot_state(slot, gi);
                     let _o = prof::op(|| Op::new("gdn_pre").tok(u));
                     // XTX_Q4_GDNPRE8: q4b_gdn_pre8 (f32); XTX_Q4_GDN_PRE8H: q4b_gdn_pre8_rh (balanced 8-tok/WG on f16 qkvz)
-                    let use_pre8h = f16p && crate::big4::gdn_pre8h_on();
+                    let use_pre8h = f16p && crate::models::qwen4::big4::gdn_pre8h_on();
                     let (kg, gx, nth) = if use_pre8h { (&self.b4.b_gdn_pre8_rh, u.div_ceil(8) as u32, 1024) }
                         else if gdnpre8_on() { (&self.k.b_gdn_pre8, u.div_ceil(8) as u32, 1024) }
                         else { (if f16p { &pk.gpre_h } else { &pk.gpre }, u as u32, 640) };
@@ -2144,7 +2142,7 @@ impl<'g> Q4<'g> {
                     let _o = prof::op(|| Op::new("gdn_ring").tok(u));
                     self.run(h, if f16p { &pk.ring_h } else { &pk.ring }, (32, 1, 1), 256, &mut Args::new().ptr(x.proj).i32(12288).ptr(ring).ptr(posp).i32(u as i32))?;
                     let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES).tok(u));
-                    if u >= pk.gdn_chunk_min.max(32) && crate::big4::gdn_wy_on() {
+                    if u >= pk.gdn_chunk_min.max(32) && crate::models::qwen4::big4::gdn_wy_on() {
                         // Reuse dead MoE scratch (x.mtp_x16 = bm, >= 49152*u bytes > nc*598016 bytes for all u >= 32)
                         let nc = u.div_ceil(32);
                         let wy_w = x.mtp_x16;
@@ -2178,12 +2176,12 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("moe_route").lt("moe").tok(u));
                 self.run(h, &pk.route, (u.div_ceil(8) as u32, 1, 1), 256, &mut Args::new().ptr(x.rl).i32(257).ptr(x.ids).ptr(x.wts).i32(u as i32))?;
                 let np = (u * 8) as i32;
-                let moe_pers = crate::big4::moe_persist_on() && swiglu_epi_on()
+                let moe_pers = crate::models::qwen4::big4::moe_persist_on() && swiglu_epi_on()
                     && self.b4.has_moe_persist(ly.gu.q, 2) && self.b4.has_moe_persist(ly.down.q, if f16y { 1 } else { 0 });
                 self.run(h, &pk.count, ((u * 8).div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x.ids).i32(np).ptr(x.counts))?;
                 if moe_pers {
-                    if crate::big4::moe_lpt_on() {
-                        self.run(h, &self.b4.moe_scan_lpt, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles).i32(crate::big4::moe_split_th()))?;
+                    if crate::models::qwen4::big4::moe_lpt_on() {
+                        self.run(h, &self.b4.moe_scan_lpt, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles).i32(crate::models::qwen4::big4::moe_split_th()))?;
                     } else {
                         self.run(h, &self.b4.moe_scan_adapt, (1, 1, 1), 256, &mut Args::new().ptr(x.counts).ptr(x.cursor).ptr(x.tiles).ptr(x.ntiles))?;
                     }

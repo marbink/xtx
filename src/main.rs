@@ -1,13 +1,6 @@
 mod core;
+mod models;
 mod server;
-mod grammar4;
-mod chat4;
-mod ngram;
-mod qwen4;
-mod q4model;
-mod q4ple;
-mod q4cmd;
-mod big4;
 #[cfg(test)]
 mod testsuite;
 use anyhow::{bail, Context, Result};
@@ -16,6 +9,7 @@ use crate::core::chat::{grammar, toolparse};
 use crate::core::spec::{adapt, dvocab, ndpol};
 use crate::core::tok::tokenizer;
 use crate::core::quant::gemv;
+use crate::models::qwen4;
 use gguf::{Gguf, TensorInfo};
 use hip::{DevBuf, Hip};
 use gemv::{GemvArgs, QKernels};
@@ -55,22 +49,22 @@ fn main() -> Result<()> {
     match pos.get(1).copied() {
         Some("info") => info(&a, pos[2]),
         Some("ls") => ls(&a, pos[2], pos.get(3).copied().unwrap_or("")),
-        Some("q4-check") => qwen4::check_cmd(&a, pos[2]),
-        Some("ple-rows") => qwen4::rows_cmd(&a, pos[2]),
-        Some("ple-bench") => qwen4::bench_cmd(&a, pos[2]),
-        Some("q4-forward") => q4cmd::forward(&a, pos[2]),
-        Some("q4-sample-test") => q4cmd::sample_test(&a, pos[2]),
-        Some("spec-tf") => q4cmd::spec_tf(&a, &a[2]),
+        Some("q4-check") => qwen4::hparams::check_cmd(&a, pos[2]),
+        Some("ple-rows") => qwen4::hparams::rows_cmd(&a, pos[2]),
+        Some("ple-bench") => qwen4::hparams::bench_cmd(&a, pos[2]),
+        Some("q4-forward") => qwen4::cmd::forward(&a, pos[2]),
+        Some("q4-sample-test") => qwen4::cmd::sample_test(&a, pos[2]),
+        Some("spec-tf") => qwen4::cmd::spec_tf(&a, &a[2]),
         Some("dequant") => dequant(pos[2], pos[3], pos[4], pos.get(5).copied().unwrap_or("all"), pos.get(6).map(|s| s.parse().unwrap()).unwrap_or(0)),
         Some("gemv") => gemv(&a, pos[2], pos[3], pos[4], pos[5]),
         Some("bench-gemv") => bench_gemv(&a, pos[2], pos[3]),
         Some("bench-read") => bench_read(&a),
         Some("prof-calib") => prof::calib_cmd(&a),
         Some("prof-summary") => prof::summary_cmd(&a),
-        Some("decode-bench") => q4cmd::decode_bench(&a, &a[2]),
-        Some("batch-test") => if pos.len() > 2 { q4cmd::batch_test(&a, pos[2]) } else { anyhow::bail!("usage: xtx batch-test <gguf> ...") },
+        Some("decode-bench") => qwen4::cmd::decode_bench(&a, &a[2]),
+        Some("batch-test") => if pos.len() > 2 { qwen4::cmd::batch_test(&a, pos[2]) } else { anyhow::bail!("usage: xtx batch-test <gguf> ...") },
         Some("tokenize") => tokenize_cmd(&a, &a[2]),
-        Some("generate") => q4cmd::generate(&a, &a[2]),
+        Some("generate") => qwen4::cmd::generate(&a, &a[2]),
         Some("mtp-sim") => ndpol::mtp_sim(&a),
         Some("serve") => server::serve(&a, &a[2]),
         Some("draft-vocab") => dvocab::cmd(&a, &a[2]),
@@ -79,8 +73,8 @@ fn main() -> Result<()> {
         Some("parse-test") => server::parse_cmd(&a),
         Some("grammar-dump") | Some("grammar-test") => grammar::cmd(&a),
         Some("parse-stream") => toolparse::stream_cmd(&a),
-        Some("chat4") => chat4::cmd(&a),
-        Some("ngram-probe") => ngram::cmd(&a),
+        Some("chat4") => qwen4::chat::cmd(&a),
+        Some("ngram-probe") => qwen4::ngram::cmd(&a),
         _ => bail!("{USAGE}"),
     }
 }

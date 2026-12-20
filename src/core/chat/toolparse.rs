@@ -47,7 +47,7 @@ pub const TEXT_TAGS: Fmt = Fmt { tc: "<tool_call>", tce: "</tool_call>", te: "</
 pub const QWEN4: Fmt = Fmt { tc: "\u{FDD2}", tce: "\u{FDD3}", te: "\u{FDD5}", name_nl: false };
 const Q4_THINK: &str = "\u{FDD4}";
 
-pub fn q4_push(tk: &crate::core::tok::tokenizer::Tokenizer, k: &crate::grammar4::Toks4, t: i32, b: &mut Vec<u8>) {
+pub fn q4_push(tk: &crate::core::tok::tokenizer::Tokenizer, k: &crate::models::qwen4::grammar::Toks4, t: i32, b: &mut Vec<u8>) {
     let s = match t as u32 { x if x == k.tc => QWEN4.tc, x if x == k.tce => QWEN4.tce, x if x == k.think_end => QWEN4.te, x if x == k.think => Q4_THINK, _ => "" };
     if s.is_empty() { b.extend(tk.token_bytes(t)); } else { b.extend(s.as_bytes()); }
 }
@@ -257,8 +257,8 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     if crate::flag(a, "--q4") {
         let info = ToolsInfo::from_request_q4(&body);
         // Qwen4: token-level delimiters, generation prompt from the upstream request handling
-        let k = crate::grammar4::Toks4::from_tokenizer(&tk)?;
-        let ap = crate::chat4::apply(&body, &k)?;
+        let k = crate::models::qwen4::grammar::Toks4::from_tokenizer(&tk)?;
+        let ap = crate::models::qwen4::chat::apply(&body, &k)?;
         let info = if ap.choice_none { None } else { info.map(|i| i.retain(&ap.allowed)) };
         let ids = tk.encode(&text, true);
         let pre = ap.parse_prefix.clone();

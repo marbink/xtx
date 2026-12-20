@@ -101,7 +101,7 @@ pub fn cmd(a: &[String]) -> Result<()> {
         r.insert("content".into(), rec.get("content").cloned().unwrap_or(Value::String(String::new())));
         if let Some(t) = rec.get("tool_calls") { if t.as_array().map(|x| !x.is_empty()).unwrap_or(false) { r.insert("tool_calls".into(), t.clone()); } }
         msgs.push(Value::Object(r));
-        let text = match crate::chat4::render_conversation(&msgs, &tools) { Ok(t) => t, Err(_) => { errors += 1; continue; } };
+        let text = match crate::models::qwen4::chat::render_conversation(&msgs, &tools) { Ok(t) => t, Err(_) => { errors += 1; continue; } };
         let ids = tk.encode(&text, true);
         drop(text);
         // assistant output spans [s, e] (s after </think>, e = <|im_end|>)

@@ -57,10 +57,10 @@ pub struct BatchSpecOut {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchMetaHost {
-    pub tok: [i32; q4spec::BMAX],
-    pub pos_of: [i32; q4spec::BMAX],
-    pub rng_pos: [i32; q4spec::BMAX],
-    pub slot_of: [i32; q4spec::BMAX],
+    pub tok: [i32; spec::BMAX],
+    pub pos_of: [i32; spec::BMAX],
+    pub rng_pos: [i32; spec::BMAX],
+    pub slot_of: [i32; spec::BMAX],
     pub slot_ids: [i32; MAX_SLOTS],
     pub tok_off: [i32; MAX_SLOTS],
     pub tok_cnt: [i32; MAX_SLOTS],
@@ -73,10 +73,10 @@ pub struct BatchMetaHost {
 impl Default for BatchMetaHost {
     fn default() -> Self {
         Self {
-            tok: [0; q4spec::BMAX],
-            pos_of: [0; q4spec::BMAX],
-            rng_pos: [0; q4spec::BMAX],
-            slot_of: [0; q4spec::BMAX],
+            tok: [0; spec::BMAX],
+            pos_of: [0; spec::BMAX],
+            rng_pos: [0; spec::BMAX],
+            slot_of: [0; spec::BMAX],
             slot_ids: [0; MAX_SLOTS],
             tok_off: [0; MAX_SLOTS],
             tok_cnt: [0; MAX_SLOTS],
@@ -93,7 +93,7 @@ impl BatchMetaHost {
     pub fn from_plain(reqs: &[BatchSlotReq], max_slots: usize, ctx: usize, vocab: usize) -> Result<Self> {
         let b = reqs.len();
         if b == 0 { bail!("BatchMeta: empty batch"); }
-        let cap = max_slots.min(MAX_SLOTS).min(q4spec::BMAX);
+        let cap = max_slots.min(MAX_SLOTS).min(spec::BMAX);
         if b > cap { bail!("BatchMeta: batch size {b} > limit {cap}"); }
         let mut seen = [false; MAX_SLOTS];
         let mut m = Self::default();
@@ -134,8 +134,8 @@ impl BatchMetaHost {
         }
         let per_slot = 1 + nd;
         let nb = ns * per_slot;
-        if nb > q4spec::BMAX {
-            bail!("BatchMeta::from_spec: ns={ns} * (1 + nd={nd}) = {nb} > BMAX {}", q4spec::BMAX);
+        if nb > spec::BMAX {
+            bail!("BatchMeta::from_spec: ns={ns} * (1 + nd={nd}) = {nb} > BMAX {}", spec::BMAX);
         }
         let mut seen = [false; MAX_SLOTS];
         let mut m = Self::default();
@@ -297,7 +297,7 @@ impl<'g> Q4<'g> {
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
             }
             let topk = self.hp.idx_top_k / self.hp.kpool;
-            let score_gx = (q4spec::vscore_g() / u).max(96);
+            let score_gx = (spec::vscore_g() / u).max(96);
             {
                 let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_score_ms, (score_gx, u, 1), 256, &mut Args::new()
@@ -308,7 +308,7 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_select3_ms, (u, 1, 1), 1024, &mut Args::new()
                     .buf(&va.scores).i32(va.lds as i32).ptr(pos_ptr).ptr(slot_ptr)
-                    .i32(topk as i32).buf(&va.sel).i32(q4spec::SELS as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .i32(topk as i32).buf(&va.sel).i32(spec::SELS as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
             }
             let nsp = qsa_nsp();
             let selp = p(va.sel.ptr, 4);
@@ -316,11 +316,11 @@ impl<'g> Q4<'g> {
             let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::core::shared::ATT_FPK, selp));
             self.launches.set(self.launches.get() + 1);
             self.pk.fdxs_sel(h, self.kv, vb.q16.ptr, kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx),
-                             self.kv_ctx, nb, selp, q4spec::SELS, va.sel.ptr, q4spec::SELS, nsp, va.po.ptr, va.pml.ptr,
+                             self.kv_ctx, nb, selp, spec::SELS, va.sel.ptr, spec::SELS, nsp, va.po.ptr, va.pml.ptr,
                              att_pf(base, &ly.wo, nsp))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new()
-                .buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(q4spec::SELS as i32)
+                .buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(spec::SELS as i32)
                 .buf(&vb.proj).i32(ly.qkv.nrows as i32).buf(&vb.of).ptr(null()).buf(&vb.oq).buf(&vb.od)
                 .i32(self.kv.vrot as i32))
         } else {
@@ -353,8 +353,8 @@ impl<'g> Q4<'g> {
                                     spec_mode: bool, ingest_mtp: bool) -> Result<()> {
         let (b, vb) = (&self.b, self.vb());
         let pg = self.paged.as_ref().context("BatchDecoder requires paged KV pool")?;
-        if ns == 0 || ns > self.max_slots || nb == 0 || nb > q4spec::BMAX {
-            bail!("batch_verify_part: ns={ns} nb={nb} invalid (max_slots={} BMAX={})", self.max_slots, q4spec::BMAX);
+        if ns == 0 || ns > self.max_slots || nb == 0 || nb > spec::BMAX {
+            bail!("batch_verify_part: ns={ns} nb={nb} invalid (max_slots={} BMAX={})", self.max_slots, spec::BMAX);
         }
         let nl = self.hp.n_layer();
         let u = nb as u32;
@@ -420,7 +420,7 @@ impl<'g> Q4<'g> {
                 }
                 let gi = ly.gdn_idx;
                 let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES * nb as u64).tok(nb));
-                let sav_ptr = if spec_mode { p(vb.sav.ptr, gi * sz(q4spec::BMAX * q4spec::SAV)) } else { null() };
+                let sav_ptr = if spec_mode { p(vb.sav.ptr, gi * sz(spec::BMAX * spec::SAV)) } else { null() };
                 self.run(h, &pg.k.gdn_bw_q4_abv_ms, (32, ns as u32, 1), 1024, &mut Args::new()
                     .buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
                     .ptr(p(base, ly.convw)).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
@@ -458,7 +458,7 @@ impl<'g> Q4<'g> {
             }
         } else {
             let _o = prof::op(|| Op::new("argmax").lt("head").tok(nb));
-            if q4spec::argmax_mb_on() {
+            if spec::argmax_mb_on() {
                 self.run(h, &vb.k.argmax_rows_mb, (64, u, 1), 256, &mut Args::new()
                     .buf(&vb.logits).i32(self.vocab() as i32).buf(&vb.st).buf(&vb.apart).buf(&vb.acnt))?;
             } else {
@@ -494,7 +494,7 @@ impl<'g> Q4<'g> {
             self.run(h, &pg.k.gdn_replay_ms, (32, self.n_gdn as u32, ns as u32), 256, &mut Args::new()
                 .buf(&b.state).i64(self.state_slot_floats() as i64).i64(self.gstride as i64).i64(GSTATE as i64)
                 .ptr(meta.slot_ids_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.tok_cnt_ptr())
-                .ptr(meta.par_ptr()).ptr(meta.nacc_ptr()).buf(&vb.sav).i64((q4spec::BMAX * q4spec::SAV) as i64))?;
+                .ptr(meta.par_ptr()).ptr(meta.nacc_ptr()).buf(&vb.sav).i64((spec::BMAX * spec::SAV) as i64))?;
         }
         self.run(h, &pg.k.q4_update_pend_ms, (ns as u32, 1, 1), 256, &mut Args::new()
             .buf(&vb.r).ptr(meta.slot_ids_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.nacc_ptr())
@@ -503,7 +503,7 @@ impl<'g> Q4<'g> {
     }
 
     pub(crate) fn batch_mtp_draft_step_ms(&self, h: &Hip, meta: &BatchMeta, ns: usize, step: usize,
-                                          dh: Option<&q4spec::DHead>) -> Result<()> {
+                                          dh: Option<&spec::DHead>) -> Result<()> {
         let (b, vb, mw) = (&self.b, self.vb(), self.mtp.as_ref().context("BatchSpec requires MTP weights")?);
         let pg = self.paged.as_ref().context("BatchSpec requires paged KV pool")?;
         let nl = self.hp.n_layer();
@@ -512,7 +512,7 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         let hb = self.block(h, nl)?;
         let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
-        let _nm = (!q4spec::mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
+        let _nm = (!spec::mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
         let _o = prof::op(|| Op::new("mtp_in").tok(ns));
         self.run(h, &pg.k.q4_mtp_in_draft_ms, (ns as u32, 2 * HC as u32, 1), 256, &mut Args::new()
             .ptr(p(eb, self.embd.off)).ptr(meta.tok_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.dtok_ptr())
@@ -553,7 +553,7 @@ impl<'g> Q4<'g> {
         let mb = self.block(h, nl + 2)?;
         let u = nb as u32;
         let _ph = prof::phase("ingest");
-        let _nm = (!q4spec::mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
+        let _nm = (!spec::mtp_nt()).then(|| crate::core::shared::NtRole::new(&self.ks.ntrole, "head"));
         let _o = prof::op(|| Op::new("mtp_in").tok(nb));
         self.run(h, &pg.k.q4_mtp_in_ingest_ms, (u, 2 * HC as u32, 1), 256, &mut Args::new()
             .ptr(p(eb, self.embd.off)).ptr(meta.tok_ptr()).ptr(meta.slot_of_ptr()).buf(&vb.pend).buf(&vb.r)
@@ -589,7 +589,7 @@ impl<'g> Q4<'g> {
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
                     .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32));
             }
-            let idx = Mat { nrows: q4spec::IDX_KR, ..ly.idx };
+            let idx = Mat { nrows: spec::IDX_KR, ..ly.idx };
             {
                 let _o = prof::op(|| wop("idx_proj", &idx).lt("qsa").tok(nb));
                 let n = self.ks.gemvfb_raw(h, idx.q.unwrap(), p(mb, idx.off), idx.k, idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
@@ -796,7 +796,7 @@ impl BatchSpec {
         }
     }
 
-    fn draft_part(m: &Q4, h: &Hip, meta: &BatchMeta, ns: usize, nd: usize, dh: Option<&q4spec::DHead>) -> Result<()> {
+    fn draft_part(m: &Q4, h: &Hip, meta: &BatchMeta, ns: usize, nd: usize, dh: Option<&spec::DHead>) -> Result<()> {
         let nb = ns * (1 + nd);
         let _nt = crate::core::shared::NtOn::new(&m.ks.nt);
         let _nr = q4_ic().then(|| crate::core::shared::NtRole::new(&m.ks.ntrole, "w"));
@@ -807,7 +807,7 @@ impl BatchSpec {
             .ptr(meta.tok_ptr()).ptr(meta.htok_ptr()).i32(nb as i32))
     }
 
-    fn ensure(&mut self, m: &Q4, h: &Hip, ns: usize, nd: usize, sampled: bool, dh: Option<&q4spec::DHead>) -> Result<()> {
+    fn ensure(&mut self, m: &Q4, h: &Hip, ns: usize, nd: usize, sampled: bool, dh: Option<&spec::DHead>) -> Result<()> {
         if !self.graphs { return Ok(()); }
         let nb = ns * (1 + nd);
         if !self.gd.contains_key(&(ns, nd)) {
@@ -834,13 +834,13 @@ impl BatchSpec {
     }
 
     /// Pre-capture `hipGraph`s for valid `(ns, nd)` pairs (`ns = 1..=cap`, `nd in 1..=2`, `ns*(1+nd) <= BMAX`).
-    pub fn warmup(&mut self, m: &Q4, h: &Hip, dh: Option<&q4spec::DHead>) -> Result<usize> {
+    pub fn warmup(&mut self, m: &Q4, h: &Hip, dh: Option<&spec::DHead>) -> Result<usize> {
         if !self.graphs { return Ok(0); }
         let mut n = 0usize;
         let cap = m.max_slots.min(MAX_SLOTS);
         for ns in 1..=cap {
             for nd in 1..=2 {
-                if ns * (1 + nd) > q4spec::BMAX { continue; }
+                if ns * (1 + nd) > spec::BMAX { continue; }
                 for &sampled in &[false, true] {
                     let had_d = self.gd.contains_key(&(ns, nd));
                     let had_a = self.gva.contains_key(&(ns, nd));
@@ -856,7 +856,7 @@ impl BatchSpec {
     }
 
     /// Execute one batched draft + verify + ingest speculative round across `reqs`.
-    pub fn round(&mut self, m: &Q4, h: &Hip, reqs: &[BatchSpecReq], nd: usize, dh: Option<&q4spec::DHead>) -> Result<Vec<BatchSpecOut>> {
+    pub fn round(&mut self, m: &Q4, h: &Hip, reqs: &[BatchSpecReq], nd: usize, dh: Option<&spec::DHead>) -> Result<Vec<BatchSpecOut>> {
         let (bm, nb) = BatchMetaHost::from_spec(reqs, nd, &self.slot_par, m.max_slots, m.ctx, m.vocab())?;
         for r in reqs {
             m.ensure_pages(h, r.slot, r.pos + 1 + nd)?;
@@ -942,7 +942,7 @@ impl BatchSpec {
             m.run(h, &pg.k.gdn_replay_ms, (32, m.n_gdn as u32, 1), 256, &mut Args::new()
                 .buf(&b.state).i64(m.state_slot_floats() as i64).i64(m.gstride as i64).i64(GSTATE as i64)
                 .ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.tok_cnt_ptr())
-                .ptr(self.meta.par_ptr()).ptr(self.meta.nacc_ptr()).buf(&vb.sav).i64((q4spec::BMAX * q4spec::SAV) as i64))?;
+                .ptr(self.meta.par_ptr()).ptr(self.meta.nacc_ptr()).buf(&vb.sav).i64((spec::BMAX * spec::SAV) as i64))?;
         }
         m.run(h, &pg.k.q4_update_pend_ms, (1, 1, 1), 256, &mut Args::new()
             .buf(&vb.r).ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.nacc_ptr())
