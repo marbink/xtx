@@ -730,8 +730,11 @@ Model modules: `src/models/`, `kernels/models/` and the Qwen4-only kernel files 
 the generic scheduler, snapshot and host-cache code that phase P4 moves to `src/core/serve/`. The tests (`src/testsuite/`)
 and `src/core/tok/unicode_data.rs` are not scanned.
 
-The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. Baseline (2026-12-19): 27 files
-scanned, 25 with hits, 415 name lines, 103 constant lines. The counts go down during the refactor. The target is 0 in
+The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. Baseline (2026-12-20, after
+P2): 35 files scanned, 29 with hits, 427 name lines, 75 constant lines, 9 import lines. The names include the 30 lines of
+`src/core/opts.rs`: generic GEMM, KV pool and drafter switches that keep their old `XTX_Q4_` names. The imports are the
+uses of `crate::models` in `src/core` (chat/toolparse.rs, prefill.rs, serve/http.rs, serve/stats.rs; phase P3 removes them).
+The counts go down during the refactor. The target is 0 in
 `src/core`, `kernels/core` and `kernels/lib`.
 
 | Mode | Exit |
