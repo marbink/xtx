@@ -547,20 +547,66 @@ against `out/p0tree` = `51c1412`) are pending** (window script `out/window_p2.sh
 
 #### P3 — core traits with Qwen4 as the only implementation (5 to 7 days, two GPU windows)
 
-- [ ] **3.1** Add `core/engine.rs` with the traits of 2.2. Implement them for `Qwen4` by delegating to the existing
+Status (branch `p3-traits`, 2026-12-20): steps 3.1 to 3.5 are done with CPU evidence only (G0 per commit: build, no cargo
+warning, Tier 0, kernel code hash identical for all 2284 kernels, weight layout identical, every kernel name of the
+launch-trace references exists, host `.text` and the hot host functions compared with `main` by `nm`, clean export
+build + Tier 0). The model-free CLI commands (`parse-stream`, `parse-stream --q4`, `chat4` on the 22 fixture requests,
+`q4-check`) give the same output as `main`. **The GPU gates (G1/G2: identity, all trace runs, KL, profile, MTP suite,
+quick and full A/B against `out/p0tree`) are pending** (window script `out/window_p3.sh`, local).
+- 3.1/3.2: `src/core/engine.rs` holds `Model`, `Decode`, `StepPlan` and the generic `Decoder` (generic methods,
+  monomorphised for `Q4`). Qwen4 implements the traits in `src/models/qwen4/model/engine.rs`; the bodies of the old
+  inherent methods move into the impls, so every call site stays the same. The driver keeps the capture order (variant 0
+  then 1, graph A then B), the event timing around graph A and the PLE gather between A and B. `Decoder::step` is
+  1142 bytes of machine code (`main`: 1199).
+- 3.3: `SpecDecode` (+ `CostModel`: the per-model cost constants of the draft-length policy; the policy itself is
+  `core::spec::ndpol::NdPolicy::for_model`), `SpecRound`, `BatchStep`, `BatchRound`, `DeviceSampling`, `SlotState`.
+  `SlotReq`, `SpecReq`, `SpecOut` are core types (Qwen4 keeps the old names as aliases). The round internals stay in
+  `model/spec.rs` and `model/batch.rs`.
+- 3.4: `ModelEntry` + `REGISTRY` (`src/models/mod.rs`). `main.rs` names no model; every other command name goes to the
+  registry (same names and flags). `xtx serve`: `core/serve/http.rs` parses the flags (`ServeCfg`), the entry of the GGUF
+  architecture (`gguf::read_arch`, metadata only) runs the server. `/stats` gets the model switches through a function
+  pointer in `Shared`. This also does most of 4.3.
+- 3.5: `core::chat::ChatFormat` (per request, `dyn` at the HTTP boundary); `Q4PrepCtx` implements it. The
+  decode-attention row limit is a core constant (`DEC_ATT_MAX_ROWS`; Qwen4 asserts `BMAX <=` it at compile time).
+  Imports of `crate::models` in `src/core`: 9 -> 0.
+- Lint baseline rewritten (`tools/ref/model_lint.txt`: names 363, constants 70, imports 0).
+
+Deviations from section 2.2 (each one keeps the hot path at zero cost or avoids code without a user):
+- Each trait arrives in the commit of its first caller, not in a "nothing calls them yet" commit: in a binary crate an
+  unused trait method is a compiler warning, and G0 requires 0 warnings.
+- `StepPlan` is a fixed shape (`a: graph variant`, `hook: Option<(hook, graph b)>`), not a list of `Seg`. The list
+  version (measured) made `Decoder::step` 342 bytes larger (a loop and a match per segment); the fixed shape is smaller
+  than `main`. A model with more host hooks per step changes the shape then.
+- No `GraphCache<K>`: the decoder keeps `Vec<[Option<Graph>; 2]>` indexed by `Decode::variant()` (`VARIANTS` const),
+  the same data as before. A hashed key would add a lookup per step.
+- `BatchDecode` is two traits on the driver types (`BatchStep<M>` for `BatchDecoder`, `BatchRound<M>` for `BatchSpec`),
+  and `SpecRound<M>` on `Spec`: the drivers own their graphs and buffers, the model is a parameter. Traits with one
+  method per call that already exists, no `BatchState` type.
+- `ModelEntry` has `commands` + `serve`, no `bench` and no `check`: the bench commands (`decode-bench`, `generate`,
+  `spec-tf`, `batch-test`, `q4-forward`, `q4-sample-test`) have different flags per command, so they are entries in
+  `commands`; `q4-check` is a command too. A command finds its entry by the GGUF architecture of its model file
+  (`find_command`).
+- `ChatFormat` has one method, `chat_setup` (the existing one: prompt, grammar, parser setup, forced first tool call).
+  `render`/`parser`/`special` split it into parts that nothing uses separately yet.
+- Not done: `Model::hparams/plan/load`, `Limits`, `LoadCfg`, `Prefill`, `Caps`, `KvLayout`, `page_regions`. They have no
+  second user before P4 (generic server) or P6 (second model), and an unused trait method is a warning. `KV_FMT` stays
+  global (needs `LoadCfg`).
+
+
+- [x] **3.1** Add `core/engine.rs` with the traits of 2.2. Implement them for `Qwen4` by delegating to the existing
   methods (`#[inline]` wrappers). Nothing calls them yet. *Exit:* G0. 1 d, L.
-- [ ] **3.2** `GraphCache<K>` + `StepPlan` + generic `Decoder<M: Decode>`, replacing `q4model.rs:2468-2540`. Qwen4's
+- [x] **3.2** `GraphCache<K>` + `StepPlan` + generic `Decoder<M: Decode>`, replacing `q4model.rs:2468-2540`. Qwen4's
   `step_plan` returns `[Graph(A), Host(PleGather), Graph(B)]` with PLE on and `[Graph(Full)]` with PLE off.
   **Capture order must stay** (warmup captures `qsa_short=false` then `true`, A then B, `q4model.rs:2495-2509`): the trace
   compares graphs in capture order. *Exit:* G1 (trace identical, including the `--ple off` run). 1.5 d, M.
-- [ ] **3.3** `Spec` and `BatchSpec`/`BatchDecoder` drivers use the traits (`SpecDecode`, `BatchDecode`). The internals stay
+- [x] **3.3** `Spec` and `BatchSpec`/`BatchDecoder` drivers use the traits (`SpecDecode`, `BatchDecode`). The internals stay
   in `models/qwen4/spec.rs` and `batch.rs`. The generic part that moves to the core is the n-gram/policy glue
   (`Spec::with_ngram`, `with_policy`, `q4spec.rs:1199-1248`). *Exit:* G1 + `mtp_gate.sh --quick`. 1.5 d, M.
-- [ ] **3.4** CLI through the registry: `decode-bench`, `generate`, `spec-tf`, `batch-test`, `q4-sample-test` and
+- [x] **3.4** CLI through the registry: `decode-bench`, `generate`, `spec-tf`, `batch-test`, `q4-sample-test` and
   `q4-forward` look up the arch and call `entry.bench`. **Keep every command name and flag** (the tools and the reference
   tree call them, for example `ab_compare.sh:93` uses `q4-forward`). Model-only commands (`q4-check`, `ple-rows`,
   `ple-bench`) come from `entry.commands`. *Exit:* G0 + G1. 0.5 d, L.
-- [ ] **3.5** `ChatFormat` for Qwen4 (`chat4` + `grammar4` + the `QWEN4` mode of `toolparse` + `Toks4` + `Protect`
+- [x] **3.5** `ChatFormat` for Qwen4 (`chat4` + `grammar4` + the `QWEN4` mode of `toolparse` + `Toks4` + `Protect`
   setup, `server4.rs:200-266,2679`). Tier 0 fixtures (`tests/ref/chat4_cases.json`, parser cases) must pass unchanged.
   *Exit:* G0 + server check. 1 d, L-M.
 - [ ] **3.6** Phase gate G2.
