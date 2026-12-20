@@ -5,6 +5,7 @@
 pub mod big4;
 pub mod chat;
 pub mod cmd;
+pub mod consts;
 pub mod grammar;
 pub mod hparams;
 pub mod model;

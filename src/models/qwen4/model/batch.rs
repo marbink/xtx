@@ -57,10 +57,10 @@ pub struct BatchSpecOut {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchMetaHost {
-    pub tok: [i32; spec::BMAX],
-    pub pos_of: [i32; spec::BMAX],
-    pub rng_pos: [i32; spec::BMAX],
-    pub slot_of: [i32; spec::BMAX],
+    pub tok: [i32; BMAX],
+    pub pos_of: [i32; BMAX],
+    pub rng_pos: [i32; BMAX],
+    pub slot_of: [i32; BMAX],
     pub slot_ids: [i32; MAX_SLOTS],
     pub tok_off: [i32; MAX_SLOTS],
     pub tok_cnt: [i32; MAX_SLOTS],
@@ -73,10 +73,10 @@ pub struct BatchMetaHost {
 impl Default for BatchMetaHost {
     fn default() -> Self {
         Self {
-            tok: [0; spec::BMAX],
-            pos_of: [0; spec::BMAX],
-            rng_pos: [0; spec::BMAX],
-            slot_of: [0; spec::BMAX],
+            tok: [0; BMAX],
+            pos_of: [0; BMAX],
+            rng_pos: [0; BMAX],
+            slot_of: [0; BMAX],
             slot_ids: [0; MAX_SLOTS],
             tok_off: [0; MAX_SLOTS],
             tok_cnt: [0; MAX_SLOTS],
@@ -93,7 +93,7 @@ impl BatchMetaHost {
     pub fn from_plain(reqs: &[BatchSlotReq], max_slots: usize, ctx: usize, vocab: usize) -> Result<Self> {
         let b = reqs.len();
         if b == 0 { bail!("BatchMeta: empty batch"); }
-        let cap = max_slots.min(MAX_SLOTS).min(spec::BMAX);
+        let cap = max_slots.min(MAX_SLOTS).min(BMAX);
         if b > cap { bail!("BatchMeta: batch size {b} > limit {cap}"); }
         let mut seen = [false; MAX_SLOTS];
         let mut m = Self::default();
@@ -134,8 +134,8 @@ impl BatchMetaHost {
         }
         let per_slot = 1 + nd;
         let nb = ns * per_slot;
-        if nb > spec::BMAX {
-            bail!("BatchMeta::from_spec: ns={ns} * (1 + nd={nd}) = {nb} > BMAX {}", spec::BMAX);
+        if nb > BMAX {
+            bail!("BatchMeta::from_spec: ns={ns} * (1 + nd={nd}) = {nb} > BMAX {}", BMAX);
         }
         let mut seen = [false; MAX_SLOTS];
         let mut m = Self::default();
@@ -265,10 +265,10 @@ impl<'g> Q4<'g> {
             let raw_base = self.slot_idxr(0, kvl);
             let pool = p(b.idxp.ptr, kvl * self.kv_ctx / 4 * 256);
             let fuse = qsafuse_on() && !self.kv.vq4;
-            if ly.idx.nrows != 640 || ly.idx.k != D { bail!("batch_attn_ms: indexer [2048 -> 640] expected"); }
+            if ly.idx.nrows != IDX_PROJ_ROWS || ly.idx.k != D { bail!("batch_attn_ms: indexer [2048 -> 640] expected"); }
             {
                 let _o = prof::op(|| wop("idx_proj", &ly.idx).lt("qsa").tok(nb));
-                let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(base, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
+                let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(base, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, IDX_PROJ_ROWS)?;
                 self.launches.set(self.launches.get() + n);
             }
             if fuse {
@@ -308,7 +308,7 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_select3_ms, (u, 1, 1), 1024, &mut Args::new()
                     .buf(&va.scores).i32(va.lds as i32).ptr(pos_ptr).ptr(slot_ptr)
-                    .i32(topk as i32).buf(&va.sel).i32(spec::SELS as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .i32(topk as i32).buf(&va.sel).i32(QSA_SEL_ROW as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
             }
             let nsp = qsa_nsp();
             let selp = p(va.sel.ptr, 4);
@@ -316,11 +316,11 @@ impl<'g> Q4<'g> {
             let _o = prof::op(|| Op::new("attn").kv_sep(per_key, nb, crate::core::shared::ATT_FPK, selp));
             self.launches.set(self.launches.get() + 1);
             self.pk.fdxs_sel(h, self.kv, vb.q16.ptr, kcl, vcl, self.kv.hsk(self.kv_ctx), self.kv.hsv(self.kv_ctx),
-                             self.kv_ctx, nb, selp, spec::SELS, va.sel.ptr, spec::SELS, nsp, va.po.ptr, va.pml.ptr,
+                             self.kv_ctx, nb, selp, QSA_SEL_ROW, va.sel.ptr, QSA_SEL_ROW, nsp, va.po.ptr, va.pml.ptr,
                              att_pf(base, &ly.wo, nsp))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new()
-                .buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(spec::SELS as i32)
+                .buf(&va.po).buf(&va.pml).i32(nsp as i32).ptr(selp).i32(QSA_SEL_ROW as i32)
                 .buf(&vb.proj).i32(ly.qkv.nrows as i32).buf(&vb.of).ptr(null()).buf(&vb.oq).buf(&vb.od)
                 .i32(self.kv.vrot as i32))
         } else {
@@ -353,8 +353,8 @@ impl<'g> Q4<'g> {
                                     spec_mode: bool, ingest_mtp: bool) -> Result<()> {
         let (b, vb) = (&self.b, self.vb());
         let pg = self.paged.as_ref().context("BatchDecoder requires paged KV pool")?;
-        if ns == 0 || ns > self.max_slots || nb == 0 || nb > spec::BMAX {
-            bail!("batch_verify_part: ns={ns} nb={nb} invalid (max_slots={} BMAX={})", self.max_slots, spec::BMAX);
+        if ns == 0 || ns > self.max_slots || nb == 0 || nb > BMAX {
+            bail!("batch_verify_part: ns={ns} nb={nb} invalid (max_slots={} BMAX={})", self.max_slots, BMAX);
         }
         let nl = self.hp.n_layer();
         let u = nb as u32;
@@ -420,11 +420,11 @@ impl<'g> Q4<'g> {
                 }
                 let gi = ly.gdn_idx;
                 let _o = prof::op(|| Op::new("gdn").bytes(GDN_STATE_BYTES * nb as u64).tok(nb));
-                let sav_ptr = if spec_mode { p(vb.sav.ptr, gi * sz(spec::BMAX * spec::SAV)) } else { null() };
+                let sav_ptr = if spec_mode { p(vb.sav.ptr, gi * sz(BMAX * SAV)) } else { null() };
                 self.run(h, &pg.k.gdn_bw_q4_abv_ms, (32, ns as u32, 1), 1024, &mut Args::new()
                     .buf(&vb.proj).ptr(p(base, ly.ab.off)).buf(&vb.mq).buf(&vb.md)
                     .ptr(p(base, ly.convw)).ptr(p(base, ly.dt)).ptr(p(base, ly.ssm_a)).ptr(p(base, ly.ssm_norm))
-                    .ptr(p(b.conv.ptr, gi * sz(RING * 8192))).i64(self.conv_slot_floats() as i64)
+                    .ptr(p(b.conv.ptr, gi * sz(RING * GDN_CONV_CH))).i64(self.conv_slot_floats() as i64)
                     .ptr(p(b.state.ptr, gi * sz(self.gstride))).i64(self.state_slot_floats() as i64).i64(GSTATE as i64)
                     .ptr(meta.slot_ids_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.tok_cnt_ptr())
                     .ptr(meta.pos_of_ptr()).ptr(meta.par_ptr()).ptr(null()).buf(&vb.oq).buf(&vb.od)
@@ -494,7 +494,7 @@ impl<'g> Q4<'g> {
             self.run(h, &pg.k.gdn_replay_ms, (32, self.n_gdn as u32, ns as u32), 256, &mut Args::new()
                 .buf(&b.state).i64(self.state_slot_floats() as i64).i64(self.gstride as i64).i64(GSTATE as i64)
                 .ptr(meta.slot_ids_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.tok_cnt_ptr())
-                .ptr(meta.par_ptr()).ptr(meta.nacc_ptr()).buf(&vb.sav).i64((spec::BMAX * spec::SAV) as i64))?;
+                .ptr(meta.par_ptr()).ptr(meta.nacc_ptr()).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
         }
         self.run(h, &pg.k.q4_update_pend_ms, (ns as u32, 1, 1), 256, &mut Args::new()
             .buf(&vb.r).ptr(meta.slot_ids_ptr()).ptr(meta.tok_off_ptr()).ptr(meta.nacc_ptr())
@@ -571,7 +571,7 @@ impl<'g> Q4<'g> {
         let trimmed = ly.qkv.q.is_some_and(|qt| {
             let (be, _) = qt.block();
             hd == 256 && nh == 16 && nkv == 2 && q0 + nkvr == ly.qkv.nrows && ly.qkv.k % be == 0
-                && (!self.qsa || (ly.idx.nrows == 640 && ly.idx.k == D && ly.idx.q.is_some()))
+                && (!self.qsa || (ly.idx.nrows == IDX_PROJ_ROWS && ly.idx.k == D && ly.idx.q.is_some()))
         });
         if trimmed {
             let qt = ly.qkv.q.unwrap();
@@ -592,7 +592,7 @@ impl<'g> Q4<'g> {
             let idx = Mat { nrows: spec::IDX_KR, ..ly.idx };
             {
                 let _o = prof::op(|| wop("idx_proj", &idx).lt("qsa").tok(nb));
-                let n = self.ks.gemvfb_raw(h, idx.q.unwrap(), p(mb, idx.off), idx.k, idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
+                let n = self.ks.gemvfb_raw(h, idx.q.unwrap(), p(mb, idx.off), idx.k, idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, IDX_PROJ_ROWS)?;
                 self.launches.set(self.launches.get() + n);
             }
             let raw_base = self.slot_idxr(0, kvl);
@@ -622,7 +622,7 @@ impl<'g> Q4<'g> {
             self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
             self.launches.set(self.launches.get() + 1);
             if self.qsa {
-                let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(mb, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, 640)?;
+                let n = self.ks.gemvfb_raw(h, ly.idx.q.unwrap(), p(mb, ly.idx.off), ly.idx.k, ly.idx.nrows, vb.mf.ptr, vb.iproj.ptr, nb, D, IDX_PROJ_ROWS)?;
                 self.launches.set(self.launches.get() + n);
                 let raw_base = self.slot_idxr(0, kvl);
                 let pool = p(b.idxp.ptr, kvl * self.kv_ctx / 4 * 256);
@@ -840,7 +840,7 @@ impl BatchSpec {
         let cap = m.max_slots.min(MAX_SLOTS);
         for ns in 1..=cap {
             for nd in 1..=2 {
-                if ns * (1 + nd) > spec::BMAX { continue; }
+                if ns * (1 + nd) > BMAX { continue; }
                 for &sampled in &[false, true] {
                     let had_d = self.gd.contains_key(&(ns, nd));
                     let had_a = self.gva.contains_key(&(ns, nd));
@@ -942,7 +942,7 @@ impl BatchSpec {
             m.run(h, &pg.k.gdn_replay_ms, (32, m.n_gdn as u32, 1), 256, &mut Args::new()
                 .buf(&b.state).i64(m.state_slot_floats() as i64).i64(m.gstride as i64).i64(GSTATE as i64)
                 .ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.tok_cnt_ptr())
-                .ptr(self.meta.par_ptr()).ptr(self.meta.nacc_ptr()).buf(&vb.sav).i64((spec::BMAX * spec::SAV) as i64))?;
+                .ptr(self.meta.par_ptr()).ptr(self.meta.nacc_ptr()).buf(&vb.sav).i64((BMAX * SAV) as i64))?;
         }
         m.run(h, &pg.k.q4_update_pend_ms, (1, 1, 1), 256, &mut Args::new()
             .buf(&vb.r).ptr(self.meta.slot_ids_ptr()).ptr(self.meta.tok_off_ptr()).ptr(self.meta.nacc_ptr())
