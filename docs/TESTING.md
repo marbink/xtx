@@ -65,7 +65,9 @@ A GPU page fault can stop the computer. Obey these rules:
 ## Tier 0: CPU tests
 
 Command: `tools/test_all.sh --tier0` (or `cargo test --release --offline` in the container).
-Add `--model` to also run the tests that read the real GGUF file. These tests do not use the GPU.
+Add `--model` to also run the tests that read the real GGUF files. These tests do not use the GPU. They read the Qwen4 file
+(`XTX_Q4_MODEL`) and the file of the dense validation model (`XTX_DENSE_MODEL`, default: the Llama-3.2-1B-Instruct `Q8_0`
+file of the bartowski repository under `/models`). A test skips with a note when its file is not there.
 Time: 15 s to build, less than 1 s to run (6 s with `--model`).
 
 The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the source files.
@@ -77,6 +79,11 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 | Dequantization reference for 13 quant types | `quant_t.rs`, `qref.rs` | gguf-py output in `tests/ref/quant_fixtures.json` |
 | Tokenizer (synthetic vocabulary, real vocabulary) | `tok_t.rs` | llama.cpp token ids in `tests/ref/tokenizer_cases.json` |
 | Chat template (22 requests, 3 errors) | `chat_t.rs` | llama.cpp output in `tests/ref/chat4_cases.json` |
+| Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS; real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `tok_t.rs` | llama.cpp token ids in `tests/ref/llama32_tokenizer_cases.json` |
+| Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash | `dense_t.rs` | `tests/ref/llama32_model.json` |
+| Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `dense_chat_t.rs` | llama.cpp output in `tests/ref/llama32_chat_cases.json` |
+| RoPE llama3 frequency factors | `rope_t.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
+| KV cache byte sizes with a head-dim parameter | `kvfmt_t.rs` | the old formulas (head dim 256) |
 | N-gram and suffix drafter | `ngram_t.rs` | brute-force search |
 | Paged KV pool and prefix cache | `kvpool_t.rs` | shadow model (random operations) |
 | Server request parsing, response JSON, streaming chunks, tool calls | `server_t.rs` | OpenAI field shapes |
@@ -86,6 +93,8 @@ If a test fails:
 - Fixture tests (`tests/ref/*.json`): the code no longer agrees with gguf-py or llama.cpp. Find the error in the code.
   Change a fixture only if the reference itself changed. The generators are `tools/gen_quant_fixtures.py` and
   `tools/gen_text_fixtures.py`.
+- `dense_model_description`: the dense model description changed. If the change is correct, run
+  `XTX_REGEN_REF=1 cargo test dense_model_description` with the model and examine the diff of `tests/ref/llama32_model.json`.
 - `model_description_*`: the model description changed. If the change is correct, run
   `XTX_REGEN_REF=1 cargo test model_description_fixture` with the model and examine the diff of `tests/ref/qwen4_model.json`.
 - Server shape tests: a client can stop working. Examine the JSON field that the message names.
@@ -802,6 +811,9 @@ directory. The server check (`tools/mtp_server_check.sh`, `--np "1 3"`) covers t
 | `tests/ref/quant_fixtures.json` | `tools/gen_quant_fixtures.py` | random blocks and gguf-py dequantization |
 | `tests/ref/tokenizer_cases.json`, `tests/ref/chat4_cases.json` | `tools/gen_text_fixtures.py` | llama.cpp output |
 | `tests/ref/qwen4_model.json` | `XTX_REGEN_REF=1 cargo test model_description_fixture` | model description |
+| `tests/ref/llama32_tokenizer_cases.json`, `tests/ref/llama32_chat_cases.json` | `tools/gen_dense_fixtures.py` | llama.cpp upstream output for the dense validation model (CPU, vocabulary only) |
+| `tests/ref/llama32_model.json` | `XTX_REGEN_REF=1 cargo test dense_model_description` | dense model description (hyperparameters, weight plan layout lines and hash) |
+| `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/gen_dense_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
 | `tools/ref/ident_gate.ref` | `tools/ident_gate.sh --update` | greedy output hashes |
 | `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
 | `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |

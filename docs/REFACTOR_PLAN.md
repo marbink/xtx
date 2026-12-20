@@ -777,10 +777,12 @@ Deviations and open points:
 
 The design, the core additions and the order of the work are in section 10.
 
-- [ ] **6.1** Download the validation GGUF and build its references with llama.cpp (`LLAMA_BIN`): greedy text, logits for
-  KL, tokenizer cases, template cases.
+- [x] **6.1** Download the validation GGUF and build its references with llama.cpp (`LLAMA_BIN`): greedy text, logits for
+  KL, tokenizer cases, template cases. Done (stage 1, section 10.10).
 - [ ] **6.2** `models/dense/` with its tensor map, plan, decode/prefill recording through core GEMV/GEMM and
   `lib/attn.h` instantiated at its head dim, `ChatFormat`, and the pre-tokenizer it needs (`tokenizer.ggml.pre`).
+  Stage 1 done: tensor map, plan, `ChatFormat`, pre-tokenizer, core additions C1 to C3. The attention is new dense
+  templates, not `lib/attn.h` (section 10.5, C7). Decode and prefill are stage 2.
 - [ ] **6.3** Proof: `git diff --stat` of the P6 branch touches only `models/dense/**`, `kernels/models/dense/**`,
   `kernels/build.list` (one line), `models/mod.rs` (one line), tests and docs. Any other change is an abstraction bug: fix it
   in the core in a separate commit that passes Qwen4 G1 first.
@@ -1008,7 +1010,8 @@ D1 coarse traits; D2 modules plus a grep lint (workspace optional at the end of 
 
 ## 10. P6 design: a dense model behind the model interface
 
-Status (branch `p6-dense`, 2026-12-20): stage 1 (no GPU). This section is the design of step 6.2. It says what a dense
+Status (branch `p6-dense`, 2026-12-20): stage 1 (no GPU) done: references, core additions C1 to C3, `models/dense`
+(hyper-parameters, tensor map, weight plan, chat format, `dense-check`, `dense-chat`). This section is the design of step 6.2. It says what a dense
 model implements, what it takes from the core, which core changes it needs, and in which order the work is done.
 Section 10.11 lists what is not verified.
 
