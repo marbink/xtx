@@ -994,9 +994,6 @@ impl<'g> Q4<'g> {
         self.run(h, &sm.push, (1, 1, 1), 32, &mut Args::new().buf(&sm.vt1).ptr(null()).i32(1).buf(&sm.hist).i32(sm.hmask as i32))?;
         self.run(h, &self.k.copy_i32, (1, 1, 1), 32, &mut Args::new().buf(&b.tok).buf(&b.htok))
     }
-    pub fn masked_sample(&self, h: &Hip, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
-        self.masked_sample_slot(h, 0, row, bits, pos)
-    }
 }
 
 /// XTX_Q4_PLE_PIPE (default on, 0 = off): stream per-draft hipGraphs and overlap PLE host gather
@@ -1467,6 +1464,9 @@ impl DeviceSampling for Q4<'_> {
         if !(0..n as i32).contains(&t) { bail!("masked sample: token {t} outside the vocabulary"); }
         Ok(t)
     }
+    #[inline] fn sample_first_slot(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<i32> { Q4::sample_first_slot(self, h, slot, prompt) }
+    #[inline] fn sample_pre(&self, h: &Hip) -> Result<()> { Q4::sample_pre(self, h) }
+    #[inline] fn sample_tok(&self, h: &Hip) -> Result<()> { Q4::sample_tok(self, h) }
 }
 
 /// The single-slot round driver (core::engine::SpecRound)

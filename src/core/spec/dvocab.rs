@@ -198,3 +198,14 @@ pub fn cmd(a: &[String], path: &str) -> Result<()> {
     if flag(a, "--verbose") { println!("(sources: {})", sources.iter().map(|(n, s)| format!("{n}: {} sequences", s.len())).collect::<Vec<_>>().join(", ")); }
     Ok(())
 }
+
+/// The device side of the adaptive draft vocabulary: the model owns the reduced draft head `SpecDecode::Draft`; the ranking
+/// (adapt.rs, this file) only gives ids. These calls run between requests (cold path); they upload ids, not tokens.
+pub trait DraftVocab: crate::core::engine::SpecDecode {
+    /// the draft head learns the prompt tokens of this request (when the head mixes the prompt into its vocabulary)
+    fn draft_prompt(&self, h: &crate::core::hip::Hip, d: Option<&mut Self::Draft>, prompt: &[i32]) -> Result<()>;
+    /// install the sorted id set on the device (the regather of the head rows)
+    fn draft_set(&self, h: &crate::core::hip::Hip, d: Option<&mut Self::Draft>, ids: &[i32]) -> Result<()>;
+    /// the ranked ids that the prompt mix starts from
+    fn draft_set_base(&self, d: Option<&mut Self::Draft>, base: Vec<u32>);
+}

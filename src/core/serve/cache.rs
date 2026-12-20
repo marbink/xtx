@@ -20,6 +20,8 @@ use std::time::Instant;
 pub trait PromptKv: SlotState + Decode {
     /// the model uses the paged KV pool (the prefix cache then works on pages)
     fn paged(&self) -> bool;
+    /// context length of one slot
+    fn ctx(&self) -> usize;
     /// zero the recurrent state, the caches and the positions of all slots
     fn reset_all(&self, h: &Hip) -> Result<()>;
     fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()>;

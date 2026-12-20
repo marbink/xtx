@@ -394,7 +394,7 @@ pub fn idxs5_on() -> bool { opts().idxs5 }
 pub fn gdnpre8_on() -> bool { opts().gdnpre8 }
 
 mod spec;
-pub use spec::{draft_prompt, Spec};
+pub use spec::{draft_prompt, DHead, Spec};
 mod batch;
 /// the weight plan (pure: GGUF + hyperparameters + configuration -> block layouts and matrix descriptors, no GPU)
 mod weights;
