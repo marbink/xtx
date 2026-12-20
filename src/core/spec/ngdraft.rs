@@ -34,14 +34,12 @@ impl Default for NgCost { fn default() -> Self { NgCost { plain: 5.65, row: 0.55
 /// SuffixDecoding switch (`XTX_Q4_SUFFIX`, default on; `0` = off): occurrence chains (up to 32-token
 /// backward suffix extension) + persistent cross-turn assistant response ring (preserved across `reset()`).
 pub fn suffix_on() -> bool {
-    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("XTX_Q4_SUFFIX").map(|v| v != "0").unwrap_or(true))
+    crate::core::opts::opts().suffix
 }
 
 /// Minimum suffix match length required to propose deeper drafts (> 4, up to `self.d = 7`).
 fn suffix_min_ext() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_SUFFIX_MINEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8))
+    crate::core::opts::opts().suffix_min_ext
 }
 
 const SUFFIX_MAX_CHAIN: usize = 32;
@@ -164,7 +162,7 @@ pub struct NgDraft {
     rng: u64,
 }
 
-fn ngsync_full() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_Q4_NGSYNC_FULL").map(|v| v == "1").unwrap_or(false)) }
+fn ngsync_full() -> bool { crate::core::opts::opts().ngsync_full }
 
 impl NgDraft {
     #[cfg(test)]

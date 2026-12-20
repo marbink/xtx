@@ -257,9 +257,9 @@ pub fn opts() -> &'static Opts {
 pub fn effective_flags() -> Vec<(&'static str, String, &'static str)> {
     let o = opts();
     let env = |k: &str| std::env::var(k).ok();
-    let onoff = |k: &str| -> String { if env(k).map(|v| v != "0").unwrap_or(true) { "on" } else { "off" }.to_string() };
     let f = |b: bool| -> String { if b { "on" } else { "off" }.to_string() };
-    let f16epi = crate::core::prefill::f16epi_mask();
+    let c = crate::core::opts::opts();
+    let f16epi = c.f16epi;
     vec![
         ("XTX_Q4_WMMAF", o.wmmaf.to_string(), "2"),
         ("XTX_Q4_WMMAF_MASK", o.wmmaf_mask.to_string(), "7"),
@@ -281,12 +281,11 @@ pub fn effective_flags() -> Vec<(&'static str, String, &'static str)> {
         ("XTX_Q4_IC", f(o.ic), "on"),
         // ngdraft.rs from_env: on unless "0" or empty (--ngram forces it on: see config.ngram)
         ("XTX_Q4_NGRAM", if env("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true) { "on" } else { "off" }.to_string(), "on"),
-        ("XTX_Q4_SUFFIX", f(crate::core::spec::ngdraft::suffix_on()), "on"),
-        ("XTX_Q4_SUFFIX_MINEXT", env("XTX_Q4_SUFFIX_MINEXT").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).to_string(), "8"),
-        // prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
-        ("XTX_GDN_CHUNK", if onoff("XTX_GDN_CHUNK") == "on" {
-            format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)"),
-        ("XTX_Q4_PAGED_KV", f(crate::core::kvpool::paged_kv_on()), "off"),
+        ("XTX_Q4_SUFFIX", f(c.suffix), "on"),
+        ("XTX_Q4_SUFFIX_MINEXT", c.suffix_min_ext.to_string(), "8"),
+        // core/prefill.rs: XTX_GDN_CHUNK (default on) with XTX_GDN_CHUNK_MIN (default 64)
+        ("XTX_GDN_CHUNK", if c.gdn_chunk { format!("on (min {})", c.gdn_chunk_min) } else { "off".into() }, "on (min 64)"),
+        ("XTX_Q4_PAGED_KV", f(c.paged_kv), "off"),
         ("XTX_Q4_BATCH_MTP", f(o.batch_mtp), "on"),
         ("XTX_Q4_ADMIT_GUARD", f(o.admit_guard), "on"),
         ("XTX_Q4_DEC_PER_CHUNK", o.dec_per_chunk.to_string(), "4"),

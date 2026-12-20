@@ -139,8 +139,8 @@ fn i32s(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect()
 
 /// XTX_CHECK=1: debug guard mode for the MTP path (host validation of the device token / position lists after the
 /// drafts and after every round, device guard flags checked every round; a sync after the drafts)
-pub fn xcheck() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var("XTX_CHECK").map(|v| v == "1").unwrap_or(false)) }
-fn route_dump_on() -> bool { static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *B.get_or_init(|| std::env::var_os("XTX_ROUTE_DUMP").is_some()) }
+pub fn xcheck() -> bool { crate::core::opts::opts().check }
+fn route_dump_on() -> bool { crate::core::opts::opts().route_dump_set }
 fn ingest_token() -> bool { opts().ingest_token }
 
 fn rd_i32(h: &Hip, b: &DevBuf, n: usize) -> Result<Vec<i32>> {

@@ -7,26 +7,18 @@ use anyhow::{bail, Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
 
 pub const PAGE_TOKENS: usize = 64;
 pub const MAX_SLOTS: usize = 4;
 
 /// Opt-in paged KV + QSA indexer pool (M1 behind env flag until parity & bench gates pass).
 pub fn paged_kv_on() -> bool {
-    static B: OnceLock<bool> = OnceLock::new();
-    *B.get_or_init(|| {
-        matches!(
-            std::env::var("XTX_Q4_PAGED_KV").ok().as_deref(),
-            Some("1") | Some("on") | Some("true")
-        )
-    })
+    crate::core::opts::opts().paged_kv
 }
 
 /// Deterministic scrambled physical page allocator for non-contiguous parity testing (`XTX_Q4_PAGED_PERM=1`).
 pub fn paged_perm_on() -> bool {
-    static B: OnceLock<bool> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("XTX_Q4_PAGED_PERM").map(|v| v == "1").unwrap_or(false))
+    crate::core::opts::opts().paged_perm
 }
 
 fn gcd(mut a: usize, mut b: usize) -> usize {

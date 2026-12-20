@@ -56,7 +56,7 @@ impl Hip {
         // one blocking stream for all launches and events (hipGraph capture needs a non-null stream; synchronous
         // hipMemcpy on the null stream still orders against it)
         let mut st = null_mut();
-        match std::env::var("XTX_STREAM_PRIO").ok().and_then(|v| v.parse::<c_int>().ok()) {
+        match crate::core::opts::opts().stream_prio {
             // Opt 8 experiment: XTX_STREAM_PRIO=P creates the stream with priority P (HIP: lower = higher priority,
             // range from hipDeviceGetStreamPriorityRange, typically -1..0)
             Some(p) => h.check(unsafe { (sym!(h, b"hipStreamCreateWithPriority\0", unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> Err))(&mut st, 0, p) }, "hipStreamCreateWithPriority")?,
@@ -66,7 +66,7 @@ impl Hip {
         crate::core::trace::init();
         // Opt 8 probe: XTX_PAD_NOOP=1 launches a no-op kernel after every kernel (graphs included), so the change of a
         // graph's time / its extra launches = the marginal cost of one dependent kernel boundary at the real clocks
-        if std::env::var("XTX_PAD_NOOP").map(|v| v == "1").unwrap_or(false) {
+        if crate::core::opts::opts().pad_noop {
             let m = h.load_module(&std::fs::read("kernels/prof.hsaco")?)?;
             let k = h.kernel(&m, "xtx_noop")?;
             let b = h.alloc(64)?;
@@ -113,8 +113,7 @@ impl Hip {
     /// copies from the pageable source directly). Some ROCm runtimes (10.2.0) try to pin the pageable source of a hipMemcpy
     /// themselves, and that fails for a memory-mapped model file once the pinnable memory (the GTT limit, 7.8 GB here) is used up
     fn staged_upload() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("XTX_STAGED_UPLOAD").map(|v| v != "0").unwrap_or(true))
+        crate::core::opts::opts().staged_upload
     }
     pub fn h2d_ptr(&self, dst: *mut c_void, src: &[u8]) -> Result<()> {
         if crate::core::trace::on() { crate::core::trace::mem("h2d", src.len()); }
@@ -265,13 +264,13 @@ impl Hip {
         let mut e = null_mut();
         // Opt 8 experiment: XTX_GRAPH_FLAGS=F instantiates with hipGraphInstantiateWithFlags (2 = upload), XTX_GRAPH_UPLOAD=1
         // calls hipGraphUpload on the stream after instantiation (both: default off)
-        let flags: u64 = std::env::var("XTX_GRAPH_FLAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let flags: u64 = crate::core::opts::opts().graph_flags;
         if flags != 0 {
             self.check(unsafe { (sym!(self, b"hipGraphInstantiateWithFlags\0", unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> Err))(&mut e, g, flags) }, "hipGraphInstantiateWithFlags")?;
         } else {
             self.check(unsafe { (sym!(self, b"hipGraphInstantiate\0", unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut c_void, *mut c_char, usize) -> Err))(&mut e, g, null_mut(), null_mut(), 0) }, "hipGraphInstantiate")?;
         }
-        if std::env::var("XTX_GRAPH_UPLOAD").map(|v| v == "1").unwrap_or(false) {
+        if crate::core::opts::opts().graph_upload {
             self.check(unsafe { (sym!(self, b"hipGraphUpload\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(e, self.stream) }, "hipGraphUpload")?;
         }
         Ok(Graph { exec: e, seg: None, words: 0, tid: 0 })

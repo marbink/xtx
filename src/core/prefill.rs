@@ -1,5 +1,6 @@
 //! Batched kernels (kernels/prefill.hip): WMMA GEMM for quantised weights, f32 GEMM for F32/BF16 weights,
 //! flash attention (prefill + decode), and the batched elementwise / MoE grouping / Gated DeltaNet kernels.
+use crate::core::opts::opts;
 use crate::core::gguf::QType;
 use crate::core::hip::{Args, Hip, Kernel, Module};
 use anyhow::{bail, Context, Result};
@@ -107,8 +108,7 @@ pub const FD_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType:
 /// XTX_Q4_DEQ_FAST: the quantised-weight GEMMs of the types in FD_TYPES use the _fd kernels. Unset / "1" = all of them,
 /// "0" = the old kernels, or a comma-separated list of type names (e.g. "q6_k,q8_0") = only those
 pub fn deq_fast(q: QType) -> bool {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let v = V.get_or_init(|| std::env::var("XTX_Q4_DEQ_FAST").unwrap_or_else(|_| "1".into()));
+    let v = &opts().deq_fast;
     FD_TYPES.contains(&q) && match v.trim() {
         "0" => false,
         "1" | "" => true,
@@ -123,28 +123,20 @@ pub const PL_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType:
 /// 4 = LDS fragment prefetch; kernels for 1, 3, 4, 5, 7; "split" = the same kernel without
 /// either (mask 0, baseline of the experiments). Bit-identical outputs. Returns None when off.
 pub fn gemm_pipe() -> Option<u32> {
-    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("XTX_Q4_GEMM_PIPE").unwrap_or_default().trim() {
-        "0" => None,
-        "" => Some(1),
-        "split" => Some(0),
-        v => match v.parse::<u32>() { Ok(m @ (1 | 3 | 4 | 5 | 11)) => Some(m), _ => { eprintln!("XTX_Q4_GEMM_PIPE={v}: use 0, split, 1, 3, 4, 5 or 11"); Some(1) } },
-    })
+    opts().gemm_pipe
 }
 /// XTX_GEMM_PROBE = a..e: timing probes (WRONG outputs) for the BM 128 plain GEMM of PL_TYPES (gemm_*_m128_fd_x*):
 /// a no global loads in the K loop, b no WMMA, c fragments of the first sub-step only, d fragments of two sub-steps read up
 /// front, e no barrier before the LDS store
 pub fn gemm_probe() -> Option<char> {
-    static V: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_GEMM_PROBE").ok().and_then(|v| v.trim().chars().next()).filter(|c| ('a'..='e').contains(c)))
+    opts().gemm_probe
 }
 
 /// XTX_Q4_GEMM_PIPE_TYPES: the PL_TYPES that use XTX_Q4_GEMM_PIPE in the engine (default all six _fd types; the measured
 /// ones; "all" = every PL_TYPES entry, else a comma list of kernel type names). The forced modes (PK::load_cfg with Some)
 /// cover all PL_TYPES.
 pub fn gemm_pipe_type(q: QType) -> bool {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let l = V.get_or_init(|| std::env::var("XTX_Q4_GEMM_PIPE_TYPES").unwrap_or_else(|_| "all".into()));
+    let l = &opts().gemm_pipe_types;
     PL_TYPES.contains(&q) && (l.trim() == "all" || l.split(',').any(|t| Some(t.trim()) == q.kname()))
 }
 
@@ -152,8 +144,7 @@ pub fn gemm_pipe_type(q: QType) -> bool {
 /// 4 x 2 of 64 x 64 outputs: half the weight dequantisation and fragment reads per WMMA; LDS 55-60 KB = 4 waves / SIMD)
 /// when XTX_Q4_GEMM_PIPE is 1, 3 or 11 for the type. Bit-identical.
 pub fn gemm_bm256() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("XTX_Q4_GEMM_BM256").map(|v| v == "1").unwrap_or(false))
+    opts().gemm_bm256
 }
 
 /// XTX_Q4_Q8I8 (default off; NOT bit-identical): prefill Q8_0 GEMMs on the int8 WMMA (v_wmma_i32_16x16x16_iu8) with the
@@ -161,12 +152,7 @@ pub fn gemm_bm256() -> bool {
 /// 1 attn_qkv, 2 attn_output, 4 ssm_out, 8 shared expert gate/up, 16 shared expert down, 32 hc down / inject (K 8192).
 /// Unset or 0 = off. Only Q8_0 weights are affected (other types keep the f16 path).
 pub fn q8i8_mask() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("XTX_Q4_Q8I8").unwrap_or_default().trim() {
-        "" | "0" => 0,
-        "all" => 63,
-        v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_Q8I8={v}: use all or a site bit mask (1..63)"); 0 }) & 63,
-    })
+    opts().q8i8
 }
 /// XTX_Q4_Q8I8 site bits
 pub const I8_QKV: u32 = 1;
@@ -182,12 +168,7 @@ pub const I8_HC_DOWN: u32 = 32;
 /// falls back to f32 when its writer GEMM has no f16 kernel (XTX_Q4_DEQ_FAST / XTX_Q4_GEMM_PIPE not default) or a non-default
 /// consumer variant is selected (XTX_Q4_GDNPRE8, XTX_Q4_HCPF_UPMIX=fused, XTX_Q4_HCDEFER, XTX_Q4_MIX4V, XTX_Q4_HCPRE_LDS).
 pub fn f16epi_mask() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("XTX_Q4_F16EPI").unwrap_or_default().trim() {
-        "0" => 0,
-        "" | "all" => 7,
-        v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_F16EPI={v}: use all or a bit mask (1..7)"); 0 }) & 7,
-    })
+    opts().f16epi
 }
 pub const F16_GDN: u32 = 1;
 pub const F16_GATE: u32 = 2;
@@ -209,7 +190,7 @@ impl PK {
         // XTX_GEMM_PF: the quantised-weight GEMM issues the loads and the dequantisation of the next K step before the WMMA of the
         // current one (registers double buffered); same arithmetic, same results
         // XTX_GEMM_PF = q6 (default: Q6_K only), 0 off, all (the other types gain nothing or lose 1-11 %, see docs/QWEN4.md 33)
-        let pfm = std::env::var("XTX_GEMM_PF").unwrap_or_else(|_| "q6".into());
+        let pfm = opts().gemm_pf.as_str();
         for q in GEMM_TYPES {
             let pf = if pfm == "all" || (pfm == "q6" && q == QType::Q6K) { "p" } else { "" };
             let fds = if FD_TYPES.contains(&q) && fd.unwrap_or_else(|| deq_fast(q)) { "_fd" } else { "" };
@@ -263,7 +244,7 @@ impl PK {
             let sfx = if tag == "hh" { String::new() } else { format!("_{tag}") };
             // XTX_Q4_FATTN_PT: hot pass variant of the f16 kernel (0 original, 1 tile-outer QK (default), 2 full-row fragment
             // loads, 3 both); same results bit for bit
-            let hot = match (tag, std::env::var("XTX_Q4_FATTN_PT").ok().as_deref()) {
+            let hot = match (tag, opts().fattn_pt.as_deref()) {
                 ("hh", Some("0")) => "fattn_qsa".to_string(), ("hh", Some("2")) => "fattn_qsa_fr".to_string(),
                 ("hh", Some("3")) => "fattn_qsa_ptfr".to_string(), ("hh", _) => "fattn_qsa_pt".to_string(),
                 _ => format!("fattn_qsa{sfx}"),
@@ -273,11 +254,11 @@ impl PK {
         }
         Ok(Self {
             fattn_qsa, fdxs_sel,
-            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: std::env::var("XTX_DEC_ATTN").unwrap_or_else(|_| "fdx".into()), merge: k("attn_merge2")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, prep_b: k("attn_prep_b")?,
+            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: opts().dec_attn.clone(), merge: k("attn_merge2")?, fdxs: k("fdxs_hh")?, merge_bs: k("attn_merge_bs")?, prep_b: k("attn_prep_b")?,
             swiglu: k("swiglu_b")?, q4_up_mix: k("q4b_up_mix")?, route: k("moe_route_b")?, count: k("moe_count")?,
             scan: k("moe_scan")?, scatter: k("moe_scatter")?, ring: k("gdn_ring_b")?, gpre: k("gdn_pre_b")?,
             gscan: k("gdn_scan_b")?, gscan_c: k("gdn_scan_c")?,
-            gdn_chunk_min: if std::env::var("XTX_GDN_CHUNK").map(|v| v != "0").unwrap_or(true) { std::env::var("XTX_GDN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(64) } else { usize::MAX },
+            gdn_chunk_min: if opts().gdn_chunk { opts().gdn_chunk_min } else { usize::MAX },
             q8x_quant: k("q8x_quant")?,
             gemm_i8: [((64, false), "gemm_q8_0_m64_i8"), ((128, false), "gemm_q8_0_m128_i8"), ((64, true), "gemm_q8_0_m64_sw_i8"), ((128, true), "gemm_q8_0_m128_sw_i8")]
                 .iter().map(|(key, n)| Ok((*key, k(n)?))).collect::<Result<HashMap<_, _>>>()?,

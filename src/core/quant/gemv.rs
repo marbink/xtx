@@ -335,4 +335,4 @@ impl QKernels {
 
 pub fn null() -> *mut c_void { null_mut() }
 /// Qwen4 routed + shared-expert (Q8_0) gate/up + swiglu and down in one launch each (default on; XTX_Q4_MOEFUSE=0: separate launches)
-pub fn moefuse() -> bool { std::env::var("XTX_Q4_MOEFUSE").map(|v| v != "0").unwrap_or(true) }
+pub fn moefuse() -> bool { crate::core::opts::opts().moefuse }

@@ -102,4 +102,5 @@ Read `docs/REFACTOR_PLAN.md` first. In short:
   one idea per sentence, active voice, no idioms.
 - Commit messages: a short subject, then the reason. Keep generated files and logs out of git.
 - Keep new environment switches rare and name them `XTX_*`. A switch that stays must be read once (not in a hot loop) and
-  must be documented.
+  must be documented. Put it in the options struct of its owner: `src/models/qwen4/opts.rs` (Qwen4) or `src/core/opts.rs`
+  (core). Each struct reads the environment once; the `*_opts_defaults` Tier 0 tests pin the defaults.

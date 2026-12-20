@@ -17,13 +17,7 @@ pub(crate) fn ic_nt(group: &str) -> bool {
 /// Default XTX_IC groups; XTX_IC=none = everything allocates.
 pub(crate) const IC_DEFAULT: &str = "w,router,ab,state,replay";
 
-pub(crate) fn ic_groups() -> String {
-    match std::env::var("XTX_IC") {
-        Ok(v) if v == "none" || v == "0" => String::new(),
-        Ok(v) => v,
-        Err(_) => IC_DEFAULT.to_string(),
-    }
-}
+pub(crate) fn ic_groups() -> String { crate::core::opts::opts().ic.clone() }
 
 /// XTX_IC GEMV groups: wproj, wout, wexp, w (the three), head (the main LM head).
 pub(crate) fn role_nt(group: &str) -> bool {
@@ -63,7 +57,7 @@ pub(crate) const ATT_FPK: f64 = 4.0 * 16.0 * 256.0;
 /// layers and prefill ubatches) as little-endian i32 records [kind (0 verify, 1 prefill), layer, ntok, ids[ntok*8]].
 pub(crate) fn route_dump(h: &Hip, kind: i32, layer: usize, ids: *mut c_void, ntok: usize) -> Result<()> {
     use std::io::Write;
-    let Ok(path) = std::env::var("XTX_ROUTE_DUMP") else { return Ok(()) };
+    let Some(path) = crate::core::opts::opts().route_dump.as_deref() else { return Ok(()) };
     h.sync()?;
     let mut v = vec![0u8; ntok * 8 * 4];
     h.d2h_ptr(&mut v, ids)?;
@@ -109,7 +103,7 @@ pub mod spec {
 
     /// Workgroups per row of multi-WG greedy argmax (~16k logits per workgroup, at most 32).
     pub fn sample_wgs(vocab: usize) -> u32 {
-        if let Some(g) = std::env::var("XTX_SAMPLE_WGS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        if let Some(g) = crate::core::opts::opts().sample_wgs {
             return g.clamp(1, 32);
         }
         vocab.div_ceil(16384).clamp(1, 32) as u32

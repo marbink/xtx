@@ -6,6 +6,7 @@ pub mod chat;
 pub mod gguf;
 pub mod hip;
 pub mod kvpool;
+pub mod opts;
 pub mod prefill;
 pub mod prof;
 pub mod quant;
