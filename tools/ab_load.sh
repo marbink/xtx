@@ -8,6 +8,7 @@
 #   --tree DIR      the build under test (default this repository)
 #   --rounds N      alternating rounds per tree (default 3)
 #   --port P        host port of the test servers (never 8080)
+#   --stress-swap  add the scenario of 3 prompts of 200 KB (more tokens than the KV pool: slot swap and host cache)
 # Exit: 0 pass (warnings possible), 1 regression or parity failure, 2 run error, 3 GPU busy.
 # Gate: a drop of the best-round aggregate tg of more than 3 % in a scenario fails (c3 is bimodal: prefix-cache hit or miss); more than 1.5 % warns.
 set -uo pipefail
@@ -15,10 +16,10 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HERE"
 . tools/env.sh
 . tools/gpu_wait.sh
-REF=; TREE=$HERE; ROUNDS=3; OUT=; PORT=8092; WAIT=0
+REF=; TREE=$HERE; ROUNDS=3; OUT=; PORT=8092; WAIT=0; CARGS=
 while [ $# -gt 0 ]; do case "$1" in
   --ref-tree) REF=$2; shift 2;; --tree) TREE=$2; shift 2;; --rounds) ROUNDS=$2; shift 2;; --out) OUT=$2; shift 2;;
-  --port) PORT=$2; shift 2;; --wait) WAIT=$2; shift 2;;
+  --port) PORT=$2; shift 2;; --stress-swap) CARGS=--stress-swap; shift;; --wait) WAIT=$2; shift 2;;
   -h|--help) sed -n 2,12p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; done
 [ "$PORT" = 8080 ] && { echo "port 8080 is the service port" >&2; exit 2; }
 [ -n "$REF" ] || { sed -n 2,12p "$0"; exit 2; }
@@ -45,7 +46,7 @@ serve_one() {  # serve_one TREE TAG ROUND
     [ $((SECONDS - t0)) -lt 400 ] || { echo "$tag: no /health after 400 s" >&2; exit 2; }
     sleep 3
   done
-  timeout 1500 python3 tools/bench_concurrent.py --url "http://127.0.0.1:$PORT" --out "$f.json" --corpus none > "$f.log" 2>&1
+  timeout 1500 python3 tools/bench_concurrent.py --url "http://127.0.0.1:$PORT" --out "$f.json" --corpus none $CARGS > "$f.log" 2>&1
   local rc=$?
   docker logs "$NAME" > "$f.server.log" 2>&1; cleanup
   [ $rc -eq 0 ] && [ -s "$f.json" ] || { echo "$tag round $r: bench_concurrent failed (rc $rc), see $f.log" >&2; exit 2; }
