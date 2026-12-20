@@ -668,20 +668,56 @@ Bit-exact rules for this phase: every moved function keeps its statements and th
 is allocated at another time or with another size, no scheduling decision changes. A step that cannot keep this stays in
 the model glue and is listed under "Deviations" below.
 
-- [ ] **4.1** Move the pure policies at the top of `server4.rs` (admission `48-80`, snapshot dominance and victim
+Status (branch `p4-serve`, 2026-12-20): steps 4.1 to 4.4 are done with CPU evidence only (G0 per commit: build, no
+cargo warning, Tier 0 with 75 passed and 9 ignored, kernel resources and code hash identical for all 2284 kernels, weight
+layout identical, model lint not up). Step 4.5 (workspace) is not done. **The GPU gates (identity, all trace runs including
+the server run, KL, MTP suite with the server identity, `batch-test --stress-swap`, quick A/B and the load A/B) are pending.**
+Commits, in order: design section; 4.1 policies to `core/serve/policy.rs`; 4.2a `core/serve/cache.rs` (`PromptCache`,
+`PromptKv`); 4.2b `core/serve/engine.rs` (`Engine<M>`, single-slot path, `ServeModel`, `ServeSpec`, `ServePrep`);
+4.2c `core/serve/sched.rs` (multi-slot scheduler); 4.3 `core/serve/boot.rs` and arch/family from the entry; 4.4
+`adapt::start_from_args` and the `DraftVocab` trait.
+- The old `serve.rs` (3057 lines) is now 340 lines of Qwen4 glue (chat setup `Q4PrepCtx`, the load sequence of `serve()`)
+  plus `serve_impl.rs` (the trait impls, 100 lines). `core/serve/` holds the rest: engine 530, sched 1480, cache 550,
+  policy 320, boot 60 lines.
+- Hot path: the per-token and per-round drivers did not move (`Decoder::step`, `Spec::round`, `BatchDecoder::step_opt`,
+  `BatchSpec::round` have the same machine code size as on `main`: 1142, 16370, 3704, 6762 bytes). The scheduler and
+  `generate` are generic and monomorphised for `Q4`; no `dyn` was added. The scheduler code is host code between rounds.
+
+Deviations from the design above (each one is on purpose):
+- Snapshots and the host cache are one commit (4.2a), not two: a snapshot victim is spilled to the host cache and a host
+  restore refills a snapshot slot, so the two cannot be separated without a back reference.
+- The single-slot and the speculative path are one commit (4.2b): `generate` runs speculative rounds inline; the batched
+  speculative rounds are inside `run_multi` (4.2c). The order is by file, not by subsystem. Each commit compiles and keeps
+  the text of the moved statements.
+- There is no optional-capability layer (`Caps`) yet: `ServeModel` requires `SpecDecode`, `DeviceSampling` and
+  `DraftVocab`. A model without speculative decoding implements them with `has_mtp() == false`, a stub round driver and no
+  draft head. Making them optional needs the second model (P6) to show the right shape.
+- `KvLayout` is `PromptKv` + `SlotState`; a model without a paged pool returns `paged() == false` and the old contiguous
+  path of the cache runs (not exercised by Qwen4: the server always uses the pool).
+- The load sequence stays in the model (`serve()` in `qwen4/serve.rs`, 130 lines): the order and the sizes of the
+  allocations are part of the VRAM plan and the launch trace. The generic parts of it are helpers (`boot.rs`,
+  `adapt::start_from_args`).
+- `http.rs` and `stats.rs` still hold Qwen4 words (flag help text, `q4text`, `q4_prefix`, `nd_q4`): they are part of the
+  request types and the help text, not of the engine. Lint: http.rs 14 lines, stats.rs 2.
+- The telemetry block of `/stats` exists twice (single-slot loop and `publish_telemetry`), as before.
+- `tools/model_lint.sh` still scans `src/models/qwen4/serve.rs` (29 name lines, all glue). Dropping that exception would
+  lower the numbers by redefinition, so it stays until the end of the refactor.
+- Model lint (names, constants, imports): before P4 363, 70, 0; after 325, 60, 0.
+
+- [x] **4.1** Move the pure policies at the top of `server4.rs` (admission `48-80`, snapshot dominance and victim
   selection `81-143`, host eviction planner `144-175`) to `core/serve/` with their unit tests (`server4.rs:2796+`).
   *Exit:* G0. 0.5 d, L.
-- [ ] **4.2** Split `Engine4` (`server4.rs:268-1023`, `1230-2529`) into a generic `Engine<M>` (request loop, slot
+- [x] **4.2** Split `Engine4` (`server4.rs:268-1023`, `1230-2529`) into a generic `Engine<M>` (request loop, slot
   phases, prefix match, snapshots and host cache over `SlotState`/`KvLayout`, prefill-chunk interleave, stop strings,
   telemetry) and a thin `qwen4::serve` glue (draft head, PLE pipe, tool-depth policy `XTX_Q4_TCDEPTH`, the MTP
   specifics). This is the largest and least mechanical step. Do it in 4 to 6 commits, ordered by subsystem: snapshots →
   host cache → single-slot path → multi-slot path → speculative path. *Exit per commit:* G0 + server trace (0.7) + the
   `mtp_server_check` identity. Phase end: G2. 4 to 6 d, **H**.
-- [ ] **4.3** Registry-based `serve` (`server.rs:870`): `lookup(&g)?.serve(&args)`. `/stats` `cfg.arch` comes from the
+- [x] **4.3** Registry-based `serve` (`server.rs:870`): `lookup(&g)?.serve(&args)`. `/stats` `cfg.arch` comes from the
   entry. 0.25 d, L.
-- [ ] **4.4** Adaptive draft vocabulary: the ranking (`adapt.rs`, `dvocab.rs`) to `core/spec/`, the device regather behind
+- [x] **4.4** Adaptive draft vocabulary: the ranking (`adapt.rs`, `dvocab.rs`) to `core/spec/`, the device regather behind
   `DraftVocab`. 0.5 d, L.
-- [ ] **4.5** (D2) Optional: convert to a Cargo workspace (`xtx-core`, `xtx-models`, `xtx`). Cross-crate calls of small
+- [ ] **4.5** (D2, not done in this round, by decision) Optional: convert to a Cargo workspace (`xtx-core`, `xtx-models`, `xtx`). Cross-crate calls of small
   non-generic functions need `#[inline]` or `lto`. That changes host codegen globally, so it gets a full A/B (G2). 1 d, M.
 
 #### P5 — kernel tree (4 to 6 days, one or two GPU windows; most checks GPU-free)

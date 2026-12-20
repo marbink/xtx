@@ -12,8 +12,8 @@
 # Scanned: src/**/*.rs and kernels/**/*.{hip,h}, without the model modules, the tests (src/testsuite) and the generated
 # src/core/tok/unicode_data.rs. Model modules (allowed to name the model):
 #   src/models/**, kernels/models/** and the Qwen4-only kernel files of today: kernels/q4.hip big4.hip paged.hip
-#   Exception: src/models/qwen4/serve.rs (ex server4.rs) is scanned. It still holds the generic scheduler, snapshot and
-#   host-cache code that plan phase P4 moves to src/core/serve/, so its counts stay part of the remaining work.
+#   Exception: src/models/qwen4/serve.rs (ex server4.rs) is scanned. After phase P4 it holds only model glue (chat setup,
+#   load sequence); it stays in the report so that the numbers stay comparable with the earlier baselines.
 # Mixed files (core/serve/http.rs, core/serve/stats.rs, core/prefill.rs, core/kvpool.rs, core/quant/gemv.rs, core/shared.rs,
 # kernels/model.h, prefill.hip ...) are counted: these counts are the work that remains (the target is 0 in src/core,
 # kernels/core and kernels/lib).

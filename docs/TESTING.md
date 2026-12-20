@@ -522,7 +522,7 @@ Each line of the trace is one operation, in the order that the host sends it:
 | `L kernel gx,gy,gz bx,by,bz lds args` | kernel launch: grid, block, dynamic LDS bytes, one item per argument (`p` = an address) |
 | `M kind bytes` | copy (`h2d`, `d2h`, `d2d`, with `a` = asynchronous) or memset (`set`) |
 | `Y kind` | host synchronisation (`stream`, `device`, `event`) |
-| `R n slot` | start of server request n on a slot (`src/models/qwen4/serve.rs`). This is not an operation. It is not in a hash |
+| `R n slot` | start of server request n on a slot (`src/core/serve/engine.rs`, `sched.rs`). This is not an operation. It is not in a hash |
 
 The decode steps and the MTP rounds run as hipGraphs. The trace records the launches at capture time. The stream is
 linear, so the capture order is the node order of the graph. The compare tool replaces each `G id` with the operations of
@@ -727,12 +727,12 @@ The lint counts the lines that name a model or contain a model constant in the f
 - imports: `crate::models` in `src/core`.
 
 Model modules: `src/models/`, `kernels/models/` and the Qwen4-only kernel files of today (`kernels/q4.hip`, `big4.hip`,
-`paged.hip`). The tool does not scan them. One exception: the tool scans `src/models/qwen4/serve.rs`. This file still holds
-the generic scheduler, snapshot and host-cache code that phase P4 moves to `src/core/serve/`. The tests (`src/testsuite/`)
+`paged.hip`). The tool does not scan them. One exception: the tool scans `src/models/qwen4/serve.rs`. After phase P4 this file holds only model glue.
+It stays in the report, so that the numbers stay comparable with the earlier baselines. The tests (`src/testsuite/`)
 and `src/core/tok/unicode_data.rs` are not scanned.
 
 The output gives the counts of each file and the change against `tools/ref/model_lint.txt`. Baseline (2026-12-20, after
-P3): 36 files scanned, 29 with hits, 363 name lines, 70 constant lines, 0 import lines (after P2: 427, 75, 9). The names
+P4): 41 files scanned, 28 with hits, 325 name lines, 60 constant lines, 0 import lines (after P3: 363, 70, 0; after P2: 427, 75, 9). The names
 include the 30 lines of `src/core/opts.rs`: generic GEMM, KV pool and drafter switches that keep their old `XTX_Q4_`
 names. The imports are the uses of `crate::models` in `src/core`. Phase P3 removed all of them (the model registry, the
 `ChatFormat` trait and the core constant `DEC_ATT_MAX_ROWS`).
