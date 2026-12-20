@@ -5,7 +5,7 @@
 //   - XTX_Q4_FDXFUSE:     Fused single-pass sparse prefill attention
 //   - XTX_Q4_GDN_PRE8H:   Balanced 8-token/WG FP16 GDN pre-conv + L2-norm
 //   - XTX_Q4_MOE_LPT:     LPT descending-size persistent MoE tile scan
-#include "qtypes.h"
+#include "lib/qtypes.h"
 
 #define B4_D 2048
 #define B4_HC 4

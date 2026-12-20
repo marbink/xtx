@@ -8,7 +8,7 @@
 // Semantics follow llama.cpp src/models/qwen35moe.cpp + delta-net-base.cpp (MIT, (c) the ggml authors) like the
 // decode kernels in model.hip; the Gated DeltaNet prefill is the exact sequential recurrence of the decode step
 // (not llama.cpp's chunked form), parallel over heads and state rows.
-#include "qtypes.h"
+#include "lib/qtypes.h"
 
 typedef _Float16 h16x16 __attribute__((ext_vector_type(16)));
 typedef _Float16 h16x8 __attribute__((ext_vector_type(8)));

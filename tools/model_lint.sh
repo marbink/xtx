@@ -11,7 +11,7 @@
 #   imports    "crate::models" in src/core (dependency direction; src/core does not exist yet)
 # Scanned: src/**/*.rs and kernels/**/*.{hip,h}, without the model modules, the tests (src/testsuite) and the generated
 # src/core/tok/unicode_data.rs. Model modules (allowed to name the model):
-#   src/models/**, kernels/models/** and the Qwen4-only kernel files of today: kernels/q4.hip big4.hip paged.hip
+#   src/models/** and kernels/models/**
 #   Exception: src/models/qwen4/serve.rs (ex server4.rs) is scanned. After phase P4 it holds only model glue (chat setup,
 #   load sequence); it stays in the report so that the numbers stay comparable with the earlier baselines.
 # Mixed files (core/serve/http.rs, core/serve/stats.rs, core/prefill.rs, core/kvpool.rs, core/quant/gemv.rs, core/shared.rs,
@@ -36,7 +36,6 @@ while [ $# -gt 0 ]; do case "$1" in
 PAT='qwen|Qwen|qwen4exp|XTX_Q4_|\bq4[bv]?_|\bPLE\b|\bple_|\bQSA\b|indexer|hyper.?conn|\bhc_|nextn|\bMTP\b'
 PAT="$PAT"'|\bQ4\b|\bq4(model|spec|batch|cmd|ple)\b|\b(big4|chat4|grammar4|server4)\b|Engine4|Toks4'
 CONST='\b(2048|8192|12288|9216|257|260|384|640|520)\b'
-MODEL_FILES=' kernels/q4.hip kernels/big4.hip kernels/paged.hip '
 SCAN_IN_MODELS=' src/models/qwen4/serve.rs '
 ALLOW=${MODEL_LINT_ALLOW:-tools/model_lint.allow}
 
@@ -44,7 +43,6 @@ files=()
 while IFS= read -r f; do
   case "$f" in src/testsuite/*|src/core/tok/unicode_data.rs) continue;; esac
   case "$f" in src/models/*|kernels/models/*) [[ "$SCAN_IN_MODELS" == *" $f "* ]] || continue;; esac
-  [[ "$MODEL_FILES" == *" $f "* ]] && continue
   files+=("$f")
 done < <(find src kernels -type f \( -name '*.rs' -o -name '*.hip' -o -name '*.h' \) | sort)
 

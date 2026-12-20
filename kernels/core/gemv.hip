@@ -11,7 +11,7 @@
 // Work split: TPR lanes of a wave share one row (TPR in 4/8/16/32), a wave covers 32/TPR rows, a workgroup NW waves.
 // MoE: blockIdx.y is the expert slot; W of expert ids[slot] starts at W + ids[slot]*expert_stride bytes; x of slot s is
 // at xq + s*x_stride (x_stride = 0: shared input), y of slot s at y + s*nrows.
-#include "qtypes.h"
+#include "lib/qtypes.h"
 
 // ---------------------------------------------------------------- x -> int8 + per-32 scale (llama.cpp quantize_q8_1 rounding)
 extern "C" __global__ void __launch_bounds__(256) quantize_q8(const float * __restrict__ x, int8_t * __restrict__ xq,

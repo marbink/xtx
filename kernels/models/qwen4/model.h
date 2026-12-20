@@ -5,7 +5,7 @@
 // verify / replay (gdn.h) and the device sampler (sample.h) to their own headers, included at their old places.
 // All per-token scalars that change between tokens (position, token id) are read from device memory, so one decode
 // step is a fixed launch sequence that can be captured once into a hipGraph and replayed.
-#include "qtypes.h"
+#include "lib/qtypes.h"
 
 #define D_EMBD 2048
 #include "lib/wave.h"

@@ -1,7 +1,7 @@
 // Paged KV + QSA Indexer kernels for xtx (`XTX_Q4_PAGED_KV=1`).
 // Page geometry: PAGE_TOKENS = 64 (= 16 QSA 4-key pools = 4 x 16-key KV tiles).
 // Bit-for-bit identical arithmetic to kernels/prefill.hip, kernels/q4.hip, and kernels/big4.hip.
-#include "qtypes.h"
+#include "lib/qtypes.h"
 
 #define IDX_D 128
 #define IDX_H 4

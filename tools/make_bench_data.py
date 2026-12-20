@@ -65,13 +65,13 @@ PROMPTS = {
 def gather_unique_sources() -> str:
     patterns = [
         "README.md",
-        "kernels/paged.hip",
+        "kernels/models/qwen4/paged.hip",
         "src/*.rs",
-        "kernels/q4.hip",
-        "kernels/prefill.hip",
+        "kernels/models/qwen4/q4.hip",
+        "kernels/models/qwen4/prefill.hip",
         "kernels/model.hip",
-        "kernels/big4.hip",
-        "kernels/gemv.hip",
+        "kernels/models/qwen4/big4.hip",
+        "kernels/core/gemv.hip",
         "tools/*.py",
     ]
     files = []
