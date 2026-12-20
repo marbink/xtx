@@ -613,6 +613,61 @@ Deviations from section 2.2 (each one keeps the hot path at zero cost or avoids 
 
 #### P4 — generic server and scheduler (6 to 9 days, two or three GPU windows; needs 0.7)
 
+Design of P4 (written after a line-by-line read of `src/models/qwen4/serve.rs`, 2026-12-20).
+
+What the file holds, in order, and where each part goes:
+
+| Part (lines of the old `serve.rs`) | Content | Target |
+|---|---|---|
+| 39-196 | admission, snapshot dominance and victim selection, host eviction planner, `Snap4`, `HostE4`, page helpers | policies to `core/serve/policy.rs` (4.1); `Snap`, `HostE`, pages to `core/serve/cache.rs` |
+| 207-276 | `Q4PrepCtx` (chat setup, grammar cache), `ChatFormat` impl | stays in the model (`qwen4/serve.rs`); a small trait `ServePrep` gives the core its grammar vocabulary, the forced tool-call token and the text push |
+| 278-727 | `Engine4` fields, snapshot pool, host cache, `prepare`, `prepare_slot`, `anchor_cuts`, `cache_info` | `core/serve/cache.rs`: `PromptCache` (all state of the snapshot pool and the host cache), methods generic over `PromptKv` |
+| 741-959 | `generate`: the single-slot request path (prefill pieces, snapshots at anchors, first token, grammar, speculative rounds or plain steps, stop strings, timing, log line) | `core/serve/engine.rs`: `Engine<M>::generate` |
+| 961-1015 | adaptive draft vocabulary rebuild and admin jobs | `core/serve/engine.rs`; the device regather goes through the trait `DraftVocab` (4.4) |
+| 1035-1239 | slot phases, `ActiveSlot`, `process_emitted`, `publish_telemetry` | `core/serve/sched.rs` |
+| 1241-1586 | `finish_slot`, `prepare_active_slot`, victim pick, swap out and in, recompute | `core/serve/sched.rs` |
+| 1588-2538 | `run_multi`: admission, solo-slot path (prefill, eval-last, speculative round, plain step), multi-slot path (SRPF prefill, batched round, batched step), fatal error path | `core/serve/sched.rs` (`Engine<M>::run_multi`) |
+| 2541-2810 | `serve()`: load, draft head, adaptive vocabulary start, `Spec`, `BatchSpec`, snapshot pool allocation, `/stats` cfg, the single-slot loop | load part stays in the model glue; the loop goes to `Engine<M>::run_single` |
+
+Traits (all in `src/core/serve/`; the model implements them, the engine is generic and monomorphised, so there is no
+`dyn` and no extra call in the per-round path):
+
+- `PromptKv: SlotState + Decode` (`cache.rs`): the paged KV pool and the regions the cache copies. Methods: `paged`,
+  `ctx`, `reset_all`, `ensure_pages`, `available_pages`, `total_pages`, `paged_stats`, `slot_page_counts`,
+  `slot_reclaimable_pages`, `slot_pages_snapshot`, `has_prefix`, `lookup_prefix`, `register_full_pages`, `match_prefix`,
+  `copy_page_buf`, `kv_regions_with_tail`. Each one is the existing inherent method of `Q4`, forwarded with `#[inline]`.
+  The old `KvLayout` of section 2.2 is this trait plus `SlotState`: a model with a paged pool returns the pool, a model
+  without one returns `paged() == false`.
+- `ServeModel: PromptKv + Decode + SpecDecode + DeviceSampling + DraftVocab` (`engine.rs`): `NAME`, the chat/prep type,
+  the speculative driver type, the three prefill entry points, `read_tok`, `ingest_last_tok`, the batch-spec draft count
+  and the model switches that the engine reads once (`ServeOpts`: last-token-by-decode, admission guard, decode steps per
+  chunk, test limit).
+- `ServeSpec<M>: SpecRound<M>`: the host-side view of the round driver (draft count, last draft count, n-gram state,
+  draft head access, policy text, `BMAX`).
+- `ServePrep`: `gv()` (grammar vocabulary), `tool_token()` (the token that the forced-call test hook uses), `push_text()`.
+- `DraftVocab: SpecDecode` (`core/spec/dvocab.rs`): `draft_prompt`, `draft_set`, `draft_set_base` (device regather).
+- `DeviceSampling` gets `sample_first_slot`, `sample_pre`, `sample_tok`, `set_hist_slot`; the slot-0 forms are provided
+  methods (they are exactly what the Qwen4 inherent methods do).
+- The batch drivers are method generics (`run_multi<B: BatchStep<M>, S: BatchRound<M>>`), not associated types.
+
+Generic versus model:
+
+- Generic: policies, snapshot pool, host cache, swap and recompute, admission and SRPF scheduling, prefill-chunk
+  interleave, stop strings, grammar fix-up and roll-back loop, telemetry, `/stats` numbers, the single-slot loop, the
+  adaptive draft-vocabulary driver.
+- Qwen4: load and the allocation order (kept in the glue, so the sizes and the order do not change), the draft head and
+  `Spec` construction (tool-call depth `XTX_Q4_TCDEPTH`, `with_policy`, `with_ngram`), the PLE host gather (inside
+  `Decode`), the chat setup and tool grammar, the `XTX_Q4_*` switches, and the `/stats` `cfg` content.
+
+Dispatch points: `Engine<M>` methods are generic (static). `dyn` stays at `Eng` (HTTP handler to engine, per request)
+and at `Shared::chat`. The model switches are read once into `Engine` fields (`ServeOpts`); they were `OnceLock` reads
+per request or per admission step before, so this removes reads and adds no call.
+
+Bit-exact rules for this phase: every moved function keeps its statements and their order; only receivers change
+(`self.m` stays `self.m`, `self.snaps` becomes `self.pc.snaps`). No GPU call is added, removed or reordered, no buffer
+is allocated at another time or with another size, no scheduling decision changes. A step that cannot keep this stays in
+the model glue and is listed under "Deviations" below.
+
 - [ ] **4.1** Move the pure policies at the top of `server4.rs` (admission `48-80`, snapshot dominance and victim
   selection `81-143`, host eviction planner `144-175`) to `core/serve/` with their unit tests (`server4.rs:2796+`).
   *Exit:* G0. 0.5 d, L.
