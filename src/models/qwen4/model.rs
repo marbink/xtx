@@ -283,7 +283,7 @@ pub struct Q4<'g> {
     pub pk: PK,
     pub b4: crate::models::qwen4::big4::Big4K,
     k: K,
-    _m: Module,
+    _m: (Module, Module),
     layers: Vec<Layer>,
     pub run_layers: Vec<usize>,
     plans: Vec<Plan>,      // 0..n_layer layers, n_layer: head (output mixer + output.weight), n_layer + 1: token_embd
@@ -444,13 +444,16 @@ impl<'g> Q4<'g> {
         let pk = PK::load(h)?;
         let b4 = crate::models::qwen4::big4::Big4K::load(h)?;
         let m = h.load_module(&std::fs::read("kernels/q4.hsaco").context("kernels/q4.hsaco (run ./build.sh)")?)?;
+        // kernels/sample.hsaco (core/sample.hip): argmax, sampler, grammar mask, penalty history
+        let ms = h.load_module(&std::fs::read("kernels/sample.hsaco").context("kernels/sample.hsaco (run ./build.sh)")?)?;
+        let ks_ = |n: &str| h.kernel(&ms, n);
         let kk = |n: &str| h.kernel(&m, n);
         let k = K {
             embed: kk("q4_embed")?, hc_norm: kk("q4_hc_norm")?, hc_lo: kk("q4_hc_lo")?, hc_mix: kk("q4_hc_mix")?, ple_deq: kk("q4_ple_deq")?,
             ple_block: kk("q4_ple_block")?, gdn: kk("gdn_bw_q4")?, copy_i32: kk("q4_copy_i32")?, route: kk("moe_route")?, act: kk("moe_act")?,
-            argmax_mb: kk("argmax_mb")?, argmax_mbm: kk("argmax_mb_m")?,
+            argmax_mb: ks_("argmax_mb")?, argmax_mbm: ks_("argmax_mb_m")?,
             idx_prep: kk("q4_idx_prep")?, attn_idx_prep: kk("q4_attn_idx_prep")?, idx_score: kk("q4_idx_score")?, idx_score_b1: kk("q4v_idx_score_b1")?, idx_select: kk(sel_name(false))?, kv_gather: kk("q4_kv_gather")?,
-            scsel: (1..=5).map(|b| kk(&format!("q4v_idx_scsel_b{b}"))).collect::<Result<Vec<_>>>()?, gdn_abo: kk("gdn_bw_q4_abo")?, argmax_mb_h: kk("q4_argmax_mb_h")?,
+            scsel: (1..=5).map(|b| kk(&format!("q4v_idx_scsel_b{b}"))).collect::<Result<Vec<_>>>()?, gdn_abo: kk("gdn_bw_q4_abo")?, argmax_mb_h: ks_("q4_argmax_mb_h")?,
             b_embed: kk("q4b_embed")?, b_hc_pre: kk("q4b_hc_pre")?, b_lo: kk("q4b_lo")?, b_ple_deq: kk("q4b_ple_deq")?,
             b_ple_a: kk("q4b_ple_a")?, b_ple_conv: kk("q4b_ple_conv")?, b_ple_ring: kk("q4b_ple_ring")?, b_gdn_out: kk("q4b_gdn_out")?,
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score3: kk("q4b_idx_score4")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
@@ -560,7 +563,7 @@ impl<'g> Q4<'g> {
         }) } else { None };
         let gather = if ple_on { Some(crate::models::qwen4::ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp || max_slots > 1 {
-            Some(spec::VBufs::new(h, &m, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
+            Some(spec::VBufs::new(h, &m, &ms, n_gdn, hp.n_vocab, ctx, mtp, max_slots, nsplit, qsa.then(|| (kv.hsk(QSA_SCR), kv.hsv(QSA_SCR))))?)
         } else { None };
         let smp = {
             // bounds: sample_b reads / writes rows r < rows of `vocab` floats (logits: vb.logits holds BMAX x n_vocab, b.logits
@@ -570,7 +573,7 @@ impl<'g> Q4<'g> {
             let g = crate::core::shared::spec::sample_wgs(head.nrows);
             let ring = ctx.next_power_of_two();
             let z = |n: usize| -> Result<DevBuf> { let x = h.alloc(n)?; h.memset(&x, 0)?; Ok(x) };
-            Smp { sample_b: kk("sample_b")?, mask: kk("mask_logits")?, push: kk("q4_hist_push")?,
+            Smp { sample_b: ks_("sample_b")?, mask: ks_("mask_logits")?, push: ks_("q4_hist_push")?,
                   sp: z(max_slots * 64)?, spfix: z(max_slots * 64)?, hist: z(max_slots * (ring + 1) * 4)?, hmask: ring - 1, pcnt: z(rows * hp.n_vocab * 4)?,
                   gpart: z(rows * g as usize * (2 * 1024 + 1) * 4)?, gcnt: z(rows * 4)?, mbits: z(hp.n_vocab.div_ceil(32) * 4)?,
                   fpos: z(16)?, fout: z(16)?, vt1: z(64)?, g }
@@ -584,7 +587,7 @@ impl<'g> Q4<'g> {
             println!("q4: paged KV pool active ({} pages x {} tok, slots={max_slots}, perm={})", pg.ctx_phys / crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::PAGE_TOKENS, crate::core::kvpool::paged_perm_on() as u8);
             Some(pg)
         } else { None };
-        let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: m, layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
+        let md = Q4 { g, eps: hp.eps as f32, hp, ks, pk, b4, k, _m: (m, ms), layers, run_layers, plans, blocks, staging, staged: Cell::new(usize::MAX),
                       head, head_mix, embd, b, pb, max_slots, kv_ctx, ctx, nsplit, kv, stream, launches: Cell::new(0), n_gdn, n_attn, plan_mb: total_mb,
                       ple: gather, ple_layer, hcpf_fused: hcpf_fused(), qsa,
                       logits_from: Cell::new(0), qsa_short: Cell::new(false), pos_shift: Cell::new(0), gstride, mtp: mtpw, vb,

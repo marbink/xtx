@@ -1,6 +1,171 @@
+// Generic device sampling kernels (gfx1100): greedy argmax (multi-workgroup, with the draft-margin and host-copy variants,
+// and the per-row argmax of a verify batch), the sampler sample_b (penalties, top-k, top-p, min-p, temperature, distribution),
+// the penalty-history push and the grammar mask. Moved out of q4.hip and model.h in P5 step 5.4; the code is unchanged and
+// the kernel names are unchanged (the launch trace and the host loaders use them). Built without -mllvm trackers, as q4.hip.
+// The multi-slot variants (sample_b_ms, ...) stay in models/qwen4/paged.hip: they read the model's batch metadata layout.
+// q4_argmax_rows_mb stays in models/qwen4/q4.hip: moving it changes the code of 12 other q4 kernels (q4_mixer*, q4_hc_pre_down,
+// q4v_idx_scsel_b*; one more s_delay_alu), so the move is not bit-exact (docs/REFACTOR_PLAN.md, P5 deviations).
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+#include "lib/wave.h"
+
+// ---------------------------------------------------------------- greedy sampling + step bookkeeping
+
+// Multi-workgroup argmax (Opt 2), same result as the removed one-workgroup argmax_step (the (value, lower index) maximum is order-independent):
+// grid G (<= 256) x 256, thread grid-strided over the logits; each workgroup writes its (value, index) to part[G] /
+// part[256 + G], the last workgroup to finish (ticket counter cnt, reset to 0 by it) reduces them -> tok[0], pos[0] += 1.
+// argmax_step used ONE workgroup for the whole vocabulary (248320 logits, ~80 us in the M6 profile).
+static __device__ __forceinline__ void amax_block(float & v, int & idx, float * bv, int * bi) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    warp_amax(v, idx);
+    if (lane == 0) { bv[w] = v; bi[w] = idx; }
+    __syncthreads();
+    if (t < 32) {
+        v = t < (int)(blockDim.x >> 5) ? bv[t] : -INFINITY; idx = t < (int)(blockDim.x >> 5) ? bi[t] : 0x7fffffff;
+        warp_amax(v, idx);
+    }
+}
+// flip != null (decode step with out-of-place GDN layers, Opt 3): *flip ^= 1 (GDN state slot parity) with pos += 1
+extern "C" __global__ void __launch_bounds__(256) argmax_mb(const float * __restrict__ x, int n, int * __restrict__ tok,
+        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ bool last;
+    const int t = threadIdx.x, G = gridDim.x;
+    float v = -INFINITY; int idx = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
+    amax_block(v, idx, bv, bi);
+    if (t == 0) {
+        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx;
+        __threadfence();
+        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = t < G ? ld_dev(part + t) : -INFINITY;
+    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
+    __syncthreads();
+    amax_block(v, idx, bv, bi);
+    // map: Opt 5 reduced draft vocabulary, row index of the compact LM head -> token id (null = identity). Only rows
+    // < n are looked up: the no-maximum sentinel (NaN logits) passes through unmapped (token-id guards downstream)
+    if (t == 0) { tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1; }
+}
+// argmax_mb plus the top-2 margin (best minus second-best logit, 0 for a tie) written to margin[0] (host-mapped for the draft steps of an
+// MTP round): the draft head's confidence, used to decide how many drafts a round verifies. Same token result as argmax_mb;
+// part2[G] holds the second-best value of each workgroup (the winner's workgroup contributes its own second best).
+extern "C" __global__ void __launch_bounds__(256) argmax_mb_m(const float * __restrict__ x, int n, int * __restrict__ tok,
+        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map,
+        float * __restrict__ part2, float * __restrict__ margin) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ int wi;
+    __shared__ bool last;
+    const int t = threadIdx.x, G = gridDim.x;
+    float v = -INFINITY, v2 = -INFINITY; int idx = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v2 = v; v = a; idx = i; } else if (a > v2) v2 = a; }
+    const float o1 = v, o2 = v2; const int oi = idx;
+    amax_block(v, idx, bv, bi);
+    if (t == 0) wi = idx;
+    __syncthreads();
+    float c = oi == wi ? o2 : o1; int dm = 0;
+    amax_block(c, dm, bv, bi);       // after the first reduction: shared arrays are free again once all threads passed the barrier above
+    if (t == 0) {
+        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx; part2[blockIdx.x] = c;
+        __threadfence();
+        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = t < G ? ld_dev(part + t) : -INFINITY;
+    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
+    const float s2 = t < G ? ld_dev(part2 + t) : -INFINITY;
+    const float p1 = v; const int pi = idx;
+    __syncthreads();
+    amax_block(v, idx, bv, bi);
+    if (t == 0) wi = idx;
+    __syncthreads();
+    float c2 = pi == wi ? s2 : p1; int dm2 = 0;
+    amax_block(c2, dm2, bv, bi);
+    if (t == 0) {
+        tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1;
+        margin[0] = v - c2;
+    }
+}
+
+// grammar mask (tool-call grammar, rare path): logits of tokens whose bit is clear -> -inf. grid ceil(n/256) x 256
+extern "C" __global__ void __launch_bounds__(256) mask_logits(float * __restrict__ x, const unsigned * __restrict__ bits, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n && !((bits[i >> 5] >> (i & 31)) & 1u)) x[i] = -INFINITY;
+}
+
+// sampled serving: append toks[0..=n] to the penalty-history ring (hist[0..hmask] + count hist[hmask + 1], as sample_b
+// reads it); n = nacc[0] (a round: the pending token + the accepted drafts) or nfix - 1 (nacc null). n clamped to [0, 15]
+// (toks buffers hold 16 ints). 1 thread.
+extern "C" __global__ void q4_hist_push(const int * __restrict__ toks, const int * __restrict__ nacc, int nfix, int * __restrict__ hist, int hmask) {
+    if (threadIdx.x != 0) return;
+    int n = nacc ? nacc[0] : nfix - 1;
+    n = n < 0 ? 0 : (n > 15 ? 15 : n);
+    int hc = hist[hmask + 1];
+    for (int i = 0; i <= n; ++i) { hist[hc & hmask] = toks[i]; ++hc; }
+    hist[hmask + 1] = hc;
+}
+// per-row argmax of B rows (greedy verify sampling): one workgroup per row, ties to the lower index (as argmax_mb).
+// grid B x 1024
+extern "C" __global__ void __launch_bounds__(1024) q4_argmax_rows(const float * __restrict__ x, int n, int * __restrict__ out) {
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    const int r = blockIdx.x, t = threadIdx.x;
+    const float * xr = x + (long long) r * n;
+    float v = -INFINITY; int idx = 0x7fffffff;
+    for (int i = t; i < n; i += 1024) { const float a = xr[i]; if (a > v) { v = a; idx = i; } }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    if ((t & 31) == 0) { bv[t >> 5] = v; bi[t >> 5] = idx; }
+    __syncthreads();
+    if (t < 32) {
+        v = bv[t]; idx = bi[t];
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (t == 0) out[r] = idx;
+    }
+}
+// argmax_mb (kernels/model.hip, the same reduction) + the copy of the token to host-mapped htok (the q4_copy_i32 launch after the
+// decode step's argmax; W8, XTX_Q4_COPYFOLD). map: as argmax_mb
+extern "C" __global__ void __launch_bounds__(256) q4_argmax_mb_h(const float * __restrict__ x, int n, int * __restrict__ tok,
+        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map, int * __restrict__ htok) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    __shared__ bool last;
+    const int t = threadIdx.x, G = gridDim.x;
+    float v = -INFINITY; int idx = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
+    amax_block(v, idx, bv, bi);
+    if (t == 0) {
+        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx;
+        __threadfence();
+        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    v = t < G ? ld_dev(part + t) : -INFINITY;
+    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
+    __syncthreads();
+    amax_block(v, idx, bv, bi);
+    if (t == 0) {
+        const int r = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx;
+        tok[0] = r; htok[0] = r; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1;
+    }
+}
+
 // Device sampler (moved from kernels/model.h in P1 step 1.2, unchanged): sample_b and its helpers (penalties, top-k,
 // top-p, min-p, temperature, distribution). Needs kernels/lib/wave.h; included by kernels/model.h.
-#pragma once
 
 // ---------------------------------------------------------------- sampling (one row per workgroup of 1024 threads)
 // sp: sampling parameters (floats): [0] greedy flag, [1] temperature, [2] top_k, [3] top_p, [4] min_p,

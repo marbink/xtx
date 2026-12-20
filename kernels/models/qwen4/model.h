@@ -1,8 +1,9 @@
 // Decode kernels shared by the Qwen4 decode / verify path (included by kernels/q4.hip): attention prep, MoE routing and
-// swiglu, multi-workgroup argmax, MTP verify bookkeeping, grammar mask, draft-head row gather. The file started as the
+// swiglu, MTP verify bookkeeping, draft-head row gather. The file started as the
 // Qwen3.6 (qwen35moe) decode kernels (semantics: llama.cpp src/models/qwen35moe.cpp + delta-net-base.cpp and the ggml CPU
 // ops, MIT, (c) the ggml authors); P1 removed the Qwen3.6-only kernels and moved the wave helpers (lib/wave.h), the GDN
-// verify / replay (gdn.h) and the device sampler (sample.h) to their own headers, included at their old places.
+// verify / replay (gdn.h) to their own headers, included at their old places. P5 step 5.4 moved the argmax, the device
+// sampler and the grammar mask to kernels/core/sample.hip.
 // All per-token scalars that change between tokens (position, token id) are read from device memory, so one decode
 // step is a fixed launch sequence that can be captured once into a hipGraph and replayed.
 #include "lib/qtypes.h"
@@ -108,94 +109,6 @@ extern "C" __global__ void __launch_bounds__(256) moe_act(const float * __restri
     wave_quant(y, aq, ad, s * 512 + i);
 }
 
-// ---------------------------------------------------------------- greedy sampling + step bookkeeping
-
-// Multi-workgroup argmax (Opt 2), same result as the removed one-workgroup argmax_step (the (value, lower index) maximum is order-independent):
-// grid G (<= 256) x 256, thread grid-strided over the logits; each workgroup writes its (value, index) to part[G] /
-// part[256 + G], the last workgroup to finish (ticket counter cnt, reset to 0 by it) reduces them -> tok[0], pos[0] += 1.
-// argmax_step used ONE workgroup for the whole vocabulary (248320 logits, ~80 us in the M6 profile).
-// device-coherent load (bypasses the per-CU cache) of data written by other workgroups of the same launch
-template <class X> static __device__ __forceinline__ X ld_dev(const X * p) {
-    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
-static __device__ __forceinline__ void amax_block(float & v, int & idx, float * bv, int * bi) {
-    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
-    warp_amax(v, idx);
-    if (lane == 0) { bv[w] = v; bi[w] = idx; }
-    __syncthreads();
-    if (t < 32) {
-        v = t < (int)(blockDim.x >> 5) ? bv[t] : -INFINITY; idx = t < (int)(blockDim.x >> 5) ? bi[t] : 0x7fffffff;
-        warp_amax(v, idx);
-    }
-}
-// flip != null (decode step with out-of-place GDN layers, Opt 3): *flip ^= 1 (GDN state slot parity) with pos += 1
-extern "C" __global__ void __launch_bounds__(256) argmax_mb(const float * __restrict__ x, int n, int * __restrict__ tok,
-        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map) {
-    __shared__ float bv[8];
-    __shared__ int bi[8];
-    __shared__ bool last;
-    const int t = threadIdx.x, G = gridDim.x;
-    float v = -INFINITY; int idx = 0x7fffffff;
-    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
-    amax_block(v, idx, bv, bi);
-    if (t == 0) {
-        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx;
-        __threadfence();
-        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    v = t < G ? ld_dev(part + t) : -INFINITY;
-    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
-    __syncthreads();
-    amax_block(v, idx, bv, bi);
-    // map: Opt 5 reduced draft vocabulary, row index of the compact LM head -> token id (null = identity). Only rows
-    // < n are looked up: the no-maximum sentinel (NaN logits) passes through unmapped (token-id guards downstream)
-    if (t == 0) { tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1; }
-}
-// argmax_mb plus the top-2 margin (best minus second-best logit, 0 for a tie) written to margin[0] (host-mapped for the draft steps of an
-// MTP round): the draft head's confidence, used to decide how many drafts a round verifies. Same token result as argmax_mb;
-// part2[G] holds the second-best value of each workgroup (the winner's workgroup contributes its own second best).
-extern "C" __global__ void __launch_bounds__(256) argmax_mb_m(const float * __restrict__ x, int n, int * __restrict__ tok,
-        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map,
-        float * __restrict__ part2, float * __restrict__ margin) {
-    __shared__ float bv[8];
-    __shared__ int bi[8];
-    __shared__ int wi;
-    __shared__ bool last;
-    const int t = threadIdx.x, G = gridDim.x;
-    float v = -INFINITY, v2 = -INFINITY; int idx = 0x7fffffff;
-    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v2 = v; v = a; idx = i; } else if (a > v2) v2 = a; }
-    const float o1 = v, o2 = v2; const int oi = idx;
-    amax_block(v, idx, bv, bi);
-    if (t == 0) wi = idx;
-    __syncthreads();
-    float c = oi == wi ? o2 : o1; int dm = 0;
-    amax_block(c, dm, bv, bi);       // after the first reduction: shared arrays are free again once all threads passed the barrier above
-    if (t == 0) {
-        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx; part2[blockIdx.x] = c;
-        __threadfence();
-        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    v = t < G ? ld_dev(part + t) : -INFINITY;
-    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
-    const float s2 = t < G ? ld_dev(part2 + t) : -INFINITY;
-    const float p1 = v; const int pi = idx;
-    __syncthreads();
-    amax_block(v, idx, bv, bi);
-    if (t == 0) wi = idx;
-    __syncthreads();
-    float c2 = pi == wi ? s2 : p1; int dm2 = 0;
-    amax_block(c2, dm2, bv, bi);
-    if (t == 0) {
-        tok[0] = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1;
-        margin[0] = v - c2;
-    }
-}
 
 // ================================================================ MTP: batched verify kernels (B <= 5 tokens)
 // Every kernel below computes, for each token, exactly the arithmetic of its batch-1 counterpart above (same
@@ -214,8 +127,6 @@ extern "C" __global__ void __launch_bounds__(256) moe_act_b(const float * __rest
     else wave_quant(y, aqs, ads, tk * 512 + i);
 }
 
-#include "sample.h"
-
 // speculative acceptance (1 thread): vt[0..B-1] = verified tokens (id_last + drafts), st[0..B-1] = target samples per
 // row. n = number of leading drafts equal to the target sample of the previous row. res = [n, st[0..B-1]];
 // stats[0] += B-1 (drafted), stats[1] += n (accepted)
@@ -230,11 +141,6 @@ extern "C" __global__ void spec_accept(const int * __restrict__ vt, const int * 
     stats[0] += B - 1; stats[1] += n;
 }
 
-// grammar mask (tool-call grammar, rare path): logits of tokens whose bit is clear -> -inf. grid ceil(n/256) x 256
-extern "C" __global__ void __launch_bounds__(256) mask_logits(float * __restrict__ x, const unsigned * __restrict__ bits, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n && !((bits[i >> 5] >> (i & 31)) & 1u)) x[i] = -INFINITY;
-}
 
 // ---------------------------------------------------------------- Opt 6: adaptive draft vocabulary
 // compact draft head rebuild on the device: row r of dst = row map[r] of src (the resident full LM head), row_words

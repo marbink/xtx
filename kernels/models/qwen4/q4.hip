@@ -2265,41 +2265,6 @@ extern "C" __global__ void __launch_bounds__(1024) q4b_idx_sel_list(const float 
 extern "C" __global__ void q4_posv(const int * __restrict__ pos, int * __restrict__ posv, int B) {
     if (threadIdx.x <= B && threadIdx.x < 16) posv[threadIdx.x] = pos[0] + threadIdx.x;
 }
-// sampled serving: append toks[0..=n] to the penalty-history ring (hist[0..hmask] + count hist[hmask + 1], as sample_b
-// reads it); n = nacc[0] (a round: the pending token + the accepted drafts) or nfix - 1 (nacc null). n clamped to [0, 15]
-// (toks buffers hold 16 ints). 1 thread.
-extern "C" __global__ void q4_hist_push(const int * __restrict__ toks, const int * __restrict__ nacc, int nfix, int * __restrict__ hist, int hmask) {
-    if (threadIdx.x != 0) return;
-    int n = nacc ? nacc[0] : nfix - 1;
-    n = n < 0 ? 0 : (n > 15 ? 15 : n);
-    int hc = hist[hmask + 1];
-    for (int i = 0; i <= n; ++i) { hist[hc & hmask] = toks[i]; ++hc; }
-    hist[hmask + 1] = hc;
-}
-// per-row argmax of B rows (greedy verify sampling): one workgroup per row, ties to the lower index (as argmax_mb).
-// grid B x 1024
-extern "C" __global__ void __launch_bounds__(1024) q4_argmax_rows(const float * __restrict__ x, int n, int * __restrict__ out) {
-    __shared__ float bv[32];
-    __shared__ int bi[32];
-    const int r = blockIdx.x, t = threadIdx.x;
-    const float * xr = x + (long long) r * n;
-    float v = -INFINITY; int idx = 0x7fffffff;
-    for (int i = t; i < n; i += 1024) { const float a = xr[i]; if (a > v) { v = a; idx = i; } }
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
-        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
-    }
-    if ((t & 31) == 0) { bv[t >> 5] = v; bi[t >> 5] = idx; }
-    __syncthreads();
-    if (t < 32) {
-        v = bv[t]; idx = bi[t];
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(v, o, 32); const int oi = __shfl_xor(idx, o, 32);
-            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
-        }
-        if (t == 0) out[r] = idx;
-    }
-}
 // OPT-08: q4_argmax_rows over G workgroups per row (grid G x B, 256 threads): per-workgroup partial (value, index) in part (B x G floats,
 // then B x G ints), the last workgroup of a row (ticket cnt[r], reset by it) reduces the G partials. The same result as
 // q4_argmax_rows: the maximum, ties to the lower index (the combine rule is order-free), and the no-maximum sentinel 0x7fffffff
@@ -2373,34 +2338,6 @@ extern "C" __global__ void __launch_bounds__(256) q4_spec_finish_h(const float *
         pos[0] += n + 1;
         dpos[0] = pos[0];
         par[0] ^= 1;
-    }
-}
-// argmax_mb (kernels/model.hip, the same reduction) + the copy of the token to host-mapped htok (the q4_copy_i32 launch after the
-// decode step's argmax; W8, XTX_Q4_COPYFOLD). map: as argmax_mb
-extern "C" __global__ void __launch_bounds__(256) q4_argmax_mb_h(const float * __restrict__ x, int n, int * __restrict__ tok,
-        int * __restrict__ pos, float * part, unsigned * cnt, int * __restrict__ flip, const int * __restrict__ map, int * __restrict__ htok) {
-    __shared__ float bv[8];
-    __shared__ int bi[8];
-    __shared__ bool last;
-    const int t = threadIdx.x, G = gridDim.x;
-    float v = -INFINITY; int idx = 0x7fffffff;
-    for (int i = blockIdx.x * 256 + t; i < n; i += G * 256) { const float a = x[i]; if (a > v) { v = a; idx = i; } }
-    amax_block(v, idx, bv, bi);
-    if (t == 0) {
-        part[blockIdx.x] = v; ((int *) part)[256 + blockIdx.x] = idx;
-        __threadfence();
-        last = atomicAdd(cnt, 1u) == (unsigned)(G - 1);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    v = t < G ? ld_dev(part + t) : -INFINITY;
-    idx = t < G ? ld_dev((int *) part + 256 + t) : 0x7fffffff;
-    __syncthreads();
-    amax_block(v, idx, bv, bi);
-    if (t == 0) {
-        const int r = (map && (unsigned) idx < (unsigned) n) ? map[idx] : idx;
-        tok[0] = r; htok[0] = r; pos[0] += 1; cnt[0] = 0; if (flip) flip[0] ^= 1;
     }
 }
 // start of speculative decoding (W6, XTX_Q4_HOST_FAST): vt[0] = tok, dpos = pos, par = 0, stats[0..4) = 0 on the stream (the host path

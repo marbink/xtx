@@ -1,6 +1,6 @@
-// Wave32 helpers shared by the decode kernels (moved from kernels/model.h in P1 step 1.2, unchanged): lane exchange,
+// Wave32 helpers shared by the kernels (moved from kernels/model.h in P1 step 1.2, unchanged): lane exchange,
 // wave / block reductions, argmax, silu / sigmoid, q8 quantisation of a wave's values. Templates and static device
-// functions only (no kernels). Included by kernels/model.h after qtypes.h.
+// functions only (no kernels). ld_dev (device-coherent load) was added in P5 step 5.4.
 #pragma once
 
 
@@ -53,4 +53,9 @@ static __device__ __forceinline__ void wave_quant(float v, int8_t * q, float * d
     const float dd = amax / 127.f;
     q[i] = amax == 0.f ? 0 : (int8_t) roundf(v / dd);
     if ((threadIdx.x & 31) == 0) d[i / 32] = dd;
+}
+
+// device-coherent load (bypasses the per-CU cache) of data written by other workgroups of the same launch
+template <class X> static __device__ __forceinline__ X ld_dev(const X * p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }

@@ -37,7 +37,7 @@ static GPU_LOCK: Mutex<()> = Mutex::new(());
 struct G { h: Hip }
 impl G {
     fn new() -> G {
-        for f in ["kernels/dequant.hsaco", "kernels/gemv.hsaco", "kernels/gemm.hsaco", "kernels/attn_q4.hsaco", "kernels/prefill_q4.hsaco", "kernels/q4.hsaco"] {
+        for f in ["kernels/dequant.hsaco", "kernels/gemv.hsaco", "kernels/gemm.hsaco", "kernels/attn_q4.hsaco", "kernels/prefill_q4.hsaco", "kernels/sample.hsaco", "kernels/q4.hsaco"] {
             assert!(std::path::Path::new(f).exists(), "{f} missing: build the kernels first (./build.sh)");
         }
         let h = Hip::new().expect("HIP init failed (no GPU / no ROCm runtime?)");
@@ -297,7 +297,7 @@ fn gpu_gemm_matches_cpu_reference() {
 fn gpu_argmax_rows_ties_and_infinities() {
     let _l = GPU_LOCK.lock().unwrap();
     let g = G::new();
-    let m = g.h.load_module(&std::fs::read("kernels/q4.hsaco").unwrap()).unwrap();
+    let m = g.h.load_module(&std::fs::read("kernels/sample.hsaco").unwrap()).unwrap();
     let kern = g.h.kernel(&m, "q4_argmax_rows").unwrap();
     let mut r = Rng::new(9);
     let n = 248320; // the vocabulary size

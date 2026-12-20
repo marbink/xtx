@@ -76,11 +76,11 @@ pub(super) struct VAtt {
 impl VBufs {
     /// qsa: (hsk, hsv) of the QSA scratch (QSA_SCR cells) when QSA is on: the batched verify attention's buffers (XTX_Q4_VATT)
     #[allow(clippy::too_many_arguments)]
-    pub fn new(h: &Hip, m: &Module, n_gdn: usize, vocab: usize, ctx: usize, mtp: bool, max_slots: usize, nsplit: usize,
+    pub fn new(h: &Hip, m: &Module, ms: &Module, n_gdn: usize, vocab: usize, ctx: usize, mtp: bool, max_slots: usize, nsplit: usize,
                qsa: Option<(usize, usize)>) -> Result<Self> {
         let kk = |n: &str| h.kernel(m, n);
         let k = SK { posv: kk("q4_posv")?, ab: kk("q4v_ab")?, gdn_abv: kk("gdn_bw_q4_abv")?, gdn_abvo: kk("gdn_bw_q4_abvo")?, finish_h: kk("q4_spec_finish_h")?, start: kk("q4_spec_start")?, accept: kk("spec_accept")?, replay: kk("gdn_replay")?, finish: kk("q4_spec_finish")?,
-                     mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: kk("q4_argmax_rows")?, argmax_rows_mb: kk("q4_argmax_rows_mb")?,
+                     mtp_in: kk("q4_mtp_in")?, b_mtp_in: kk("q4b_mtp_in")?, copy_n: kk("q4_copy_n")?, argmax_rows: h.kernel(ms, "q4_argmax_rows")?, argmax_rows_mb: kk("q4_argmax_rows_mb")?,
                      act_b: kk("moe_act_b")? };
         let a = |n: usize| h.alloc(n);
         let bm = BMAX;
