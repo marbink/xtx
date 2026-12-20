@@ -1,4 +1,4 @@
-//! Opt 6: adaptive MTP draft vocabulary for `xtx serve`. The server counts the token ids it emits (and, weighted, the new
+//! Adaptive draft vocabulary for `xtx serve`. The server counts the token ids it emits (and, weighted, the new
 //! prompt tokens of each request), keeps exponentially decayed counts on the host and periodically re-ranks the
 //! vocabulary between requests; the compact draft head is then re-gathered on the device from the resident full LM head
 //! (Model::regather_draft: same buffers, same captured round graphs, no VRAM growth). Verification always uses the full
@@ -457,4 +457,38 @@ pub fn sim(a: &[String], path: &str) -> Result<()> {
         println!("  distinct counted ids {}, counted tokens {:.0} (gen {}, prompt {})", ad.distinct(), ad.clock, ad.gen_counted, ad.prompt_counted);
     }
     Ok(())
+}
+
+/// The adaptive draft vocabulary of `xtx serve` from the command line and the environment: the settings
+/// (--draft-halflife, --draft-rebuild-every, --draft-prompt-weight, --draft-prior, --draft-cov-drop, --draft-state-every,
+/// --draft-vocab-state), the seed file (--draft-vocab-file), the saved state, and the first ranking. `n` is the size of
+/// the reduced draft head. Returns the ranker, the ranked ids (for the first upload) and the ranking time in ms. The
+/// caller uploads the head, then calls `Adapt::install`.
+pub fn start_from_args(a: &[String], tk: &Tokenizer, vocab: usize, n: usize) -> Result<(Adapt, Vec<u32>, f64)> {
+    use crate::core::serve::http::argv;
+    let fnum = |name: &str, d: f64| -> Result<f64> { Ok(argv(a, &[name]).map(|v| v.parse::<f64>()).transpose().with_context(|| name.to_string())?.unwrap_or(d)) };
+    let d = Cfg::default();
+    let cfg = Cfg {
+        n, adaptive: true,
+        halflife: fnum("--draft-halflife", d.halflife)?.max(1.0),
+        rebuild_every: fnum("--draft-rebuild-every", d.rebuild_every)?.max(1.0),
+        prompt_w: fnum("--draft-prompt-weight", d.prompt_w)?,
+        prior: fnum("--draft-prior", d.prior)?,
+        cov_drop: fnum("--draft-cov-drop", d.cov_drop)?,
+        save_every: fnum("--draft-state-every", d.save_every)?.max(1.0),
+        state: argv(a, &["--draft-vocab-state"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB_STATE").ok().filter(|s| !s.is_empty())),
+    };
+    let seed = argv(a, &["--draft-vocab-file"]).map(|f| crate::core::spec::dvocab::load_ids(&f).map(|v| (v, f))).transpose()?;
+    let mut ad = Adapt::new(cfg, vocab, builtin_prio(tk, vocab), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
+    if let Some(sp_path) = ad.cfg.state.clone() {
+        match ad.load(&sp_path) {
+            Ok(true) => println!("draft vocab: state loaded from {sp_path} ({} distinct ids, {:.0} counted tokens)", ad.distinct(), ad.clock),
+            Ok(false) => println!("draft vocab: no state at {sp_path} yet (cold start)"),
+            Err(e) => println!("draft vocab: state {sp_path} ignored: {e:#}"),
+        }
+    }
+    let t0 = Instant::now();
+    let order = ad.rank_order();
+    let rank_ms = t0.elapsed().as_secs_f64() * 1e3;
+    Ok((ad, order, rank_ms))
 }

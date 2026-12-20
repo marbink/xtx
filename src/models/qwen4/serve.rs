@@ -167,30 +167,7 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let mut dv: Option<crate::core::spec::adapt::Adapt> = None;
     let spec = if nd > 0 {
         let dh = if dvn > 0 && dvn < m.vocab() && adaptive {
-            let fnum = |n: &str, d: f64| -> Result<f64> { Ok(argv(a, &[n]).map(|v| v.parse::<f64>()).transpose().with_context(|| n.to_string())?.unwrap_or(d)) };
-            let d = crate::core::spec::adapt::Cfg::default();
-            let cfg = crate::core::spec::adapt::Cfg {
-                n: dvn, adaptive: true,
-                halflife: fnum("--draft-halflife", d.halflife)?.max(1.0),
-                rebuild_every: fnum("--draft-rebuild-every", d.rebuild_every)?.max(1.0),
-                prompt_w: fnum("--draft-prompt-weight", d.prompt_w)?,
-                prior: fnum("--draft-prior", d.prior)?,
-                cov_drop: fnum("--draft-cov-drop", d.cov_drop)?,
-                save_every: fnum("--draft-state-every", d.save_every)?.max(1.0),
-                state: argv(a, &["--draft-vocab-state"]).or_else(|| std::env::var("XTX_ARG_DRAFT_VOCAB_STATE").ok().filter(|s| !s.is_empty())),
-            };
-            let seed = argv(a, &["--draft-vocab-file"]).map(|f| crate::core::spec::dvocab::load_ids(&f).map(|v| (v, f))).transpose()?;
-            let mut ad = crate::core::spec::adapt::Adapt::new(cfg, m.vocab(), crate::core::spec::adapt::builtin_prio(&tk, m.vocab()), seed.as_ref().map(|(v, f)| (&v[..], f.clone())));
-            if let Some(sp_path) = ad.cfg.state.clone() {
-                match ad.load(&sp_path) {
-                    Ok(true) => println!("draft vocab: state loaded from {sp_path} ({} distinct ids, {:.0} counted tokens)", ad.distinct(), ad.clock),
-                    Ok(false) => println!("draft vocab: no state at {sp_path} yet (cold start)"),
-                    Err(e) => println!("draft vocab: state {sp_path} ignored: {e:#}"),
-                }
-            }
-            let t0 = Instant::now();
-            let order = ad.rank_order();
-            let rank_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let (mut ad, order, rank_ms) = crate::core::spec::adapt::start_from_args(a, &tk, m.vocab(), dvn)?;
             let mut set: Vec<i32> = order.iter().map(|&x| x as i32).collect();
             set.sort_unstable();
             let fs: usize = argv(a, &["--draft-full-steps"]).map(|v| v.parse()).transpose()?.unwrap_or(0);

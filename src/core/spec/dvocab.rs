@@ -1,4 +1,4 @@
-//! Opt 5: frequency-ranked draft vocabulary for the MTP draft head (--draft-vocab-file) and its offline coverage.
+//! Frequency-ranked draft vocabulary for the draft head (--draft-vocab-file) and its offline coverage.
 //!
 //! xtx draft-vocab <gguf> --count F1,F2 [--prio-cases CASES.json] [--out IDS.bin] [--counts-out COUNTS.bin]
 //!                 [--cover name=kind:path,..] [--ns 8192,16384,..] [--block 4096] [--blend]
