@@ -5,6 +5,7 @@
 //!   quant_t   CPU reference dequantisation (qref.rs) against gguf-py fixtures (tests/ref/quant_fixtures.json)
 //!   tok_t     byte-level BPE tokenizer on a synthetic vocabulary; real-vocabulary goldens when the model GGUF exists
 //!   chat_t    Qwen4 chat-template rendering goldens (tests/ref/chat4_render.json)
+//!   rope_t    RoPE frequency helpers: llama3 factors against a GGUF tensor
 //!   ngram_t   n-gram / suffix drafter against a brute-force reference
 //!   kvpool_t  paged-KV pool: random operation sequences against invariants
 //!   (server JSON shapes: src/testsuite/server_t.rs, included from server.rs because the types are private there)
@@ -16,6 +17,7 @@ mod gguf_t;
 mod quant_t;
 pub mod tok_t;
 mod chat_t;
+mod rope_t;
 mod ngram_t;
 mod kvpool_t;
 mod gpu_t;
