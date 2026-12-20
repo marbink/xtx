@@ -13,6 +13,7 @@ pub mod ngram;
 pub mod opts;
 pub mod ple;
 pub mod serve;
+pub mod serve_impl;
 
 use crate::core::engine::ModelEntry;
 /// The registry entry of Qwen4 (src/models/mod.rs). The command names and flags are those of the tools and of the
