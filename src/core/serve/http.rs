@@ -14,11 +14,10 @@
 //! Opt 10: anchor snapshots (end of the system/tools message, divergence points, optional intervals) taken during the
 //! prefill, so that a request sharing only a prefix with the device sequence resumes from the longest live snapshot at or
 //! before the divergence; snapshots are keyed by their token prefix (live while the device KV holds it).
+use super::stats;
 use crate::core::chat;
 use crate::core::gguf::{Gguf, Val};
-use crate::core::chat::grammar::{GVocab, ToolGrammar};
-use crate::core::hip::{DevBuf, Hip};
-use std::ffi::c_void;
+use crate::core::chat::grammar::ToolGrammar;
 use crate::core::shared::spec::Sampling;
 use crate::core::tok::tokenizer::Tokenizer;
 use crate::core::chat::toolparse::{parse_msg, Msg, ToolsInfo};
@@ -26,40 +25,38 @@ use crate::{flag, opt};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-enum Out { Chunk(String), Done(u16, String) }
+pub(crate) enum Out { Chunk(String), Done(u16, String) }
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Chat, Native, OaiText, DvReload, DvReset, Prof }
-struct PreparedJob { resp: SlotResponder, force_tc: bool }
+pub(crate) enum Kind { Chat, Native, OaiText, DvReload, DvReset, Prof }
+pub(crate) struct PreparedJob { pub(crate) resp: SlotResponder, pub(crate) force_tc: bool }
 /// t_in: when the HTTP thread queued it (queue wait of /stats)
-struct Job { kind: Kind, body: Value, prepared: Option<PreparedJob>, tx: Sender<Out>, cancel: Arc<AtomicBool>, t_in: Instant }
+pub(crate) struct Job { pub(crate) kind: Kind, pub(crate) body: Value, pub(crate) prepared: Option<PreparedJob>, pub(crate) tx: Sender<Out>, pub(crate) cancel: Arc<AtomicBool>, pub(crate) t_in: Instant }
 
-const LOADING: u8 = 0; const READY: u8 = 1; const FATAL: u8 = 2;
-struct Shared {
-    tk: OnceLock<Tokenizer>, q4_prep: OnceLock<Arc<q4srv::Q4PrepCtx>>, model_name: String, ctx: usize, np: usize, info: Mutex<Value>, state: AtomicU8,
-    queued: AtomicUsize, active_slots: AtomicUsize, busy: AtomicBool, defaults: Sampling,
+pub(crate) const LOADING: u8 = 0; pub(crate) const READY: u8 = 1; pub(crate) const FATAL: u8 = 2;
+pub(crate) struct Shared {
+    pub(crate) tk: OnceLock<Tokenizer>, pub(crate) q4_prep: OnceLock<Arc<crate::models::qwen4::serve::Q4PrepCtx>>, pub(crate) model_name: String, pub(crate) ctx: usize, pub(crate) np: usize, pub(crate) info: Mutex<Value>, pub(crate) state: AtomicU8,
+    pub(crate) queued: AtomicUsize, pub(crate) active_slots: AtomicUsize, pub(crate) busy: AtomicBool, pub(crate) defaults: Sampling,
     /// Per-slot state snapshot for GET /slots
-    slots_info: Mutex<Value>,
+    pub(crate) slots_info: Mutex<Value>,
     /// Opt 6: GET /draft-vocab (aggregates only, updated by the engine thread)
-    dv: Mutex<Value>,
+    pub(crate) dv: Mutex<Value>,
     /// profiler status (GET /profile), updated by the engine thread
-    prof: Mutex<Value>,
+    pub(crate) prof: Mutex<Value>,
     /// GET /stats, /stats.json: per-request ring and engine numbers (src/stats.rs)
-    stats: stats::Stats,
+    pub(crate) stats: stats::Stats,
 }
 
-#[path = "stats.rs"]
-mod stats;
 
 /// SIGTERM / SIGINT: the engine thread saves the draft-vocabulary state (if any) and exits between requests
-static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn on_signal(_: i32) { STOP.store(true, Ordering::SeqCst); }
-extern "C" { fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize; }
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) extern "C" fn on_signal(_: i32) { STOP.store(true, Ordering::SeqCst); }
+extern "C" { pub(crate) fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize; }
 
 fn now_s() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
 fn rand_id(n: usize) -> String {
@@ -122,7 +119,7 @@ fn respond_ct(st: &mut TcpStream, ct: &str, body: &str) -> Result<()> {
     Ok(())
 }
 fn err_json(code: u16, msg: &str, ty: &str) -> String { json!({"error": {"code": code, "message": msg, "type": ty}}).to_string() }
-fn err_of(code: u16, msg: &str) -> String {
+pub(crate) fn err_of(code: u16, msg: &str) -> String {
     err_json(code, msg, match code { 400 => "invalid_request_error", 404 => "not_found_error", 501 => "not_supported_error", 503 => "unavailable_error", _ => "server_error" })
 }
 /// the peer closed the connection (EOF) or reset it
@@ -134,7 +131,7 @@ fn client_gone(st: &TcpStream) -> bool {
     r
 }
 
-fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()> {
+pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()> {
     let (method, path, body) = match read_req(&mut st) { Ok(x) => x, Err(e) => return respond(&mut st, 400, &err_of(400, &format!("{e}"))) };
     if method == "OPTIONS" {
         write!(st, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -310,37 +307,37 @@ fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -> Result<()
 /// (continuation of the conversation); Head = end of the first message (system + tools); Branch = the point where the
 /// request left the previous sequence (a prefix shared by >= 2 sequences); Interval = every --anchor-interval tokens.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum SnapKind { End, Head, Branch, Interval }
+pub(crate) enum SnapKind { End, Head, Branch, Interval }
 impl SnapKind {
-    fn name(self) -> &'static str { match self { SnapKind::End => "end", SnapKind::Head => "head", SnapKind::Branch => "branch", SnapKind::Interval => "interval" } }
-    fn anchor(self) -> bool { matches!(self, SnapKind::Head | SnapKind::Branch) }
-    fn rank(self) -> u8 { match self { SnapKind::Head => 3, SnapKind::Branch => 2, SnapKind::Interval => 1, SnapKind::End => 0 } }
+    pub(crate) fn name(self) -> &'static str { match self { SnapKind::End => "end", SnapKind::Head => "head", SnapKind::Branch => "branch", SnapKind::Interval => "interval" } }
+    pub(crate) fn anchor(self) -> bool { matches!(self, SnapKind::Head | SnapKind::Branch) }
+    pub(crate) fn rank(self) -> u8 { match self { SnapKind::Head => 3, SnapKind::Branch => 2, SnapKind::Interval => 1, SnapKind::End => 0 } }
 }
 /// a device snapshot slot of the prompt cache (allocated once at load). `toks` = the token prefix whose recurrent state it
 /// holds (pos tokens); it is usable while the device KV holds that prefix, i.e. while toks is a prefix of `cur` (live)
 /// Opt 10 anchor policy (--anchors, --anchor-*)
-struct AnchorCfg { on: bool, head_min: usize, branch_min: usize, interval: usize, save_min: usize }
+pub(crate) struct AnchorCfg { pub(crate) on: bool, pub(crate) head_min: usize, pub(crate) branch_min: usize, pub(crate) interval: usize, pub(crate) save_min: usize }
 /// Opt 10 prompt-cache counters (GET /slots, /health "prompt_cache")
 #[derive(Default)]
-struct CacheStats {
-    requests: u64, prompt_tokens: u64, cache_tokens: u64, prefill_tokens: u64,
-    hit_end: u64, hit_anchor: u64, hit_host: u64, miss: u64, anchor_tokens: u64,
-    taken: [u64; 4], host_saves: u64, host_restores: u64, evicted_live: u64,
-    snap_ms: f64, save_ms: f64, restore_ms: f64,
+pub(crate) struct CacheStats {
+    pub(crate) requests: u64, pub(crate) prompt_tokens: u64, pub(crate) cache_tokens: u64, pub(crate) prefill_tokens: u64,
+    pub(crate) hit_end: u64, pub(crate) hit_anchor: u64, pub(crate) hit_host: u64, pub(crate) miss: u64, pub(crate) anchor_tokens: u64,
+    pub(crate) taken: [u64; 4], pub(crate) host_saves: u64, pub(crate) host_restores: u64, pub(crate) evicted_live: u64,
+    pub(crate) snap_ms: f64, pub(crate) save_ms: f64, pub(crate) restore_ms: f64,
     /// host-RAM entries dropped to make room (LRU)
-    host_evicted: u64,
+    pub(crate) host_evicted: u64,
 }
 impl CacheStats {
     /// where the last prepare resumed from (/stats): the hit counter that moved between two readings
-    fn src_since(&self, b: [u64; 4]) -> &'static str {
+    pub(crate) fn src_since(&self, b: [u64; 4]) -> &'static str {
         let a = [self.hit_end, self.hit_anchor, self.hit_host, self.miss];
         ["end", "anchor", "host", "miss"].into_iter().zip(a.iter().zip(b)).find(|(_, (x, y))| **x > *y).map(|(n, _)| n).unwrap_or("")
     }
-    fn hits(&self) -> [u64; 4] { [self.hit_end, self.hit_anchor, self.hit_host, self.miss] }
+    pub(crate) fn hits(&self) -> [u64; 4] { [self.hit_end, self.hit_anchor, self.hit_host, self.miss] }
 }
-fn kind_name(k: Kind) -> &'static str { match k { Kind::Chat => "chat", Kind::Native => "completion", Kind::OaiText => "oai_text", _ => "admin" } }
+pub(crate) fn kind_name(k: Kind) -> &'static str { match k { Kind::Chat => "chat", Kind::Native => "completion", Kind::OaiText => "oai_text", _ => "admin" } }
 
-struct Timing { prompt_n: usize, cache_n: usize, prompt_ms: f64, gen_n: usize, gen_ms: f64, draft_n: u64, draft_acc: u64 }
+pub(crate) struct Timing { pub(crate) prompt_n: usize, pub(crate) cache_n: usize, pub(crate) prompt_ms: f64, pub(crate) gen_n: usize, pub(crate) gen_ms: f64, pub(crate) draft_n: u64, pub(crate) draft_acc: u64 }
 impl Timing {
     fn json(&self) -> Value {
         let mut v = json!({"cache_n": self.cache_n, "prompt_n": self.prompt_n, "prompt_ms": self.prompt_ms,
@@ -356,17 +353,17 @@ impl Timing {
 
 /// llama-server error kinds raised by a job
 #[derive(Debug)]
-struct ReqError { code: u16, ty: &'static str, msg: String, extra: Value }
+pub(crate) struct ReqError { pub(crate) code: u16, pub(crate) ty: &'static str, pub(crate) msg: String, pub(crate) extra: Value }
 impl std::fmt::Display for ReqError { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{}", self.msg) } }
 impl std::error::Error for ReqError {}
-fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { code: 400, ty: "invalid_request_error", msg: msg.into(), extra: json!({}) }) }
+pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { code: 400, ty: "invalid_request_error", msg: msg.into(), extra: json!({}) }) }
 
 /// q4text: the text keeps the Qwen4 special-token delimiters as the parser's notation (toolparse::q4_push; chat only)
-struct GenReq { prompt: Vec<i32>, samp: Sampling, max_new: usize, stops: Vec<String>, ignore_eos: bool, n_probs: usize, test_delay_ms: u64, learn: bool, q4text: bool }
+pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
 
 /// what a chat request becomes before generation (model specific: Qwen3.6 = chat.rs + the lazy grammar, Qwen4 =
 /// chat4.rs + the non-lazy upstream grammar, already prefilled)
-struct ChatSetup { prompt: Vec<i32>, thinking: bool, info: Option<ToolsInfo>, grammar: Option<ToolGrammar>, q4_prefix: Option<String> }
+pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String> }
 impl ChatSetup {
     fn parse(&self, text: &str, partial: bool) -> Msg {
         match &self.q4_prefix {
@@ -375,8 +372,8 @@ impl ChatSetup {
         }
     }
 }
-/// the engine side of the request handlers (Qwen3.6: Engine, Qwen4: q4srv::Engine4)
-trait Eng<'a> {
+/// the engine side of the request handlers (Qwen3.6: Engine, Qwen4: crate::models::qwen4::serve::Engine4)
+pub(crate) trait Eng<'a> {
     fn tk(&self) -> &'a Tokenizer;
     fn sh(&self) -> &Arc<Shared>;
     fn count_cancel(&mut self);
@@ -384,15 +381,15 @@ trait Eng<'a> {
     fn gen(&mut self, r: &GenReq, g: Option<ToolGrammar>, cancel: &AtomicBool, on_step: &mut dyn FnMut(Step) -> bool) -> Result<GenOut>;
 }
 #[derive(Clone)]
-struct TokProb { id: i32, lp: f32, top: Vec<(i32, f32)> }
-struct GenOut { toks: Vec<i32>, text: String, finish: &'static str, stop_word: String, t: Timing, probs: Vec<TokProb> }
+pub(crate) struct TokProb { pub(crate) id: i32, pub(crate) lp: f32, pub(crate) top: Vec<(i32, f32)> }
+pub(crate) struct GenOut { pub(crate) toks: Vec<i32>, pub(crate) text: String, pub(crate) finish: &'static str, pub(crate) stop_word: String, pub(crate) t: Timing, pub(crate) probs: Vec<TokProb> }
 /// what the job callback sees after each step: text so far (stop-string hold back applied), new token probs
-struct Step<'s> { text: &'s str, probs: &'s [TokProb], n_tokens: usize }
+pub(crate) struct Step<'s> { pub(crate) text: &'s str, pub(crate) probs: &'s [TokProb], pub(crate) n_tokens: usize }
 
-fn lcp(a: &[i32], b: &[i32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
+pub(crate) fn lcp(a: &[i32], b: &[i32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
 /// log-softmax of a logits row: the token's log-probability and the top n
-fn row_probs(row: &[f32], tok: i32, n: usize) -> TokProb {
+pub(crate) fn row_probs(row: &[f32], tok: i32, n: usize) -> TokProb {
     let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let z: f64 = row.iter().map(|&v| ((v - mx) as f64).exp()).sum();
     let lz = z.ln() as f32 + mx;
@@ -405,7 +402,7 @@ fn row_probs(row: &[f32], tok: i32, n: usize) -> TokProb {
 }
 
 /// length of the longest suffix of text that is a proper prefix of the stop string
-fn partial_stop(text: &str, stop: &str) -> usize {
+pub(crate) fn partial_stop(text: &str, stop: &str) -> usize {
     let (t, s) = (text.as_bytes(), stop.as_bytes());
     for l in (1..s.len().min(t.len() + 1)).rev() { if t[t.len() - l..] == s[..l] && text.is_char_boundary(text.len() - l) { return l; } }
     0
@@ -413,7 +410,7 @@ fn partial_stop(text: &str, stop: &str) -> usize {
 
 /// earliest stop string in `text` that ends after byte `old_len` (text[..old_len] was searched before and held none);
 /// equals the earliest match in the whole text under that condition
-fn first_stop<'s>(text: &str, old_len: usize, stops: &'s [String]) -> Option<(usize, &'s String)> {
+pub(crate) fn first_stop<'s>(text: &str, old_len: usize, stops: &'s [String]) -> Option<(usize, &'s String)> {
     let max_stop = stops.iter().map(|s| s.len()).max().unwrap_or(0);
     let mut from = old_len.min(text.len()).saturating_sub(max_stop.saturating_sub(1));
     while !text.is_char_boundary(from) { from -= 1; }
@@ -425,9 +422,9 @@ fn first_stop<'s>(text: &str, old_len: usize, stops: &'s [String]) -> Option<(us
 /// String::from_utf8_lossy). Prefix-stable: text only ever grows, and after the last feed text + the lossy decode of
 /// the remaining bytes == String::from_utf8_lossy(all bytes).
 #[derive(Default)]
-struct Utf8Inc { text: String, done: usize }
+pub(crate) struct Utf8Inc { pub(crate) text: String, pub(crate) done: usize }
 impl Utf8Inc {
-    fn feed(&mut self, bytes: &[u8]) {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
         loop {
             match std::str::from_utf8(&bytes[self.done..]) {
                 Ok(s) => { self.text.push_str(s); self.done = bytes.len(); return; }
@@ -519,24 +516,24 @@ fn diffs(prev: &Msg, cur: &Msg, ids: &mut Vec<String>) -> Vec<Value> {
     out
 }
 
-enum RespMode {
+pub(crate) enum RespMode {
     Chat { cs: ChatSetup, include_usage: bool, prev: Msg, ids: Vec<String>, first: bool },
     Text { oai: bool, sent: usize },
 }
 
-struct SlotResponder {
-    stream: bool,
-    tx: Sender<Out>,
-    req: GenReq,
-    grammar: Option<ToolGrammar>,
-    id: String,
-    created: u64,
-    model: String,
-    mode: RespMode,
+pub(crate) struct SlotResponder {
+    pub(crate) stream: bool,
+    pub(crate) tx: Sender<Out>,
+    pub(crate) req: GenReq,
+    pub(crate) grammar: Option<ToolGrammar>,
+    pub(crate) id: String,
+    pub(crate) created: u64,
+    pub(crate) model: String,
+    pub(crate) mode: RespMode,
 }
 
 impl SlotResponder {
-    fn prepare(kind: Kind, b: &Value, sh: &Arc<Shared>, tk: &Tokenizer, tx: Sender<Out>,
+    pub(crate) fn prepare(kind: Kind, b: &Value, sh: &Arc<Shared>, tk: &Tokenizer, tx: Sender<Out>,
                           chat_setup: &mut dyn FnMut(&Value) -> Result<ChatSetup>) -> Result<Self> {
         let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
         let stops = stops_of(b);
@@ -576,7 +573,7 @@ impl SlotResponder {
         }
     }
 
-    fn on_step(&mut self, tk: &Tokenizer, slot_id: usize, s: Step) -> bool {
+    pub(crate) fn on_step(&mut self, tk: &Tokenizer, slot_id: usize, s: Step) -> bool {
         if !self.stream { return true; }
         match &mut self.mode {
             RespMode::Chat { cs, prev, ids, first, .. } => {
@@ -610,7 +607,7 @@ impl SlotResponder {
         }
     }
 
-    fn on_finish(&mut self, tk: &Tokenizer, slot_id: usize, res: &GenOut) {
+    pub(crate) fn on_finish(&mut self, tk: &Tokenizer, slot_id: usize, res: &GenOut) {
         if res.finish == "cancelled" { return; }
         let prompt_len = self.req.prompt.len();
         match &mut self.mode {
@@ -669,7 +666,7 @@ impl SlotResponder {
     }
 }
 
-fn error_response(err: &anyhow::Error) -> (u16, String) {
+pub(crate) fn error_response(err: &anyhow::Error) -> (u16, String) {
     match err.downcast_ref::<ReqError>() {
         Some(re) => {
             let mut v = json!({"error": {"code": re.code, "message": re.msg, "type": re.ty}});
@@ -682,7 +679,7 @@ fn error_response(err: &anyhow::Error) -> (u16, String) {
     }
 }
 
-fn run_prepared_job<'a>(e: &mut dyn Eng<'a>, mut resp: SlotResponder, cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn run_prepared_job<'a>(e: &mut dyn Eng<'a>, mut resp: SlotResponder, cancel: &AtomicBool) -> Result<()> {
     let tk = e.tk();
     let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let grammar = resp.grammar.take();
@@ -693,7 +690,7 @@ fn run_prepared_job<'a>(e: &mut dyn Eng<'a>, mut resp: SlotResponder, cancel: &A
     Ok(())
 }
 
-fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool) -> Result<()> {
     let sh = e.sh().clone();
     let tk = e.tk();
     let mut resp = SlotResponder::prepare(Kind::Chat, b, &sh, tk, tx.clone(), &mut |v| e.chat_setup(v))?;
@@ -724,7 +721,7 @@ fn prompt_of_tk(tk: &Tokenizer, b: &Value) -> Result<Vec<i32>> {
     Ok(prompt)
 }
 
-fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool, oai: bool) -> Result<()> {
+pub(crate) fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: &AtomicBool, oai: bool) -> Result<()> {
     let sh = e.sh().clone();
     let tk = e.tk();
     let kind = if oai { Kind::OaiText } else { Kind::Native };
@@ -737,8 +734,6 @@ fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, cancel: 
     Ok(())
 }
 
-#[path = "server4.rs"]
-mod q4srv;
 
 /// Qwen4 draft count: --spec-draft-n-max N (default 3, paired with --mtp-adaptive on), 0 with --spec-type none
 fn nd_q4(a: &[String]) -> Result<usize> {
@@ -818,16 +813,16 @@ Endpoints: /v1/chat/completions, /completion, /v1/completions, /tokenize, /detok
   POST /draft-vocab/reset (forget the counts, re-rank from the seed). Request field \"xtx_draft_learn\": false = not counted.";
 
 /// Opt 7: draft-count policy of `xtx serve` when --mtp-adaptive is not given (env XTX_MTP_ADAPTIVE also applies)
-const MTP_ADAPTIVE_DEFAULT: &str = "on";
+pub(crate) const MTP_ADAPTIVE_DEFAULT: &str = "on";
 
-fn argv(a: &[String], names: &[&str]) -> Option<String> {
+pub(crate) fn argv(a: &[String], names: &[&str]) -> Option<String> {
     for (i, x) in a.iter().enumerate() { if names.contains(&x.as_str()) { return a.get(i + 1).cloned(); } }
     None
 }
 fn gguf_f(g: &Gguf, k: &str) -> Option<f32> { match g.kv.get(k) { Some(Val::F(x)) => Some(*x as f32), Some(Val::U(x)) => Some(*x as f32), Some(Val::I(x)) => Some(*x as f32), _ => None } }
 
 /// sampling defaults of requests that do not set a field (llama-server): flags > GGUF general.sampling.* > llama.cpp defaults
-fn sampling_defaults(a: &[String], g: &Gguf) -> Sampling {
+pub(crate) fn sampling_defaults(a: &[String], g: &Gguf) -> Sampling {
     let fs = |names: &[&str], key: &str, d: f32| -> f32 { argv(a, names).and_then(|v| v.parse().ok()).or_else(|| gguf_f(g, key)).unwrap_or(d) };
     Sampling { temp: fs(&["--temp"], "general.sampling.temp", 0.8), top_k: fs(&["--top-k"], "general.sampling.top_k", 40.0) as i32,
         top_p: fs(&["--top-p"], "general.sampling.top_p", 0.95), min_p: fs(&["--min-p"], "general.sampling.min_p", 0.05),
@@ -869,7 +864,7 @@ pub fn serve(a: &[String], _pos_model: &str) -> Result<()> {
     // Qwen4 (qwen4exp): its own engine behind the same HTTP layer and request handlers (src/server4.rs)
     if g.get_s("general.architecture") == Some("qwen4exp") {
         drop(g);
-        return q4srv::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac, np, kv_pool, prefill_chunk);
+        return crate::models::qwen4::serve::serve(a, &path, host, port, ctx, ub, cache_ram, nsnap, budget, vram_limit, nd_q4(a)?, log, ac, np, kv_pool, prefill_chunk);
     }
     let arch = g.get_s("general.architecture").unwrap_or("?");
     bail!("unsupported model architecture `{arch}`: this build serves Qwen4 (`qwen4exp`) models only");
@@ -955,5 +950,5 @@ mod tests {
 
 // Tier 0 tests of the request parsing and response JSON shapes (docs/TESTING.md)
 #[cfg(test)]
-#[path = "testsuite/server_t.rs"]
+#[path = "../../testsuite/server_t.rs"]
 mod server_t;

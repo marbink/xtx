@@ -269,7 +269,7 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
         let mut bytes = vec![];
         for &t in &ids {
             q4_push(&tk, &k, t, &mut bytes);
-            let s = String::from_utf8_lossy(&bytes[..crate::server::valid_utf8_len(&bytes)]).into_owned();
+            let s = String::from_utf8_lossy(&bytes[..crate::core::serve::http::valid_utf8_len(&bytes)]).into_owned();
             line(&parse_fmt(&(pre.clone() + &s), true, info.as_ref(), true, &QWEN4).untext());
         }
         let s = pre.clone() + &String::from_utf8_lossy(&bytes);
@@ -288,7 +288,7 @@ pub fn stream_cmd(a: &[String]) -> anyhow::Result<()> {
     };
     for &t in &ids {
         bytes.extend(tk.token_bytes(t));
-        let s = String::from_utf8_lossy(&bytes[..crate::server::valid_utf8_len(&bytes)]).into_owned();
+        let s = String::from_utf8_lossy(&bytes[..crate::core::serve::http::valid_utf8_len(&bytes)]).into_owned();
         line(&parse_msg(&s, thinking, info.as_ref(), true));
     }
     // llama-server's finish() after streaming keeps the last partial message when the final parse fails

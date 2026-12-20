@@ -9,6 +9,7 @@ pub mod kvpool;
 pub mod prefill;
 pub mod prof;
 pub mod quant;
+pub mod serve;
 pub mod shared;
 pub mod spec;
 pub mod tok;

@@ -69,7 +69,7 @@ pub struct GenRec {
     pub sp: SpecAcc,
 }
 impl GenRec {
-    pub fn fin(&mut self, prompt_tot: usize, t: &super::Timing, finish: &'static str) {
+    pub fn fin(&mut self, prompt_tot: usize, t: &super::http::Timing, finish: &'static str) {
         self.done = true;
         self.prompt_tot = prompt_tot as u32; self.new_n = t.prompt_n as u32; self.cache_n = t.cache_n as u32; self.gen_n = t.gen_n as u32;
         self.prompt_ms = t.prompt_ms as f32; self.gen_ms = t.gen_ms as f32; self.draft_n = t.draft_n as u32; self.draft_acc = t.draft_acc as u32;
@@ -198,9 +198,9 @@ impl Stats {
     pub fn loaded(&self) { self.load_ms.store(self.t0.elapsed().as_millis() as u64, Ordering::Relaxed); }
     pub fn push(&self, r: Rec) { self.ring.lock().unwrap().push(r); }
     /// the whole /stats.json document (HTTP thread)
-    pub fn json(&self, sh: &super::Shared) -> Value {
+    pub fn json(&self, sh: &super::http::Shared) -> Value {
         let mut v = self.ring.lock().unwrap().json();
-        let state = match sh.state.load(Ordering::SeqCst) { super::LOADING => "loading", super::READY => "ready", _ => "fatal" };
+        let state = match sh.state.load(Ordering::SeqCst) { super::http::LOADING => "loading", super::http::READY => "ready", _ => "fatal" };
         let info = sh.info.lock().unwrap().clone();
         let load_ms = self.load_ms.load(Ordering::Relaxed);
         v["schema"] = json!("xtx-stats/1");
@@ -390,8 +390,8 @@ pub fn switches() -> Value {
         format!("on (min {})", env("XTX_GDN_CHUNK_MIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64)) } else { "off".into() }, "on (min 64)")));
     eff.push(("XTX_Q4_PAGED_KV", (if crate::core::kvpool::paged_kv_on() { "on" } else { "off" }.to_string(), "off")));
     eff.push(("XTX_Q4_BATCH_MTP", flag_s(crate::models::qwen4::model::batch_mtp_on())));
-    eff.push(("XTX_Q4_ADMIT_GUARD", flag_s(super::q4srv::admit_guard_on())));
-    eff.push(("XTX_Q4_DEC_PER_CHUNK", (super::q4srv::decode_per_chunk().to_string(), "4")));
+    eff.push(("XTX_Q4_ADMIT_GUARD", flag_s(crate::models::qwen4::serve::admit_guard_on())));
+    eff.push(("XTX_Q4_DEC_PER_CHUNK", (crate::models::qwen4::serve::decode_per_chunk().to_string(), "4")));
     let eff: Vec<Value> = eff.into_iter().map(|(k, (v, d))| json!({"name": k, "value": v, "default": d, "set": env(k).is_some()})).collect();
     json!({"set": set.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(), "effective": eff})
 }

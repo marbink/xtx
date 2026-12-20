@@ -1,6 +1,5 @@
 mod core;
 mod models;
-mod server;
 #[cfg(test)]
 mod testsuite;
 use anyhow::{bail, Context, Result};
@@ -9,6 +8,7 @@ use crate::core::chat::{grammar, toolparse};
 use crate::core::spec::{adapt, dvocab, ndpol};
 use crate::core::tok::tokenizer;
 use crate::core::quant::gemv;
+use crate::core::serve::http;
 use crate::models::qwen4;
 use gguf::{Gguf, TensorInfo};
 use hip::{DevBuf, Hip};
@@ -66,11 +66,11 @@ fn main() -> Result<()> {
         Some("tokenize") => tokenize_cmd(&a, &a[2]),
         Some("generate") => qwen4::cmd::generate(&a, &a[2]),
         Some("mtp-sim") => ndpol::mtp_sim(&a),
-        Some("serve") => server::serve(&a, &a[2]),
+        Some("serve") => http::serve(&a, &a[2]),
         Some("draft-vocab") => dvocab::cmd(&a, &a[2]),
         Some("draft-vocab-sim") => adapt::sim(&a, &a[2]),
         Some("draft-vocab-export") => adapt::export_cmd(&a, &a[2]),
-        Some("parse-test") => server::parse_cmd(&a),
+        Some("parse-test") => http::parse_cmd(&a),
         Some("grammar-dump") | Some("grammar-test") => grammar::cmd(&a),
         Some("parse-stream") => toolparse::stream_cmd(&a),
         Some("chat4") => qwen4::chat::cmd(&a),

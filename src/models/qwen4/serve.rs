@@ -15,7 +15,21 @@
 //! RAM (KV + indexer caches of its prefix + the snapshot; Q4::kv_regions) within --cache-ram MB (hard cap, LRU), and a
 //! later request that extends it is restored from there instead of prefilled again. Host entries live in pinned pages
 //! reserved at load (DMA both ways, no staging copy; section 19).
-use super::*;
+use crate::core::serve::http::*;
+use crate::core::serve::stats;
+use crate::core::chat::grammar::{GVocab, ToolGrammar};
+use crate::core::hip::{DevBuf, Hip};
+use std::ffi::c_void;
+use crate::core::tok::tokenizer::Tokenizer;
+use crate::core::chat::toolparse::ToolsInfo;
+use crate::{flag, opt};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use crate::models::qwen4::grammar::Toks4;
 use crate::models::qwen4::model::{batch_mtp_nd, batch_mtp_on, BatchDecoder, BatchSlotReq, BatchSpec, BatchSpecReq, Decoder, Spec as Spec4, Q4};
 use std::collections::VecDeque;
@@ -28,13 +42,13 @@ fn last_dec_on() -> bool {
 }
 
 /// XTX_Q4_ADMIT_GUARD (default on, =0 off): require estimated KV pool room before admitting a concurrent slot.
-pub(super) fn admit_guard_on() -> bool {
+pub(crate) fn admit_guard_on() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("XTX_Q4_ADMIT_GUARD").map(|v| v != "0").unwrap_or(true))
 }
 
 /// XTX_Q4_DEC_PER_CHUNK (default 4, clamped 1..=32): decode steps executed between concurrent prefill chunks.
-pub(super) fn decode_per_chunk() -> usize {
+pub(crate) fn decode_per_chunk() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("XTX_Q4_DEC_PER_CHUNK")
@@ -183,7 +197,7 @@ const HPAGE: usize = 16 << 20;
 fn pa(ptr: *mut c_void, off: usize) -> *mut c_void { unsafe { (ptr as *mut u8).add(off) as *mut c_void } }
 
 /// anonymous resident memory of this process (RssAnon of /proc/self/status, kB -> MB): the host prompt cache lives there
-pub(super) fn rss_anon_mb() -> u64 {
+pub(crate) fn rss_anon_mb() -> u64 {
     std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("RssAnon:"))
         .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())).unwrap_or(0) >> 10
 }
@@ -197,16 +211,16 @@ fn fnv_bytes2(a: &[u8], b: &[u8]) -> u64 {
     h
 }
 
-pub(super) struct Q4PrepCtx {
-    pub(super) k: Toks4,
-    pub(super) gv: GVocab,
-    pub(super) protect: crate::core::chat::Protect,
+pub(crate) struct Q4PrepCtx {
+    pub(crate) k: Toks4,
+    pub(crate) gv: GVocab,
+    pub(crate) protect: crate::core::chat::Protect,
     gbnf_cache: crate::models::qwen4::chat::GbnfCache,
     gram_cache: Mutex<VecDeque<(u64, String, String, ToolGrammar)>>,
 }
 
 impl Q4PrepCtx {
-    pub(super) fn new(k: Toks4, gv: GVocab, protect: crate::core::chat::Protect) -> Self {
+    pub(crate) fn new(k: Toks4, gv: GVocab, protect: crate::core::chat::Protect) -> Self {
         Self {
             k,
             gv,
@@ -216,7 +230,7 @@ impl Q4PrepCtx {
         }
     }
 
-    pub(super) fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
+    pub(crate) fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
         // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
         // the first token forced to <tool_call> (generate)
         let forced;
@@ -265,7 +279,7 @@ impl Q4PrepCtx {
     }
 }
 
-pub(super) struct Engine4<'a, 'g> {
+pub(crate) struct Engine4<'a, 'g> {
     m: &'a Q4<'g>, h: &'a Hip, tk: &'a Tokenizer, k: Toks4, prep: Arc<Q4PrepCtx>, spec: Option<Spec4>, dec: Decoder, ub: usize,
     cur: Vec<i32>, snaps: Vec<Snap4>, clock: u64, eog: Vec<i32>, sh: Arc<Shared>, log: bool,
     vram_base: usize, vram_peak: usize, total: usize,
@@ -2529,7 +2543,7 @@ impl<'a, 'g> Engine4<'a, 'g> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usize, ub: usize, cache_ram: usize, nsnap: usize, budget: usize,
+pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usize, ub: usize, cache_ram: usize, nsnap: usize, budget: usize,
                     vram_limit: usize, nd: usize, log: bool, ac: AnchorCfg, np: usize, kv_pool: usize, prefill_chunk: usize) -> Result<()> {
     // host prompt cache: large blocks always mmapped (no dynamic threshold), so a freed entry goes back to the OS and the
     // resident host memory follows the cache's own accounting (glibc M_MMAP_THRESHOLD = -3)
