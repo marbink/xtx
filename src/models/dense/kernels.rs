@@ -1,4 +1,4 @@
-//! The kernels of the dense code object (kernels/models/dense/dense.hip) and their launch code. The forward pass and the
+//! The kernels of the dense code object (kernels/models/dense/common/dense.hip) and their launch code. The forward pass and the
 //! Tier 1 tests (src/testsuite/dense_gpu_t.rs) use the same launch functions. The kernel shapes (head dim D, group size
 //! G) are compile-time instantiations: `rope_kv` and `attn_dec` select the instantiation and refuse other shapes.
 use crate::core::hip::{Args, Hip, Kernel, Module};

@@ -1,4 +1,4 @@
-//! Tier 1 (GPU, #[ignore]): the dense kernels (kernels/models/dense/dense.hip) against CPU references, through the launch
+//! Tier 1 (GPU, #[ignore]): the dense kernels (kernels/models/dense/common/dense.hip) against CPU references, through the launch
 //! code of the forward pass (models::dense::kernels). Run: `cargo test --release -- --ignored --test-threads=1 gpu_dense_`
 //! (part of tools/test_all.sh --gpu).
 //! Guards (a GPU page fault can freeze the machine): small sizes first; every buffer (inputs too) has a 64 KiB guard zone

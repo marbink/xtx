@@ -8,7 +8,7 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include "lib/wave.h"
-#include "models/dense/attn_dense.h"
+#include "models/dense/common/attn_dense.h"
 
 // token ids tok[0..T) -> rows of a Q8_0 [n_vocab][n] table, dequantised to y[T][n] (f32). An id out of range gives a
 // row of zeros (no read outside the table).

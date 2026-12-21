@@ -17,4 +17,4 @@ gemv|kernels/core/gemv.hip|
 gemv_nt|kernels/core/gemv.hip|-DXTX_NT_WEIGHTS
 dequant|kernels/core/dequant.hip|
 prof|kernels/core/prof.hip|
-dense|kernels/models/dense/dense.hip|
+dense|kernels/models/dense/common/dense.hip|
