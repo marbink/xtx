@@ -94,13 +94,16 @@ impl KvFmt {
     }
     /// --kv-type f16|q8_0 (both), -ctk/--cache-type-k (default f16), -ctv/--cache-type-v (default q8_0), --kv-rot on|off
     /// (default on, as llama.cpp; env LLAMA_ATTN_ROT_DISABLE=1 also disables it)
-    pub fn from_args(a: &[String]) -> anyhow::Result<Self> {
+    pub fn from_args(a: &[String]) -> anyhow::Result<Self> { Self::from_args_def(a, false, true) }
+    /// C4 (docs/REFACTOR_PLAN.md 10.5): the same options with the default K / V types of a model (`kq8`, `vq8`: q8_0 when
+    /// the option is absent). `from_args` is the process default (K f16, V q8_0), a tuning of the first model.
+    pub fn from_args_def(a: &[String], kq8: bool, vq8: bool) -> anyhow::Result<Self> {
         let get = |names: &[&str]| -> Option<String> { a.iter().position(|x| names.contains(&x.as_str())).and_then(|i| a.get(i + 1)).cloned() };
         let parse = |v: &str| -> anyhow::Result<bool> { match v { "f16" => Ok(false), "q8_0" | "q8" => Ok(true), _ => anyhow::bail!("KV cache type {v}: only f16 and q8_0 are supported") } };
         let both = get(&["--kv-type"]).map(|v| parse(&v)).transpose()?;
-        let k = get(&["-ctk", "--cache-type-k"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(false);
+        let k = get(&["-ctk", "--cache-type-k"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(kq8);
         let vq4 = matches!(get(&["-ctv", "--cache-type-v"]).as_deref(), Some("q4_0") | Some("q4"));
-        let v = if vq4 { false } else { get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(true) };
+        let v = if vq4 { false } else { get(&["-ctv", "--cache-type-v"]).map(|v| parse(&v)).transpose()?.or(both).unwrap_or(vq8) };
         let env_off = std::env::var("LLAMA_ATTN_ROT_DISABLE").ok().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
         let rot = match get(&["--kv-rot"]).as_deref() { Some("on") | Some("1") => true, Some("off") | Some("0") => false, Some(x) => anyhow::bail!("--kv-rot {x}: on|off"), None => !env_off };
         let f = Self::new(k, v, rot);
@@ -462,6 +465,20 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
 
+    #[test]
+    fn kv_fmt_model_default_keeps_process_default() {
+        let cases: &[&[&str]] = &[&["xtx", "serve"], &["xtx", "serve", "--kv-type", "f16"], &["xtx", "serve", "--kv-type", "q8_0"],
+            &["xtx", "serve", "-ctk", "q8_0"], &["xtx", "serve", "-ctv", "f16"], &["xtx", "serve", "-ctv", "q4_0"], &["xtx", "serve", "--kv-rot", "off"],
+            &["xtx", "serve", "-ctk", "q8_0", "-ctv", "q8_0", "--kv-rot", "on"], &["xtx", "serve", "--cache-type-k", "q8", "--cache-type-v", "q4"]];
+        for c in cases {
+            let a = args(c);
+            assert_eq!(format!("{:?}", KvFmt::from_args(&a).unwrap()), format!("{:?}", KvFmt::from_args_def(&a, false, true).unwrap()), "{c:?}");
+        }
+        let d = KvFmt::from_args_def(&args(&["xtx", "generate"]), false, false).unwrap();
+        assert_eq!((d.tag(), d.krot, d.vrot), ("hh", false, false));
+        let q = KvFmt::from_args_def(&args(&["xtx", "generate", "-ctv", "q8_0"]), false, false).unwrap();
+        assert_eq!(q.tag(), "hq");
+    }
     #[test]
     fn kv_fmt_defaults_to_hybrid_hq() {
         let f = KvFmt::from_args(&args(&["xtx", "serve"])).unwrap();
