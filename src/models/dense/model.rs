@@ -310,3 +310,29 @@ impl DenseModel {
         Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
     }
 }
+
+// The core traits (src/core/engine.rs). One graph per step (no host hook, one variant); the position advances on the
+// device (the argmax increments it), the token of the next step is the argmax output (device-chained), so the core
+// Decoder replays the same graph for every step.
+impl crate::core::engine::Model for DenseModel {
+    fn graphs_ok(&self) -> bool { true }
+}
+impl crate::core::engine::Decode for DenseModel {
+    const VARIANTS: usize = 1;
+    fn step_plan(&self) -> crate::core::engine::StepPlan { crate::core::engine::StepPlan { a: 0, hook: None } }
+    fn warmup_variants(&self) -> &'static [usize] { &[0] }
+    fn variant(&self) -> usize { 0 }
+    fn set_variant(&self, _v: usize) {}
+    /// the step of the token seq.last() at position seq.len() - 1 (the device position must already be there)
+    fn begin_step(&self, _h: &Hip, seq: &[i32]) -> Result<usize> {
+        if seq.is_empty() || seq.len() > self.ctx { bail!("decode step at position {} (ctx {})", seq.len() as i64 - 1, self.ctx); }
+        Ok(0)
+    }
+    fn record(&self, h: &Hip, _part: u32) -> Result<()> { DenseModel::record(self, h) }
+    fn host_hook(&self, _h: &Hip, _hook: u32, _seq: &[i32]) -> Result<()> { Ok(()) }
+    fn hook_name(&self, _hook: u32) -> &'static str { "none" }
+    fn set_token(&self, h: &Hip, t: i32) -> Result<()> { self.put_token(h, t) }
+    fn set_pos(&self, h: &Hip, pos: usize) -> Result<()> { self.put_pos(h, pos) }
+    fn logits(&self, h: &Hip) -> Result<Vec<f32>> { self.read_logits(h) }
+    fn host_tok(&self) -> i32 { unsafe { *(self.htok.ptr as *const i32) } }
+}

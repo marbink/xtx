@@ -138,3 +138,200 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// stage 2a prefill: one decode step per prompt token through the Decoder (graph replay); returns the first generated
+/// token. The device position starts at 0 and the argmax of each step advances it.
+fn prefill(m: &super::model::DenseModel, h: &crate::core::hip::Hip, dec: &mut crate::core::engine::Decoder, toks: &[i32]) -> Result<i32> {
+    use crate::core::engine::Decode;
+    m.set_pos(h, 0)?;
+    for i in 0..toks.len() {
+        m.set_token(h, toks[i])?;
+        dec.step(m, h, &toks[..=i])?;
+    }
+    h.stream_sync()?;
+    Ok(m.host_tok())
+}
+
+/// FNV-1a 64 of the logit bits
+fn lhash(l: &[f32]) -> u64 { l.iter().fold(0xcbf29ce484222325u64, |h, v| v.to_bits().to_le_bytes().iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))) }
+
+/// generate n tokens greedily after `toks` (stops at a token of `stops`); with `hashes`, the hash of the logits of every
+/// step (prefill end included). Returns (tokens, prefill seconds, decode seconds).
+fn gen_one(m: &super::model::DenseModel, h: &crate::core::hip::Hip, dec: &mut crate::core::engine::Decoder, toks: &[i32], n: usize, stops: &[i32],
+           mut hashes: Option<&mut Vec<u64>>) -> Result<(Vec<i32>, f64, f64)> {
+    use crate::core::engine::Decode;
+    let t0 = std::time::Instant::now();
+    let first = prefill(m, h, dec, toks)?;
+    let pf = t0.elapsed().as_secs_f64();
+    if let Some(v) = hashes.as_deref_mut() { v.push(lhash(&m.logits(h)?)); }
+    let mut seq = toks.to_vec();
+    let mut out = vec![first];
+    seq.push(first);
+    let t1 = std::time::Instant::now();
+    while out.len() < n && !stops.contains(out.last().unwrap()) {
+        dec.step(m, h, &seq)?;
+        h.stream_sync()?;
+        let t = m.host_tok();
+        if t < 0 || t as usize >= m.hp.n_vocab { bail!("step {}: token {t} out of range", out.len()); }
+        if let Some(v) = hashes.as_deref_mut() { v.push(lhash(&m.logits(h)?)); }
+        seq.push(t);
+        out.push(t);
+    }
+    Ok((out, pf, t1.elapsed().as_secs_f64()))
+}
+
+/// load for generate / decode-bench: ctx from --ctx or the need, rounded up to 256
+fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core::hip::Hip, super::model::DenseModel)> {
+    super::model::kv_check(a)?;
+    let ctx: usize = match opt(a, "--ctx") { Some(v) => v.parse()?, None => need.div_ceil(256).max(1) * 256 };
+    if need > ctx { bail!("{need} positions needed > ctx {ctx}"); }
+    let h = crate::core::hip::Hip::new()?;
+    let (free, _) = h.mem_info()?;
+    let est = super::weights::plan(g, hp)?.total_bytes() + (512 << 20);
+    if free < est { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, est >> 20); }
+    let m = super::model::DenseModel::load(&h, g, hp, ctx)?;
+    Ok((h, m))
+}
+
+/// `xtx generate <gguf> (--tokens ids | --prompt-file F [--chat] | --greedy-ref FILE) [--n 64] [--ctx C] [--no-graph]
+/// [--ignore-eos]` (dense model): greedy decode through the core Decoder (hipGraph replay; --no-graph: eager launches),
+/// prefill = one decode step per prompt token (stage 2a). --greedy-ref (tools/ref/llama32/greedy_ref.json): every prompt
+/// of the file with its n, no stop token; the tokens must equal the reference up to the first step whose top-1 / top-2 gap
+/// is below 0.1 (docs/REFACTOR_PLAN.md 10.10), and a second run with eager launches must give the same tokens and
+/// bit-identical logits at every step (graph = eager).
+pub fn generate(a: &[String], path: &str) -> Result<()> {
+    use crate::core::engine::Decoder;
+    let g = Gguf::open(path)?;
+    let hp = Hp::from_gguf(&g)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
+    let n: usize = opt(a, "--n").map(|v| v.parse()).transpose()?.unwrap_or(64);
+    // (name, prompt tokens, reference: tokens and gaps)
+    let mut prompts: Vec<(String, Vec<i32>, Option<(Vec<i32>, Vec<f64>)>)> = vec![];
+    let gref = opt(a, "--greedy-ref");
+    if let Some(f) = gref {
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+        let ints = |v: &serde_json::Value| -> Vec<i32> { v.as_array().map(|x| x.iter().filter_map(|y| y.as_i64()).map(|y| y as i32).collect()).unwrap_or_default() };
+        for p in j["prompts"].as_array().map(|v| v.to_vec()).unwrap_or_default() {
+            let gaps: Vec<f64> = p["gaps"].as_array().map(|x| x.iter().filter_map(|y| y.as_f64()).collect()).unwrap_or_default();
+            prompts.push((p["name"].as_str().unwrap_or("?").to_string(), ints(&p["prompt_ids"]), Some((ints(&p["ids"]), gaps))));
+        }
+        if prompts.is_empty() { bail!("{f}: no prompts"); }
+    }
+    if let Some(fs) = opt(a, "--prompt-file") {
+        for f in fs.split(',') {
+            let text = std::fs::read_to_string(f)?;
+            let toks = if flag(a, "--chat") {
+                let body = serde_json::json!({"messages": [{"role": "user", "content": text}]});
+                tk.encode_prompt(&super::chat::render(&body, &super::chat::today())?.prompt)
+            } else { tk.encode_prompt(&text) };
+            prompts.push((f.to_string(), toks, None));
+        }
+    }
+    let ids = crate::tokens_arg(a, "--tokens");
+    if !ids.is_empty() { prompts.push(("--tokens".into(), ids, None)); }
+    if prompts.is_empty() { bail!("usage: xtx generate <gguf> (--tokens ids | --prompt-file F [--chat] | --greedy-ref FILE) [--n 64] [--ctx C] [--no-graph] [--ignore-eos]"); }
+    for (name, p, r) in &prompts {
+        if p.is_empty() { bail!("{name}: empty prompt"); }
+        if let Some(t) = p.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("{name}: token {t} out of range"); }
+        if let Some((ids, gaps)) = r { if ids.len() != gaps.len() { bail!("{name}: {} reference tokens, {} gaps", ids.len(), gaps.len()); } }
+    }
+    let nmax = prompts.iter().map(|p| p.2.as_ref().map(|r| r.0.len()).unwrap_or(n)).max().unwrap();
+    let need = prompts.iter().map(|p| p.1.len()).max().unwrap() + nmax + 1;
+    let (h, m) = load_for(a, &g, &hp, need)?;
+    let graphs = !flag(a, "--no-graph");
+    let mut dec = Decoder::new(&m, &h, graphs)?;
+    println!("decoder: {} graph(s) captured at warm-up ({})", dec.warmup(&m, &h)?, if graphs { "hipGraph replay" } else { "eager launches" });
+    let mut eager = if gref.is_some() { Some(Decoder::new(&m, &h, false)?) } else { None };
+    let stops: Vec<i32> = if flag(a, "--ignore-eos") || gref.is_some() { vec![] } else { tk.eog_ids() };
+    let mut bad = 0;
+    for (name, toks, r) in &prompts {
+        let nn = r.as_ref().map(|x| x.0.len()).unwrap_or(n);
+        let mut hg = vec![];
+        let (out, pf, tg) = gen_one(&m, &h, &mut dec, toks, nn, &stops, eager.is_some().then_some(&mut hg))?;
+        m.arena.check(&h)?;
+        println!("== {name}: {} prompt tokens", toks.len());
+        println!("generated ids: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+        println!("generated text: {:?}", tk.decode(&out));
+        println!("prefill: {} tokens in {pf:.3} s = {:.1} tok/s (decode steps, includes the first token)", toks.len(), toks.len() as f64 / pf);
+        println!("decode: {} tokens after the first in {tg:.3} s = {:.1} tok/s ({})", out.len() - 1, (out.len() - 1) as f64 / tg.max(1e-9),
+                 if graphs { "graph replay, readback per token" } else { "eager" });
+        if let Some((rid, gaps)) = r {
+            let upto = gaps.iter().position(|&x| x < 0.1).unwrap_or(gaps.len());
+            let same = out.iter().zip(rid).take_while(|(x, y)| x == y).count();
+            let ok = same >= upto;
+            if !ok { bad += 1; }
+            println!("greedy {name}: {} (compared {upto} steps, up to the first gap < 0.1; equal prefix {same} of {})", if ok { "MATCH" } else { "MISMATCH" }, rid.len());
+            if let Some(e) = eager.as_mut() {
+                let mut he = vec![];
+                let (oe, _, _) = gen_one(&m, &h, e, toks, nn, &stops, Some(&mut he))?;
+                let ident = oe == out && he == hg;
+                if !ident { bad += 1; }
+                println!("graph vs eager {name}: {} ({} tokens, {} logit rows bit-identical)", if ident { "IDENTICAL" } else { "DIFFERENT" },
+                         oe.iter().zip(&out).take_while(|(x, y)| x == y).count(), he.iter().zip(&hg).take_while(|(x, y)| x == y).count());
+            }
+        }
+    }
+    m.arena.check(&h)?;
+    if let Some(e) = eager { e.destroy(&h)?; }
+    dec.destroy(&h)?;
+    if gref.is_some() {
+        if bad > 0 { bail!("greedy check: {bad} failures"); }
+        println!("GREEDY CHECK PASS: {} prompts match the reference up to the first gap < 0.1, graph = eager", prompts.len());
+    }
+    Ok(())
+}
+
+fn median(v: &mut [f64]) -> f64 { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] }
+
+/// `xtx decode-bench <gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C]` (dense model):
+/// per run: the prefill (decode steps through the graph), then n greedy steps as graph replays back to back (GPU-event
+/// time), then n steps with a readback per token (wall time). Prints the medians.
+pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
+    use crate::core::engine::{Decode, Decoder};
+    let g = Gguf::open(path)?;
+    let hp = Hp::from_gguf(&g)?;
+    let mut prompt = crate::tokens_arg(a, "--prompt");
+    if let Some(f) = opt(a, "--tokens-file") { prompt = std::fs::read_to_string(f)?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?; }
+    if prompt.is_empty() {
+        let d: usize = opt(a, "--depth").map(|v| v.parse()).transpose()?.unwrap_or(128).max(1);
+        prompt = std::iter::once(128000.min(hp.n_vocab as i32 - 1)).chain((1..d).map(|i| (1000 + (i * 7919) % 30000) as i32)).collect();
+    }
+    if let Some(t) = prompt.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
+    let n: usize = opt(a, "--n").map(|v| v.parse()).transpose()?.unwrap_or(128).max(1);
+    let runs: usize = opt(a, "--runs").map(|v| v.parse()).transpose()?.unwrap_or(3).max(1);
+    let need = prompt.len() + 2 * n + 2;
+    let (h, m) = load_for(a, &g, &hp, need)?;
+    let mut dec = Decoder::new(&m, &h, !flag(a, "--no-graph"))?;
+    dec.warmup(&m, &h)?;
+    let seq: Vec<i32> = vec![0; need];
+    let (mut pp, mut ev, mut wall) = (vec![], vec![], vec![]);
+    let mut first_ids = vec![];
+    for r in 0..runs {
+        let t0 = std::time::Instant::now();
+        let first = prefill(&m, &h, &mut dec, &prompt)?;
+        pp.push(prompt.len() as f64 / t0.elapsed().as_secs_f64());
+        let mut l = prompt.len() + 1;
+        // back to back: the token stays on the device, no host work between the replays
+        let ms = h.timed(|| { for i in 0..n { dec.step(&m, &h, &seq[..l + i])?; } Ok(()) })?;
+        l += n;
+        ev.push(ms as f64 / n as f64);
+        let t1 = std::time::Instant::now();
+        let mut ids = vec![first];
+        for i in 0..n {
+            dec.step(&m, &h, &seq[..l + i])?;
+            h.stream_sync()?;
+            ids.push(m.host_tok());
+        }
+        wall.push(t1.elapsed().as_secs_f64() * 1e3 / n as f64);
+        if r == 0 { first_ids = ids; }
+    }
+    m.arena.check(&h)?;
+    dec.destroy(&h)?;
+    let (mp, me, mw) = (median(&mut pp), median(&mut ev), median(&mut wall));
+    println!("dense decode-bench: prompt {} tokens, n {n}, {runs} runs, ctx {}", prompt.len(), m.ctx);
+    println!("prefill (decode steps, stage 2a): median {mp:.1} tok/s");
+    println!("decode {n} tokens (graph replay back to back): median {me:.3} ms/token GPU-event -> {:.1} tok/s", 1e3 / me);
+    println!("decode {n} tokens (readback per token): median {mw:.3} ms/token wall -> {:.1} tok/s", 1e3 / mw);
+    println!("first tokens of run 1: {:?}", &first_ids[..first_ids.len().min(8)]);
+    Ok(())
+}
