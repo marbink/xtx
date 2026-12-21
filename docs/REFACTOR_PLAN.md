@@ -1,7 +1,7 @@
 # xtx refactor plan: model abstraction without a performance loss
 
 Status: P0 to P4 merged; P5 (kernel tree) merged, GPU gate passed; P6 stage 1 (no GPU) on branch `p6-dense`, design in
-section 10. The sections
+section 10. Muse-Glimmer stage 1 (no GPU) on branch `muse`, design in section 11. The sections
 below are the original plan; the checkboxes in section 4.2 show what is done. Base of the plan: `5d959ea` (2026-12-19).
 
 ---
@@ -1278,4 +1278,206 @@ What is not verified in stage 1: the GPU kernels and their speed; that the core 
 (the `default_cfg` row for Q8_0 at K 2048 is the generic fall-back); that the Qwen3.6 output parser returns Llama text
 unchanged in every case (tested only in stage 3); the exact `strftime_now` behaviour of llama.cpp for the date (time zone);
 the continuation rule for an assistant message with leading white space; Muse-Glimmer's GGUF metadata keys and tensor
-names (no file on disk), so the per-layer options are an assumption from its model card.
+names (no file on disk), so the per-layer options are an assumption from its model card. Section 11 replaces this
+assumption with the facts of the GGUF file.
+
+## 11. Muse-Glimmer design
+
+Status (branch `muse`, from `p6-dense`, 2026-12-21): stage 1 (no GPU) done: the GPT-4o pre-tokenizer, the `muse-glimmer`
+hyper-parameters, tensor map and weight plan (a second registry entry of the dense family), the chat format. No GPU step
+was run. This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
+context, the core changes, the kernels and tests, and the stage 2 order.
+
+### 11.1 The GGUF file
+
+File: `Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf` (unsloth), 13124419872 bytes, GGUF v3, 731 tensors, tensor data
+13111281664 bytes (12.21 GiB). The header was read without numpy and with the xtx reader (`xtx dense-check`, Tier 0
+`muse_model_description`, `tests/ref/muse_model.json`).
+
+| Item | GGUF value | Model card |
+|---|---|---|
+| `general.architecture` | `muse-glimmer` (`general.size_label` 28B) | same |
+| layers, hidden size, FFN size | 52, 6656, 19968 (SwiGLU: `ffn_gate`, `ffn_up`, `ffn_down`) | same |
+| heads | 32 query heads, 2 KV heads (GQA 16:1), `key_length` = `value_length` = 128 | same |
+| layer pattern | `attention.sliding_window_pattern`: 52 booleans, `true true true false` repeated: 39 window layers, 13 global layers (3, 7, ..., 51); `attention.sliding_window` 2048 | same |
+| RoPE | `rope.freq_base` 500000, no `rope.dimension_count` (128), no `rope_freqs`, no `freq_base_swa`. llama.cpp sets `rope_pattern = is_swa`: RoPE only on the window layers; the global layers have **no position encoding** (NoPE). RoPE type "norm" (adjacent pairs) | "theta 500000 on local layers only": correct, global = NoPE |
+| norms | RMSNorm eps 1e-5; **also**: an RMSNorm of the embeddings (no weight), QK-norm (`attn_q_norm`, `attn_k_norm`, [128], the Q weight holds the `qk_scale_factor`), post-attention and post-FFN RMSNorms with eps 1e-8 (fixed in the llama.cpp graph) | not on the card |
+| gated attention | a separate tensor `attn_gate` [6656, 4096] from the attention input (after `attn_norm`); `out = attn * sigmoid(gate)` per element, before `attn_output` | "gated attention" |
+| LM head | `output.weight` (not tied), then `logits *= logit_scale` (0.19611613 = 1/sqrt(26)), then `20 * tanh(logits / 20)` (`final_logit_softcapping` 20) | not on the card |
+| vocabulary | 202048 (`gpt2` BPE, 439802 merges, 2048 control tokens from 200000), `tokenizer.ggml.pre` = `inkling2`, BOS 200000 `<|begin_of_text|>` (`add_bos_token` true), EOS 200001 `<|end_of_text|>`, EOT 200008 `<|eot|>`, `<|eom|>` 200007, pad 200018 | "202048 BPE" |
+| context | `context_length` 1048576 | "1M+" |
+| sampling defaults | `general.sampling.temp` 1.0, `top_k` 64, `top_p` 0.95 | not on the card |
+| chat template | 17034 characters: recipients (`to=self`, `to=commentary`, `to=user`, `to=<tool>`), `<|start|>`, `<|message|>`, `<|eom|>` / `<|eot|>`, ATEM tool calls, `reasoning_effort` low/medium/high/xhigh -> "Reasoning strength: 8/32/256/512" (default xhigh) | "reasoning_effort" |
+| vision | no vision tensor in this file (the projector is a separate file, not on disk). Nothing to skip | vision encoder |
+| imatrix | `imatrix_g15.gguf`, 417 entries, 200 chunks | - |
+
+Tensor types (count, GiB): Q4_K 214 (5.59), IQ3_S 120 (5.03), IQ3_XXS 52 (0.81), IQ2_S 16 (0.63), Q5_K 16 (0.15), F32
+313 (0.005). Per layer: `attn_q`, `attn_k`, `attn_v` Q4_K (Q5_K in layers 32 to 35); `attn_gate` IQ3_XXS (IQ3_S in 32
+to 35 and 44 to 47); `attn_output` IQ3_S, Q4_K, or Q5_K (36 to 39); `ffn_gate` / `ffn_up` IQ2_S (0 to 3, 12 to 15),
+IQ3_XXS (16 to 19), Q4_K (36 to 47), else IQ3_S; `ffn_down` IQ3_S or Q4_K. `token_embd` and `output` Q4_K (721 MiB each).
+
+### 11.2 llama.cpp support: there is an oracle
+
+Both local trees know the architecture: `LLAMA_SRC` (the reference build tree, `src/models/muse-glimmer.cpp`, the binaries in
+`LLAMA_BIN`) and llama.cpp upstream master `0a06981` (image `llama-upstream:master-0a069810e`, used by
+`tools/llama_chat_oracle_up.sh`). The graphs are the same (only API differences). One difference: upstream sets
+`ignore_merges` for `inkling2`, the older `LLAMA_SRC` does not. xtx follows upstream (the tokenizer fixtures come from it).
+The upstream chat code has a Muse-Glimmer handler (`common/parsers/muse-glimmer.cpp`, PEG parser of the recipients).
+
+So the validation of stage 2 is as for Llama: teacher-forced logits of the llama.cpp CPU build (`-ngl 0`). The full model
+on the CPU needs about 13 GB of RAM: the host has 16 GB with swap pressure, so that run needs a free host (no other big
+process) and must be started by the owner. Mitigations: (1) short sequences (273 tokens) with `--no-mmap` off (mmap reads
+pages on demand), one run at a time; (2) if the host cannot hold it, the internal checks of 11.10 (graph = eager, batched
+prefill against decode steps, window ring against a full recompute) and a layer-by-layer check: llama.cpp `GGML_SCHED`
+eval callback dumps of layers 0 to 3 (one window cycle) on a truncated copy of the GGUF (4 layers + embeddings + head,
+about 1.7 GB, made by a gguf-py script) against `dense-forward` with `--layers 4`.
+
+### 11.3 The forward pass (llama.cpp `llama_model_muse_glimmer::graph`)
+
+```
+x = rmsnorm(embed(tok), eps)                              # no weight
+per layer l:
+  h  = rmsnorm(x, eps) * attn_norm
+  q, k, v = Wq h, Wk h, Wv h ;  g = Wgate h               # g: [32 * 128]
+  q = rmsnorm_head(q, eps) * q_norm ; k = rmsnorm_head(k, eps) * k_norm      # per head of 128
+  if window layer: q, k = rope_norm(q, k, pos, base 500000)                   # global layer: no RoPE
+  a  = softmax(q k^T / sqrt(128) + mask) v                # window layer: keys pos-2047 ..= pos
+  a  = a * sigmoid(g)
+  x  = x + rmsnorm(Wo a, 1e-8) * post_attention_norm
+  h  = rmsnorm(x, eps) * ffn_norm
+  x  = x + rmsnorm(Wdown (silu(Wgate_ffn h) * Wup h), 1e-8) * post_ffw_norm
+logits = 20 * tanh(logit_scale * (Wout (rmsnorm(x, eps) * output_norm)) / 20)
+```
+
+### 11.4 New against the Llama dense model, and where it goes
+
+| Item | Llama 3.2 1B | Muse-Glimmer | Where |
+|---|---|---|---|
+| registry | entry `llama` | second entry `muse-glimmer`, family `dense` (`dense::MUSE_ENTRY`) | done |
+| graph options | none | `hparams::Variant::Muse(MuseHp { logit_scale, softcap, post_norm_eps })`; Llama is `Variant::Llama`, so no Llama code path changes | done |
+| per-layer options | same in all layers | `LayerHp { window, rope }`; window 2048 on 39 layers | done |
+| extra tensors | - | `attn_q_norm`, `attn_k_norm`, `attn_gate`, `post_attention_norm`, `post_ffw_norm`, `output` required | done (tensor map, plan) |
+| embedding | Q8_0, `dn_embed_q8_0` | Q4_K: new `dn_embed_q4_k` (row dequantisation from the device token id) | stage 2 |
+| norms | `dn_rmsnorm` | the same kernel: embedding norm with a ones vector (x * 1.0 is exact), QK-norm = `dn_rmsnorm` over 32 + 2 rows of 128 in place, post norms with eps 1e-8 | stage 2 (no new kernel) |
+| RoPE | all layers | `dn_rope_kv_d128` with `n_rot` = 128 on window layers and 0 on global layers (the kernel then only stores K and V: c = 1, s = 0 is exact) | stage 2 (exists) |
+| attention, decode | `dn_attn_dec_d64_g4` | `dn_attn_dec_d128_g16` (exists, Tier 1 tested, not wired), window argument 2048 | stage 2 |
+| attention gate | - | `dn_attn_merge_d128_gate` (exists) for decode; a new `dn_attn_merge_pre_d128_gate` (TOK, f16 out) for prefill | stage 2 |
+| attention, prefill | `dn_attn_pre_d64_g4` | `dn_attn_pre_d128_g16` (exists), window argument | stage 2 |
+| KV | one contiguous range per layer | per-layer `kv_ctx`: global = ctx, window = ring of `window + ub` slots (11.7) | stage 2 |
+| LM head | GEMV, argmax | GEMV (202048 rows, K 6656), then `dn_softcap` (scale and tanh, f32 in place) for the logits that leave the GPU and for the sampler; argmax on the raw GEMV output gives the same token (both steps are increasing) but a tie after the tanh saturation can differ: the sampler and the KL dumps use the capped logits | stage 2 (new small kernel) |
+| tokenizer | `llama-bpe` | `inkling2` = GPT-4o regex (`Pre::Gpt4o`), BOS added, EOG 200001 and 200008 | done (core C9) |
+| chat | Llama 3 | `muse_chat.rs` (recipients, reasoning strength); output parser not written | done (render); parser stage 3 |
+| sampler | n 128256 | n 202048; defaults temp 1.0, top-k 64, top-p 0.95 from `general.sampling.*` | stage 3 |
+
+### 11.5 Quantisation coverage
+
+| Type | Tensors | Decode GEMV (`gemv_<t>`, `gemvfu`) | Prefill GEMM plain / SwiGLU | GEMM fast-dequant (`_fd`) / pipelined (`_pl`) | Dequant |
+|---|---|---|---|---|---|
+| Q4_K | 214 | yes (+ `x4` wide) | yes | yes | yes |
+| IQ3_S | 120 | yes (+ `x2`, `x4`) | yes | yes | yes |
+| IQ3_XXS | 52 | yes (+ `x2`, `x4`) | yes | yes | yes |
+| IQ2_S | 16 | yes (+ `x2`, `x4`) | yes | **no** (plain only: slower prefill of layers 0 to 3 and 12 to 15) | yes |
+| Q5_K | 16 | **no** | **no** | **no** | **no** |
+
+Gap: Q5_K (q, k, v of layers 32 to 35; o of layers 36 to 39). Plan: a `T_Q5_K` trait in `kernels/lib/qtypes.h` (Q4_K
+plus the high bit plane `qh[32]`) added to `XTX_FOR_TYPES` and to `QUANT_TYPES` (core addition C10). The new kernels add
+code to the `gemv`, `gemm` and `dequant` objects: the code hash of every existing kernel must stay the same
+(`kernel_resources.py check --code`; a new kernel is "added", not "changed"). Correctness: Tier 0 CPU reference (gguf-py
+dequantisation in `tests/ref/quant_fixtures.json`, `tools/gen_quant_fixtures.py` with a Q5_K block set) and Tier 1 GPU
+parity. A fall-back that needs no kernel: dequantise the 16 matrices to F16 at load (`gemvf_f16`, +0.28 GiB, slower);
+not recommended. Other types (IQ4_XS, Q6_K, IQ2_XXS) are not used by this file; IQ4_XS and Q6_K have kernels, IQ2_XXS has none.
+
+### 11.6 VRAM and context budget (24 GiB card)
+
+KV per token (f16 K and V, 2 KV heads x 128): 1 KiB per layer. Global layers: 13 KiB per token. Window layers: a ring
+of `2048 + ub` slots: 97.5 MiB at ub 512 (156 MiB at ub 2048), independent of the context.
+
+| Part | MiB |
+|---|---|
+| weights (plan, 256-byte aligned) | 12504 (of which `token_embd` 721, `output` 721) |
+| window KV (ub 512) | 98 |
+| activations, prefill ub 512 (x, norms, q/k/v/gate, FFN 2 x 41 MB f32, attention partials, q8 activations, logits) | about 300 |
+| HIP context, code objects, margin | 512 |
+| sum without the global KV | about 13400 |
+
+With the budget of the live service (23800 MiB usable) about 10400 MiB remain for the global KV: 10400 MiB / 13 KiB =
+about 819k tokens. Practical maximum with f16 KV: **786432 tokens (768k)**. Examples: 128k = 1.6 GiB (total about 14.7
+GiB), 256k = 3.25 GiB (16.4 GiB), 512k = 6.5 GiB (19.6 GiB). The full trained context (1048576) needs 13 GiB of f16 KV
+and does **not** fit; with q8_0 K and V (1.0625 bytes per value, a later step: template and rotations of C7) it needs
+6.9 GiB and fits (total about 20.8 GiB). Keeping `token_embd` in host memory (the embedding reads one row per token)
+frees 721 MiB (+55k tokens). The model and the Qwen4 service cannot be on the GPU at the same time.
+
+Speed bound (not measured): a decode step reads about 11.5 GiB of weights (all but `token_embd`); at 800 to 850 GB/s that
+is 14 to 15 ms, so about 65 to 70 tok/s at a short depth before attention cost.
+
+### 11.7 KV layout per layer
+
+K and V each `[n_kv = 2][kv_ctx][128]` f16, slot `pos % kv_ctx` (the layout of 10.6). Global layer: `kv_ctx = ctx`.
+Window layer: `kv_ctx = window + ub` (rounded up to 256), not `window`: a batched prefill chunk of `ub` tokens stores all
+its keys before the attention, and the first query of the chunk still needs the key at `pos - 2047`; this is the size
+llama.cpp uses (`n_swa + n_ubatch`). Decode: `win = 2048` in `dn_attn_dec` (the kernel already reads `p0 = pos - win +
+1`). Snapshots and the prefix cache: a window layer can give a prefix of `pos` tokens only while `pos <= kv_ctx`; after
+that a snapshot stores the whole ring of the 39 window layers (98 MiB) plus the global prefix, and a prefix reuse at a
+position `p < pos - kv_ctx + window` is not possible (the ring lost those keys): the server must then recompute from 0
+or from a saved ring (stage 3 decides; llama.cpp has the same limit with `swa_full` off).
+
+### 11.8 Core changes (each in its own commit, Qwen4 and Llama bit-exact)
+
+| # | Change | Status |
+|---|---|---|
+| C9 | tokenizer: `Pre::Gpt4o` (`inkling2`), `<|eot|>` in the end-of-generation texts | done (`06e488b`): 59 texts equal llama.cpp upstream; Qwen4 and Llama fixtures unchanged |
+| C10 | Q5_K: `QType::kname`, `QUANT_TYPES`, `T_Q5_K` in `qtypes.h` and the GEMV / GEMM / dequant kernels | stage 2 (code hashes of existing kernels identical; Tier 1) |
+| C11 | an optional "keep on host" placement of the embedding table (a plan flag) | optional, later |
+| C12 | GGUF dims without trailing 1s in the core reader | optional: the dense module trims them now (`hparams::dims`) |
+
+### 11.9 Kernels and tests (stage 2)
+
+New kernels in `kernels/models/dense/dense.hip` (no Qwen4 object changes): `dn_embed_q4_k`; `dn_attn_merge_pre_d128_gate`
+(TOK, gate, f16 out); `dn_softcap` (y = c * tanh(s * x / c)). Existing and to be wired: `dn_rope_kv_d128`,
+`dn_attn_dec_d128_g16`, `dn_attn_merge_d128_gate`, `dn_attn_pre_d128_g16`, `dn_rmsnorm`, `dn_rmsnorm_h`, `dn_swiglu`,
+`dn_add`. Core: Q5_K kernels (C10).
+
+Tests: Tier 0 Q5_K dequant fixture; Tier 1 `gpu_dense_embed_q4_k`, `gpu_dense_softcap`, `gpu_dense_attn_decode` and
+`gpu_dense_attn_prefill` at d128/g16 with window 2048 and a ring (`kv_ctx = window + ub`, positions up to 3 x kv_ctx)
+against the CPU attention with the window mask, the gated prefill merge, the Q5_K GEMV/GEMM parity; Tier 0 layout test of
+`Bind` (engine addresses = plan) for the muse plan.
+
+### 11.10 Validation without and with the oracle
+
+1. KL of the teacher-forced logits against the llama.cpp CPU build (`tools/llama_ref.sh`, the token ids of xtx's
+   tokenizer, 273 tokens, last 64 positions): KL mean < 0.01, top-1 >= 98 % (the Llama rule of 10.10). Needs the full
+   model in host RAM (11.2).
+2. Internal checks (no oracle): graph = eager (bit-identical logits); batched prefill against decode steps (KL < 0.002);
+   window ring: the logits at position 3000 with `kv_ctx = window + ub` equal those with `kv_ctx = ctx` (no ring), bit for
+   bit in decode (the same keys are read in the same order); a global layer has no RoPE: shifting all positions changes
+   no logit of a 4-layer test with only global layers (a property test on the kernel level).
+3. Tokenizer and template: done in stage 1 against the upstream oracle (vocabulary only).
+
+### 11.11 Stage 2 order and GPU checks
+
+| Step | Work | GPU check (one script per step, `out/muse_s2_stepN.sh`, the pattern of `out/p6s2_step*.sh`) |
+|---|---|---|
+| 2.1 | C10 Q5_K kernels (core) | Tier 1 Q5_K parity; Qwen4 code hashes identical (no GPU); Qwen4 G1 (identity `8567fea1`, trace) |
+| 2.2 | `dn_embed_q4_k`, `dn_softcap`, `dn_attn_merge_pre_d128_gate` | Tier 1 of the new kernels and of d128/g16 attention with window and ring |
+| 2.3 | `DenseModel` for the variant: buffers, per-layer `kv_ctx`, `Bind` roles, eager forward, `dense-forward` | layout dump = plan (`8edfff4c9406fbb6`); KL against the llama.cpp CPU logits (11.10 item 1) or the internal checks |
+| 2.4 | graph decode, `generate`, `decode-bench` | graph = eager; greedy text against the llama.cpp greedy reference; tok/s at depth 4k, 32k |
+| 2.5 | batched prefill (ub 512) with the ring | KL against 2.4 < 0.002; ring check (11.10 item 2); prefill tok/s |
+| 2.6 | tool profile `muse` and references (C5) | `ident_gate`, `trace_gate capture`, `kl_gate capture`, `perf_gate --write-baseline` with `--profile muse` |
+| 2.7 | Qwen4 G1 | identity `8567fea1`, trace identical |
+
+Each GPU script: stop only when the owner allows it (the `qwen4` service uses the GPU), `tools/gpu_wait.sh`, a timeout
+on every process, small sizes first (ctx 4096), a check of free VRAM against the plan (12.2 GiB + KV) before the load.
+
+### 11.12 Risks and unknowns
+
+- The llama.cpp CPU reference needs about 13 GB of RAM (11.2); without it the first KL check is internal only.
+- The prefill attention reads the whole history per query (10, open item): at 128k and more, the 13 global layers make
+  prefill slow. A tiled flash prefill (WMMA) is needed before long contexts are usable.
+- The decode attention at d128/g16 reads 2 KV heads with 16 query heads each; its speed at long depth is not measured.
+- The post norms with eps 1e-8 on f32 values: a row of zeros gives inf * 0 in llama.cpp too; not a practical risk.
+- The soft cap: llama.cpp computes `tanh` in f32 on the CPU and the GPU; `tanhf` of HIP can differ by 1 ulp (KL noise).
+- The template has `{% generation %}` blocks and `strftime_now`; the server renders "Current date" from the local time.
+- The output parser of the recipients (`to=self` -> reasoning, `to=user` -> content, `to=<tool>` + ATEM -> tool call) is
+  not written; the core parser is not pluggable yet (10.12 item 1).
+- `<|start|>` and `<|message|>` are user-defined tokens in llama.cpp (always parsed, also with `parse_special` off);
+  xtx parses them only with `parse_special` (the chat path always uses it).
