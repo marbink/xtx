@@ -11,7 +11,6 @@ use crate::models::dense::weights::{layout_hash, plan};
 /// GGUF type ids of the synthetic files
 pub const Q8_0: u32 = 8;
 pub const F32: u32 = 0;
-pub const IQ2_XXS: u32 = 16; // a matrix type without kernels
 
 /// write a synthetic GGUF into d and open it
 pub fn open(w: GgufWriter, d: &TempDir) -> Gguf { w.write(&d.path("m.gguf")); Gguf::open(&d.s("m.gguf")).unwrap() }

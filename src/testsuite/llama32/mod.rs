@@ -6,7 +6,7 @@
 //! the rope_freqs tensor; the chat format (chat_t).
 mod chat_t;
 
-use super::dense::{engine_layout_hash, open, F32, IQ2_XXS, Q8_0};
+use super::dense::{engine_layout_hash, open, F32, Q8_0};
 use super::rope_t::{close, FACTORS_500K_D64, SCALE_F32};
 use super::util::{repo, GgufWriter, TempDir, KV};
 use crate::core::gguf::Gguf;
@@ -16,6 +16,8 @@ use crate::models::dense::hparams::Hp;
 use crate::models::dense::weights::{layout_hash, plan, ALIGN};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
+
+const IQ2_XXS: u32 = 16; // a matrix type without kernels
 
 /// the GGUF of the dense validation model (Llama-3.2-1B-Instruct Q8_0) used by the model-gated tests: $XTX_DENSE_MODEL or
 /// the dev container default; None (test skipped with a note) when absent

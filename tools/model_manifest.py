@@ -7,8 +7,9 @@ tools/model_lint.sh. No GPU, no container.
                                               the marker lines and blocks, the `lines` patterns. Changes files: use it in
                                               a temporary worktree only (model_remove_check.sh does).
   model_manifest.py scan NAME [--root DIR]    list the references to the model names in the tracked files of DIR:
-                                              FAIL = in code, WARN = in a source comment, INFO = in docs (*.md) and
-                                              data files. Exit 1 when a FAIL line is found.
+                                              FAIL = in code, WARN = in a source comment, INFO = in docs (*.md),
+                                              data files and tools/model_lint.allow entries. Exit 1 when a FAIL line
+                                              is found.
   model_manifest.py lint [--list]             the model-name check of model_lint.sh: for each manifest with `lint strict`,
                                               a line of a shared file that names the model must carry its marker (family
                                               files) or be in tools/model_lint.allow; core and generic kernel files may not
@@ -175,6 +176,7 @@ def code_part(f, line):
 
 def scan(m, root):
     rx = re.compile(m["names"])
+    allow = allow_entries(root)
     fail, warn, info = [], [], []
     for f in tracked(root):
         if f.startswith("manifests/"):
@@ -192,7 +194,10 @@ def scan(m, root):
                 info.append(row)
                 continue
             c = code_part(f, l)
-            (fail if c is not None and rx.search(c) else warn).append(row)
+            if c is not None and rx.search(c) and any(af == f and at in l for af, at in allow):
+                info.append(row + "  (allow-listed)")
+            else:
+                (fail if c is not None and rx.search(c) else warn).append(row)
     return fail, warn, info
 
 

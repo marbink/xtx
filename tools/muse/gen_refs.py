@@ -4,19 +4,19 @@ llama.cpp build ($LLAMA_BIN). Default: on the CPU (tools/llama_ref.sh passes no 
 removes NGL; the model needs about 13 GB of host RAM). LLAMA_REF_GPU=1: on the GPU with full offload (NGL=99, about 14
 GB of VRAM; only when nothing else uses the GPU: never at the same time as xtx).
 
-  tools/muse/gen_refs.py ids    out/muse_ref/kl/ids.txt: BOS + the tokens of the fixed text of tools/dense_gen_lib.py, made by
+  muse/gen_refs.py ids    out/muse_ref/kl/ids.txt: BOS + the tokens of the fixed text of tools/dense_gen_lib.py, made by
                           the xtx tokenizer (`xtx tokenize --add-bos`, checked against llama.cpp upstream in stage 1). Run it
                           where ./target/release/xtx runs (the dev container, no GPU needed). Writes the file only when it
                           is not there (the GPU run and the reference must use the same ids).
                           Also out/muse_ref/greedy_prompts.json: the prompts of the greedy reference (the chat prompt of
                           out/muse_ref/chat_ids.txt when it is there, and the raw prompts of tools/dense_gen_lib.py with
                           BOS), written once.
-  tools/muse/gen_refs.py greedy [--n 64]   the greedy reference: llama_ref.sh gen (the prompt in ubatches of 512, then N greedy
+  muse/gen_refs.py greedy [--n 64]   the greedy reference: llama_ref.sh gen (the prompt in ubatches of 512, then N greedy
                           tokens) per prompt of greedy_prompts.json -> tools/ref/muse/greedy_ref.json (the format of
-                          tools/ref/llama32/greedy_ref.json: prompt ids, greedy ids, the top-1 / top-2 gap of every step).
+                          tools/ref/<model>/greedy_ref.json: prompt ids, greedy ids, the top-1 / top-2 gap of every step).
                           Run on the host, as kl.
-  tools/muse/gen_refs.py tiny   a small first run: the first 3 KL ids (llama_ref.sh run) -> out/muse_ref/tiny/
-  tools/muse/gen_refs.py kl     the reference: llama_ref.sh run (one token per decode, n_ctx 512, f16 KV) over the ids; writes
+  muse/gen_refs.py tiny   a small first run: the first 3 KL ids (llama_ref.sh run) -> out/muse_ref/tiny/
+  muse/gen_refs.py kl     the reference: llama_ref.sh run (one token per decode, n_ctx 512, f16 KV) over the ids; writes
                           out/muse_ref/kl/logits.f32 (the last 64 positions, 64 x 202048 f32, about 52 MB; local, not in
                           git) and tools/ref/muse/kl_ref.json (per position the top-1 id and the top-5 (id, logit), the
                           mean next-token NLL). Run on the host from the repository root (needs out/llama_ref_probe).
