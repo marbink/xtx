@@ -151,9 +151,9 @@ fn registry_finds_the_dense_entry() {
     // muse-glimmer: a second entry of the dense family; `dense-check` is in both entries, so the model file selects one
     let m = lookup(reg, "muse-glimmer").unwrap();
     assert_eq!(m.family, "dense");
-    assert_eq!(m.commands.iter().map(|c| c.0).collect::<Vec<_>>(), ["dense-check", "dense-chat"]);
+    assert_eq!(m.commands.iter().map(|c| c.0).collect::<Vec<_>>(), ["dense-check", "dense-chat", "dense-forward"]);
     assert!(find_command(reg, "dense-check", None).is_err());
-    assert!(find_command(reg, "dense-forward", None).unwrap().is_some());
+    assert!(find_command(reg, "dense-forward", None).is_err());
 }
 
 /// the engine layout (models::dense::model::Bind, the addresses of the forward pass) made with fake block addresses
@@ -172,8 +172,37 @@ fn dense_engine_layout_equals_plan() {
     };
     same(&open(synth(|w| w, "", |_| None), &TempDir::new("dense-bind")));
     same(&open(synth(|w| w, "", |_| None).tensor("output.weight", &[64, 96], Q8_0, vec![0; 64 * 96 / 32 * 34]), &TempDir::new("dense-bind2")));
+    // muse-glimmer: QK-norm, gate and post-norm tensors in the layer blocks (synthetic; the real file is model-gated)
+    same(&open(synth_muse(|w| w, "", |_| None), &TempDir::new("muse-bind")));
+    if let Some(path) = super::tok_t::muse_model_path() { assert_eq!(same(&Gguf::open(&path).unwrap()), "8edfff4c9406fbb6"); }
     let Some(path) = dense_model_path() else { return };
     assert_eq!(same(&Gguf::open(&path).unwrap()), "e198ce1fd37219c4");
+}
+
+/// the KV slots per layer (docs/REFACTOR_PLAN.md 11.7): a window layer keeps a ring of window + ub slots rounded up to
+/// 256 (at most ctx); a global layer, or every layer without the ring, has ctx slots; and the device memory estimate of
+/// the Muse model at ctx 4096 (model-gated): the plan plus a small rest, below 14 GiB
+#[test]
+fn dense_kv_slots_and_memory_need() {
+    use crate::models::dense::model::{kv_slots, need_bytes};
+    assert_eq!(kv_slots(Some(2048), 4096, 0, true), 2048);
+    assert_eq!(kv_slots(Some(2048), 8192, 100, true), 2304);
+    assert_eq!(kv_slots(Some(2048), 8192, 512, true), 2560);
+    assert_eq!(kv_slots(Some(2048), 1000, 512, true), 1000);
+    assert_eq!(kv_slots(Some(2048), 8192, 512, false), 8192);
+    assert_eq!(kv_slots(None, 8192, 512, true), 8192);
+    let Some(path) = super::tok_t::muse_model_path() else { return };
+    let g = Gguf::open(&path).unwrap();
+    let hp = Hp::from_gguf(&g).unwrap();
+    crate::models::dense::model::DenseModel::supported(&g, &hp).unwrap();
+    let pb = plan(&g, &hp).unwrap().total_bytes();
+    let (n, nr) = (need_bytes(&hp, pb, 4096, 0, true), need_bytes(&hp, pb, 4096, 0, false));
+    // KV at ctx 4096: 13 global layers x 4096 + 39 window layers x 2048 slots, 1 KiB per slot (2 KV heads x 128 x f16, K and V)
+    let kv = (13 * 4096 + 39 * 2048) << 10;
+    assert!(n > pb + kv + (512 << 20) && n < pb + kv + (600 << 20), "need {} MiB, plan {} MiB", n >> 20, pb >> 20);
+    assert_eq!(nr - n, (39 * 2048) << 10);
+    assert!(n < 14 << 30, "{} MiB", n >> 20);
+    eprintln!("muse need at ctx 4096: {} MiB (plan {} MiB), without the ring {} MiB", n >> 20, pb >> 20, nr >> 20);
 }
 
 /// C4: the KV format default of the dense model is f16 / f16 (no option needed); a quantised type is refused
@@ -256,8 +285,9 @@ fn muse_hparams_check_and_plan_on_a_synthetic_file() {
     assert_eq!(p.blocks[4].mats.iter().map(|m| m.role).collect::<Vec<_>>(), ["lm_head"]);
     assert_eq!(p.blocks[5].mats.iter().map(|m| m.role).collect::<Vec<_>>(), ["token_embd"]);
     assert_eq!(p.lines(&g).iter().filter(|l| l.starts_with("C ")).count(), g.tensors.len());
-    // the forward pass is refused (stage 2), with no GPU
-    assert!(crate::models::dense::model::DenseModel::supported(&g, &hp).unwrap_err().to_string().contains("not written yet"));
+    // the forward pass is refused for this attention shape (head dim 16, group 4: no kernel instantiation), with no GPU
+    assert!(crate::models::dense::model::DenseModel::supported(&g, &hp).unwrap_err().to_string().contains("attention shape"), "{:?}",
+            crate::models::dense::model::DenseModel::supported(&g, &hp));
 }
 
 #[test]

@@ -86,15 +86,16 @@ fn layout_compare(g: &Gguf, hp: &Hp, p: &super::weights::Plan, w: &super::model:
     Ok(())
 }
 
-/// `xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]`
-/// (--ub U: the batched prefill in chunks of U tokens instead of the decode steps):
+/// `xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--no-ring] [--layout-out FILE]`
+/// (--ub U: the batched prefill in chunks of U tokens instead of the decode steps; --no-ring: the window layers get ctx
+/// KV slots instead of a ring, for the ring check of docs/REFACTOR_PLAN.md 11.10):
 /// without tokens: the engine layout with fake addresses against the plan (no GPU). With tokens: load (upload and upload
 /// check), the engine layout with the real addresses, then one eager decode step per token (teacher-forced) with the
 /// logits of the last N positions -> DIR/logits.f32 [N, vocab] (tools/kl_compare.py --vocab). The guard zones of all
 /// buffers are checked after the first step and at the end.
 pub fn forward(a: &[String], path: &str) -> Result<()> {
     use super::model::{kv_check, Bind, DenseModel};
-    if path.is_empty() { bail!("usage: xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]"); }
+    if path.is_empty() { bail!("usage: xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--no-ring] [--layout-out FILE]"); }
     kv_check(a)?;
     let g = Gguf::open(path)?;
     let hp = Hp::from_gguf(&g)?;
@@ -112,12 +113,16 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     }
     let ctx: usize = match opt(a, "--ctx") { Some(v) => v.parse()?, None => toks.len().div_ceil(256).max(1) * 256 };
     if toks.len() > ctx { bail!("{} tokens > ctx {ctx}", toks.len()); }
+    let ub: usize = opt(a, "--ub").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    let ring = !flag(a, "--no-ring");
+    // the checks without the GPU first (a refused model allocates nothing)
+    DenseModel::supported(&g, &hp)?;
     let h = crate::core::hip::Hip::new()?;
     let (free, _) = h.mem_info()?;
-    let need = plan(&g, &hp)?.total_bytes() + (512 << 20);
+    let need = super::model::need_bytes(&hp, plan(&g, &hp)?.total_bytes(), ctx, ub, ring);
+    println!("dense-forward: ctx {ctx}, ub {ub}, ring {ring}: about {} MiB of device memory needed, {} MiB free", need >> 20, free >> 20);
     if free < need { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, need >> 20); }
-    let ub: usize = opt(a, "--ub").map(|v| v.parse()).transpose()?.unwrap_or(0);
-    let m = DenseModel::load(&h, &g, &hp, ctx, ub)?;
+    let m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, ring)?;
     let bases: Vec<usize> = m.w.blocks.iter().map(|b| b.1).collect();
     layout_compare(&g, &hp, &m.plan, &Bind::new(&g, &hp, &m.plan, &bases)?, lay_out, "device addresses")?;
     m.arena.check(&h)?;
@@ -149,10 +154,14 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     m.arena.check(&h)?;
     println!("dense-forward: {} tokens in {:.2} s ({}), guard zones unchanged", toks.len(), t0.elapsed().as_secs_f64(),
              if ub > 0 { format!("batched prefill, ub {}", m.pre.as_ref().unwrap().ub) } else { "eager decode steps".into() });
+    // the text of the input and top-1 tokens when the tokenizer loads (a check by eye of the output)
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g).ok();
+    let txt = |id: usize| tk.as_ref().map(|t| format!(" {:?}", t.decode(&[id as i32]))).unwrap_or_default();
     for (i, l) in logits.iter().enumerate() {
         let (b1, v1) = l.iter().enumerate().fold((0, f32::NEG_INFINITY), |acc, (j, &v)| if v > acc.1 { (j, v) } else { acc });
         let z: f64 = l.iter().map(|&v| (v as f64 - v1 as f64).exp()).sum();
-        println!("pos {} id {} -> top1 {b1} (p {:.3})", from + i, toks[from + i], 1.0 / z);
+        let id = toks[from + i];
+        println!("pos {} id {id}{} -> top1 {b1}{} (logit {v1:.3}, p {:.3})", from + i, txt(id as usize), txt(b1), 1.0 / z);
     }
     if let Some(d) = opt(a, "--dump") {
         std::fs::create_dir_all(d)?;
@@ -224,10 +233,10 @@ fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core
     let ctx: usize = match opt(a, "--ctx") { Some(v) => v.parse()?, None => need.div_ceil(256).max(1) * 256 };
     if need > ctx { bail!("{need} positions needed > ctx {ctx}"); }
     let h = crate::core::hip::Hip::new()?;
-    let (free, _) = h.mem_info()?;
-    let est = super::weights::plan(g, hp)?.total_bytes() + (512 << 20);
-    if free < est { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, est >> 20); }
     let ub: usize = opt(a, "--ub").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    let (free, _) = h.mem_info()?;
+    let est = super::model::need_bytes(hp, super::weights::plan(g, hp)?.total_bytes(), ctx, ub, true);
+    if free < est { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, est >> 20); }
     let m = super::model::DenseModel::load(&h, g, hp, ctx, ub)?;
     Ok((h, m))
 }

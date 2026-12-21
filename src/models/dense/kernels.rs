@@ -15,11 +15,7 @@ type P = *mut c_void;
 
 pub struct DnKernels {
     _m: Module,
-    embed: Kernel,
-    // Muse kernels: the Tier 1 tests use them now, the Muse forward pass from stage 2.3 on
-    #[allow(dead_code)] embed_q4_k: Kernel,
-    #[allow(dead_code)] softcap: Kernel,
-    rmsnorm: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
+    embed: Kernel, embed_q4_k: Kernel, softcap: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
     rope: [Kernel; 2],
     dec: [Kernel; 2],
     merge: [Kernel; 2], merge_gate: Kernel,
@@ -80,13 +76,11 @@ impl DnKernels {
         if n % 32 != 0 { bail!("dn_embed_q8_0: n {n} is not a multiple of 32"); }
         h.run(&self.embed, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(w).ptr(tok).ptr(y).i32(n as i32).i32(n_vocab as i32))
     }
-    #[allow(dead_code)] // Muse forward pass (stage 2.3); Tier 1 tests
     /// rows tok[0..t) of the Q4_K table w ([n_vocab][n], n % 256 == 0) -> y [t][n] f32
     pub fn embed_q4_k(&self, h: &Hip, w: P, tok: P, y: P, n: usize, n_vocab: usize, t: usize) -> Result<()> {
         if n % 256 != 0 { bail!("dn_embed_q4_k: n {n} is not a multiple of 256"); }
         h.run(&self.embed_q4_k, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(w).ptr(tok).ptr(y).i32(n as i32).i32(n_vocab as i32))
     }
-    #[allow(dead_code)] // Muse forward pass (stage 2.3); Tier 1 tests
     /// n logits: y = cap * tanh(x * scale / cap), or x * scale when cap is None (y may be x)
     pub fn softcap(&self, h: &Hip, x: P, y: P, n: usize, scale: f32, cap: Option<f32>) -> Result<()> {
         let c = cap.unwrap_or(0.0);

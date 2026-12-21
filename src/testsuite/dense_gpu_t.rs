@@ -284,6 +284,50 @@ fn gpu_dense_rope_kv_store() {
     }
 }
 
+/// a layer without RoPE (the Muse global layers: n_rot 0): Q is unchanged bit for bit, K and V are stored as f16 at slot
+/// pos % kv_ctx, the same values at every position (no position encoding); no other cache slot changes
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_rope_nope() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(71);
+    let (d, nh, nkv, kv_ctx) = (128usize, 32usize, 2usize, 64usize);
+    let (qs, ks) = (nh * d, nkv * d);
+    let q: Vec<f32> = (0..qs).map(|_| r.f32() * 2.0).collect();
+    let kx: Vec<f32> = (0..ks).map(|_| r.f32() * 2.0).collect();
+    let vx: Vec<f32> = (0..ks).map(|_| r.f32() * 2.0).collect();
+    for pos in [0usize, 1, 63, 64, 1000, 100000] {
+        let cache = nkv * kv_ctx * d * 2;
+        let (dq, dk, dv, dpos) = (g.up(&fb(&q)), g.up(&fb(&kx)), g.up(&fb(&vx)), g.up(&ib(&[pos as i32])));
+        let (kc, vc) = (g.buf(cache), g.buf(cache));
+        let a = RopeArgs { q: dq.p(), q_stride: qs, k: dk.p(), v: dv.p(), kv_stride: ks, kc: kc.p(), vc: vc.p(), kv_ctx, pos: dpos.p(), ff: null(),
+                           theta_scale: crate::core::rope::theta_scale(500000.0, d), n_rot: 0, n_head: nh, n_kv: nkv, t: 1 };
+        k.rope_kv(&g.h, d, &a).unwrap();
+        let gq = g.f32s(&dq, "nope q");
+        assert!(gq.iter().zip(&q).all(|(a, b)| a.to_bits() == b.to_bits()), "nope pos {pos}: q changed");
+        let (gk, gv) = (g.get(&kc, "k cache"), g.get(&vc, "v cache"));
+        let slot = pos % kv_ctx;
+        for hk in 0..nkv {
+            for s in 0..kv_ctx {
+                for i in 0..d {
+                    let o = 2 * ((hk * kv_ctx + s) * d + i);
+                    let (hk16, hv16) = (u16::from_le_bytes([gk[o], gk[o + 1]]), u16::from_le_bytes([gv[o], gv[o + 1]]));
+                    if s == slot {
+                        assert_eq!(hk16, f32_to_f16(kx[hk * d + i]), "nope pos {pos} kv head {hk} dim {i}: K");
+                        assert_eq!(hv16, f32_to_f16(vx[hk * d + i]), "nope pos {pos} kv head {hk} dim {i}: V");
+                    } else {
+                        assert!(gk[o] == SENT && gk[o + 1] == SENT && gv[o] == SENT && gv[o + 1] == SENT, "nope pos {pos}: slot {s} written");
+                    }
+                }
+            }
+        }
+        for b in [dq, dk, dv, dpos, kc, vc] { g.free(b); }
+    }
+    eprintln!("dn_rope_kv_d128 n_rot 0: q unchanged, K and V = f16 of the input at 6 positions (no position dependence)");
+}
+
 #[test]
 #[ignore = "GPU"]
 fn gpu_dense_swiglu_add() {

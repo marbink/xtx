@@ -1284,8 +1284,12 @@ assumption with the facts of the GGUF file.
 ## 11. Muse-Glimmer design
 
 Status (branch `muse`, from `p6-dense`, 2026-12-21): stage 1 (no GPU) done: the GPT-4o pre-tokenizer, the `muse-glimmer`
-hyper-parameters, tensor map and weight plan (a second registry entry of the dense family), the chat format. No GPU step
-was run. This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
+hyper-parameters, tensor map and weight plan (a second registry entry of the dense family), the chat format. Stage 2:
+steps 2.1 and 2.2 done (Q5_K kernels C10, the new dense kernels; Tier 1 passed on the GPU). Step 2.3 written: the eager
+decode step `DenseModel::record_muse`, the per-layer KV slots (`kv_slots`: a ring of `window + ub` slots, rounded up to
+256, for the window layers), the device memory check before the load (`need_bytes`), `dense-forward` for
+`muse-glimmer` (with `--no-ring` for the ring check), the GPU script `out/muse_s2_step3.sh` and the CPU reference
+`tools/gen_muse_refs.py` (script `out/muse_s2_ref.sh`, quiet host). This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
 context, the core changes, the kernels and tests, and the stage 2 order.
 
 ### 11.1 The GGUF file

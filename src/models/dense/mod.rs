@@ -28,8 +28,9 @@ pub static ENTRY: ModelEntry = ModelEntry {
     serve: serve::serve_entry,
 };
 /// The registry entry of Muse-Glimmer (arch `muse-glimmer`): the same family module, the graph options in
-/// `hparams::Variant::Muse`. Stage 1 (no GPU): `dense-check` and `dense-chat` (models/dense/muse_chat.rs); the forward pass and `xtx serve` come in stage 2
-/// (docs/REFACTOR_PLAN.md section 11).
+/// `hparams::Variant::Muse`. Stage 1 (no GPU): `dense-check` and `dense-chat` (models/dense/muse_chat.rs). Stage 2.3:
+/// `dense-forward` (eager decode steps, model::DenseModel::record_muse); generate, the batched prefill and `xtx serve`
+/// come later (docs/REFACTOR_PLAN.md section 11).
 pub static MUSE_ENTRY: ModelEntry = ModelEntry {
     arch: "muse-glimmer",
     family: "dense",
@@ -37,11 +38,14 @@ pub static MUSE_ENTRY: ModelEntry = ModelEntry {
     commands: &[
         ("dense-check", |a| cmd::check(a, crate::positional(a).get(2).copied().unwrap_or(""))),
         ("dense-chat", |a| cmd::chat(a, crate::positional(a).get(2).copied().unwrap_or(""))),
+        ("dense-forward", |a| cmd::forward(a, crate::positional(a).get(2).copied().unwrap_or(""))),
     ],
     serve: |_, _| anyhow::bail!("muse-glimmer: xtx serve is not written yet (docs/REFACTOR_PLAN.md section 11)"),
 };
 const MUSE_USAGE: &str = "  xtx dense-check <muse-glimmer gguf> [--layout]   (muse-glimmer: hparams, tensor map, weight plan)
-  xtx dense-chat <muse-glimmer gguf> (--body B.json | --cases F.json)   (Muse-Glimmer chat format: prompt text and tokens)";
+  xtx dense-chat <muse-glimmer gguf> (--body B.json | --cases F.json)   (Muse-Glimmer chat format: prompt text and tokens)
+  xtx dense-forward <muse-glimmer gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--no-ring] [--layout-out FILE]
+                  (eager teacher-forced decode steps; without tokens: engine layout vs plan, no GPU)";
 const USAGE: &str = "  xtx dense-check <gguf> [--layout]                 (dense / llama: hparams, tensor map, weight plan; --layout prints the layout lines)
   xtx dense-chat <gguf> (--body B.json | --cases F.json)   (Llama 3 chat format: prompt tokens of a request body; per body of a list: text, tokens)
   xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]
