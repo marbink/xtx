@@ -176,12 +176,14 @@ pub struct DenseModel {
     pub pre: Option<Pre>, gm: Option<Gemm>,
 }
 
-/// the KV format of a dense model is f16 / f16 (design C4): a different explicit --kv-type / -ctk / -ctv is refused
+/// the KV format of a dense model (C4): the model default is K f16 + V f16; another type is refused (--kv-rot has no
+/// effect on an f16 cache, as for every model)
 pub fn kv_check(a: &[String]) -> Result<()> {
-    for o in ["--kv-type", "-ctk", "-ctv"] {
-        if let Some(v) = crate::opt(a, o) { if v != "f16" { bail!("dense model: {o} {v} is not supported (the dense kernels use an f16 K and V cache)"); } }
+    // the model default of the KV format (C4): K f16, V f16, no rotation; the dense kernels support only this format
+    let f = crate::core::prefill::KvFmt::from_args_def(a, false, false)?;
+    if f.tag() != "hh" || f.krot || f.vrot {
+        bail!("dense model: KV cache {} is not supported (the dense kernels use an f16 K and V cache; the default of this model)", f.describe());
     }
-    if crate::opt(a, "--kv-rot") == Some("on") { bail!("dense model: --kv-rot on is not supported"); }
     Ok(())
 }
 
@@ -426,6 +428,9 @@ impl DenseModel {
 impl crate::core::engine::Model for DenseModel {
     fn graphs_ok(&self) -> bool { true }
 }
+// no draft head: the speculative part of the server traits is the core stub (C6)
+crate::no_spec!(DenseModel);
+
 impl crate::core::engine::Decode for DenseModel {
     const VARIANTS: usize = 1;
     fn step_plan(&self) -> crate::core::engine::StepPlan { crate::core::engine::StepPlan { a: 0, hook: None } }

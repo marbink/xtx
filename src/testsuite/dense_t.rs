@@ -167,3 +167,19 @@ fn dense_engine_layout_equals_plan() {
     let Some(path) = dense_model_path() else { return };
     assert_eq!(same(&Gguf::open(&path).unwrap()), "e198ce1fd37219c4");
 }
+
+/// C4: the KV format default of the dense model is f16 / f16 (no option needed); a quantised type is refused
+#[test]
+fn dense_kv_format_default() {
+    use crate::models::dense::model::kv_check;
+    let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    assert!(kv_check(&a(&["xtx", "generate", "m.gguf"])).is_ok());
+    assert!(kv_check(&a(&["xtx", "generate", "m.gguf", "--kv-type", "f16"])).is_ok());
+    assert!(kv_check(&a(&["xtx", "generate", "m.gguf", "-ctk", "f16", "-ctv", "f16", "--kv-rot", "on"])).is_ok());
+    for bad in [&["-ctv", "q8_0"][..], &["--kv-type", "q8_0"], &["-ctk", "q8_0"], &["-ctv", "q4_0"]] {
+        let mut v = a(&["xtx", "generate", "m.gguf"]);
+        v.extend(a(bad));
+        let e = kv_check(&v).unwrap_err().to_string();
+        assert!(e.contains("not supported"), "{bad:?}: {e}");
+    }
+}

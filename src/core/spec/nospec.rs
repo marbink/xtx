@@ -10,11 +10,9 @@ use crate::core::serve::engine::ServeSpec;
 use anyhow::{bail, Result};
 
 /// the round driver type of a model without speculative decoding: construction fails, so no value of it exists
-#[allow(dead_code)] // until the first model without speculative decoding uses no_spec! (next commit)
 pub struct NoSpec;
 
 /// the draft-count cost model of a model without speculative decoding (never read)
-#[allow(dead_code)]
 pub const NO_SPEC_COST: crate::core::spec::ndpol::CostModel =
     crate::core::spec::ndpol::CostModel { c0: 1.0, c1_full: 0.0, c1_compact: 0.0, cpos: 0.0, prior: 0.0, min: 0, min_from: 0 };
 
