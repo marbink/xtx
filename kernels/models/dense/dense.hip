@@ -46,7 +46,13 @@ extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_h(const float * __r
     for (int i = threadIdx.x; i < n; i += 256) s += xr[i] * xr[i];
     s = block_sum<256>(s, red);
     const float sc = 1.0f / sqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) yr[i] = __float2half((xr[i] * sc) * w[i]);
+    for (int i = threadIdx.x; i < n; i += 256) {
+        float r = (xr[i] * sc) * w[i];
+        // the f32 value of dn_rmsnorm, then one f16 rounding: without the barrier the compiler fuses the product and the
+        // conversion into v_fma_mixlo_f16 (one rounding to f16, which differs from f16(dn_rmsnorm) by 1 ulp at times)
+        asm volatile("" : "+v"(r));
+        yr[i] = __float2half(r);
+    }
 }
 
 // RoPE "norm" on Q (in place) and K, and the store of K and V (f16) at slot pos % kv_ctx of the layer cache
