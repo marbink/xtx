@@ -74,14 +74,15 @@ fn layout_compare(g: &Gguf, hp: &Hp, p: &super::weights::Plan, w: &super::model:
     Ok(())
 }
 
-/// `xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--layout-out FILE]`:
+/// `xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]`
+/// (--ub U: the batched prefill in chunks of U tokens instead of the decode steps):
 /// without tokens: the engine layout with fake addresses against the plan (no GPU). With tokens: load (upload and upload
 /// check), the engine layout with the real addresses, then one eager decode step per token (teacher-forced) with the
 /// logits of the last N positions -> DIR/logits.f32 [N, vocab] (tools/kl_compare.py --vocab). The guard zones of all
 /// buffers are checked after the first step and at the end.
 pub fn forward(a: &[String], path: &str) -> Result<()> {
     use super::model::{kv_check, Bind, DenseModel};
-    if path.is_empty() { bail!("usage: xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--layout-out FILE]"); }
+    if path.is_empty() { bail!("usage: xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]"); }
     kv_check(a)?;
     let g = Gguf::open(path)?;
     let hp = Hp::from_gguf(&g)?;
@@ -103,7 +104,8 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     let (free, _) = h.mem_info()?;
     let need = plan(&g, &hp)?.total_bytes() + (512 << 20);
     if free < need { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, need >> 20); }
-    let m = DenseModel::load(&h, &g, &hp, ctx)?;
+    let ub: usize = opt(a, "--ub").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    let m = DenseModel::load(&h, &g, &hp, ctx, ub)?;
     let bases: Vec<usize> = m.w.blocks.iter().map(|b| b.1).collect();
     layout_compare(&g, &hp, &m.plan, &Bind::new(&g, &hp, &m.plan, &bases)?, lay_out, "device addresses")?;
     m.arena.check(&h)?;
@@ -111,7 +113,16 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     let from = toks.len() - last;
     let mut logits: Vec<Vec<f32>> = vec![];
     let t0 = std::time::Instant::now();
-    for (i, &t) in toks.iter().enumerate() {
+    if ub > 0 {
+        let mut bad: Option<String> = None;
+        m.prefill(&h, &toks, from, |i, l| {
+            if bad.is_none() { if let Some(j) = l.iter().position(|v| !v.is_finite()) { bad = Some(format!("position {i}: logit {j} is {}", l[j])); } }
+            logits.push(l.to_vec());
+            Ok(())
+        })?;
+        if let Some(b) = bad { bail!("{b}"); }
+    }
+    for (i, &t) in toks.iter().enumerate().filter(|_| ub == 0) {
         m.put_token(&h, t)?;
         m.put_pos(&h, i)?;
         m.record(&h)?;
@@ -124,7 +135,8 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
         }
     }
     m.arena.check(&h)?;
-    println!("dense-forward: {} tokens in {:.2} s (eager decode steps), guard zones unchanged", toks.len(), t0.elapsed().as_secs_f64());
+    println!("dense-forward: {} tokens in {:.2} s ({}), guard zones unchanged", toks.len(), t0.elapsed().as_secs_f64(),
+             if ub > 0 { format!("batched prefill, ub {}", m.pre.as_ref().unwrap().ub) } else { "eager decode steps".into() });
     for (i, l) in logits.iter().enumerate() {
         let (b1, v1) = l.iter().enumerate().fold((0, f32::NEG_INFINITY), |acc, (j, &v)| if v > acc.1 { (j, v) } else { acc });
         let z: f64 = l.iter().map(|&v| (v as f64 - v1 as f64).exp()).sum();
@@ -139,10 +151,11 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     Ok(())
 }
 
-/// stage 2a prefill: one decode step per prompt token through the Decoder (graph replay); returns the first generated
-/// token. The device position starts at 0 and the argmax of each step advances it.
+/// the prompt: the batched prefill when the model has its buffers (--ub U), else (stage 2a) one decode step per prompt
+/// token through the Decoder (graph replay); returns the first generated token. The device position starts at 0 and the argmax of each step advances it.
 fn prefill(m: &super::model::DenseModel, h: &crate::core::hip::Hip, dec: &mut crate::core::engine::Decoder, toks: &[i32]) -> Result<i32> {
     use crate::core::engine::Decode;
+    if m.pre.is_some() { return m.prefill(h, toks, toks.len(), |_, _| Ok(())); }
     m.set_pos(h, 0)?;
     for i in 0..toks.len() {
         m.set_token(h, toks[i])?;
@@ -163,7 +176,8 @@ fn gen_one(m: &super::model::DenseModel, h: &crate::core::hip::Hip, dec: &mut cr
     let t0 = std::time::Instant::now();
     let first = prefill(m, h, dec, toks)?;
     let pf = t0.elapsed().as_secs_f64();
-    if let Some(v) = hashes.as_deref_mut() { v.push(lhash(&m.logits(h)?)); }
+    // (the batched prefill writes its logits to its own buffer: the decode logits are compared from the first step on)
+    if m.pre.is_none() { if let Some(v) = hashes.as_deref_mut() { v.push(lhash(&m.logits(h)?)); } }
     let mut seq = toks.to_vec();
     let mut out = vec![first];
     seq.push(first);
@@ -189,7 +203,8 @@ fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core
     let (free, _) = h.mem_info()?;
     let est = super::weights::plan(g, hp)?.total_bytes() + (512 << 20);
     if free < est { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, est >> 20); }
-    let m = super::model::DenseModel::load(&h, g, hp, ctx)?;
+    let ub: usize = opt(a, "--ub").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    let m = super::model::DenseModel::load(&h, g, hp, ctx, ub)?;
     Ok((h, m))
 }
 
@@ -252,7 +267,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
         println!("== {name}: {} prompt tokens", toks.len());
         println!("generated ids: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
         println!("generated text: {:?}", tk.decode(&out));
-        println!("prefill: {} tokens in {pf:.3} s = {:.1} tok/s (decode steps, includes the first token)", toks.len(), toks.len() as f64 / pf);
+        println!("prefill: {} tokens in {pf:.3} s = {:.1} tok/s ({}, includes the first token)", toks.len(), toks.len() as f64 / pf, if m.pre.is_some() { "batched" } else { "decode steps" });
         println!("decode: {} tokens after the first in {tg:.3} s = {:.1} tok/s ({})", out.len() - 1, (out.len() - 1) as f64 / tg.max(1e-9),
                  if graphs { "graph replay, readback per token" } else { "eager" });
         if let Some((rid, gaps)) = r {
@@ -329,7 +344,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     dec.destroy(&h)?;
     let (mp, me, mw) = (median(&mut pp), median(&mut ev), median(&mut wall));
     println!("dense decode-bench: prompt {} tokens, n {n}, {runs} runs, ctx {}", prompt.len(), m.ctx);
-    println!("prefill (decode steps, stage 2a): median {mp:.1} tok/s");
+    println!("prefill ({}): median {mp:.1} tok/s", if m.pre.is_some() { "batched, stage 2b" } else { "decode steps, stage 2a" });
     println!("decode {n} tokens (graph replay back to back): median {me:.3} ms/token GPU-event -> {:.1} tok/s", 1e3 / me);
     println!("decode {n} tokens (readback per token): median {mw:.3} ms/token wall -> {:.1} tok/s", 1e3 / mw);
     println!("first tokens of run 1: {:?}", &first_ids[..first_ids.len().min(8)]);

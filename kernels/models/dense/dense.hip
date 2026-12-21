@@ -37,6 +37,18 @@ extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm(const float * x, co
     for (int i = threadIdx.x; i < n; i += 256) yr[i] = (xr[i] * sc) * w[i];
 }
 
+// dn_rmsnorm with an f16 output (the input of the prefill GEMMs): one workgroup per row, y16 row stride n
+extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_h(const float * __restrict__ x, const float * __restrict__ w, __half * __restrict__ y, int n, float eps) {
+    __shared__ float red[32];
+    const float * xr = x + (size_t) blockIdx.x * n;
+    __half * yr = y + (size_t) blockIdx.x * n;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += 256) s += xr[i] * xr[i];
+    s = block_sum<256>(s, red);
+    const float sc = 1.0f / sqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += 256) yr[i] = __float2half((xr[i] * sc) * w[i]);
+}
+
 // RoPE "norm" on Q (in place) and K, and the store of K and V (f16) at slot pos % kv_ctx of the layer cache
 // kc / vc ([n_kv][kv_ctx][D]). grid (n_head + n_kv, T), block D / 2 (one rotation pair per thread). Token t has the
 // position pos_p[0] + t and its rows at q + t * q_stride, k / v + t * kv_stride. Pairs i >= n_rot / 2 are not rotated.
@@ -103,3 +115,14 @@ extern "C" __global__ void __launch_bounds__(D) dn_attn_merge_d##D##SUF(const fl
 DN_MERGE(64, false, )
 DN_MERGE(128, false, )
 DN_MERGE(128, true, _gate)
+
+// prefill attention (causal, T query tokens from the device position; grid (n_kv, NS, T), block 256) and its merge with an
+// f16 output (grid (n_head, T), block D): the input of the O GEMM
+#define DN_ATTN_PRE(D, G) \
+extern "C" __global__ void __launch_bounds__(dn::ATT_NT) dn_attn_pre_d##D##_g##G(const float * q, int q_stride, const __half * kc, const __half * vc, \
+        int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml) { \
+    dn::attn_dec<D, G, true>(q, kc, vc, kv_ctx, win, pos_p, scale, op, ml, q_stride); } \
+extern "C" __global__ void __launch_bounds__(D) dn_attn_merge_pre_d##D(const float * op, const float * ml, __half * out, int ns) { \
+    dn::attn_merge<D, false, true, __half>(op, ml, nullptr, out, ns); }
+DN_ATTN_PRE(64, 4)
+DN_ATTN_PRE(128, 16)

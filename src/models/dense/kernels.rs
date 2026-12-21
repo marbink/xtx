@@ -15,10 +15,11 @@ type P = *mut c_void;
 
 pub struct DnKernels {
     _m: Module,
-    embed: Kernel, rmsnorm: Kernel, swiglu: Kernel, add: Kernel,
+    embed: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
     rope: [Kernel; 2],
     dec: [Kernel; 2],
     merge: [Kernel; 2], merge_gate: Kernel,
+    pre: [Kernel; 2], merge_pre: [Kernel; 2],
 }
 
 /// arguments of dn_rope_kv_d{D}: T tokens from the position in `pos` (device int)
@@ -60,10 +61,11 @@ impl DnKernels {
         let m = h.load_module(&std::fs::read("kernels/dense.hsaco").context("kernels/dense.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
         Ok(DnKernels {
-            embed: k("dn_embed_q8_0")?, rmsnorm: k("dn_rmsnorm")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
+            embed: k("dn_embed_q8_0")?, rmsnorm: k("dn_rmsnorm")?, rmsnorm_h: k("dn_rmsnorm_h")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
             rope: [k("dn_rope_kv_d64")?, k("dn_rope_kv_d128")?],
             dec: [k("dn_attn_dec_d64_g4")?, k("dn_attn_dec_d128_g16")?],
             merge: [k("dn_attn_merge_d64")?, k("dn_attn_merge_d128")?], merge_gate: k("dn_attn_merge_d128_gate")?,
+            pre: [k("dn_attn_pre_d64_g4")?, k("dn_attn_pre_d128_g16")?], merge_pre: [k("dn_attn_merge_pre_d64")?, k("dn_attn_merge_pre_d128")?],
             _m: m,
         })
     }
@@ -76,6 +78,10 @@ impl DnKernels {
     /// `rows` rows of n values: y = rmsnorm(x) * w (y may be x)
     pub fn rmsnorm(&self, h: &Hip, x: P, w: P, y: P, n: usize, rows: usize, eps: f32) -> Result<()> {
         h.run(&self.rmsnorm, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y).i32(n as i32).i64(fbits(eps)))
+    }
+    /// rmsnorm with an f16 output y16 [rows][n]
+    pub fn rmsnorm_h(&self, h: &Hip, x: P, w: P, y16: P, n: usize, rows: usize, eps: f32) -> Result<()> {
+        h.run(&self.rmsnorm_h, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y16).i32(n as i32).i64(fbits(eps)))
     }
     pub fn swiglu(&self, h: &Hip, g: P, u: P, y: P, n: usize) -> Result<()> {
         h.run(&self.swiglu, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(g).ptr(u).ptr(y).i32(n as i32))
@@ -99,5 +105,15 @@ impl DnKernels {
             .i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml))?;
         let m = if a.gate.is_null() { &self.merge[i] } else if i == 1 { &self.merge_gate } else { bail!("dn_attn_merge: no gated instantiation for head dim {d}") };
         h.run(m, ((a.n_kv * g) as u32, 1, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
+    }
+    /// prefill attention of t tokens (causal, from the device position): q rows at a.q + z * q_stride, output f16
+    /// [t][n_head][d] at a.out; partials a.op [t][n_head][ns][d], a.ml [t][n_head][ns][2]; no gate
+    pub fn attn_pre(&self, h: &Hip, d: usize, g: usize, a: &AttnArgs, q_stride: usize, t: usize) -> Result<()> {
+        let i = shape_idx(d, Some(g))?;
+        if a.ns == 0 || t == 0 { bail!("dn_attn_pre: {} splits, {t} tokens", a.ns); }
+        if !a.gate.is_null() { bail!("dn_attn_pre: no gated instantiation"); }
+        h.run(&self.pre[i], (a.n_kv as u32, a.ns as u32, t as u32), ATT_NT, &mut Args::new().ptr(a.q).i32(q_stride as i32).ptr(a.kc).ptr(a.vc)
+            .i32(a.kv_ctx as i32).i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml))?;
+        h.run(&self.merge_pre[i], ((a.n_kv * g) as u32, t as u32, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.out).i32(a.ns as i32))
     }
 }

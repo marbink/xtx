@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include "lib/wave.h"
+#include <type_traits>
 
 namespace dn {
 
@@ -20,16 +21,25 @@ constexpr int ATT_NT = 256;   // threads of the decode workgroup
 // One workgroup per (KV head, split). The G query heads of the KV head share the K and V reads.
 // q: [n_head][D] f32 (after RoPE); scale: 1 / sqrt(D); win: window in tokens (0 = global); pos_p[0]: position of the
 // current token (the tokens 0..pos are visible, the last `win` of them for a window layer).
-template <int D, int G>
+// TOK (prefill, causal): grid.z = T query tokens, token z at position pos_p[0] + z with its q row at q + z * q_stride and
+// its partials after those of tokens 0..z ([T][n_head][NS] layout).
+template <int D, int G, bool TOK = false>
 __device__ __forceinline__ void attn_dec(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
-        int kv_ctx, int win, const int * __restrict__ pos_p, float scale, float * __restrict__ op, float * __restrict__ ml) {
+        int kv_ctx, int win, const int * __restrict__ pos_p, float scale, float * __restrict__ op, float * __restrict__ ml, int q_stride = 0) {
     constexpr int NT = ATT_NT, TILE = NT / G, OPT = G * D / NT;
     static_assert(NT % G == 0 && (G * D) % NT == 0 && D % 2 == 0, "attn_dec: shape");
     __shared__ float qs[G * D];
     __shared__ float sc[G * TILE];
     __shared__ float mrow[G], lrow[G], alpha[G];
     const int tid = threadIdx.x, h = blockIdx.x, s = blockIdx.y, NS = gridDim.y;
-    const int pos = pos_p[0];
+    int pos = pos_p[0];
+    if constexpr (TOK) {
+        const int z = blockIdx.z, nh = gridDim.x * G;
+        pos += z;
+        q += (size_t) z * q_stride;
+        op += (size_t) z * nh * NS * D;
+        ml += (size_t) z * nh * NS * 2;
+    }
     int p0 = win > 0 ? pos - win + 1 : 0;
     if (p0 < 0) p0 = 0;
     if (pos - p0 + 1 > kv_ctx) p0 = pos - kv_ctx + 1;   // never read a slot twice (a host error; no fault either way)
@@ -99,11 +109,19 @@ __device__ __forceinline__ void attn_dec(const float * __restrict__ q, const __h
 
 // Merge of the NS splits of one query head (grid n_head, block D): out[hq * D + d] = sum_s w_s op_s[d] / sum_s w_s l_s
 // with w_s = exp(m_s - max m). GATE: out *= sigmoid(gate[hq * D + d]) (gated attention, an element-wise gate).
-template <int D, bool GATE>
+// TOK: grid.y = T tokens (partials as attn_dec<TOK>), output row z at out + z * n_head * D; OUT: float or __half.
+template <int D, bool GATE, bool TOK = false, class OUT = float>
 __device__ __forceinline__ void attn_merge(const float * __restrict__ op, const float * __restrict__ ml, const float * __restrict__ gate,
-        float * __restrict__ out, int NS) {
+        OUT * __restrict__ out, int NS) {
     const int hq = blockIdx.x, d = threadIdx.x;
     if (d >= D) return;
+    if constexpr (TOK) {
+        const int z = blockIdx.y, nh = gridDim.x;
+        op += (size_t) z * nh * NS * D;
+        ml += (size_t) z * nh * NS * 2;
+        out += (size_t) z * nh * D;
+        if (GATE) gate += (size_t) z * nh * D;
+    }
     const float * m = ml + (size_t)hq * NS * 2;
     float M = -INFINITY;
     for (int s = 0; s < NS; ++s) M = fmaxf(M, m[2 * s]);
@@ -117,7 +135,8 @@ __device__ __forceinline__ void attn_merge(const float * __restrict__ op, const 
     }
     float r = den > 0.f ? num / den : 0.f;
     if constexpr (GATE) r *= sigm(gate[(size_t)hq * D + d]);
-    out[(size_t)hq * D + d] = r;
+    if constexpr (std::is_same<OUT, __half>::value) out[(size_t)hq * D + d] = __float2half(r);
+    else out[(size_t)hq * D + d] = r;
 }
 
 } // namespace dn

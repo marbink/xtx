@@ -8,6 +8,7 @@
 use super::hparams::Hp;
 use super::kernels::{AttnArgs, DnKernels, RopeArgs, ATTN_SHAPES};
 use super::weights::{plan, Plan};
+use crate::core::gemm::Gemm;
 use crate::core::gguf::{Gguf, QType};
 use crate::core::hip::{Args, DevBuf, Hip, Kernel, Module};
 use crate::core::quant::gemv::{GemvArgs, QKernels, Xq};
@@ -22,6 +23,10 @@ pub const GUARD: usize = 4096;
 pub const SENT: u8 = 0xA5;
 /// splits of the decode attention (one captured graph serves every position: the visible tokens are divided over them)
 pub const ATT_SPLITS: usize = 16;
+/// splits of the prefill attention (T * n_kv workgroups give the parallelism)
+pub const PRE_SPLITS: usize = 2;
+/// logits rows of one LM head GEMM in the batched prefill
+pub const LROWS: usize = 64;
 
 fn off(p: P, b: usize) -> P { unsafe { (p as *mut u8).add(b) as P } }
 fn null() -> P { std::ptr::null_mut() }
@@ -137,6 +142,16 @@ impl Bind {
     }
 }
 
+/// buffers of the batched prefill (stage 2b): ub tokens per chunk
+pub struct Pre {
+    pub ub: usize,
+    tokb: P, xb: P, xh: P, qkv: P, qkvw: usize, att16: P, tb: P, act16: P, op: P, ml: P, lg: P,
+    /// Q, K, V of every layer are one matrix in memory (one GEMM)
+    qkv_fused: bool,
+}
+
+fn mat_bytes(m: &Mat) -> usize { let (be, bb) = m.q.block(); m.rows * (m.k / be * bb) }
+
 /// the dense model on the device
 pub struct DenseModel {
     pub hp: Hp,
@@ -157,6 +172,8 @@ pub struct DenseModel {
     /// per layer: K and V cache
     kv: Vec<(P, P)>,
     scale: f32, ts: f32,
+    /// batched prefill (None: ub 0, prefill as decode steps only)
+    pub pre: Option<Pre>, gm: Option<Gemm>,
 }
 
 /// the KV format of a dense model is f16 / f16 (design C4): a different explicit --kv-type / -ctk / -ctv is refused
@@ -184,7 +201,8 @@ impl DenseModel {
     }
 
     /// allocate everything, upload the weights as the plan says and check the upload (first and last bytes of each copy)
-    pub fn load(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize) -> Result<Self> {
+    /// ub: tokens per chunk of the batched prefill (0: no batched prefill buffers)
+    pub fn load(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize, ub: usize) -> Result<Self> {
         Self::supported(g, hp)?;
         if ctx == 0 || ctx > hp.n_ctx_train { bail!("ctx {ctx}: 1 to {} (training context)", hp.n_ctx_train); }
         let p = plan(g, hp)?;
@@ -233,6 +251,29 @@ impl DenseModel {
             kv.push((kc, vc));
         }
         for (pp, n) in [(tok, 4), (pos, 4), (cnt, 64), (part, 2048)] { h.memset_ptr(pp, 0, n)?; }
+        let pre = if ub == 0 { None } else {
+            let ub = ub.min(ctx);
+            let l0 = &w.layers[0];
+            for (i, l) in w.layers.iter().enumerate() {
+                for m in [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down] {
+                    if !crate::core::prefill::GEMM_TYPES.contains(&m.q) || m.rows % 128 != 0 || m.k % 64 != 0 { bail!("batched prefill: layer {i}: matrix {:?} {}x{} has no GEMM", m.q, m.rows, m.k); }
+                }
+                if l.up.w as usize != l.gate.w as usize + mat_bytes(&l.gate) || l.up.q != l.gate.q { bail!("batched prefill: layer {i}: ffn_gate and ffn_up are not one matrix in memory (swiglu GEMM)"); }
+            }
+            if w.lm_head.rows % 128 != 0 || !crate::core::prefill::GEMM_TYPES.contains(&w.lm_head.q) { bail!("batched prefill: LM head has no GEMM"); }
+            let qkv_fused = w.layers.iter().all(|l| l.k.w as usize == l.q.w as usize + mat_bytes(&l.q) && l.v.w as usize == l.k.w as usize + mat_bytes(&l.k)
+                && l.q.q == l.k.q && l.k.q == l.v.q);
+            let qkvw = l0.q.rows + l0.k.rows + l0.v.rows;
+            let ns = PRE_SPLITS;
+            Some(Pre {
+                ub, qkvw, qkv_fused,
+                tokb: ar.alloc(h, ub * 4, "pre_tok")?, xb: ar.alloc(h, ub * e * 4, "pre_x")?, xh: ar.alloc(h, ub * e.max(qd) * 2, "pre_xh")?,
+                qkv: ar.alloc(h, ub * qkvw * 4, "pre_qkv")?, att16: ar.alloc(h, ub * qd * 2, "pre_att16")?, tb: ar.alloc(h, ub * e * 4, "pre_t")?,
+                act16: ar.alloc(h, ub * ff * 2, "pre_act16")?, op: ar.alloc(h, ub * hp.n_head * ns * hp.head_dim * 4, "pre_op")?,
+                ml: ar.alloc(h, ub * hp.n_head * ns * 2 * 4, "pre_ml")?, lg: ar.alloc(h, LROWS * hp.n_vocab * 4, "pre_logits")?,
+            })
+        };
+        let gm = if pre.is_some() { Some(Gemm::load(h)?) } else { None };
         let htok = h.host_alloc(64)?;
         unsafe { std::ptr::write_bytes(htok.ptr as *mut u8, 0, 64); }
         let sm = h.load_module(&std::fs::read("kernels/sample.hsaco").context("kernels/sample.hsaco (run ./build.sh)")?)?;
@@ -242,7 +283,7 @@ impl DenseModel {
             k: DnKernels::load(h)?, qk: QKernels::load(h)?, _sm: sm, argmax,
             x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv,
             scale: 1.0 / (hp.head_dim as f32).sqrt(), ts: theta_scale(hp.rope_base, hp.n_rot),
-            hp: hp.clone(), ctx, plan: p, arena: ar, w,
+            hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm,
         })
     }
 
@@ -290,6 +331,74 @@ impl DenseModel {
         let gr = n.div_ceil(1024).clamp(1, 256) as u32;
         h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(self.logits).i32(n as i32).ptr(self.tok).ptr(self.pos).ptr(self.part).ptr(self.cnt)
             .ptr(null()).ptr(null()).ptr(self.htok.ptr))
+    }
+
+    /// Batched prefill (stage 2b, eager) of `toks` at positions 0..len: chunks of ub tokens (embedding, per layer the
+    /// f16-input GEMMs, RoPE + KV store of the chunk, causal prefill attention, residual adds), then the final norm and the
+    /// LM head GEMM for the positions >= `from` (and always the last one). Afterwards the device holds the first generated
+    /// token (argmax of the last row) in `tok` / `htok` and the position len, as after the decode-step prefill.
+    /// `rows`: called with (position, logits) for each position >= from, in order.
+    pub fn prefill(&self, h: &Hip, toks: &[i32], from: usize, mut rows: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<i32> {
+        let (Some(pr), Some(gm)) = (&self.pre, &self.gm) else { bail!("batched prefill: the model was loaded with ub 0") };
+        let hp = &self.hp;
+        if toks.is_empty() || toks.len() > self.ctx { bail!("prefill of {} tokens (ctx {})", toks.len(), self.ctx); }
+        if let Some(t) = toks.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
+        let (e, d, ff, nv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab);
+        let nkv = hp.layers[0].n_head_kv;
+        let (g, qd, kd) = (hp.n_head / nkv, hp.n_head * d, nkv * d);
+        let from = from.min(toks.len() - 1);
+        let mut row = vec![0u8; nv * 4];
+        let mut p0 = 0;
+        for ch in toks.chunks(pr.ub) {
+            let t = ch.len();
+            h.sync()?;
+            h.h2d_ptr(pr.tokb, &ch.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            self.put_pos(h, p0)?;
+            self.k.embed_q8_0(h, self.w.embd.w, pr.tokb, pr.xb, e, nv, t)?;
+            for (l, lw) in self.w.layers.iter().enumerate() {
+                let (kc, vc) = self.kv[l];
+                self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?;
+                if pr.qkv_fused {
+                    gm.gemm(h, lw.q.q, lw.q.w, e, pr.qkvw, pr.xh, e, pr.qkv, pr.qkvw, t)?;
+                } else {
+                    for (m, o) in [(&lw.q, 0), (&lw.k, qd), (&lw.v, qd + kd)] { gm.gemm(h, m.q, m.w, e, m.rows, pr.xh, e, off(pr.qkv, o * 4), pr.qkvw, t)?; }
+                }
+                self.k.rope_kv(h, d, &RopeArgs { q: pr.qkv, q_stride: pr.qkvw, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), kv_stride: pr.qkvw,
+                    kc, vc, kv_ctx: self.ctx, pos: self.pos, ff: self.w.ff, theta_scale: self.ts, n_rot: hp.n_rot, n_head: hp.n_head, n_kv: nkv, t })?;
+                self.k.attn_pre(h, d, g, &AttnArgs { q: pr.qkv, kc, vc, kv_ctx: self.ctx, win: 0, pos: self.pos, scale: self.scale, op: pr.op, ml: pr.ml,
+                    ns: PRE_SPLITS, n_kv: nkv, gate: null(), out: pr.att16 }, pr.qkvw, t)?;
+                gm.gemm(h, lw.o.q, lw.o.w, qd, e, pr.att16, qd, pr.tb, e, t)?;
+                self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
+                self.k.rmsnorm_h(h, pr.xb, lw.ffn_norm, pr.xh, e, t, hp.eps)?;
+                gm.gemm_sw(h, lw.gate.q, lw.gate.w, e, 2 * ff, pr.xh, e, pr.act16, ff, t)?;
+                gm.gemm(h, lw.down.q, lw.down.w, ff, e, pr.act16, ff, pr.tb, e, t)?;
+                self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
+            }
+            // logits of the chunk's positions >= from, LROWS rows per LM head GEMM
+            let mut r0 = from.saturating_sub(p0).min(t);
+            while r0 < t {
+                let nr = (t - r0).min(LROWS);
+                self.k.rmsnorm_h(h, off(pr.xb, r0 * e * 4), self.w.out_norm, pr.xh, e, nr, hp.eps)?;
+                gm.gemm(h, self.w.lm_head.q, self.w.lm_head.w, e, self.w.lm_head.rows, pr.xh, e, pr.lg, nv, nr)?;
+                h.sync()?;
+                for i in 0..nr {
+                    h.d2h_ptr(&mut row, off(pr.lg, i * nv * 4))?;
+                    let v: Vec<f32> = row.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                    rows(p0 + r0 + i, &v)?;
+                }
+                if p0 + r0 + nr == toks.len() {
+                    // the first generated token: argmax of the last row; the argmax advances the position to len
+                    self.put_pos(h, toks.len() - 1)?;
+                    let gr = nv.div_ceil(1024).clamp(1, 256) as u32;
+                    h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(off(pr.lg, (nr - 1) * nv * 4)).i32(nv as i32).ptr(self.tok).ptr(self.pos)
+                        .ptr(self.part).ptr(self.cnt).ptr(null()).ptr(null()).ptr(self.htok.ptr))?;
+                }
+                r0 += nr;
+            }
+            p0 += t;
+        }
+        h.stream_sync()?;
+        Ok(unsafe { *(self.htok.ptr as *const i32) })
     }
 
     /// input token and position of the next step (synchronous host -> device copies)

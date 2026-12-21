@@ -26,8 +26,8 @@ pub static ENTRY: ModelEntry = ModelEntry {
 };
 const USAGE: &str = "  xtx dense-check <gguf> [--layout]                 (dense / llama: hparams, tensor map, weight plan; --layout prints the layout lines)
   xtx dense-chat <gguf> (--body B.json | --cases F.json)   (Llama 3 chat format: prompt tokens of a request body; per body of a list: text, tokens)
-  xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--layout-out FILE]
+  xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]
                   (eager teacher-forced decode steps, logits of the last N positions; without tokens: engine layout vs plan, no GPU)
-  xtx generate <gguf> (--tokens ids | --prompt-file F [--chat] | --greedy-ref FILE) [--n 64] [--ctx C] [--no-graph] [--ignore-eos]
+  xtx generate <gguf> (--tokens ids | --prompt-file F [--chat] | --greedy-ref FILE) [--n 64] [--ctx C] [--ub U] [--no-graph] [--ignore-eos]
                   (dense: greedy decode, hipGraph replay; --greedy-ref: reference check and graph = eager check)
-  xtx decode-bench <gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C]   (dense: prefill and decode tok/s)";
+  xtx decode-bench <gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C] [--ub U]   (dense: prefill and decode tok/s; --ub U: batched prefill)";

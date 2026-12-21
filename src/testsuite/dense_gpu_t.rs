@@ -28,6 +28,9 @@ const TOL_SWIGLU: f64 = 2e-6;
 /// decode attention vs f64, relative to sum_j p_j |V_j| / sum_j p_j: f32 sums of up to 4096 terms (bound n * 2^-24 = 2.4e-4
 /// for one split of 4096 tokens; the measured errors are far smaller) [5.9e-7]
 const TOL_ATTN: f64 = 6e-6;
+/// f16 output of the prefill attention: one f16 rounding (at most 2^-11 = 4.9e-4 relative) on top of the f32 error; relative to
+/// |v| + 0.01 * mean p |V| (no 10x margin is possible over a rounding bound)
+const TOL_F16: f64 = 6e-4;
 
 const GUARD: usize = 64 << 10;
 const SENT: u8 = 0xA5;
@@ -309,5 +312,71 @@ fn gpu_dense_attn_decode() {
             }
         }
         g.free(dk); g.free(dv);
+    }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_rmsnorm_h() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(66);
+    let (n, rows, eps) = (2048usize, 5usize, 1e-5f32);
+    let x: Vec<f32> = (0..n * rows).map(|_| r.f32() * 3.0).collect();
+    let w: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * r.f32()).collect();
+    let (dx, dw, dy, dy16) = (g.up(&fb(&x)), g.up(&fb(&w)), g.buf(n * rows * 4), g.buf(n * rows * 2));
+    k.rmsnorm(&g.h, dx.p(), dw.p(), dy.p(), n, rows, eps).unwrap();
+    k.rmsnorm_h(&g.h, dx.p(), dw.p(), dy16.p(), n, rows, eps).unwrap();
+    let y = g.f32s(&dy, "dn_rmsnorm");
+    let y16 = g.get(&dy16, "dn_rmsnorm_h");
+    for i in 0..n * rows {
+        let h = u16::from_le_bytes([y16[2 * i], y16[2 * i + 1]]);
+        assert_eq!(h, f32_to_f16(y[i]), "rmsnorm_h element {i}: {:#06x} vs f16 of the f32 kernel {:#06x}", h, f32_to_f16(y[i]));
+    }
+    eprintln!("dn_rmsnorm_h n={n} rows={rows}: equal to f16(dn_rmsnorm) for every element");
+    for b in [dx, dw, dy, dy16] { g.free(b); }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_attn_prefill() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(67);
+    let nkv = 2usize;
+    // (head dim, group, KV slots, first position, tokens, splits)
+    for &(d, gq, kv_ctx, pos0, t, ns) in &[(64usize, 4usize, 64usize, 0usize, 5usize, 1usize), (64, 4, 1024, 0, 37, 2), (64, 4, 1024, 300, 70, 3),
+                                           (128, 16, 512, 0, 9, 2), (128, 16, 512, 200, 33, 1)] {
+        let nh = nkv * gq;
+        let qs = nh * d + 3 * nkv * d; // the q row stride of the fused QKV output
+        let kc: Vec<u16> = (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect();
+        let vc: Vec<u16> = (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect();
+        let q: Vec<f32> = (0..t * qs).map(|_| r.f32() * 2.0).collect();
+        assert!(pos0 + t <= kv_ctx, "case error: positions beyond the KV slots");
+        let scale = 1.0 / (d as f32).sqrt();
+        let (dk, dv, dq, dpos) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos0 as i32])));
+        let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 2));
+        let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win: 0, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: null(), out: out.p() };
+        k.attn_pre(&g.h, d, gq, &a, qs, t).unwrap();
+        let got = g.get(&out, "prefill attention out");
+        g.get(&op, "prefill attention partials"); g.get(&ml, "prefill attention m / l");
+        let mut worst = 0f64;
+        for z in 0..t {
+            for hq in 0..nh {
+                let want = cpu_attn(&q[z * qs + hq * d..z * qs + (hq + 1) * d], scale, &kc, &vc, hq / gq, kv_ctx, d, 0, pos0 + z);
+                for i in 0..d {
+                    let o = (z * nh + hq) * d + i;
+                    let gv = f16_to_f32(u16::from_le_bytes([got[2 * o], got[2 * o + 1]])) as f64;
+                    let (v, mag) = want[i];
+                    let e = (gv - v).abs() / (v.abs() + mag * 0.01).max(1e-6);
+                    worst = worst.max(e);
+                    assert!(e <= TOL_F16, "attn_pre d={d} g={gq} pos {} head {hq} dim {i}: gpu {gv} cpu {v} rel {e:.2e}", pos0 + z);
+                }
+            }
+        }
+        eprintln!("dn_attn_pre_d{d}_g{gq} pos {pos0}..{} splits {ns}: worst rel (f16 out) {worst:.1e}", pos0 + t - 1);
+        for b in [dk, dv, dq, dpos, op, ml, out] { g.free(b); }
     }
 }
