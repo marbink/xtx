@@ -25,6 +25,42 @@ extern "C" __global__ void __launch_bounds__(256) dn_embed_q8_0(const uint8_t * 
     y[(size_t) t * n + i] = v;
 }
 
+// token ids tok[0..T) -> rows of a Q4_K [n_vocab][n] table (n % 256 == 0), dequantised to y[T][n] (f32); an id out of
+// range gives a row of zeros. Block layout of ggml block_q4_K: d @0, dmin @2, scales[12] @4, qs[128] @16; element i of a
+// block is sub-block c = i / 32 (pair j = c / 2, low nibble for c even, high for c odd) at qs[32 j + i % 32]. Value =
+// (d * sc_c) * q - (dmin * m_c), each product and the difference rounded to f32 (no fused multiply-add), as ggml's
+// dequantize_row_q4_K and the CPU reference of the tests.
+extern "C" __global__ void __launch_bounds__(256) dn_embed_q4_k(const uint8_t * __restrict__ w, const int * __restrict__ tok,
+        float * __restrict__ y, int n, int n_vocab) {
+    const int t = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int id = tok[t];
+    float v = 0.f;
+    if ((unsigned) id < (unsigned) n_vocab) {
+        const uint8_t * b = w + ((size_t) id * (n / 256) + i / 256) * 144;
+        const int c = (i & 255) >> 5, l = i & 31, j = c >> 1;
+        const uint8_t * s = b + 4;
+        int sc, m;
+        if (c < 4) { sc = s[c] & 63; m = s[c + 4] & 63; }
+        else { sc = (s[c + 4] & 0xF) | ((s[c - 4] >> 6) << 4); m = (s[c + 4] >> 4) | ((s[c] >> 6) << 4); }
+        const int q = (b[16 + 32 * j + l] >> (4 * (c & 1))) & 0xF;
+        const float d1 = __fmul_rn(__half2float(*(const __half *) b), (float) sc);
+        const float m1 = __fmul_rn(__half2float(*(const __half *)(b + 2)), (float) m);
+        v = __fsub_rn(__fmul_rn(d1, (float) q), m1);
+    }
+    y[(size_t) t * n + i] = v;
+}
+
+// LM head scale and soft cap (n values, y may be x), in the order of llama.cpp (ggml_scale, ggml_scale by 1 / c,
+// ggml_tanh, ggml_scale by c): y = c * tanh((x * s) * inv_c), with inv_c = 1 / c rounded to f32 on the host; c = 0:
+// y = x * s (no cap)
+extern "C" __global__ void __launch_bounds__(256) dn_softcap(const float * x, float * y, int n, float s, float inv_c, float c) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const float a = __fmul_rn(x[i], s);
+    y[i] = c == 0.f ? a : __fmul_rn(tanhf(__fmul_rn(a, inv_c)), c);
+}
+
 // one workgroup per row (grid.x = rows): y = (x * 1/sqrt(mean(x^2) + eps)) * w; y may be x
 extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm(const float * x, const float * __restrict__ w, float * y, int n, float eps) {
     __shared__ float red[32];
@@ -132,3 +168,6 @@ extern "C" __global__ void __launch_bounds__(D) dn_attn_merge_pre_d##D(const flo
     dn::attn_merge<D, false, true, __half>(op, ml, nullptr, out, ns); }
 DN_ATTN_PRE(64, 4)
 DN_ATTN_PRE(128, 16)
+// the prefill merge with the element-wise sigmoid gate (gate [T][n_head][D] f32, contiguous): out = f16(r * sigmoid(gate))
+extern "C" __global__ void __launch_bounds__(128) dn_attn_merge_pre_d128_gate(const float * op, const float * ml, const float * gate, __half * out, int ns) {
+    dn::attn_merge<128, true, true, __half>(op, ml, gate, out, ns); }

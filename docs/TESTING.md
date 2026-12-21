@@ -76,7 +76,7 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 |---|---|---|
 | GGUF read, all value types, alignment, bad files, split files, PLE shard | `gguf_t.rs` | files written by the test |
 | Model description (hyperparameters, expected tensor map, PLE rows) | `gguf_t.rs` | `tests/ref/qwen4_model.json` |
-| Dequantization reference for 13 quant types | `quant_t.rs`, `qref.rs` | gguf-py output in `tests/ref/quant_fixtures.json` |
+| Dequantization reference for 14 quant types (Q5_K since C10) | `quant_t.rs`, `qref.rs` | gguf-py output in `tests/ref/quant_fixtures.json` |
 | Tokenizer (synthetic vocabulary, real vocabulary) | `tok_t.rs` | llama.cpp token ids in `tests/ref/tokenizer_cases.json` |
 | Chat template (22 requests, 3 errors) | `chat_t.rs` | llama.cpp output in `tests/ref/chat4_cases.json` |
 | Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS; real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `tok_t.rs` | llama.cpp token ids in `tests/ref/llama32_tokenizer_cases.json` |
@@ -126,6 +126,9 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 | `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 6e-6 relative to the mean of p \|V\| | 5.9e-7 |
 | `gpu_dense_rmsnorm_h` | dense: RMSNorm with an f16 output (input of the prefill GEMMs) | bit-exact against f16 of `dn_rmsnorm` | bit-exact |
 | `gpu_dense_attn_prefill` | dense: causal prefill attention of T tokens and merge with f16 output, head dim 64 / group 4 and 128 / group 16, start positions 0 to 300, 1 to 3 splits | 6e-4 relative (one f16 rounding is at most 4.9e-4) | 4.8e-4 |
+| `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | not measured yet |
+| `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | not measured yet |
+| `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding) | not measured yet |
 
 The dense tests (`src/testsuite/dense_gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
 caches with the sentinel and check that a launch writes only its own slots. Run them alone with

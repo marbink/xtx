@@ -31,6 +31,9 @@ const TOL_ATTN: f64 = 6e-6;
 /// f16 output of the prefill attention: one f16 rounding (at most 2^-11 = 4.9e-4 relative) on top of the f32 error; relative to
 /// |v| + 0.01 * mean p |V| (no 10x margin is possible over a rounding bound)
 const TOL_F16: f64 = 6e-4;
+/// LM head soft cap vs f64 tanh of the same f32 argument, relative to max(|y|, 1e-3 cap): tanhf (a few ulp) and one
+/// product [not measured yet]
+const TOL_SOFTCAP: f64 = 2e-6;
 
 const GUARD: usize = 64 << 10;
 const SENT: u8 = 0xA5;
@@ -96,6 +99,72 @@ fn gpu_dense_embed_q8_0() {
         eprintln!("dn_embed_q8_0 n={n} vocab={n_vocab}: {} rows bit-exact (2 ids out of range -> zeros)", toks.len());
         for b in [w, dt, y] { g.free(b); }
     }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_embed_q4_k() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(68);
+    for (n, n_vocab) in [(256usize, 7usize), (6656, 9)] {
+        let raw = qref::random_blocks(QType::Q4K, n_vocab * n / 256, &mut r);
+        let table = qref::dequant(QType::Q4K, &raw);
+        let toks = [0i32, n_vocab as i32 - 1, 3, 3, n_vocab as i32, -1, i32::MAX]; // the last three are out of range: rows of zeros
+        let (w, dt, y) = (g.up(&raw), g.up(&ib(&toks)), g.buf(toks.len() * n * 4));
+        k.embed_q4_k(&g.h, w.p(), dt.p(), y.p(), n, n_vocab, toks.len()).unwrap();
+        let got = g.f32s(&y, "dn_embed_q4_k");
+        for (t, &id) in toks.iter().enumerate() {
+            for i in 0..n {
+                let want = if (0..n_vocab as i32).contains(&id) { table[id as usize * n + i] } else { 0.0 };
+                assert!(got[t * n + i].to_bits() == want.to_bits(), "embed q4_k n={n} token {t} (id {id}) element {i}: gpu {} cpu {want}", got[t * n + i]);
+            }
+        }
+        eprintln!("dn_embed_q4_k n={n} vocab={n_vocab}: {} rows bit-exact (3 ids out of range -> zeros)", toks.len());
+        for b in [w, dt, y] { g.free(b); }
+    }
+    assert!(k.embed_q4_k(&g.h, null(), null(), null(), 6656 + 32, 1, 1).is_err(), "n not a multiple of 256 must be refused");
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_softcap() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(69);
+    let s = 0.19611613f32;
+    for n in [37usize, 202048] {
+        // logits of all sizes: small, around the cap, far in the saturation (|x s| up to 400)
+        let x: Vec<f32> = (0..n).map(|i| r.f32() * [0.5f32, 30.0, 200.0, 2000.0][i % 4]).collect();
+        for cap in [Some(20f32), None] {
+            for inplace in [false, true] {
+                let dx = g.up(&fb(&x));
+                let dy = if inplace { None } else { Some(g.buf(n * 4)) };
+                let yp = dy.as_ref().map(|b| b.p()).unwrap_or(dx.p());
+                k.softcap(&g.h, dx.p(), yp, n, s, cap).unwrap();
+                let y = g.f32s(dy.as_ref().unwrap_or(&dx), "dn_softcap");
+                let mut worst = 0f64;
+                for i in 0..n {
+                    let a = x[i] * s;
+                    match cap {
+                        None => assert!(y[i].to_bits() == a.to_bits(), "softcap (no cap) element {i}: gpu {} cpu {a}", y[i]),
+                        Some(c) => {
+                            let want = c as f64 * ((a * (1.0 / c)) as f64).tanh();
+                            let e = (y[i] as f64 - want).abs() / want.abs().max(1e-3 * c as f64);
+                            worst = worst.max(e);
+                            assert!(e <= TOL_SOFTCAP, "softcap element {i} (x {}): gpu {} cpu {want} rel {e:.2e}", x[i], y[i]);
+                            assert!(y[i].abs() <= c, "softcap element {i}: |{}| above the cap", y[i]);
+                        }
+                    }
+                }
+                eprintln!("dn_softcap n={n} cap {cap:?} in-place {inplace}: worst rel {worst:.1e}");
+                g.free(dx); if let Some(b) = dy { g.free(b); }
+            }
+        }
+    }
+    for bad in [0f32, -1.0, f32::INFINITY, f32::NAN] { assert!(k.softcap(&g.h, null(), null(), 1, s, Some(bad)).is_err(), "cap {bad} must be refused"); }
 }
 
 #[test]
@@ -276,6 +345,9 @@ fn gpu_dense_attn_decode() {
         (128, 16, 4096, 0, vec![64, 257, 2048, 4095], vec![1, 7, 32], 4.0, false),
         (128, 16, 4096, 0, vec![1000], vec![8], 1.0, true),
         (128, 16, 2048, 2048, vec![2047, 2048, 3000], vec![8], 1.0, false),
+        // the Muse window layers: window 2048, a ring of kv_ctx = window + ub (ub 64) slots, positions up to 3 x kv_ctx, gated
+        (128, 16, 2048 + 64, 2048, vec![0, 2047, 2048, 2111, 2112, 2113, 5000, 3 * 2112 - 1, 3 * 2112], vec![1, 8], 1.0, true),
+        (128, 16, 2048 + 64, 2048, vec![4321], vec![8, 32], 4.0, false),
     ];
     for (d, gq, kv_ctx, win, positions, splits, qmag, gated) in cases {
         let nh = nkv * gq;
@@ -379,4 +451,61 @@ fn gpu_dense_attn_prefill() {
         eprintln!("dn_attn_pre_d{d}_g{gq} pos {pos0}..{} splits {ns}: worst rel (f16 out) {worst:.1e}", pos0 + t - 1);
         for b in [dk, dv, dq, dpos, op, ml, out] { g.free(b); }
     }
+}
+
+/// prefill attention of the Muse layers: d128/g16, window layers (window 2048, ring kv_ctx = window + ub) and global
+/// layers, with and without the element-wise sigmoid gate (dn_attn_merge_pre_d128_gate). The ring holds the K / V of
+/// position p in slot p % kv_ctx; kv_ctx >= window + T, so every position a token of the batch sees is in its slot.
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_attn_prefill_window_gate() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(70);
+    let (nkv, d, gq) = (2usize, 128usize, 16usize);
+    let nh = nkv * gq;
+    // (KV slots, window, first position, tokens, splits, gate); small first
+    let cases = [(64usize, 16usize, 0usize, 5usize, 1usize, true), (64 + 16, 64, 100, 16, 3, true), (512, 0, 200, 33, 2, true),
+                 (2048 + 64, 2048, 0, 64, 8, true), (2048 + 64, 2048, 2048 - 20, 64, 8, true), (2048 + 64, 2048, 3 * 2112 - 30, 64, 8, true),
+                 (2048 + 64, 2048, 5000, 64, 4, false)];
+    for &(kv_ctx, win, pos0, t, ns, gated) in &cases {
+        assert!(win == 0 && pos0 + t <= kv_ctx || win > 0 && win + t <= kv_ctx, "case error: the ring is too small for the batch");
+        let qs = nh * d + 2 * nkv * d; // the q row stride of a fused QKV output
+        let kc: Vec<u16> = (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect();
+        let vc: Vec<u16> = (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect();
+        let q: Vec<f32> = (0..t * qs).map(|_| r.f32() * 2.0).collect();
+        let gate: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 4.0).collect();
+        let scale = 1.0 / (d as f32).sqrt();
+        let (dk, dv, dq, dpos, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos0 as i32])), g.up(&fb(&gate)));
+        let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 2));
+        let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv,
+                           gate: if gated { dg.p() } else { null() }, out: out.p() };
+        k.attn_pre(&g.h, d, gq, &a, qs, t).unwrap();
+        let got = g.get(&out, "prefill attention out");
+        g.get(&op, "prefill attention partials"); g.get(&ml, "prefill attention m / l");
+        let mut worst = 0f64;
+        for z in 0..t {
+            let pos = pos0 + z;
+            let p0 = if win > 0 { (pos + 1).saturating_sub(win) } else { 0 };
+            for hq in 0..nh {
+                let want = cpu_attn(&q[z * qs + hq * d..z * qs + (hq + 1) * d], scale, &kc, &vc, hq / gq, kv_ctx, d, p0, pos);
+                for i in 0..d {
+                    let o = (z * nh + hq) * d + i;
+                    let gv = f16_to_f32(u16::from_le_bytes([got[2 * o], got[2 * o + 1]])) as f64;
+                    let sg = if gated { 1.0 / (1.0 + (-(gate[o] as f64)).exp()) } else { 1.0 };
+                    let (v, mag) = (want[i].0 * sg, want[i].1 * sg);
+                    let e = (gv - v).abs() / (v.abs() + mag * 0.01).max(1e-6);
+                    worst = worst.max(e);
+                    assert!(e <= TOL_F16, "attn_pre d128 kv_ctx {kv_ctx} win {win} pos {pos} gate {gated} head {hq} dim {i}: gpu {gv} cpu {v} rel {e:.2e}");
+                }
+            }
+        }
+        eprintln!("dn_attn_pre_d128_g16 kv_ctx {kv_ctx} win {win} pos {pos0}..{} splits {ns} gate {gated}: worst rel (f16 out) {worst:.1e}", pos0 + t - 1);
+        for b in [dk, dv, dq, dpos, dg, op, ml, out] { g.free(b); }
+    }
+    // a gated prefill merge exists for head dim 128 only
+    let a = AttnArgs { q: null(), kc: null(), vc: null(), kv_ctx: 64, win: 0, pos: null(), scale: 1.0, op: null(), ml: null(), ns: 1, n_kv: 2,
+                       gate: std::ptr::NonNull::<c_void>::dangling().as_ptr(), out: null() };
+    assert!(k.attn_pre(&g.h, 64, 4, &a, 0, 1).is_err(), "a gated d64 prefill must be refused before any launch");
 }

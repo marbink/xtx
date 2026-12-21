@@ -15,11 +15,15 @@ type P = *mut c_void;
 
 pub struct DnKernels {
     _m: Module,
-    embed: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
+    embed: Kernel,
+    // Muse kernels: the Tier 1 tests use them now, the Muse forward pass from stage 2.3 on
+    #[allow(dead_code)] embed_q4_k: Kernel,
+    #[allow(dead_code)] softcap: Kernel,
+    rmsnorm: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
     rope: [Kernel; 2],
     dec: [Kernel; 2],
     merge: [Kernel; 2], merge_gate: Kernel,
-    pre: [Kernel; 2], merge_pre: [Kernel; 2],
+    pre: [Kernel; 2], merge_pre: [Kernel; 2], merge_pre_gate: Kernel,
 }
 
 /// arguments of dn_rope_kv_d{D}: T tokens from the position in `pos` (device int)
@@ -61,11 +65,12 @@ impl DnKernels {
         let m = h.load_module(&std::fs::read("kernels/dense.hsaco").context("kernels/dense.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
         Ok(DnKernels {
-            embed: k("dn_embed_q8_0")?, rmsnorm: k("dn_rmsnorm")?, rmsnorm_h: k("dn_rmsnorm_h")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
+            embed: k("dn_embed_q8_0")?, embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm: k("dn_rmsnorm")?, rmsnorm_h: k("dn_rmsnorm_h")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
             rope: [k("dn_rope_kv_d64")?, k("dn_rope_kv_d128")?],
             dec: [k("dn_attn_dec_d64_g4")?, k("dn_attn_dec_d128_g16")?],
             merge: [k("dn_attn_merge_d64")?, k("dn_attn_merge_d128")?], merge_gate: k("dn_attn_merge_d128_gate")?,
             pre: [k("dn_attn_pre_d64_g4")?, k("dn_attn_pre_d128_g16")?], merge_pre: [k("dn_attn_merge_pre_d64")?, k("dn_attn_merge_pre_d128")?],
+            merge_pre_gate: k("dn_attn_merge_pre_d128_gate")?,
             _m: m,
         })
     }
@@ -74,6 +79,20 @@ impl DnKernels {
     pub fn embed_q8_0(&self, h: &Hip, w: P, tok: P, y: P, n: usize, n_vocab: usize, t: usize) -> Result<()> {
         if n % 32 != 0 { bail!("dn_embed_q8_0: n {n} is not a multiple of 32"); }
         h.run(&self.embed, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(w).ptr(tok).ptr(y).i32(n as i32).i32(n_vocab as i32))
+    }
+    #[allow(dead_code)] // Muse forward pass (stage 2.3); Tier 1 tests
+    /// rows tok[0..t) of the Q4_K table w ([n_vocab][n], n % 256 == 0) -> y [t][n] f32
+    pub fn embed_q4_k(&self, h: &Hip, w: P, tok: P, y: P, n: usize, n_vocab: usize, t: usize) -> Result<()> {
+        if n % 256 != 0 { bail!("dn_embed_q4_k: n {n} is not a multiple of 256"); }
+        h.run(&self.embed_q4_k, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(w).ptr(tok).ptr(y).i32(n as i32).i32(n_vocab as i32))
+    }
+    #[allow(dead_code)] // Muse forward pass (stage 2.3); Tier 1 tests
+    /// n logits: y = cap * tanh(x * scale / cap), or x * scale when cap is None (y may be x)
+    pub fn softcap(&self, h: &Hip, x: P, y: P, n: usize, scale: f32, cap: Option<f32>) -> Result<()> {
+        let c = cap.unwrap_or(0.0);
+        if cap.is_some_and(|c| !(c > 0.0 && c.is_finite())) { bail!("dn_softcap: cap {c} must be finite and > 0"); }
+        let inv = if c > 0.0 { 1.0 / c } else { 0.0 };
+        h.run(&self.softcap, (n.div_ceil(256) as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(y).i32(n as i32).i64(fbits(scale)).i64(fbits(inv)).i64(fbits(c)))
     }
     /// `rows` rows of n values: y = rmsnorm(x) * w (y may be x)
     pub fn rmsnorm(&self, h: &Hip, x: P, w: P, y: P, n: usize, rows: usize, eps: f32) -> Result<()> {
@@ -107,13 +126,18 @@ impl DnKernels {
         h.run(m, ((a.n_kv * g) as u32, 1, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
     }
     /// prefill attention of t tokens (causal, from the device position): q rows at a.q + z * q_stride, output f16
-    /// [t][n_head][d] at a.out; partials a.op [t][n_head][ns][d], a.ml [t][n_head][ns][2]; no gate
+    /// [t][n_head][d] at a.out; partials a.op [t][n_head][ns][d], a.ml [t][n_head][ns][2]; a.gate: null, or (head dim 128
+    /// only) the element-wise sigmoid gate [t][n_head][d] f32
     pub fn attn_pre(&self, h: &Hip, d: usize, g: usize, a: &AttnArgs, q_stride: usize, t: usize) -> Result<()> {
         let i = shape_idx(d, Some(g))?;
         if a.ns == 0 || t == 0 { bail!("dn_attn_pre: {} splits, {t} tokens", a.ns); }
-        if !a.gate.is_null() { bail!("dn_attn_pre: no gated instantiation"); }
+        if !a.gate.is_null() && i != 1 { bail!("dn_attn_merge_pre: no gated instantiation for head dim {d}"); }
         h.run(&self.pre[i], (a.n_kv as u32, a.ns as u32, t as u32), ATT_NT, &mut Args::new().ptr(a.q).i32(q_stride as i32).ptr(a.kc).ptr(a.vc)
             .i32(a.kv_ctx as i32).i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml))?;
-        h.run(&self.merge_pre[i], ((a.n_kv * g) as u32, t as u32, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.out).i32(a.ns as i32))
+        if a.gate.is_null() {
+            h.run(&self.merge_pre[i], ((a.n_kv * g) as u32, t as u32, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.out).i32(a.ns as i32))
+        } else {
+            h.run(&self.merge_pre_gate, ((a.n_kv * g) as u32, t as u32, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
+        }
     }
 }
