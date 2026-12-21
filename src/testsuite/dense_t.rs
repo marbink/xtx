@@ -1,7 +1,7 @@
 //! Tier 0: the dense family (models/dense): hyper-parameters, the tensor map check and the weight plan on synthetic GGUF
 //! files (no model), and the model description of Llama-3.2-1B-Instruct (hyper-parameters, RoPE factor kind, layout lines
 //! and hash of the weight plan) against tests/ref/llama32_model.json (model-gated, $XTX_DENSE_MODEL; rewritten only with
-//! XTX_REGEN_REF=1).
+//! XTX_REGEN_REF=1), and the engine layout of models::dense::model (fake addresses) against the plan.
 use super::tok_t::dense_model_path;
 use super::util::{repo, GgufWriter, TempDir, KV};
 use crate::core::gguf::Gguf;
@@ -146,4 +146,24 @@ fn registry_finds_the_dense_entry() {
     assert_eq!(e.family, "dense");
     assert!(crate::core::engine::find_command(crate::models::REGISTRY, "dense-check", None).unwrap().is_some());
     assert_eq!(crate::core::engine::lookup(crate::models::REGISTRY, "qwen4exp").unwrap().family, "qwen4");
+}
+
+/// the engine layout (models::dense::model::Bind, the addresses of the forward pass) made with fake block addresses
+/// equals the plan lines: tied and untied head (synthetic), and Llama 3.2 1B (hash e198ce1fd37219c4, model-gated)
+#[test]
+fn dense_engine_layout_equals_plan() {
+    use crate::models::dense::model::Bind;
+    let same = |g: &Gguf| -> String {
+        let hp = Hp::from_gguf(g).unwrap();
+        let p = plan(g, &hp).unwrap();
+        let bases: Vec<usize> = (0..p.blocks.len()).map(|i| (i + 1) << 40).collect();
+        let w = Bind::new(g, &hp, &p, &bases).unwrap();
+        assert_eq!(w.lines(g, &hp).unwrap(), p.lines(g));
+        assert_eq!(w.layers.len(), hp.n_layer);
+        format!("{:016x}", layout_hash(&p.lines(g)))
+    };
+    same(&open(synth(|w| w, "", |_| None), &TempDir::new("dense-bind")));
+    same(&open(synth(|w| w, "", |_| None).tensor("output.weight", &[64, 96], Q8_0, vec![0; 64 * 96 / 32 * 34]), &TempDir::new("dense-bind2")));
+    let Some(path) = dense_model_path() else { return };
+    assert_eq!(same(&Gguf::open(&path).unwrap()), "e198ce1fd37219c4");
 }

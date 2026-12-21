@@ -80,7 +80,7 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 | Tokenizer (synthetic vocabulary, real vocabulary) | `tok_t.rs` | llama.cpp token ids in `tests/ref/tokenizer_cases.json` |
 | Chat template (22 requests, 3 errors) | `chat_t.rs` | llama.cpp output in `tests/ref/chat4_cases.json` |
 | Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS; real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `tok_t.rs` | llama.cpp token ids in `tests/ref/llama32_tokenizer_cases.json` |
-| Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash | `dense_t.rs` | `tests/ref/llama32_model.json` |
+| Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash; the engine layout (the weight addresses of the forward pass, made with fake addresses) is equal to the plan | `dense_t.rs` | `tests/ref/llama32_model.json` |
 | Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `dense_chat_t.rs` | llama.cpp output in `tests/ref/llama32_chat_cases.json` |
 | RoPE llama3 frequency factors | `rope_t.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
 | KV cache byte sizes with a head-dim parameter | `kvfmt_t.rs` | the old formulas (head dim 256) |
