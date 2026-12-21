@@ -58,3 +58,50 @@ extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_heads(float * x, in
     const float sc = 1.0f / sqrtf(s / (float) d + eps);
     for (int i = threadIdx.x; i < d; i += 256) xr[i] = (xr[i] * sc) * w[i];
 }
+
+// ------------------------------------------------------------------------ decode fusions (docs/REFACTOR_PLAN.md 11.15, stage 4)
+// The fused kernels compute every value with the operations of the kernels they replace, in the same order, so the
+// outputs are bit-identical: each product that the old kernel stored to memory is rounded to f32 here too (an empty asm
+// barrier stops the compiler from fusing it with the next add into one fma), the sums of squares run in the order of
+// dn_rmsnorm (thread i adds i, i + 256, ...; then block_sum), and the q8 quantisation is wave_quant (lib/wave.h), the
+// arithmetic of the core quantize_q8 (amax of the 32 values of a wave, d = amax / 127, q = round(v / d)).
+
+// Post norm, residual add, next norm and q8 quantisation of one row of n values (n % 256 == 0, n <= 256 * 32); grid 1,
+// block 256. Replaces dn_rmsnorm (t in place), dn_add, dn_rmsnorm (to a scratch row) and quantize_q8:
+//   tn = (t * 1/sqrt(mean(t^2) + eps_t)) * wt;  x = add ? x + tn : tn;  y = (x * 1/sqrt(mean(x^2) + eps)) * wn;
+//   xq, xd = q8(y).
+// add = 0 is the embedding norm (t may be x). t is read only (the old kernel wrote tn back to t; nobody reads it).
+extern "C" __global__ void __launch_bounds__(256) dn_norm_add_norm_q8(const float * t, const float * __restrict__ wt, float eps_t, float * x,
+        int add, const float * __restrict__ wn, float eps, int8_t * __restrict__ xq, float * __restrict__ xd, int n) {
+    constexpr int NPT = 32;
+    __shared__ float red[32];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += 256) s += t[i] * t[i];
+    s = block_sum<256>(s, red);
+    const float sc = 1.0f / sqrtf(s / (float) n + eps_t);
+    float v[NPT];
+    float s2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < NPT; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        if (i < n) {
+            float tn = (t[i] * sc) * wt[i];
+            asm volatile("" : "+v"(tn));
+            const float xv = add ? x[i] + tn : tn;
+            x[i] = xv;
+            v[j] = xv;
+            s2 += xv * xv;
+        }
+    }
+    s2 = block_sum<256>(s2, red);
+    const float sc2 = 1.0f / sqrtf(s2 / (float) n + eps);
+#pragma unroll
+    for (int j = 0; j < NPT; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        if (i < n) {
+            float y = (v[j] * sc2) * wn[i];
+            asm volatile("" : "+v"(y));
+            wave_quant(y, xq, xd, i);
+        }
+    }
+}

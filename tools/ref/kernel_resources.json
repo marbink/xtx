@@ -143,6 +143,7 @@
 "dense:dn_rope_kv_d64":[23,22,0,0,0,0,32,92,3668,"d2de0c53c0ef"],
 "dense:dn_swiglu":[10,18,0,0,0,0,256,28,372,"9dd171b7aa5f"],
 "dense_muse:dn_embed_q4_k":[10,18,0,0,0,0,256,32,552,"04705ee57ef8"],
+"dense_muse:dn_norm_add_norm_q8":[103,47,0,0,128,0,256,76,22360,"aaa502d06ccd"],
 "dense_muse:dn_rmsnorm_heads":[12,18,0,0,128,0,256,44,1140,"a45fd2a40513"],
 "dense_muse:dn_softcap":[7,18,0,0,0,0,256,32,428,"ac3a72e29aea"],
 "dequant:dequant_bf16":[34,18,0,0,0,0,1024,280,448,"3236371aa6d1"],

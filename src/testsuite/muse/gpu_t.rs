@@ -1,11 +1,13 @@
 //! Tier 1 (GPU, #[ignore]): the Muse-Glimmer kernels (kernels/models/dense/muse/muse.hip: Q4_K embedding, soft cap, QK-norm
-//! of the batched prefill) against CPU references, through the launch code of the forward pass (models::dense::muse::kernels),
-//! with the guarded buffers of the dense kernel tests (src/testsuite/dense/gpu_t.rs).
+//! of the batched prefill; the fused decode kernels against the separate kernels they replace) against CPU references,
+//! through the launch code of the forward pass (models::dense::muse::kernels), with the guarded buffers of the dense kernel tests (src/testsuite/dense/gpu_t.rs).
 //! Run: `cargo test --release -- --ignored --test-threads=1 gpu_dense_` (part of tools/test_all.sh --gpu).
-use super::super::dense::gpu_t::{fb, ib, null, Dg, LOCK};
+use super::super::dense::gpu_t::{fb, ib, null, Dg, Gb, LOCK};
 use super::super::qref;
 use super::super::util::Rng;
 use crate::core::gguf::QType;
+use crate::core::hip::DevBuf;
+use crate::core::quant::gemv::QKernels;
 use crate::models::dense::kernels::DnKernels;
 use crate::models::dense::muse::kernels::MuseKernels;
 
@@ -113,3 +115,69 @@ fn gpu_dense_rmsnorm_heads() {
     for b in [dx, dwq, dwk, dq, dk] { g.free(b); }
 }
 
+
+/// the reference of the fused decode kernels: the old sequence of separate launches (dense kernels and the core q8
+/// quantisation) on copies of the same inputs
+struct Q8Ref { qk: QKernels }
+impl Q8Ref {
+    fn new(g: &Dg) -> Q8Ref { Q8Ref { qk: QKernels::load(&g.h).unwrap() } }
+    /// q8 of the f32 row at y (n values): (int8 values, scales as f32 bits)
+    fn quant(&self, g: &Dg, y: &Gb, n: usize) -> (Vec<u8>, Vec<u32>) {
+        let xq = self.qk.alloc_xq(&g.h, n).unwrap();
+        self.qk.quantize(&g.h, &DevBuf { ptr: y.p(), bytes: n * 4 }, &xq).unwrap();
+        g.h.sync().unwrap();
+        let (mut q, mut d) = (vec![0u8; n], vec![0u8; n / 32 * 4]);
+        g.h.d2h(&mut q, &xq.q).unwrap(); g.h.d2h(&mut d, &xq.d).unwrap();
+        g.h.free(xq.q).unwrap(); g.h.free(xq.d).unwrap();
+        (q, d.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+}
+fn bits(v: &[f32]) -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() }
+fn q8_of(g: &Dg, xq: &Gb, xd: &Gb, n: usize) -> (Vec<u8>, Vec<u32>) {
+    let q = g.get(xq, "xq")[..n].to_vec();
+    let d = g.get(xd, "xd")[..n / 32 * 4].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    (q, d)
+}
+
+/// dn_norm_add_norm_q8 = dn_rmsnorm (post norm, in place) + dn_add + dn_rmsnorm (next norm) + quantize_q8, bit for bit:
+/// the residual x and the q8 values and scales; add = false (the embedding norm, t = x) = dn_rmsnorm in place + the rest
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_norm_add_norm_q8() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let (k, dn, rq) = (MuseKernels::load(&g.h).unwrap(), DnKernels::load(&g.h).unwrap(), Q8Ref::new(&g));
+    let mut r = Rng::new(73);
+    for n in [256usize, 6656, 8192] {
+        for (add, alias) in [(true, false), (false, true), (false, false)] {
+            let t: Vec<f32> = (0..n).map(|i| r.f32() * if i % 7 == 0 { 40.0 } else { 3.0 }).collect();
+            let x: Vec<f32> = (0..n).map(|i| r.f32() * if i % 11 == 0 { 90.0 } else { 5.0 }).collect();
+            let wt: Vec<f32> = (0..n).map(|_| 0.5 + r.f32()).collect();
+            let wn: Vec<f32> = (0..n).map(|_| 0.5 + r.f32()).collect();
+            let (et, en) = (1e-6f32, 1e-5f32);
+            let (dwt, dwn) = (g.up(&fb(&wt)), g.up(&fb(&wn)));
+            // reference
+            let (rt, rx, ry) = (g.up(&fb(if alias { &x } else { &t })), g.up(&fb(&x)), g.buf(n * 4));
+            dn.rmsnorm(&g.h, rt.p(), dwt.p(), rt.p(), n, 1, et).unwrap();
+            if add { dn.add(&g.h, rx.p(), rt.p(), rx.p(), n).unwrap(); }
+            let xs = if add { &rx } else { &rt };
+            dn.rmsnorm(&g.h, xs.p(), dwn.p(), ry.p(), n, 1, en).unwrap();
+            let want_x = bits(&g.f32s(xs, "ref x"));
+            let want_q = rq.quant(&g, &ry, n);
+            // fused
+            let (ft, fx, xq, xd) = (g.up(&fb(&t)), g.up(&fb(&x)), g.buf(n), g.buf(n / 32 * 4));
+            let tp = if alias { fx.p() } else { ft.p() };
+            k.norm_add_norm_q8(&g.h, tp, dwt.p(), et, fx.p(), add, dwn.p(), en, xq.p(), xd.p(), n).unwrap();
+            let got_x = bits(&g.f32s(&fx, "fused x"));
+            let got_q = q8_of(&g, &xq, &xd, n);
+            for i in 0..n { assert!(got_x[i] == want_x[i], "norm_add_norm_q8 n={n} add={add} alias={alias}: x[{i}] {:e} want {:e}", f32::from_bits(got_x[i]), f32::from_bits(want_x[i])); }
+            assert!(got_q.0 == want_q.0, "norm_add_norm_q8 n={n} add={add} alias={alias}: q8 values differ");
+            assert!(got_q.1 == want_q.1, "norm_add_norm_q8 n={n} add={add} alias={alias}: q8 scales differ");
+            if !alias { assert!(bits(&g.f32s(&ft, "t")) == bits(&t), "norm_add_norm_q8: t must stay unchanged"); }
+            eprintln!("dn_norm_add_norm_q8 n={n} add={add} t=x {alias}: x, q8 values and scales bit-equal to the separate kernels");
+            for b in [dwt, dwn, rt, rx, ry, ft, fx, xq, xd] { g.free(b); }
+        }
+    }
+    assert!(k.norm_add_norm_q8(&g.h, null(), null(), 0.0, null(), true, null(), 0.0, null(), null(), 6656 + 32).is_err(), "n % 256 != 0 must be refused");
+    assert!(k.norm_add_norm_q8(&g.h, null(), null(), 0.0, null(), true, null(), 0.0, null(), null(), 8448).is_err(), "n > 8192 must be refused");
+}

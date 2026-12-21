@@ -41,7 +41,8 @@ def main():
         x["bytes"] += b * s["per_call"]
         x["launches"] += s["per_call"]
 
-    small = {"norm", "qk_norm", "rope_kv", "quant", "add", "swiglu", "embed", "softcap", "argmax"}
+    small = {"norm", "qk_norm", "rope_kv", "quant", "add", "swiglu", "embed", "softcap", "argmax", "norm_add_norm_q8", "swiglu_q8",
+             "qk_norm_rope_kv"}
     for s in sites:
         r, k = s["role"], s["kernel"]
         if r.startswith("attn_") and r not in ("attn_local", "attn_global") or r.startswith("ffn_"):
