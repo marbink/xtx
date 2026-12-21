@@ -4,10 +4,24 @@
 It uses Rust for the host runtime and HIP C++ for the GPU kernels.
 It includes an OpenAI-compatible HTTP server (`llama-server` CLI style) and a live `/stats` dashboard.
 
-## Supported Model
+## Supported Models
 
-`xtx` runs **Qwen4-35B-A3B** (`qwen4exp`) in mixed-quantisation GGUF `UD-IQ3_XXS` format with continuous batching for 1 to 4 concurrent sequences (`-np 1..=4`, default `-np 1`).
-The model uses Gated DeltaNet layers, sparse attention (QSA), 256-expert MoE, 4 hyper-connection streams, an SSD PLE table, and one MTP draft layer.
+`xtx` finds the model through the GGUF architecture in a model registry (`src/models/mod.rs`).
+The registry has three entries in two model families:
+
+| GGUF architecture | Model | Family | Status |
+| --- | --- | --- | --- |
+| `qwen4exp` | **Qwen4-35B-A3B**, GGUF `UD-IQ3_XXS` | Qwen4 | The main model. Continuous batching for 1 to 4 sequences, MTP speculative decoding, tool calls. |
+| `llama` | **Llama-3.2-1B-Instruct**, GGUF `Q8_0` | dense | The validation model of the dense family. Single slot. No tool calls. |
+| `muse-glimmer` | **Muse-Glimmer-1.5-30B**, GGUF `UD-IQ3_XXS` | dense | Single slot. No tool calls. No reasoning split in the server output. |
+
+Qwen4 uses Gated DeltaNet layers, sparse attention (QSA), 256-expert MoE, 4 hyper-connection streams, an SSD PLE table, and one MTP draft layer.
+The default is `-np 1`.
+
+The dense family has one module for decoder-only models with standard attention (`src/models/dense/`).
+Muse-Glimmer adds window attention (window 2048 on 39 of 52 layers, with a KV ring), global layers without RoPE, QK-norm, an attention gate, post norms, and a soft cap on the logits.
+The dense models use the core GEMV and GEMM kernels and their own kernels in `kernels/models/dense/`.
+We compare the dense models with the reference llama.cpp build (KL of the logits and greedy text).
 
 ## Current Performance (`Qwen4-35B-A3B-UD-IQ3_XXS`)
 
@@ -27,6 +41,19 @@ Every speculative decode run produces the exact same tokens as plain greedy deco
 | Multi-turn live coding (`xtx serve`, pure defaults: hybrid KV, `MTPa3`, adaptive draft vocab, SuffixDecoding `D=7`) | — | — | **411.8** *(353.7–520.2)* | *(TTFT 109.4 ms/turn)* | **84.8%** |
 
 `MTP2 ms/round` measures pure engine latency per speculative round, independent of per-prompt greedy acceptance variance.
+
+### Dense Models (single slot, no speculative decoding)
+
+We measured these values on one RX 7900 XTX with the batched prefill (`--ub 512`) and an f16 KV cache.
+`Decode` is the plain greedy decode speed after the prompt.
+The dense kernels are not tuned yet.
+
+| Model | Depth | Warm PP (tok/s) | Decode (tok/s) | KL against llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| Llama-3.2-1B-Instruct Q8_0 | 4096 | 6483 | 265 | 0.00037 |
+| Llama-3.2-1B-Instruct Q8_0 | 32768 | 788 | 86.6 | — |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4096 | 729 | 35.6 | 0.00038 |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 32768 | 321 | 22.9 | — |
 
 ### Concurrent Serving (`-np 3`, Batched MTP, `160k` KV Pool)
 
@@ -171,8 +198,13 @@ Set an environment variable to change or disable a feature:
 
 ## Limitations
 
-- `xtx` targets `gfx1100` only and supports only **Qwen4-35B-A3B** (`qwen4exp`, `UD-IQ3_XXS` GGUF).
-- The server supports up to 4 concurrent slots (`-np 1..=4`, default `-np 1`).
+- `xtx` targets `gfx1100` only. It supports only the three models in "Supported Models".
+- The server supports up to 4 concurrent slots for Qwen4 (`-np 1..=4`, default `-np 1`). The dense models support one slot.
+- The dense models do not support tool calls. The server refuses a request with `tools` (status 400).
+- For Muse-Glimmer, the server does not split the reasoning (`to=self`) from the answer (`to=user`). The `content` field contains the text of all messages.
+- The dense prefill attention reads the full history for each token. Thus the prefill speed decreases at long contexts (Muse-Glimmer: 102 s TTFT at 32k).
+- For Muse-Glimmer, the server keeps the full KV cache on all layers (no KV ring). This uses approximately 1.3 GB more VRAM at 32k.
+- `xtx` does not support vision input.
 - The server handles `tool_choice: required` as `auto` and does not support `response_format` JSON-schema output.
 - At `ctx 131072` with default hybrid KV, Qwen4 uses `19,756 MiB` of VRAM at `-np 1` (`20,602 MiB` at `-np 3` with a `160k` KV pool) and `10.7 GiB` of SSD storage for the PLE shard.
 
@@ -180,7 +212,8 @@ Set an environment variable to change or disable a feature:
 
 - `src/core/` contains the Rust host parts that do not depend on a model: the model traits and the generic decode-graph driver (`engine.rs`), the HIP loader, the GGUF reader, the GEMV and GEMM launchers, the paged KV allocator, the tokenizer, the grammar, the output parser and the chat format trait, the draft policies, the HTTP server, the `/stats` UI, the profiler and the core switches (`opts.rs`). Some of these files still contain Qwen4 parts.
 - `src/models/mod.rs` contains the model registry. The CLI and `xtx serve` use the GGUF architecture to find the model in this registry.
+- `src/models/dense/` contains the dense family (Llama 3 and Muse-Glimmer): the hyperparameters and the tensor map, the weight plan, the forward pass with the batched prefill, the two chat formats, the model commands (`dense-forward`, `generate`, `decode-bench`), and the server glue.
 - `src/models/qwen4/` contains the Qwen4 model: the registry entry (`mod.rs`), the trait implementations (`model/engine.rs`), the hyperparameters, the fixed shapes (`consts.rs`), the `XTX_Q4_*` switches (`opts.rs`), the weight plan (`model/weights.rs`), the forward pass, the speculative and multi-slot decoders, the PLE gather, the chat template, the tool grammar and the server engine.
-- `kernels/` has the HIP C++ kernels. `lib/` has templates. `core/` has the kernels that do not depend on a model (`gemv`, `gemm`, `dequant`, `sample`, `prof`). `models/qwen4/` has the Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`). `build.list` names the code objects.
+- `kernels/` has the HIP C++ kernels. `lib/` has templates. `core/` has the kernels that do not depend on a model (`gemv`, `gemm`, `dequant`, `sample`, `prof`). `models/qwen4/` has the Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`). `models/dense/` has the dense kernels (`dense`). `build.list` names the code objects.
 - `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
 - AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.

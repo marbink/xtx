@@ -1,7 +1,8 @@
 # xtx refactor plan: model abstraction without a performance loss
 
 Status: P0 to P4 merged; P5 (kernel tree) merged, GPU gate passed; P6 stage 1 (no GPU) on branch `p6-dense`, design in
-section 10. Muse-Glimmer stage 1 (no GPU) on branch `muse`, design in section 11. The sections
+section 10. Muse-Glimmer stages 1 and 2 and the serve glue done on branch `muse` (from `p6-dense`), checked on the GPU,
+design and results in section 11 (11.13 results, 11.14 known limits and next tasks). The sections
 below are the original plan; the checkboxes in section 4.2 show what is done. Base of the plan: `5d959ea` (2026-12-19).
 
 ---
@@ -1284,12 +1285,14 @@ assumption with the facts of the GGUF file.
 ## 11. Muse-Glimmer design
 
 Status (branch `muse`, from `p6-dense`, 2026-12-21): stage 1 (no GPU) done: the GPT-4o pre-tokenizer, the `muse-glimmer`
-hyper-parameters, tensor map and weight plan (a second registry entry of the dense family), the chat format. Stage 2:
-steps 2.1 and 2.2 done (Q5_K kernels C10, the new dense kernels; Tier 1 passed on the GPU). Step 2.3 written: the eager
-decode step `DenseModel::record_muse`, the per-layer KV slots (`kv_slots`: a ring of `window + ub` slots, rounded up to
-256, for the window layers), the device memory check before the load (`need_bytes`), `dense-forward` for
-`muse-glimmer` (with `--no-ring` for the ring check), the GPU script `out/muse_s2_step3.sh` and the CPU reference
-`tools/gen_muse_refs.py` (script `out/muse_s2_ref.sh`, quiet host). This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
+hyper-parameters, tensor map and weight plan (a second registry entry of the dense family), the chat format. Stage 2
+done and checked on the GPU: 2.1 and 2.2 (Q5_K kernels C10, the new dense kernels, Tier 1), 2.3 (the eager decode step
+`DenseModel::record_muse`, the per-layer KV slots with a ring of `roundup(window + ub, 256)` slots for the window
+layers, the device memory check `need_bytes`, `dense-forward`), 2.4 (graph decode, `generate`, `decode-bench`), 2.5
+(batched prefill `prefill_muse`), 2.6 (tool profile `muse` and its references). `xtx serve` for `muse-glimmer` (single
+slot, tools refused, no KV ring) passes the serve smoke test. The references come from the reference llama.cpp build on
+the GPU (`tools/gen_muse_refs.py`). Qwen4 G1 (CLI and server) and Llama G1 pass on the final code. Results in 11.13, known
+limits and next tasks in 11.14. This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
 context, the core changes, the kernels and tests, and the stage 2 order.
 
 ### 11.1 The GGUF file
@@ -1430,7 +1433,7 @@ or from a saved ring (stage 3 decides; llama.cpp has the same limit with `swa_fu
 | # | Change | Status |
 |---|---|---|
 | C9 | tokenizer: `Pre::Gpt4o` (`inkling2`), `<|eot|>` in the end-of-generation texts | done (`06e488b`): 59 texts equal llama.cpp upstream; Qwen4 and Llama fixtures unchanged |
-| C10 | Q5_K: `QType::kname`, `QUANT_TYPES`, `T_Q5_K` in `qtypes.h` and the GEMV / GEMM / dequant kernels | stage 2 (code hashes of existing kernels identical; Tier 1) |
+| C10 | Q5_K: `QType::kname`, `QUANT_TYPES`, `T_Q5_K` in `qtypes.h` and the GEMV / GEMM / dequant kernels | done (`c908195`): code hashes of the existing kernels identical; Tier 1 GEMV 8.0e-4, GEMM 1.1e-6; Qwen4 G1 (identity, trace, KL, A/B) and Qwen4 server G1 (server check, load A/B) pass |
 | C11 | an optional "keep on host" placement of the embedding table (a plan flag) | optional, later |
 | C12 | GGUF dims without trailing 1s in the core reader | optional: the dense module trims them now (`hparams::dims`) |
 
@@ -1511,15 +1514,14 @@ Decode speed (graph replay, prompt as decode steps, 2.4):
 | 4k | 28.1 | 35.5 | 38 |
 | 32k | 43.7 | 22.9 | 29 |
 
-Steps after 2.4 (written, the GPU runs are open):
+Steps 2.5, 2.6 and the serve glue (GPU runs at `99ef575`):
 
 - 2.5 batched prefill (`DenseModel::prefill_muse`): the f16-input GEMMs (Q, K, V as one GEMM when they are one matrix;
   the gate projection as its own GEMM), the QK-norm of the chunk (`dn_rmsnorm_heads`), RoPE on the window layers only,
   the KV store in the ring slots (a window layer has `roundup(window + ub, 256)` slots: the keys of the window before the
   chunk stay valid while the chunk is written), the prefill attention with the window and the gated f16 merge. The
   logits rows use the decode LM head row by row (the vocabulary 202048 is not a multiple of the GEMM tile of 128 rows).
-  The prefill attention reads the whole history per query on the 13 global layers (no tiled flash attention yet): it is
-  measured at 4k and 32k, not tuned. Checks: KL against the decode-step prefill < 0.002, ring = no ring.
+  The prefill attention reads the whole history per query on the 13 global layers (no tiled flash attention yet).
 - 2.6 tool profile `tools/profiles/muse.sh` (ident, trace, KL, perf) and its references in `tools/ref/muse/`.
 - `xtx serve`: single slot, tools refused, the Muse chat format; the window layers get ctx KV slots (no ring), because
   the prompt cache keeps the KV in place and reuses a prefix after a longer sequence. The output is not split by
@@ -1530,6 +1532,28 @@ Steps after 2.4 (written, the GPU runs are open):
   `generate --out-json` writes `content` with the same rule (`serve::server_text`), so the serve smoke test compares
   equal renderings.
 
+| Check | Result |
+|---|---|
+| 2.5 Tier 1 `dn_rmsnorm_heads` | bit-exact against `dn_rmsnorm` per head row |
+| 2.5 KL, batched prefill (ub 512 and ub 64) against the decode-step prefill (273 tokens, last 64 positions) | KL mean 0.00050, top-1 100 % (limit 0.002) |
+| 2.5 KL, batched prefill against llama.cpp | KL mean 0.00038, top-1 100 % |
+| 2.5 ring check with the batched prefill (3001 tokens, ub 512) | ring = no ring, logits byte-identical |
+| 2.5 greedy text with the batched prefill (ub 512) against llama.cpp | 4 prompts MATCH |
+| 2.6 identity gate (21 prompts, 128 tokens, ub 512) | hash `09be1408`, graph = eager |
+| 2.6 launch trace (dense-decode, dense-gen) | deterministic (two runs byte-identical), check against the capture passes |
+| 2.6 KL gate, depth 4096 and 32768 (ub 512) | check passes (KL 0 against the captured logits); decode-step prefill against batched at 4096: KL mean 0.00155, max 0.029, top-1 100 % |
+| 2.6 performance gate (3 rounds baseline, 2 rounds check) | pass, all metrics within 0.7 % |
+| serve smoke (`out/muse_serve.sh`, port 8094, ctx 8192) | pass: health, greedy = `generate --last-dec 1` (4 prompts), stream = non-stream, `/completion` and `/v1/completions`, stop string, seeded sampling, cancel, tools refused (400), context overflow (400). The prompt cache did not reuse the shared system prefix (`cache_n` 0; information only) |
+| Llama G1 (`out/muse_llama_g1.sh`: identity, trace, KL, perf of profile `llama32`, Llama serve smoke) | pass: Llama unchanged |
+| Qwen4 G1 and Qwen4 server G1 (C10) | pass |
+
+Speed with the batched prefill (ub 512, performance baseline `tools/ref/muse/perf_baseline.json`, medians):
+
+| Depth | Prefill cold, tok/s | Prefill warm, tok/s | TTFT, s | Decode, tok/s |
+|---|---|---|---|---|
+| 4096 | 731.6 | 729.2 | 5.60 | 35.6 |
+| 32768 | 320.8 | 320.6 | 102.1 | 22.9 |
+
 Later optimisation targets (not tuned in stage 2):
 
 - Decode is far below the bandwidth bound: 13 GB of weights at 917 GB/s is about 14 ms per token; 22.5 ms at depth 128.
@@ -1539,3 +1563,31 @@ Later optimisation targets (not tuned in stage 2):
 - Decode slows down strongly with depth (+21 ms from 128 to 32k): the split-K attention of the 13 global layers reads
   the whole history with 16 fixed splits; more splits at long depth, the K and V reads of the 16 query heads of a KV
   head, and a tiled flash decode are the candidates.
+
+### 11.14 Known limits and next tasks
+
+The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order is a proposal.
+
+1. Decode speed. 35.6 tok/s at 4k and 22.9 tok/s at 32k; the weight bandwidth bound is about 70 tok/s (14 ms per
+   token). Targets: GEMV efficiency on the Muse shapes, fewer launches per step (about 1150 now; fusions in 11.13), and
+   the split-K attention decode of the 13 global layers at long depth.
+2. Flash prefill attention. The prefill falls from 729 tok/s (4k) to 321 tok/s (32k), the TTFT at 32k is 102 s. The
+   prefill attention reads the whole history per query with 2 splits. A tiled flash prefill (WMMA, K and V tiles in LDS,
+   window-aware skip of tiles) is the next large step; it also helps Llama (788 tok/s at 32k, 10).
+3. Tool calls and the recipient parser. Requests with `tools` and a JSON-schema `response_format` get 400. Missing: the
+   tool definitions in the system message, the ATEM tool-call markup grammar, and the output parser of the recipients
+   (`to=self` -> `reasoning_content`, `to=user` and `to=commentary` -> `content`, `to=<tool>` -> `tool_calls`). The core
+   output parser is not pluggable yet (10.12 item 1); this is the first core change of the next stage.
+4. Paged KV and more slots for the dense family. `xtx serve` runs one slot with contiguous KV. Multi-slot needs the
+   paged attention for D 128 / G 16 with the window, the `PromptKv` page view and the batch decode of `DenseModel`.
+5. The KV ring in the server. The server loads Muse without a ring (ctx slots on all 52 layers: 1.3 GB more KV at 32k
+   than with the ring). A ring needs a prompt cache that knows that a window layer keeps only the last `kv_ctx`
+   positions: a prefix is reusable only when the ring did not overwrite the window before its end, or the snapshot holds
+   a copy of the ring.
+6. The prompt cache reuse. The smoke test showed no prefix reuse for a shared system prompt (`cache_n` 0). Find out if
+   this is the position-only snapshot policy of the dense model or a miss in the lookup.
+7. DFlash drafter (speculative decoding for Muse). There is no draft head in the GGUF. A small drafter model or a
+   DFlash-style block drafter needs the verify rows of `DenseModel` (C6 is `no_spec!` now) and a draft vocabulary map.
+8. Vision. The GGUF has image and video tokens, but the vision tower is not in the file. Vision is out of scope.
+9. A KV format other than f16 (q8_0 KV) and the C11 "keep the embedding on the host" placement are optional.
+

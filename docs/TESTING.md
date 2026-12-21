@@ -82,6 +82,7 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 | Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS; real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `tok_t.rs` | llama.cpp token ids in `tests/ref/llama32_tokenizer_cases.json` |
 | Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash; the engine layout (the weight addresses of the forward pass, made with fake addresses) is equal to the plan | `dense_t.rs` | `tests/ref/llama32_model.json` |
 | Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `dense_chat_t.rs` | llama.cpp output in `tests/ref/llama32_chat_cases.json` |
+| Muse-Glimmer: tokenizer (`inkling2`, 59 texts), chat format (33 bodies; tools refused), prompt token ids, the content text of `xtx serve` (control tokens not rendered, as llama.cpp); model description, window pattern, KV slots and memory need, engine layout (hash `8edfff4c9406fbb6`) | `tok_t.rs`, `muse_chat_t.rs`, `dense_t.rs` | `tests/ref/muse_tokenizer_cases.json`, `tests/ref/muse_chat_cases.json`, `tests/ref/muse_model.json` |
 | RoPE llama3 frequency factors | `rope_t.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
 | KV cache byte sizes with a head-dim parameter | `kvfmt_t.rs` | the old formulas (head dim 256) |
 | N-gram and suffix drafter | `ngram_t.rs` | brute-force search |
@@ -125,7 +126,7 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 | `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 2e-6 relative, bit-exact | 1.6e-7, bit-exact |
 | `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 6e-6 relative to the mean of p \|V\| | 5.9e-7 |
 | `gpu_dense_rmsnorm_h` | dense: RMSNorm with an f16 output (input of the prefill GEMMs) | bit-exact against f16 of `dn_rmsnorm` | bit-exact |
-| `gpu_dense_rmsnorm_heads` | dense: QK-norm of the batched prefill (`dn_rmsnorm_heads`, Q and K heads of a fused QKV row with a stride) | bit-exact against `dn_rmsnorm` per head row; V and padding unchanged | not measured yet |
+| `gpu_dense_rmsnorm_heads` | dense: QK-norm of the batched prefill (`dn_rmsnorm_heads`, Q and K heads of a fused QKV row with a stride) | bit-exact against `dn_rmsnorm` per head row; V and padding unchanged | bit-exact |
 | `gpu_dense_attn_prefill` | dense: causal prefill attention of T tokens and merge with f16 output, head dim 64 / group 4 and 128 / group 16, start positions 0 to 300, 1 to 3 splits | 6e-4 relative (one f16 rounding is at most 4.9e-4) | 4.8e-4 |
 | `gpu_dense_rope_nope` | dense (Muse): a layer without RoPE (`n_rot` 0): Q unchanged, K and V stored as f16 at the ring slot, the same at every position, no other slot written | bit-exact | bit-exact (2.3 run) |
 | `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | bit-exact |
@@ -838,6 +839,10 @@ The gate tools have values for the first model built in. A second model gives it
 The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS) has the same runs as `llama32`, with these differences: vocabulary
 202048, about 16 GiB of free VRAM, token ids `out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed
 date `2024-07-26`, the references in `tools/ref/muse/` and the local KL references in `out/kl_ref_muse/`.
+The reference values (build `99ef575`): identity hash `09be1408`; KL of the decode-step prefill against the batched
+prefill at 4096 is 0.00155 (top-1 100 %); prefill warm 729 tok/s at 4096 and 321 tok/s at 32768, decode 35.6 and
+22.9 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
+baseline (3 rounds).
 
 ## Reference files
 
