@@ -1094,7 +1094,7 @@ Files of the module:
 | `Model::graphs_ok` | true (false in an eager debug mode) |
 | `Decode` | `VARIANTS = 1`, `step_plan() = StepPlan { a: 0, hook: None }`, `warmup_variants() = [0]`, `begin_step`: checks the position against the context (no pages in stage 2), `record(0)`: all launches of one step (embedding, 16 layers, final norm, LM head, argmax), no host hook, `set_token` / `set_pos`: host-to-device copies, `logits`, `host_tok` |
 | prefill | stage 2a: a loop of decode steps (the decode graph, one token per step). Stage 2b: batched prefill (core GEMM + a prefill attention kernel). See 10.8 |
-| `SlotState` | `state_regions_slot` = none (no recurrent state); `kv_regions_slot(slot, pos)` = per layer the K and V ranges of the first `pos` tokens; `reset_slot` sets the position to 0 |
+| `SlotState` | `state_regions_slot` = none (no recurrent state); `kv_regions_slot(slot, pos)` = per layer and per KV head the K and V ranges of the first `pos` tokens; `reset_slot` sets the position and the token to 0 and resets the sampler |
 | `PromptKv` (server) | stage 3: single slot, contiguous KV (`paged() = false`), prefix reuse by the generic snapshot code through `kv_regions_slot`; paged KV later |
 | `SpecDecode`, `SpecRound`, `DraftVocab` | not implemented (no draft head). The server needs core addition C6 (10.5) |
 | `DeviceSampling` | stage 3: the core sampler kernels (`sample_b`, `mask_logits`) on the logits row (n = 128256) |
@@ -1244,6 +1244,17 @@ Stage 3 (server): C6 (Qwen4 server trace and MTP server check), `DeviceSampling`
 `ServeModel` glue, `xtx serve` of the dense model (server smoke, greedy identity through HTTP). Stage 4: tool grammar and
 parser, paged KV, multi-slot batch, q8_0 KV, Muse-Glimmer (window layers, D 128, G 16, gate). Step 6.3 (the diff proof)
 and 6.4 (Qwen4 G2) close P6.
+
+Stage 3 status (written, GPU proof pending):
+
+| Step | Change | Proof |
+|---|---|---|
+| 3.1 (core) | `core/sampler.rs`: `DevSampler`, the `DeviceSampling` operations of one slot on the core kernels `sample_b`, `mask_logits` and `hist_push` (the code of `q4_hist_push` under a model-free name). Qwen4 does not use it | Qwen4 kernel code hashes identical; Qwen4 server G1 (`out/q4g1_serve.sh`) |
+| 3.2 (core) | `prompt_of_tk` (`core/serve/http.rs`): a `/completion` text prompt gets one BOS when the vocabulary adds one (as llama-server). The Qwen4 vocabulary adds none | Tier 0 test `completion_prompt_bos_follows_the_vocabulary`; Qwen4 server G1 |
+| 3.3 (dense) | `models/dense/serve.rs`: `SlotState`, `PromptKv` (no pages; a device snapshot holds only the position, the KV stays in place; the host-RAM cache copies the KV ranges), `DeviceSampling` (the sampler exists only in `xtx serve`, so the traces of the other commands do not change), `ServeModel` (`last_dec`: the last prompt token through the decode graph), `DensePrep` (`LlamaChat`, special tokens give no text unless the request asks for them), stop on the end-of-generation ids, `-np 1` only. `DenseModel::prefill_at` continues the KV at a position. Requests with tools get 400 | `out/p6s3_serve.sh`: `tools/dense_serve_smoke.py` on port 8093 against the greedy reference of `generate --last-dec 1 --out-json` (the order of the server: batched prefill of all but the last token, then one decode step) |
+
+Open after stage 3: the batched prefill of a server chunk also computes the LM head row of its last token (the argmax
+keeps the position consistent); a flag can skip it. Tool calls (stage 4).
 
 ### 10.12 Abstraction problems found in the core
 

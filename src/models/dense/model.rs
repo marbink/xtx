@@ -171,8 +171,10 @@ pub struct DenseModel {
     /// input token, position (device int); argmax partials and counter; host-mapped copy of the sampled token
     pub tok: P, pub pos: P, part: P, cnt: P, pub htok: DevBuf,
     /// per layer: K and V cache
-    kv: Vec<(P, P)>,
+    pub(super) kv: Vec<(P, P)>,
     scale: f32, ts: f32,
+    /// the device sampler of the server (None outside `xtx serve`: the other commands use the argmax only)
+    pub smp: Option<crate::core::sampler::DevSampler>,
     /// batched prefill (None: ub 0, prefill as decode steps only)
     pub pre: Option<Pre>, gm: Option<Gemm>,
 }
@@ -286,7 +288,7 @@ impl DenseModel {
             k: DnKernels::load(h)?, qk: QKernels::load(h)?, _sm: sm, argmax,
             x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv,
             scale: 1.0 / (hp.head_dim as f32).sqrt(), ts: theta_scale(hp.rope_base, hp.n_rot),
-            hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm,
+            hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm, smp: None,
         })
     }
 
@@ -342,10 +344,15 @@ impl DenseModel {
     /// LM head GEMM for the positions >= `from` (and always the last one). Afterwards the device holds the first generated
     /// token (argmax of the last row) in `tok` / `htok` and the position len, as after the decode-step prefill.
     /// `rows`: called with (position, logits) for each position >= from, in order.
-    pub fn prefill(&self, h: &Hip, toks: &[i32], from: usize, mut rows: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<i32> {
+    pub fn prefill(&self, h: &Hip, toks: &[i32], from: usize, rows: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<i32> {
+        self.prefill_at(h, 0, toks, from, rows)
+    }
+    /// `prefill` of `toks` at positions pos0.. (the KV of 0..pos0 is already there: the server's prompt pieces); `from`
+    /// and the index given to `rows` count from the first token of `toks`
+    pub fn prefill_at(&self, h: &Hip, pos0: usize, toks: &[i32], from: usize, mut rows: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<i32> {
         let (Some(pr), Some(gm)) = (&self.pre, &self.gm) else { bail!("batched prefill: the model was loaded with ub 0") };
         let hp = &self.hp;
-        if toks.is_empty() || toks.len() > self.ctx { bail!("prefill of {} tokens (ctx {})", toks.len(), self.ctx); }
+        if toks.is_empty() || pos0 + toks.len() > self.ctx { bail!("prefill of {} tokens at position {pos0} (ctx {})", toks.len(), self.ctx); }
         if let Some(t) = toks.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
         let (e, d, ff, nv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab);
         let nkv = hp.layers[0].n_head_kv;
@@ -356,9 +363,9 @@ impl DenseModel {
         for ch in toks.chunks(pr.ub) {
             let t = ch.len();
             h.sync()?;
-            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", pr.ub, prof::depth_bucket(p0))); }
+            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", pr.ub, prof::depth_bucket(pos0 + p0))); }
             h.h2d_ptr(pr.tokb, &ch.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-            self.put_pos(h, p0)?;
+            self.put_pos(h, pos0 + p0)?;
             self.k.embed_q8_0(h, self.w.embd.w, pr.tokb, pr.xb, e, nv, t)?;
             for (l, lw) in self.w.layers.iter().enumerate() {
                 let (kc, vc) = self.kv[l];
@@ -393,7 +400,7 @@ impl DenseModel {
                 }
                 if p0 + r0 + nr == toks.len() {
                     // the first generated token: argmax of the last row; the argmax advances the position to len
-                    self.put_pos(h, toks.len() - 1)?;
+                    self.put_pos(h, pos0 + toks.len() - 1)?;
                     let gr = nv.div_ceil(1024).clamp(1, 256) as u32;
                     h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(off(pr.lg, (nr - 1) * nv * 4)).i32(nv as i32).ptr(self.tok).ptr(self.pos)
                         .ptr(self.part).ptr(self.cnt).ptr(null()).ptr(null()).ptr(self.htok.ptr))?;

@@ -148,6 +148,8 @@ fn template(msgs: &[Value], tools: Option<&Vec<Value>>, in_user: bool, date: &st
 
 /// today in local time as "%d %b %Y" in the C locale (llama.cpp's strftime_now: std::localtime + std::put_time)
 pub fn today() -> String {
+    // a fixed date for tests (the server and `generate --chat` render the same prompt)
+    if let Ok(d) = std::env::var("XTX_CHAT_DATE") { if !d.is_empty() { return d; } }
     extern "C" {
         fn time(t: *mut i64) -> i64;
         fn localtime_r(t: *const i64, tm: *mut u8) -> *mut u8;

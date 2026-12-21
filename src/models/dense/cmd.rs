@@ -153,8 +153,20 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
 
 /// the prompt: the batched prefill when the model has its buffers (--ub U), else (stage 2a) one decode step per prompt
 /// token through the Decoder (graph replay); returns the first generated token. The device position starts at 0 and the argmax of each step advances it.
+/// generate --last-dec 1: the prompt in the order of the server (see `prefill`)
+static LAST_DEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn prefill(m: &super::model::DenseModel, h: &crate::core::hip::Hip, dec: &mut crate::core::engine::Decoder, toks: &[i32]) -> Result<i32> {
     use crate::core::engine::Decode;
+    if m.pre.is_some() && LAST_DEC.load(std::sync::atomic::Ordering::Relaxed) {
+        // the order of `xtx serve`: batched prefill of all but the last token, the last token by the decode graph
+        let p = toks.len();
+        if p > 1 { m.prefill(h, &toks[..p - 1], p - 1, |_, _| Ok(()))?; } else { m.set_pos(h, 0)?; }
+        m.set_token(h, toks[p - 1])?;
+        dec.step(m, h, toks)?;
+        h.stream_sync()?;
+        return Ok(m.host_tok());
+    }
     if m.pre.is_some() { return m.prefill(h, toks, toks.len(), |_, _| Ok(())); }
     m.set_pos(h, 0)?;
     for i in 0..toks.len() {
@@ -208,7 +220,7 @@ fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core
     Ok((h, m))
 }
 
-/// `xtx generate <gguf> (--tokens ids | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--n 64] [--ctx C] [--no-graph]
+/// `xtx generate <gguf> (--tokens ids | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64] [--ctx C] [--no-graph]
 /// [--ignore-eos]` (dense model): greedy decode through the core Decoder (hipGraph replay; --no-graph: eager launches),
 /// prefill = one decode step per prompt token (stage 2a). --greedy-ref (tools/ref/llama32/greedy_ref.json): every prompt
 /// of the file with its n, no stop token; the tokens must equal the reference up to the first step whose top-1 / top-2 gap
@@ -245,7 +257,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     }
     let ids = crate::tokens_arg(a, "--tokens");
     if !ids.is_empty() { prompts.push(("--tokens".into(), ids, None)); }
-    if prompts.is_empty() { bail!("usage: xtx generate <gguf> (--tokens ids | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--n 64] [--ctx C] [--no-graph] [--ignore-eos]"); }
+    if prompts.is_empty() { bail!("usage: xtx generate <gguf> (--tokens ids | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64] [--ctx C] [--no-graph] [--ignore-eos]"); }
     for (name, p, r) in &prompts {
         if p.is_empty() { bail!("{name}: empty prompt"); }
         if let Some(t) = p.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("{name}: token {t} out of range"); }
@@ -259,6 +271,8 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     println!("decoder: {} graph(s) captured at warm-up ({})", dec.warmup(&m, &h)?, if graphs { "hipGraph replay" } else { "eager launches" });
     let mut eager = if gref.is_some() { Some(Decoder::new(&m, &h, false)?) } else { None };
     let stops: Vec<i32> = if flag(a, "--ignore-eos") || gref.is_some() { vec![] } else { tk.eog_ids() };
+    LAST_DEC.store(opt(a, "--last-dec") == Some("1"), std::sync::atomic::Ordering::Relaxed);
+    let mut js = vec![];
     let mut bad = 0;
     for (name, toks, r) in &prompts {
         let nn = r.as_ref().map(|x| x.0.len()).unwrap_or(n);
@@ -268,6 +282,9 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
         println!("=== prompt {name}: {} prompt tokens", toks.len());
         println!("generated ids: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
         println!("generated text: {:?}", tk.decode(&out));
+        // content: the text without a final end-of-generation token (the server does not emit it)
+        let cut = if out.last().map(|t| stops.contains(t)).unwrap_or(false) { out.len() - 1 } else { out.len() };
+        js.push(serde_json::json!({"name": name, "prompt_ids": toks, "ids": out, "text": tk.decode(&out), "content": tk.decode(&out[..cut])}));
         println!("prefill: {} tokens in {pf:.3} s = {:.1} tok/s ({}, includes the first token)", toks.len(), toks.len() as f64 / pf, if m.pre.is_some() { "batched" } else { "decode steps" });
         println!("decode: {} tokens after the first in {tg:.3} s = {:.1} tok/s ({})", out.len() - 1, (out.len() - 1) as f64 / tg.max(1e-9),
                  if graphs { "graph replay, readback per token" } else { "eager" });
@@ -288,6 +305,7 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
         }
     }
     m.arena.check(&h)?;
+    if let Some(f) = opt(a, "--out-json") { std::fs::write(f, serde_json::to_string_pretty(&js)?)?; }
     if let Some(e) = eager { e.destroy(&h)?; }
     dec.destroy(&h)?;
     if gref.is_some() {
