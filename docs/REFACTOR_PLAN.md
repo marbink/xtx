@@ -1523,7 +1523,12 @@ Steps after 2.4 (written, the GPU runs are open):
 - 2.6 tool profile `tools/profiles/muse.sh` (ident, trace, KL, perf) and its references in `tools/ref/muse/`.
 - `xtx serve`: single slot, tools refused, the Muse chat format; the window layers get ctx KV slots (no ring), because
   the prompt cache keeps the KV in place and reuses a prefix after a longer sequence. The output is not split by
-  recipient yet (11.12).
+  recipient yet (11.12): the content is the raw text of all generated messages, with the control tokens removed as
+  llama.cpp renders tokens without `special` (all Muse special tokens are control tokens, GGUF type 3), for example
+  ` to=selfREASONING assistant to=userANSWER`; `reasoning_content` stays empty. llama-server with its Muse chat parser
+  puts the `to=self` text into `reasoning_content` and the `to=user` text into `content`; that parser is a later step.
+  `generate --out-json` writes `content` with the same rule (`serve::server_text`), so the serve smoke test compares
+  equal renderings.
 
 Later optimisation targets (not tuned in stage 2):
 

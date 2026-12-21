@@ -317,9 +317,10 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
         println!("=== prompt {name}: {} prompt tokens", toks.len());
         println!("generated ids: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
         println!("generated text: {:?}", tk.decode(&out));
-        // content: the text without a final end-of-generation token (the server does not emit it)
+        // content: the text that `xtx serve` sends for these ids (no final end-of-generation token, control tokens not
+        // rendered: llama-server semantics); text: every token rendered
         let cut = if out.last().map(|t| stops.contains(t)).unwrap_or(false) { out.len() - 1 } else { out.len() };
-        js.push(serde_json::json!({"name": name, "prompt_ids": toks, "ids": out, "text": tk.decode(&out), "content": tk.decode(&out[..cut])}));
+        js.push(serde_json::json!({"name": name, "prompt_ids": toks, "ids": out, "text": tk.decode(&out), "content": super::serve::server_text(&tk, &out[..cut])}));
         println!("prefill: {} tokens in {pf:.3} s = {:.1} tok/s ({}, includes the first token)", toks.len(), toks.len() as f64 / pf, if m.pre.is_some() { "batched" } else { "decode steps" });
         println!("decode: {} tokens after the first in {tg:.3} s = {:.1} tok/s ({})", out.len() - 1, (out.len() - 1) as f64 / tg.max(1e-9),
                  if graphs { "graph replay, readback per token" } else { "eager" });

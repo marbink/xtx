@@ -5,8 +5,10 @@
 //! Llama 3 chat format (`LlamaChat`) or the Muse-Glimmer chat format (`MuseChat`), stop on the end-of-generation ids of
 //! the vocabulary. Requests with tools are refused (no tool grammar and no tool-call parser for these formats yet).
 //! Muse-Glimmer: the window layers get ctx KV slots (no ring): the prompt cache keeps the KV in place and reuses a prefix
-//! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet (the
-//! reasoning `to=self` message and the `to=user` message both go to the content; docs/REFACTOR_PLAN.md 11.12).
+//! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet: the
+//! content is the raw text of all generated messages with the control tokens removed (as llama-server renders tokens
+//! without a chat parser), e.g. ` to=selfREASONING assistant to=userANSWER`; reasoning_content stays empty
+//! (docs/REFACTOR_PLAN.md 11.12).
 use super::chat::LlamaChat;
 use super::muse_chat::MuseChat;
 use super::model::DenseModel;
@@ -115,10 +117,19 @@ impl ChatFormat for DensePrep {
 impl ServePrep for DensePrep {
     fn gv(&self) -> &GVocab { &self.gv }
     fn tool_token(&self) -> i32 { -1 }
-    /// llama-server renders special tokens as nothing unless the request asks for them
+    /// llama-server renders control and unknown tokens as nothing unless the request asks for them
     fn push_text(&self, tk: &Tokenizer, special: bool, t: i32, bytes: &mut Vec<u8>) {
-        if special || !tk.is_special(t) { bytes.extend(tk.token_bytes(t)); }
+        if special || !hidden(tk, t) { bytes.extend(tk.token_bytes(t)); }
     }
+}
+
+/// a token that llama.cpp does not render without `special` (llama_vocab::token_to_piece: the attributes CONTROL and
+/// UNKNOWN, GGUF token types 3 and 2); a user-defined token (type 4) is rendered as text
+fn hidden(tk: &Tokenizer, t: i32) -> bool { matches!(tk.types.get(t as usize), Some(2 | 3)) }
+
+/// the content text of `xtx serve` for generated ids (no special rendering): the reference of the serve smoke test
+pub fn server_text(tk: &Tokenizer, ids: &[i32]) -> String {
+    String::from_utf8_lossy(&ids.iter().filter(|&&t| !hidden(tk, t)).flat_map(|&t| tk.token_bytes(t)).collect::<Vec<u8>>()).into_owned()
 }
 
 impl ServeModel for DenseModel {

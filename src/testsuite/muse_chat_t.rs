@@ -93,3 +93,18 @@ fn muse_prompt_tokens_match_llama_cpp() {
     let with_tools = cases().into_iter().find(|c| has_tools(&c["body"])).unwrap();
     assert!(MuseChat.chat_setup(tk, &with_tools["body"]).is_err());
 }
+
+/// the content text of `xtx serve` (models/dense/serve.rs server_text, the reference of the serve smoke test): the
+/// Muse-Glimmer special tokens are control tokens (GGUF type 3), so llama.cpp renders them as nothing without `special`;
+/// the recipient text around them stays (no output parser yet)
+#[test]
+fn muse_server_text_hides_control_tokens() {
+    let Some(tk) = super::tok_t::real_muse() else { return };
+    let ids = tk.encode(" to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Paris.", true);
+    for s in ["<|message|>", "<|eom|>", "<|start|>"] {
+        let id = tk.encode(s, true);
+        assert_eq!(id.len(), 1, "{s} is one token");
+        assert_eq!(tk.types[id[0] as usize], 3, "{s} is a control token");
+    }
+    assert_eq!(crate::models::dense::serve::server_text(&tk, &ids), " to=selfThink.assistant to=userParis.");
+}
