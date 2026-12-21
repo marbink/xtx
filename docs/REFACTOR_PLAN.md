@@ -1011,7 +1011,7 @@ D1 coarse traits; D2 modules plus a grep lint (workspace optional at the end of 
 ## 10. P6 design: a dense model behind the model interface
 
 Status (branch `p6-dense`, 2026-12-21): stage 1 (no GPU) done: references, core additions C1 to C3, `models/dense`
-(hyper-parameters, tensor map, weight plan, chat format, `dense-check`, `dense-chat`). Stage 2 (2026-12-21): steps 2.1 to 2.4 done
+(hyper-parameters, tensor map, weight plan, chat format, `dense-check`, `dense-chat`). Stage 2 (2026-12-21): steps 2.1 to 2.4 and 2.6 done
 and checked on the GPU. Tier 1 of the dense kernels passes (worst values in docs/TESTING.md). The eager forward of
 Llama-3.2-1B-Instruct-Q8_0 (273 tokens, logits of the last 64 positions) against the llama.cpp CPU reference: KL mean
 0.00062, max 0.0024, top-1 63 of 64 (98.4 %), NLL 3.2521 -> 3.2547. The one different top-1 (position 22) is a near tie
@@ -1019,7 +1019,13 @@ in the reference: its top-1 / top-2 gap is 0.006 logits. The engine layout from 
 (hash e198ce1fd37219c4). Step 2.4 (graph decode through the core `Decoder`, `generate`, `decode-bench`): the greedy text of
 all 8 reference prompts equals llama.cpp up to the first step with a gap below 0.1, and graph and eager runs give the
 same tokens and bit-identical logits. Speed (RX 7900 XTX, no tuning, about 250 launches per step): decode 387 tok/s at
-depth 128 (2.58 ms per token, graph replay) and 321 tok/s at depth 2048; prefill as decode steps 387 tok/s. This section is the design of step 6.2. It says what a dense
+depth 128 (2.58 ms per token, graph replay) and 321 tok/s at depth 2048; prefill as decode steps 387 tok/s. Step 2.6
+(batched prefill, stage 2b: the core GEMM through the GEMM-only loader `core/gemm.rs`, `dn_rmsnorm_h`, the causal prefill
+attention `dn_attn_pre<D, G>`): against the decode-step prefill KL mean 0.00045, max 0.0015, top-1 62 of 64 (96.9 %);
+against llama.cpp KL mean 0.00037. The two different top-1 are near ties: position 2 (gap 0.0005 in the decode-step
+logits; the batched top-1 is the llama.cpp top-1) and position 22 (gap 0.006 in the reference). Prefill (median of 3)
+17856 tok/s at depth 128 (ub 128) and 11704 tok/s at depth 2048 (ub 512); decode is unchanged (389 / 323 tok/s); the
+greedy check with the batched prefill (ub 64) passes, graph = eager. This section is the design of step 6.2. It says what a dense
 model implements, what it takes from the core, which core changes it needs, and in which order the work is done.
 Section 10.11 lists what is not verified.
 
