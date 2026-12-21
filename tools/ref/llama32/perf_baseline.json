@@ -1,0 +1,105 @@
+{
+ "depths": {
+  "4096": {
+   "rounds": [
+    {
+     "prompt_tokens": 4096,
+     "ttft_s": 0.666,
+     "pp_cold": 6146.2,
+     "pp_warm": 6482.6,
+     "tg_plain": 264.9,
+     "gen_hash": "c6ee922b",
+     "mtp2_identical": false
+    },
+    {
+     "prompt_tokens": 4096,
+     "ttft_s": 0.667,
+     "pp_cold": 6139.8,
+     "pp_warm": 6448.9,
+     "tg_plain": 264.8,
+     "gen_hash": "c6ee922b",
+     "mtp2_identical": false
+    },
+    {
+     "prompt_tokens": 4096,
+     "ttft_s": 0.661,
+     "pp_cold": 6193.8,
+     "pp_warm": 6516.7,
+     "tg_plain": 264.9,
+     "gen_hash": "c6ee922b",
+     "mtp2_identical": false
+    }
+   ],
+   "median": {
+    "pp_cold": 6146.2,
+    "pp_warm": 6482.6,
+    "tg_plain": 264.9,
+    "ttft_s": 0.666
+   },
+   "noise_pct": {
+    "pp_cold": 0.88,
+    "pp_warm": 1.05,
+    "tg_plain": 0.04,
+    "ttft_s": 0.9
+   },
+   "gen_hash": [
+    "c6ee922b"
+   ],
+   "mtp2_identical": false
+  },
+  "32768": {
+   "rounds": [
+    {
+     "prompt_tokens": 32768,
+     "ttft_s": 41.524,
+     "pp_cold": 789.1,
+     "pp_warm": 789.2,
+     "tg_plain": 86.5,
+     "gen_hash": "7c830064",
+     "mtp2_identical": false
+    },
+    {
+     "prompt_tokens": 32768,
+     "ttft_s": 41.576,
+     "pp_cold": 788.1,
+     "pp_warm": 787.8,
+     "tg_plain": 86.6,
+     "gen_hash": "7c830064",
+     "mtp2_identical": false
+    },
+    {
+     "prompt_tokens": 32768,
+     "ttft_s": 41.675,
+     "pp_cold": 786.3,
+     "pp_warm": 787.5,
+     "tg_plain": 86.6,
+     "gen_hash": "7c830064",
+     "mtp2_identical": false
+    }
+   ],
+   "median": {
+    "pp_cold": 788.1,
+    "pp_warm": 787.8,
+    "tg_plain": 86.6,
+    "ttft_s": 41.576
+   },
+   "noise_pct": {
+    "pp_cold": 0.36,
+    "pp_warm": 0.22,
+    "tg_plain": 0.12,
+    "ttft_s": 0.36
+   },
+   "gen_hash": [
+    "7c830064"
+   ],
+   "mtp2_identical": false
+  }
+ },
+ "ids_md5": "a5918dd41c4c",
+ "git": "9e02e87",
+ "env": "",
+ "rounds": 3,
+ "tree": ".",
+ "bench_args": "",
+ "date": "2026-12-21"
+}

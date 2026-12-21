@@ -102,7 +102,7 @@ def show(res):
         for k in cols:
             if k in e["median"]: cells.append(f"{e['median'][k]:9.2f} +-{e['noise_pct'][k]:4.1f}%")
             else: cells.append(f"{'-':>16}")
-        print(f"{d:>7} | " + " | ".join(cells) + f" | {','.join(e['gen_hash'])}{'' if e['mtp2_identical'] else ' MTP2 NOT IDENTICAL'}")
+        print(f"{d:>7} | " + " | ".join(cells) + f" | {','.join(e['gen_hash'])}{'' if e['mtp2_identical'] or 'tg_mtp2' not in e['median'] else ' MTP2 NOT IDENTICAL'}")
 
 
 def cmd_compare(res_p, base_p, fail, warn, cold_warn):
