@@ -151,7 +151,7 @@ fn registry_finds_the_dense_entry() {
     // muse-glimmer: a second entry of the dense family; `dense-check` is in both entries, so the model file selects one
     let m = lookup(reg, "muse-glimmer").unwrap();
     assert_eq!(m.family, "dense");
-    assert_eq!(m.commands.iter().map(|c| c.0).collect::<Vec<_>>(), ["dense-check", "dense-chat", "dense-forward"]);
+    assert_eq!(m.commands.iter().map(|c| c.0).collect::<Vec<_>>(), ["dense-check", "dense-chat", "dense-forward", "generate", "decode-bench"]);
     assert!(find_command(reg, "dense-check", None).is_err());
     assert!(find_command(reg, "dense-forward", None).is_err());
 }

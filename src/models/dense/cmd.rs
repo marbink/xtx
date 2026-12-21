@@ -241,8 +241,8 @@ fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core
     Ok((h, m))
 }
 
-/// `xtx generate <gguf> (--tokens ids | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64] [--ctx C] [--no-graph]
-/// [--ignore-eos]` (dense model): greedy decode through the core Decoder (hipGraph replay; --no-graph: eager launches),
+/// `xtx generate <gguf> (--tokens ids | --tokens-file F[,F..] | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64]
+/// [--ctx C] [--no-graph] [--check-eager] [--ignore-eos]` (dense model; --check-eager: graph = eager check of every prompt): greedy decode through the core Decoder (hipGraph replay; --no-graph: eager launches),
 /// prefill = one decode step per prompt token (stage 2a). --greedy-ref (tools/ref/llama32/greedy_ref.json): every prompt
 /// of the file with its n, no stop token; the tokens must equal the reference up to the first step whose top-1 / top-2 gap
 /// is below 0.1 (docs/REFACTOR_PLAN.md 10.10), and a second run with eager launches must give the same tokens and
@@ -269,16 +269,29 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
         for f in fs.split(',') {
             let text = std::fs::read_to_string(f)?;
             let toks = if flag(a, "--chat") {
+                // the chat format of the architecture (Llama 3 or Muse-Glimmer), the date in its format
                 let body = serde_json::json!({"messages": [{"role": "user", "content": text}]});
-                let date = opt(a, "--date").map(|d| d.to_string()).unwrap_or_else(super::chat::today);
-                tk.encode_prompt(&super::chat::render(&body, &date)?.prompt)
+                let prompt = if hp.muse_hp().is_some() {
+                    let date = opt(a, "--date").map(|d| d.to_string()).unwrap_or_else(|| super::chat::today_fmt("%Y-%m-%d"));
+                    super::muse_chat::render(&body, &date)?.prompt
+                } else {
+                    let date = opt(a, "--date").map(|d| d.to_string()).unwrap_or_else(super::chat::today);
+                    super::chat::render(&body, &date)?.prompt
+                };
+                tk.encode_prompt(&prompt)
             } else { tk.encode_prompt(&text) };
             prompts.push((f.to_string(), toks, None));
         }
     }
     let ids = crate::tokens_arg(a, "--tokens");
     if !ids.is_empty() { prompts.push(("--tokens".into(), ids, None)); }
-    if prompts.is_empty() { bail!("usage: xtx generate <gguf> (--tokens ids | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64] [--ctx C] [--no-graph] [--ignore-eos]"); }
+    if let Some(fs) = opt(a, "--tokens-file") {
+        for f in fs.split(',') {
+            let ids: Vec<i32> = std::fs::read_to_string(f)?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?;
+            prompts.push((f.to_string(), ids, None));
+        }
+    }
+    if prompts.is_empty() { bail!("usage: xtx generate <gguf> (--tokens ids | --tokens-file F[,F..] | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64] [--ctx C] [--no-graph] [--check-eager] [--ignore-eos]"); }
     for (name, p, r) in &prompts {
         if p.is_empty() { bail!("{name}: empty prompt"); }
         if let Some(t) = p.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("{name}: token {t} out of range"); }
@@ -290,7 +303,8 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     let graphs = !flag(a, "--no-graph");
     let mut dec = Decoder::new(&m, &h, graphs)?;
     println!("decoder: {} graph(s) captured at warm-up ({})", dec.warmup(&m, &h)?, if graphs { "hipGraph replay" } else { "eager launches" });
-    let mut eager = if gref.is_some() { Some(Decoder::new(&m, &h, false)?) } else { None };
+    // --check-eager: every prompt also with eager launches (tokens and logits must be bit-identical); always with --greedy-ref
+    let mut eager = if gref.is_some() || flag(a, "--check-eager") { Some(Decoder::new(&m, &h, false)?) } else { None };
     let stops: Vec<i32> = if flag(a, "--ignore-eos") || gref.is_some() { vec![] } else { tk.eog_ids() };
     LAST_DEC.store(opt(a, "--last-dec") == Some("1"), std::sync::atomic::Ordering::Relaxed);
     let mut js = vec![];
@@ -315,23 +329,27 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
             let ok = same >= upto;
             if !ok { bad += 1; }
             println!("greedy {name}: {} (compared {upto} steps, up to the first gap < 0.1; equal prefix {same} of {})", if ok { "MATCH" } else { "MISMATCH" }, rid.len());
-            if let Some(e) = eager.as_mut() {
-                let mut he = vec![];
-                let (oe, _, _) = gen_one(&m, &h, e, toks, nn, &stops, Some(&mut he))?;
-                let ident = oe == out && he == hg;
-                if !ident { bad += 1; }
-                println!("graph vs eager {name}: {} ({} tokens, {} logit rows bit-identical)", if ident { "IDENTICAL" } else { "DIFFERENT" },
-                         oe.iter().zip(&out).take_while(|(x, y)| x == y).count(), he.iter().zip(&hg).take_while(|(x, y)| x == y).count());
-            }
+        }
+        if let Some(e) = eager.as_mut() {
+            let mut he = vec![];
+            let (oe, _, _) = gen_one(&m, &h, e, toks, nn, &stops, Some(&mut he))?;
+            let ident = oe == out && he == hg;
+            if !ident { bad += 1; }
+            println!("graph vs eager {name}: {} ({} tokens, {} logit rows bit-identical)", if ident { "IDENTICAL" } else { "DIFFERENT" },
+                     oe.iter().zip(&out).take_while(|(x, y)| x == y).count(), he.iter().zip(&hg).take_while(|(x, y)| x == y).count());
         }
     }
     m.arena.check(&h)?;
     if let Some(f) = opt(a, "--out-json") { std::fs::write(f, serde_json::to_string_pretty(&js)?)?; }
+    let checked_eager = eager.is_some();
     if let Some(e) = eager { e.destroy(&h)?; }
     dec.destroy(&h)?;
     if gref.is_some() {
         if bad > 0 { bail!("greedy check: {bad} failures"); }
         println!("GREEDY CHECK PASS: {} prompts match the reference up to the first gap < 0.1, graph = eager", prompts.len());
+    } else if checked_eager {
+        if bad > 0 { bail!("graph vs eager: {bad} prompts differ"); }
+        println!("GRAPH = EAGER: {} prompts, tokens and logits bit-identical", prompts.len());
     }
     Ok(())
 }
@@ -349,7 +367,9 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     if let Some(f) = opt(a, "--tokens-file") { prompt = std::fs::read_to_string(f)?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?; }
     if prompt.is_empty() {
         let d: usize = opt(a, "--depth").map(|v| v.parse()).transpose()?.unwrap_or(128).max(1);
-        prompt = std::iter::once(128000.min(hp.n_vocab as i32 - 1)).chain((1..d).map(|i| (1000 + (i * 7919) % 30000) as i32)).collect();
+        // BOS of the model (128000 for Llama 3) then synthetic ids
+        let bos = g.get_u("tokenizer.ggml.bos_token_id").map(|b| b as i32).unwrap_or(128000).min(hp.n_vocab as i32 - 1);
+        prompt = std::iter::once(bos).chain((1..d).map(|i| (1000 + (i * 7919) % 30000) as i32)).collect();
     }
     if let Some(l) = opt(a, "--prompt-len") {
         let l: usize = l.parse()?;
