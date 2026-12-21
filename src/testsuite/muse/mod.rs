@@ -1,4 +1,4 @@
-//! Tests of Muse-Glimmer (GGUF arch `muse-glimmer`; models/muse.manifest). Tier 0: the hyper-parameter variant, the
+//! Tests of Muse-Glimmer (GGUF arch `muse-glimmer`; manifests/muse.manifest). Tier 0: the hyper-parameter variant, the
 //! window pattern, the tensor map and the weight plan on synthetic files; the model description against
 //! tests/ref/muse/model.json (model-gated, $XTX_MUSE_MODEL, header only; rewritten only with XTX_REGEN_REF=1); the engine
 //! layout; the registry entry; the memory estimate; the real vocabulary against tests/ref/muse/tokenizer_cases.json

@@ -1,0 +1,27 @@
+# Muse-Glimmer (GGUF arch muse-glimmer): everything that is deleted when the support for this model is dropped.
+# Read by tools/model_remove_check.sh and tools/model_lint.sh (format: tools/model_manifest.py --help).
+model    muse
+arch     muse-glimmer
+names    (?i)muse|glimmer
+lint     strict
+# files and directories of the model
+path     src/models/dense/muse/
+path     src/testsuite/muse/
+path     tests/ref/muse/
+path     tools/ref/muse/
+path     tools/muse/
+path     tools/profiles/muse.sh
+# lines of shared files: "@model muse" at the line end, or a block "@model muse begin" ... "@model muse end"
+marker   muse
+# the registry entry
+registry src/models/mod.rs &dense::muse::ENTRY
+# documentation to update by hand
+doc      README.md: the models table row muse-glimmer, the Muse-Glimmer paragraph, the results rows, the known limits
+doc      AGENTS.md: the model list, XTX_MUSE_MODEL, the src/models/dense row, the --profile muse gate
+doc      docs/REFACTOR_PLAN.md: section 11 (Muse-Glimmer design, stages, results, speed plan)
+doc      docs/TESTING.md: the Muse-Glimmer rows of Tier 0, the tests/ref/muse and tools/ref/muse rows, the muse gates
+# shared parts that the model uses and that stay (other dense models can use them)
+shared   src/models/dense/{hparams,weights,model,kernels,chat,cmd,serve}.rs: the dense engine (window layers, KV ring, batched prefill)
+shared   kernels/models/dense/common/dense.hip: dn_embed_q4_k, dn_softcap, dn_rmsnorm_heads, dn_attn_merge_d128_gate, dn_attn_merge_pre_d128_gate
+shared   src/core/tok/tokenizer.rs: the GPT4O pre-tokenizer (GGUF pre "inkling2")
+shared   tools/dense_gen_lib.py, tools/prof_dense.py, tools/dense_serve_smoke.py

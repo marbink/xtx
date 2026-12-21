@@ -4,3 +4,4 @@ kernels/core/sample.hip:void q4_hist_push( # kernel name: the launch trace and t
 kernels/core/sample.hip:void __launch_bounds__(1024) q4_argmax_rows( # kernel name, as above
 kernels/core/sample.hip:void __launch_bounds__(256) q4_argmax_mb_h( # kernel name, as above
 src/core/tok/tokenizer.rs:Qwen35 # pre-tokenizer registry: the llama.cpp pre-tokenizer type (LLAMA_VOCAB_PRE_TYPE_QWEN35) that GGUF names select
+src/testsuite/tok_t.rs:KV::Str("llama".into()) # the GGUF tokenizer model type "llama" (SentencePiece), not the Llama 3 model

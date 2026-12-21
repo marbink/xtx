@@ -163,8 +163,10 @@ pub struct Pre {
     pub(in crate::models::dense) qkv: P, pub(in crate::models::dense) qkvw: usize, pub(in crate::models::dense) att16: P,
     pub(in crate::models::dense) tb: P, pub(in crate::models::dense) act16: P, pub(in crate::models::dense) op: P,
     pub(in crate::models::dense) ml: P, lg: P,
+    // @model muse begin
     /// Muse-Glimmer: the attention gate values of the chunk [ub][n_head * head_dim] f32 (null for the other architectures)
     pub(in crate::models::dense) gq: P,
+    // @model muse end
     /// Q, K, V of every layer are one matrix in memory (one GEMM)
     pub(in crate::models::dense) qkv_fused: bool,
 }

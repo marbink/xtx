@@ -1,4 +1,4 @@
-//! Tests of Llama 3 (GGUF arch `llama`, validation model Llama-3.2-1B-Instruct Q8_0; models/llama32.manifest). Tier 0:
+//! Tests of Llama 3 (GGUF arch `llama`, validation model Llama-3.2-1B-Instruct Q8_0; manifests/llama32.manifest). Tier 0:
 //! hyper-parameters, the tensor map check and the weight plan on synthetic `llama` files (no model); the model
 //! description (hyper-parameters, RoPE factor kind, layout lines and hash of the weight plan) against
 //! tests/ref/llama32/model.json (model-gated, $XTX_DENSE_MODEL; rewritten only with XTX_REGEN_REF=1); the engine layout;

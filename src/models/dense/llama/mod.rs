@@ -1,6 +1,6 @@
 //! Llama 3 (GGUF arch `llama`, validation model Llama-3.2-1B-Instruct Q8_0) in the dense family: the registry entry and
 //! the Llama 3 chat format. The forward pass is the plain dense graph of models/dense/model.rs. Everything of this model
-//! is listed in models/llama32.manifest.
+//! is listed in manifests/llama32.manifest.
 pub mod chat;
 
 use super::{cmd, serve};

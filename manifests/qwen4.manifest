@@ -1,0 +1,17 @@
+# Qwen4-35B-A3B (GGUF arch qwen4exp): the parts of the model that are in their own files today. Read by
+# tools/model_remove_check.sh (format: tools/model_manifest.py --help). Not complete: the core still holds Qwen4 code
+# (tools/model_lint.sh counts it, tools/ref/model_lint.txt), and the Qwen4 tests, references and tools are in shared
+# files. A removal check of qwen4 fails until that work is done (docs/REFACTOR_PLAN.md).
+model    qwen4
+arch     qwen4exp
+names    (?i)qwen|q4exp
+lint     none
+path     src/models/qwen4/
+path     kernels/models/qwen4/
+path     tests/ref/qwen4_model.json
+path     tests/ref/chat4_cases.json
+marker   qwen4
+lines    kernels/build.list ^(q4|attn_q4|prefill_q4|big4|paged)\|
+registry src/models/mod.rs &qwen4::ENTRY
+doc      README.md, AGENTS.md, docs/REFACTOR_PLAN.md, docs/TESTING.md: the main model of the project (most sections)
+shared   src/core: the engine, the server, the GEMV / GEMM / attention kernels

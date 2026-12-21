@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/model_lint.sh [--strict] [--list] [--write-baseline] [--ref FILE]: static model-coupling lint (docs/REFACTOR_PLAN.md
-# section 5.4, docs/TESTING.md "Model lint"). No GPU, no container: bash + grep only.
+# section 5.4, docs/TESTING.md "Model lint"). No GPU, no container: bash + grep, and python3 for the model-name check.
 #
 # It counts, per file, the lines that name a model or contain a model constant, in the files that are NOT model modules:
 #   names      qwen|Qwen|qwen4exp|XTX_Q4_|q4_/q4b_/q4v_ (word start)|PLE|ple_|QSA|indexer|hyper-conn|hc_|nextn|MTP, and the
@@ -18,6 +18,11 @@
 # Mixed files (core/serve/http.rs, core/serve/stats.rs, core/prefill.rs, core/kvpool.rs, core/quant/gemv.rs, core/shared.rs,
 # kernels/model.h, prefill.hip ...) are counted: these counts are the work that remains (the target is 0 in src/core,
 # kernels/core and kernels/lib).
+# Model-name check (tools/model_manifest.py lint; part of --enforce and --strict): for each manifests/<name>.manifest with
+# `lint strict` (the dense models), a code line that names the model in a shared file must carry the marker "@model <name>"
+# (family files: src/models/mod.rs, src/models/dense/*.rs, kernels/models/dense/common, src/testsuite/mod.rs), and in core
+# files (src/core, kernels/core, kernels/lib, src/main.rs, the shared src/testsuite files) it is not allowed at all; the
+# allow-list below applies. Comments are not checked.
 # Optional allow-list tools/model_lint.allow: one entry per line, "path:text" (text is a fixed string; a line of that file that
 # contains it is not counted), then " # reason". Lines that start with "#" are comments.
 #
@@ -36,7 +41,7 @@ cd "$(dirname "$0")/.."
 STRICT=0; ENFORCE=0; LIST=0; WRITE=0; REF=tools/ref/model_lint.txt
 while [ $# -gt 0 ]; do case "$1" in
   --strict) STRICT=1;; --enforce) ENFORCE=1;; --list) LIST=1;; --write-baseline) WRITE=1;; --ref) REF=$2; shift;;
-  -h|--help) sed -n 2,34p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+  -h|--help) sed -n 2,39p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 
 PAT='qwen|Qwen|qwen4exp|XTX_Q4_|\bq4[bv]?_(?!(k(?![a-z])|0|1))|\bPLE\b|\bple_|\bQSA\b|indexer|hyper.?conn|\bhc_|nextn|\bMTP\b'
 PAT="$PAT"'|\bQ4\b|\bq4(model|spec|batch|cmd|ple)\b|\b(big4|chat4|grammar4|server4)\b|Engine4|Toks4'
@@ -112,14 +117,19 @@ if [ $WRITE -eq 1 ]; then
     printf '%s\n' "${rows[@]}"; } > "$REF"
   echo "baseline written: $REF"
 fi
+MN=0
+if [ $ENFORCE -eq 1 ] || [ $STRICT -eq 1 ] || [ $LIST -eq 1 ]; then
+  python3 tools/model_manifest.py lint || MN=1
+fi
 if [ $ENFORCE -eq 1 ]; then
+  [ $MN -eq 1 ] && VIOL+=("model-name check: a shared file names a dense model without its marker (tools/model_manifest.py lint)")
   if [ ${#VIOL[@]} -gt 0 ]; then
     printf '  %s\n' "${VIOL[@]}" | sort -u
     echo "MODEL LINT FAIL (--enforce): a count went up, or a generic kernel file names a model (see --list)"; exit 1
   fi
-  echo "MODEL LINT PASS (--enforce): kernels/lib and kernels/core at 0, src counts not above the baseline"; exit 0
+  echo "MODEL LINT PASS (--enforce): kernels/lib and kernels/core at 0, src counts not above the baseline, model names marked"; exit 0
 fi
-if [ $STRICT -eq 1 ] && [ $((TN + TC + TI)) -gt 0 ]; then
+if [ $STRICT -eq 1 ] && [ $((TN + TC + TI + MN)) -gt 0 ]; then
   echo "MODEL LINT FAIL (--strict): model names or constants outside the model modules (see --list)"; exit 1
 fi
 echo "MODEL LINT $([ $STRICT -eq 1 ] && echo PASS || echo "REPORT (not enforced; --strict enforces)")"

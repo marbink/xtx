@@ -1,6 +1,6 @@
 //! Tests of the shared dense engine (models/dense): Tier 0 helpers and tests that need no model of a given architecture
 //! (KV slots, KV format, the registry rule for shared commands), the engine layout check that the model tests call, and
-//! the Tier 1 kernel tests (gpu_t). The tests of one model are in src/testsuite/<model>/ (models/<model>.manifest).
+//! the Tier 1 kernel tests (gpu_t). The tests of one model are in src/testsuite/<model>/ (manifests/<model>.manifest).
 pub mod gpu_t;
 
 use super::util::{GgufWriter, TempDir};
