@@ -4,6 +4,8 @@
 use super::super::kernels::{AttnArgs, RopeArgs};
 use super::super::model::{mat_bytes, Arena, DenseModel, LayerW, Mat, Pre, ATT_SPLITS, PRE_SPLITS};
 use super::super::hparams::Hp;
+use super::kernels::MuseKernels;
+use crate::core::gguf::QType;
 use crate::core::gemm::Gemm;
 use crate::core::hip::{Args, Hip};
 use crate::core::prof;
@@ -20,7 +22,8 @@ pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P
 
 /// the Muse-Glimmer run-time part: attention gate values [n_head * head_dim] f32, a vector of ones [n_embd] (the
 /// weight of the embedding RMSNorm, which has none: x * 1.0 is exact), the LM head scale and cap, the eps of the post norms
-pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32 }
+/// and the kernels of the code object dense_muse
+pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels }
 
 /// the extra tensors of layer i (Bind::new): tn = tensor address by short name, m = matrix of the layer block by role
 pub fn bind_layer(tn: &dyn Fn(&str) -> Result<P>, m: &dyn Fn(&str) -> Result<Mat>) -> Result<MuseW> {
@@ -51,12 +54,21 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
             let (gb, ones) = (ar.alloc(h, qd * 4, "attn_gate")?, ar.alloc(h, e * 4, "ones")?);
             h.memset_ptr(gb, 0, qd * 4)?;
             h.h2d_ptr(ones, &vec![1f32; e].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps })
+            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)? })
         }
     })
 }
 
 impl DenseModel {
+    /// the embedding rows of `t` token ids at tok -> y [t][n_embd] f32 (the kernel of the table type)
+    fn embed(&self, h: &Hip, mz: &MuseRt, tok: P, y: P, t: usize) -> Result<()> {
+        let (e, nv) = (self.hp.n_embd, self.hp.n_vocab);
+        match self.w.embd.q {
+            QType::Q4K => mz.k.embed_q4_k(h, self.w.embd.w, tok, y, e, nv, t),
+            _ => self.k.embed_q8_0(h, self.w.embd.w, tok, y, e, nv, t),
+        }
+    }
+
     /// One Muse-Glimmer decode step (docs/REFACTOR_PLAN.md 11.3, the order of llama.cpp src/models/muse-glimmer.cpp):
     /// embedding and its RMSNorm (no weight); per layer: attn_norm, Q / K / V and the gate projection, QK-norm per head,
     /// RoPE on the window layers only (n_rot 0 on a global layer: K and V are only stored), the attention (window or
@@ -74,7 +86,7 @@ impl DenseModel {
         if prof::seg_on() { prof::seg(h, "decode step"); }
         {
             let _o = prof::op(|| eop("embed", e * 144 / 256 + 4 * e));
-            self.embed(h, self.tok, self.x, 1)?;
+            self.embed(h, mz, self.tok, self.x, 1)?;
         }
         {
             let _o = prof::op(|| eop("norm", 8 * e));
@@ -126,7 +138,7 @@ impl DenseModel {
         { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?; }
         { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
         { let _o = prof::op(|| wop("lm_head", &self.w.lm_head)); self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?; }
-        { let _o = prof::op(|| eop("softcap", 8 * n)); self.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?; }
+        { let _o = prof::op(|| eop("softcap", 8 * n)); mz.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?; }
         let _o = prof::op(|| eop("argmax", 4 * n));
         let gr = n.div_ceil(1024).clamp(1, 256) as u32;
         h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(self.logits).i32(n as i32).ptr(self.tok).ptr(self.pos).ptr(self.part).ptr(self.cnt)
@@ -156,7 +168,7 @@ impl DenseModel {
             if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", pr.ub, prof::depth_bucket(pos0 + p0))); }
             h.h2d_ptr(pr.tokb, &ch.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
             self.put_pos(h, pos0 + p0)?;
-            self.embed(h, pr.tokb, pr.xb, t)?;
+            self.embed(h, mz, pr.tokb, pr.xb, t)?;
             self.k.rmsnorm(h, pr.xb, mz.ones, pr.xb, e, t, hp.eps)?;
             for (l, lw) in self.w.layers.iter().enumerate() {
                 let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
@@ -169,7 +181,7 @@ impl DenseModel {
                     for (m, o) in [(&lw.q, 0), (&lw.k, qd), (&lw.v, qd + kd)] { gm.gemm(h, m.q, m.w, e, m.rows, pr.xh, e, off(pr.qkv, o * 4), pr.qkvw, t)?; }
                 }
                 gm.gemm(h, mw.gate.q, mw.gate.w, e, qd, pr.xh, e, pr.gq, qd, t)?;
-                self.k.rmsnorm_heads(h, pr.qkv, pr.qkvw, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
+                mz.k.rmsnorm_heads(h, pr.qkv, pr.qkvw, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
                 self.k.rope_kv(h, d, &RopeArgs { q: pr.qkv, q_stride: pr.qkvw, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), kv_stride: pr.qkvw,
                     kc, vc, kv_ctx, pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?;
                 self.k.attn_pre(h, d, g, &AttnArgs { q: pr.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: pr.op,
@@ -188,7 +200,7 @@ impl DenseModel {
                 self.k.rmsnorm(h, off(pr.xb, r * e * 4), self.w.out_norm, self.xn, e, 1, hp.eps)?;
                 self.quant(h, self.xn, &self.xq_e)?;
                 self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?;
-                self.k.softcap(h, self.logits, self.logits, nv, mz.logit_scale, mz.softcap)?;
+                mz.k.softcap(h, self.logits, self.logits, nv, mz.logit_scale, mz.softcap)?;
                 let l = self.read_logits(h)?;
                 rows(p0 + r, &l)?;
                 if p0 + r + 1 == toks.len() {

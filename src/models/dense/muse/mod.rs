@@ -1,9 +1,11 @@
 //! Muse-Glimmer (GGUF arch `muse-glimmer`) in the dense family: the registry entry, the hyper-parameter variant
-//! (hparams), the chat format (chat) and the forward pass (forward: decode step and batched prefill). Everything of this
+//! (hparams), the chat format (chat), the kernels of the code object dense_muse (kernels) and the forward pass
+//! (forward: decode step and batched prefill). Everything of this
 //! model is listed in manifests/muse.manifest.
 pub mod chat;
 pub mod forward;
 pub mod hparams;
+pub mod kernels;
 
 use super::{cmd, serve};
 use crate::core::engine::ModelEntry;

@@ -6,6 +6,7 @@ names    (?i)muse|glimmer
 lint     strict
 # files and directories of the model
 path     src/models/dense/muse/
+path     kernels/models/dense/muse/
 path     src/testsuite/muse/
 path     tests/ref/muse/
 path     tools/ref/muse/
@@ -13,6 +14,8 @@ path     tools/muse/
 path     tools/profiles/muse.sh
 # lines of shared files: "@model muse" at the line end, or a block "@model muse begin" ... "@model muse end"
 marker   muse
+# the code object of the Muse kernels in kernels/build.list
+lines    kernels/build.list ^dense_muse\|
 # the registry entry
 registry src/models/mod.rs &dense::muse::ENTRY
 # documentation to update by hand
@@ -22,6 +25,6 @@ doc      docs/REFACTOR_PLAN.md: section 11 (Muse-Glimmer design, stages, results
 doc      docs/TESTING.md: the Muse-Glimmer rows of Tier 0, the tests/ref/muse and tools/ref/muse rows, the muse gates
 # shared parts that the model uses and that stay (other dense models can use them)
 shared   src/models/dense/{hparams,weights,model,kernels,chat,cmd,serve}.rs: the dense engine (window layers, KV ring, batched prefill)
-shared   kernels/models/dense/common/dense.hip: dn_embed_q4_k, dn_softcap, dn_rmsnorm_heads, dn_attn_merge_d128_gate, dn_attn_merge_pre_d128_gate
+shared   kernels/models/dense/common/dense.hip: the window and the sigmoid gate of the attention (dn_attn_merge_d128_gate, dn_attn_merge_pre_d128_gate)
 shared   src/core/tok/tokenizer.rs: the GPT4O pre-tokenizer (GGUF pre "inkling2")
 shared   tools/dense_gen_lib.py, tools/prof_dense.py, tools/dense_serve_smoke.py

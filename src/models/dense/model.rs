@@ -411,16 +411,6 @@ impl DenseModel {
             .ptr(null()).ptr(null()).ptr(self.htok.ptr))
     }
 
-    /// the embedding rows of `t` token ids at tok -> y [t][n_embd] f32 (the kernel of the table type)
-    pub(in crate::models::dense) fn embed(&self, h: &Hip, tok: P, y: P, t: usize) -> Result<()> {
-        let (e, nv) = (self.hp.n_embd, self.hp.n_vocab);
-        match self.w.embd.q {
-            QType::Q4K => self.k.embed_q4_k(h, self.w.embd.w, tok, y, e, nv, t),
-            _ => self.k.embed_q8_0(h, self.w.embd.w, tok, y, e, nv, t),
-        }
-    }
-
-
     /// Batched prefill (stage 2b, eager) of `toks` at positions 0..len: chunks of ub tokens (embedding, per layer the
     /// f16-input GEMMs, RoPE + KV store of the chunk, causal prefill attention, residual adds), then the final norm and the
     /// LM head GEMM for the positions >= `from` (and always the last one). Afterwards the device holds the first generated

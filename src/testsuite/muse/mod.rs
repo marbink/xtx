@@ -2,8 +2,9 @@
 //! window pattern, the tensor map and the weight plan on synthetic files; the model description against
 //! tests/ref/muse/model.json (model-gated, $XTX_MUSE_MODEL, header only; rewritten only with XTX_REGEN_REF=1); the engine
 //! layout; the registry entry; the memory estimate; the real vocabulary against tests/ref/muse/tokenizer_cases.json
-//! (tools/muse/gen_fixtures.py); the chat format (chat_t).
+//! (tools/muse/gen_fixtures.py); the chat format (chat_t). Tier 1: the Muse kernels (gpu_t).
 mod chat_t;
+mod gpu_t;
 
 use super::dense::{engine_layout_hash, open, F32, Q8_0};
 use super::util::{repo, GgufWriter, TempDir, KV};

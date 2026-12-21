@@ -1,0 +1,60 @@
+// Muse-Glimmer kernels of the dense family (code object `dense_muse`; manifests/muse.manifest): the Q4_K embedding, the
+// LM head scale and soft cap, and the QK-norm of the batched prefill. The common dense kernels are in
+// kernels/models/dense/common/dense.hip; the launch code is src/models/dense/muse/kernels.rs. The same includes and flags
+// as dense.hip (the kernels moved from there with their code unchanged).
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <stdint.h>
+#include "lib/wave.h"
+
+// token ids tok[0..T) -> rows of a Q4_K [n_vocab][n] table (n % 256 == 0), dequantised to y[T][n] (f32); an id out of
+// range gives a row of zeros. Block layout of ggml block_q4_K: d @0, dmin @2, scales[12] @4, qs[128] @16; element i of a
+// block is sub-block c = i / 32 (pair j = c / 2, low nibble for c even, high for c odd) at qs[32 j + i % 32]. Value =
+// (d * sc_c) * q - (dmin * m_c), each product and the difference rounded to f32 (no fused multiply-add), as ggml's
+// dequantize_row_q4_K and the CPU reference of the tests.
+extern "C" __global__ void __launch_bounds__(256) dn_embed_q4_k(const uint8_t * __restrict__ w, const int * __restrict__ tok,
+        float * __restrict__ y, int n, int n_vocab) {
+    const int t = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int id = tok[t];
+    float v = 0.f;
+    if ((unsigned) id < (unsigned) n_vocab) {
+        const uint8_t * b = w + ((size_t) id * (n / 256) + i / 256) * 144;
+        const int c = (i & 255) >> 5, l = i & 31, j = c >> 1;
+        const uint8_t * s = b + 4;
+        int sc, m;
+        if (c < 4) { sc = s[c] & 63; m = s[c + 4] & 63; }
+        else { sc = (s[c + 4] & 0xF) | ((s[c - 4] >> 6) << 4); m = (s[c + 4] >> 4) | ((s[c] >> 6) << 4); }
+        const int q = (b[16 + 32 * j + l] >> (4 * (c & 1))) & 0xF;
+        const float d1 = __fmul_rn(__half2float(*(const __half *) b), (float) sc);
+        const float m1 = __fmul_rn(__half2float(*(const __half *)(b + 2)), (float) m);
+        v = __fsub_rn(__fmul_rn(d1, (float) q), m1);
+    }
+    y[(size_t) t * n + i] = v;
+}
+
+// LM head scale and soft cap (n values, y may be x), in the order of llama.cpp (ggml_scale, ggml_scale by 1 / c,
+// ggml_tanh, ggml_scale by c): y = c * tanh((x * s) * inv_c), with inv_c = 1 / c rounded to f32 on the host; c = 0:
+// y = x * s (no cap)
+extern "C" __global__ void __launch_bounds__(256) dn_softcap(const float * x, float * y, int n, float s, float inv_c, float c) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const float a = __fmul_rn(x[i], s);
+    y[i] = c == 0.f ? a : __fmul_rn(tanhf(__fmul_rn(a, inv_c)), c);
+}
+
+// QK-norm of T tokens in place (Muse-Glimmer batched prefill): grid (n_q + n_k, T), block 256. Head row hb of token z:
+// Q head hb at x + z * stride + hb * d (hb < n_q), K head hb - n_q at x + z * stride + koff + (hb - n_q) * d; weight wq or
+// wk ([d]). The arithmetic of dn_rmsnorm on one row of d values.
+extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_heads(float * x, int stride, int koff, const float * __restrict__ wq,
+        const float * __restrict__ wk, int n_q, int d, float eps) {
+    __shared__ float red[32];
+    const int hb = blockIdx.x, z = blockIdx.y;
+    float * xr = x + (size_t) z * stride + (hb < n_q ? (size_t) hb * d : (size_t) koff + (size_t)(hb - n_q) * d);
+    const float * w = hb < n_q ? wq : wk;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < d; i += 256) s += xr[i] * xr[i];
+    s = block_sum<256>(s, red);
+    const float sc = 1.0f / sqrtf(s / (float) d + eps);
+    for (int i = threadIdx.x; i < d; i += 256) xr[i] = (xr[i] * sc) * w[i];
+}
