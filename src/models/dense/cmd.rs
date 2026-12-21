@@ -380,8 +380,12 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     if let Some(t) = prompt.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
     let n: usize = opt(a, "--n").map(|v| v.parse()).transpose()?.unwrap_or(128).max(1);
     let runs: usize = opt(a, "--runs").map(|v| v.parse()).transpose()?.unwrap_or(3).max(1);
-    let need = prompt.len() + 2 * n + 2;
+    use crate::core::prof;
+    let prof_path = prof::path_from(a);
+    // (--profile F.json: one more pass of n steps plus 4 warm-up steps after the runs)
+    let need = prompt.len() + 2 * n + 2 + if prof_path.is_some() { n + 8 } else { 0 };
     let (h, m) = load_for(a, &g, &hp, need)?;
+    if let Some(pp) = &prof_path { prof::init(&h, pp, a)?; }
     let mut dec = Decoder::new(&m, &h, !flag(a, "--no-graph"))?;
     dec.warmup(&m, &h)?;
     let seq: Vec<i32> = vec![0; need];
@@ -408,6 +412,26 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         }
         wall.push(t1.elapsed().as_secs_f64() * 1e3 / n as f64);
         if r == 0 { first_ids = ids; }
+    }
+    if prof_path.is_some() {
+        // the profiled pass: the prompt again (profiler off), then a new decoder captured with the stamps, 4 warm-up
+        // steps (discarded) and n back-to-back steps (segment "decode step")
+        prefill(&m, &h, &mut dec, &prompt)?;
+        let mut l = prompt.len() + 1;
+        prof::enable(true);
+        let mut dp = Decoder::new(&m, &h, !flag(a, "--no-graph"))?;
+        for i in 0..4 { dp.step(&m, &h, &seq[..l + i])?; }
+        h.stream_sync()?;
+        l += 4;
+        prof::discard(&h)?;
+        let ms = h.timed(|| { for i in 0..n { dp.step(&m, &h, &seq[..l + i])?; } Ok(()) })?;
+        prof::harvest(&h)?;
+        prof::enable(false);
+        let unprof = median(&mut ev.clone());
+        prof::seg_ref("decode step", unprof, "dense decode-bench median GPU-event per token (graph replay back to back), no profiler");
+        println!("decode (profiled): {:.3} ms/token GPU-event at depth {} to {} (unprofiled {unprof:.3})", ms as f64 / n as f64, l, l + n);
+        dp.destroy(&h)?;
+        prof::finish(&h)?;
     }
     m.arena.check(&h)?;
     dec.destroy(&h)?;

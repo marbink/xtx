@@ -437,45 +437,66 @@ impl DenseModel {
         let (e, d) = (hp.n_embd, hp.head_dim);
         let nkv = hp.layers[0].n_head_kv;
         let g = hp.n_head / nkv;
+        // profiler tags (src/core/prof.rs; inert without --profile): role, layer kind, quant type and weight bytes
+        let wop = |role: &'static str, m: &Mat| prof::Op::new(role).q(m.q.kname().unwrap_or("?")).bytes(mat_bytes(m) as u64).flops(2.0 * (m.rows * m.k) as f64);
+        let eop = |role: &'static str, bytes: usize| prof::Op::new(role).bytes(bytes as u64);
         if prof::seg_on() { prof::seg(h, "decode step"); }
-        self.embed(h, self.tok, self.x, 1)?;
-        self.k.rmsnorm(h, self.x, mz.ones, self.x, e, 1, hp.eps)?;
+        {
+            let _o = prof::op(|| eop("embed", e * 144 / 256 + 4 * e));
+            self.embed(h, self.tok, self.x, 1)?;
+        }
+        {
+            let _o = prof::op(|| eop("norm", 8 * e));
+            self.k.rmsnorm(h, self.x, mz.ones, self.x, e, 1, hp.eps)?;
+        }
         for (l, lw) in self.w.layers.iter().enumerate() {
             let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
             let lh = &hp.layers[l];
+            let _ly = prof::layer(l as i32, if lh.window.is_some() { "local" } else { "global" });
             let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
-            self.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?;
-            self.quant(h, self.xn, &self.xq_e)?;
-            self.mv(h, &lw.q, &self.xq_e, self.q)?;
-            self.mv(h, &lw.k, &self.xq_e, self.kx)?;
-            self.mv(h, &lw.v, &self.xq_e, self.vx)?;
-            self.mv(h, &mw.gate, &self.xq_e, mz.g)?;
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?; }
+            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
+            { let _o = prof::op(|| wop("attn_q", &lw.q)); self.mv(h, &lw.q, &self.xq_e, self.q)?; }
+            { let _o = prof::op(|| wop("attn_k", &lw.k)); self.mv(h, &lw.k, &self.xq_e, self.kx)?; }
+            { let _o = prof::op(|| wop("attn_v", &lw.v)); self.mv(h, &lw.v, &self.xq_e, self.vx)?; }
+            { let _o = prof::op(|| wop("attn_gate", &mw.gate)); self.mv(h, &mw.gate, &self.xq_e, mz.g)?; }
             // QK-norm: one RMSNorm per head of d values, in place
-            self.k.rmsnorm(h, self.q, mw.q_norm, self.q, d, hp.n_head, hp.eps)?;
-            self.k.rmsnorm(h, self.kx, mw.k_norm, self.kx, d, nkv, hp.eps)?;
-            self.k.rope_kv(h, d, &RopeArgs { q: self.q, q_stride: hp.n_head * d, k: self.kx, v: self.vx, kv_stride: nkv * d, kc, vc, kv_ctx,
-                pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?;
-            self.k.attn_dec(h, d, g, &AttnArgs { q: self.q, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: self.op,
-                ml: self.ml, ns: ATT_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
-            self.quant(h, self.att, &self.xq_a)?;
-            self.mv(h, &lw.o, &self.xq_a, self.t)?;
-            self.k.rmsnorm(h, self.t, mw.post_attn, self.t, e, 1, mz.post_eps)?;
-            self.k.add(h, self.x, self.t, self.x, e)?;
-            self.k.rmsnorm(h, self.x, lw.ffn_norm, self.xn, e, 1, hp.eps)?;
-            self.quant(h, self.xn, &self.xq_e)?;
-            self.mv(h, &lw.gate, &self.xq_e, self.gt)?;
-            self.mv(h, &lw.up, &self.xq_e, self.up)?;
-            self.k.swiglu(h, self.gt, self.up, self.act, hp.n_ff)?;
-            self.quant(h, self.act, &self.xq_f)?;
-            self.mv(h, &lw.down, &self.xq_f, self.t)?;
-            self.k.rmsnorm(h, self.t, mw.post_ffn, self.t, e, 1, mz.post_eps)?;
-            self.k.add(h, self.x, self.t, self.x, e)?;
+            {
+                let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
+                self.k.rmsnorm(h, self.q, mw.q_norm, self.q, d, hp.n_head, hp.eps)?;
+                self.k.rmsnorm(h, self.kx, mw.k_norm, self.kx, d, nkv, hp.eps)?;
+            }
+            {
+                let _o = prof::op(|| eop("rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
+                self.k.rope_kv(h, d, &RopeArgs { q: self.q, q_stride: hp.n_head * d, k: self.kx, v: self.vx, kv_stride: nkv * d, kc, vc, kv_ctx,
+                    pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?;
+            }
+            {
+                // (the KV bytes depend on the depth and the window: the report computes them, tools/prof_dense.py)
+                let _o = prof::op(|| prof::Op::new(if lh.window.is_some() { "attn_local" } else { "attn_global" }));
+                self.k.attn_dec(h, d, g, &AttnArgs { q: self.q, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: self.op,
+                    ml: self.ml, ns: ATT_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
+            }
+            { let _o = prof::op(|| eop("quant", 4 * hp.n_head * d + hp.n_head * d * 9 / 8)); self.quant(h, self.att, &self.xq_a)?; }
+            { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv(h, &lw.o, &self.xq_a, self.t)?; }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_attn, self.t, e, 1, mz.post_eps)?; }
+            { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.ffn_norm, self.xn, e, 1, hp.eps)?; }
+            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
+            { let _o = prof::op(|| wop("ffn_gate", &lw.gate)); self.mv(h, &lw.gate, &self.xq_e, self.gt)?; }
+            { let _o = prof::op(|| wop("ffn_up", &lw.up)); self.mv(h, &lw.up, &self.xq_e, self.up)?; }
+            { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, self.gt, self.up, self.act, hp.n_ff)?; }
+            { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
+            { let _o = prof::op(|| wop("ffn_down", &lw.down)); self.mv(h, &lw.down, &self.xq_f, self.t)?; }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_ffn, self.t, e, 1, mz.post_eps)?; }
+            { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
         }
-        self.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?;
-        self.quant(h, self.xn, &self.xq_e)?;
-        self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?;
         let n = hp.n_vocab;
-        self.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?;
+        { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?; }
+        { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
+        { let _o = prof::op(|| wop("lm_head", &self.w.lm_head)); self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?; }
+        { let _o = prof::op(|| eop("softcap", 8 * n)); self.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?; }
+        let _o = prof::op(|| eop("argmax", 4 * n));
         let gr = n.div_ceil(1024).clamp(1, 256) as u32;
         h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(self.logits).i32(n as i32).ptr(self.tok).ptr(self.pos).ptr(self.part).ptr(self.cnt)
             .ptr(null()).ptr(null()).ptr(self.htok.ptr))

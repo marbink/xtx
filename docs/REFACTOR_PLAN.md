@@ -1591,3 +1591,56 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
 8. Vision. The GGUF has image and video tokens, but the vision tower is not in the file. Vision is out of scope.
 9. A KV format other than f16 (q8_0 KV) and the C11 "keep the embedding on the host" placement are optional.
 
+
+### 11.15 Muse decode optimisation (plan; phase A = measure, no change yet)
+
+Start (build `960dfff`, graph replay, 2.4 and 2.6): 22.5 / 28.1 / 43.7 ms per token at depth 128 / 4k / 32k (44.4 /
+35.5 / 22.9 tok/s). Rules: every stable gain is kept, also a small one. The decode output stays bit-identical to the
+current graph; a change that must change the rounding shows KL against llama.cpp < 0.002 and top-1 100 % (and says
+so). Qwen4 does not change: the shared core kernels stay as they are; a new kernel goes into `kernels/models/dense`; every
+core change is listed and gets the Qwen4 G1.
+
+**What one decode step does** (`DenseModel::record_muse`): 1255 launches = embedding and its norm (2), per layer 24
+(attention norm, quant of the activations, 4 GEMVs Q / K / V / gate, QK-norm of Q and of K, RoPE + KV store, split
+attention + merge, quant, O GEMV, post norm, add, FFN norm, quant, gate and up GEMVs, SwiGLU, quant, down GEMV, post
+norm, add), then final norm, quant, LM head GEMV, soft cap, argmax (5). 365 of them are GEMVs, 890 are small kernels.
+
+**Weights read per step (no GPU, from the weight plan):** 12.35 GB (the 13.11 GB of the plan less the embedding table,
+of which one row is read). Floor at 917 GB/s: 13.5 ms. By type: Q4_K 5.24 GB (Q, K, V of most layers, some O, gate, up
+and down, the LM head 0.76 GB), IQ3_S 5.40 GB, IQ3_XXS 0.87 GB, IQ2_S 0.68 GB, Q5_K 0.16 GB. By role: FFN gate + up
+6.08 GB, down 3.32 GB, Q 0.81 GB, O 0.72 GB, attention gate 0.55 GB, LM head 0.76 GB, K and V 0.10 GB (two GEMVs of only
+256 rows each per layer: latency, not bandwidth).
+
+**Why the time grows with depth (no GPU, from the code and the 2.4 times):** one key costs 1024 B (K and V f16, 2 KV heads
+x 128). A window layer reads min(depth, 2048) keys: the kernel starts at `pos - win + 1` (`attn_dec`, checked: it never
+reads the whole ring). A global layer reads all keys. KV bytes per step: 6.8 MB at 128, 136 MB at 4k (82 window + 55
+global), 518 MB at 32k (82 + 436). At 917 GB/s that is 0.01 / 0.15 / 0.57 ms, but the step grows by 5.6 ms (4k) and
+21.2 ms (32k): the attention runs at about 3 % of the bandwidth (about 50 ns per key per layer). The kernel is
+latency-bound by design: the grid is n_kv x 16 splits = 32 workgroups for 96 CUs; a workgroup takes 16 keys per tile
+(256 threads / G 16) with 4 barriers and serial loops of 16 steps per tile; each thread reads a full K row (256 B, not
+coalesced across the threads) and every K row is read by the 16 query groups; V is read with 16-bit loads. At 32k a
+split has 2048 keys = 128 tiles, one after the other.
+
+**Phase A measurement (GPU, `out/muse_prof.sh`):** the integrated profiler (`decode-bench --profile`, profile tags in
+`record_muse`) at depth 128, 4096 and 32768, grouped by `tools/prof_dense.py` (GEMV per quant type and role, LM head,
+attention window / global with KV bytes, small kernels, launch boundaries), GB/s against 917 GB/s. Then a cold sweep of
+all compiled core GEMV configurations (`xtx bench-gemv --tpr all --nw all --variant all`) on one tensor of each (type,
+K, rows) class. The core `default_cfg` marks Q4_K and IQ3_XXS as "untuned"; Q5_K uses the generic default.
+
+**Candidates, ranked by the expected gain (to be confirmed by the profile):**
+
+| # | Change | Expected gain | Output | Risk | Effort | Core? |
+|---|---|---|---|---|---|---|
+| 1 | New decode attention for d128 / g16 in `kernels/models/dense`: splits that grow with the depth (fill the 96 CUs: about 4 to 8 workgroups per CU), K and V tiles loaded once per workgroup with 128-bit loads into LDS, the 16 query heads of a KV head as one 16 x 128 WMMA tile (Q K^T and P V), the merge of the splits in the last workgroup (one launch less per layer) | 32k: -15 to -19 ms; 4k: -4 to -5 ms; 128: about -0.3 ms | new summation order: KL check | medium | high | no |
+| 2 | GEMV configuration per (type, K, rows) for the dense model, chosen from the compiled core kernels by the sweep (the dense model passes its own cfg to `gemv_raw`; no new kernel). Q4_K (5.2 GB) and IQ3_S (5.4 GB) first | 1 to 4 ms at every depth (if the default runs at 600 to 700 GB/s) | same per-row reduction order: bit-identical; another TPR: KL check | low | low | no |
+| 3 | Fused GEMV launches with the same input: Q + K + V (contiguous in the plan, the same type in most layers) as one launch of 4608 rows; gate + up as one launch of 39936 rows (contiguous, the same type: the prefill uses one GEMM for them) | 0.5 to 1 ms (156 launches less; the K and V GEMVs of 256 rows are latency-bound) | bit-identical (each row as before) | low | low | no |
+| 4 | Small-kernel fusion in `kernels/models/dense`: norm + quant of the activations; post norm + add + next norm + quant; QK-norm of Q and K + RoPE + KV store in one launch; SwiGLU + quant; soft cap + argmax | 1.5 to 2.5 ms (about 500 launches less, at about 2 to 3 us each) | bit-identical when each value is computed with the same operations | low to medium | medium | no |
+| 5 | Dense GEMV kernels for the Muse shapes (if the sweep shows < 80 % of the bandwidth for a large class): a copy of the core template under `kernels/models/dense` with another tiling (rows per wave, prefetch depth) | 1 to 2 ms | KL check if the reduction changes | medium | medium | no |
+| 6 | LM head: the best Q4_K configuration for 202048 rows (part of 2), soft cap fused into the argmax (part of 4) | 0.1 to 0.3 ms | bit-identical | low | low | no |
+| 7 | Later: a persistent "layer megakernel" for the small kernels between two GEMVs | open | open | high | high | no |
+
+Order: 3 and 2 first (low risk, bit-identical or nearly), then 4, then 1 (the largest gain at depth, needs the KL check),
+then 5 when the profile shows a GEMV class far below the bandwidth. Expected end state: about 16 to 18 ms at depth 128
+(55 to 60 tok/s) and about 18 to 21 ms at 32k (48 to 55 tok/s). Each step: Tier 1 test for a new kernel, the `muse`
+profile gates (identity hash changes only with an accepted KL check), the Llama gates (Llama does not use the Muse
+path: unchanged), the Qwen4 gates only for a core change.

@@ -50,7 +50,7 @@ const MUSE_USAGE: &str = "  xtx dense-check <muse-glimmer gguf> [--layout]   (mu
                   (eager teacher-forced decode steps; --ub U: batched prefill; without tokens: engine layout vs plan, no GPU)
   xtx generate <muse-glimmer gguf> (--tokens ids | --tokens-file F | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--out-json F] [--n 64] [--ctx C] [--ub U] [--no-graph] [--check-eager] [--ignore-eos]
                   (greedy decode, hipGraph replay; the prompt as decode steps, or batched with --ub U)
-  xtx decode-bench <muse-glimmer gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C] [--ub U]   (prefill and decode tok/s)
+  xtx decode-bench <muse-glimmer gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C] [--ub U] [--profile F.json]   (prefill and decode tok/s; --profile: per-kernel profile of n more steps)
   xtx serve <muse-glimmer gguf> [-c C] [-ub U]   (single slot, tools refused, no KV ring)";
 const USAGE: &str = "  xtx dense-check <gguf> [--layout]                 (dense / llama: hparams, tensor map, weight plan; --layout prints the layout lines)
   xtx dense-chat <gguf> (--body B.json | --cases F.json)   (Llama 3 chat format: prompt tokens of a request body; per body of a list: text, tokens)
