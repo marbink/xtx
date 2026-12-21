@@ -11,6 +11,7 @@
 //!   ngram_t   n-gram / suffix drafter against a brute-force reference
 //!   kvpool_t  paged-KV pool: random operation sequences against invariants
 //!   kvfmt_t   KV cache byte sizes with a head-dim parameter
+//!   gemm_t    the kernel names of the GEMM-only loader (core/gemm.rs) exist in the kernel resource baseline
 //!   (server JSON shapes: src/testsuite/server_t.rs, included from server.rs because the types are private there)
 //! Tier 1 (GPU, #[ignore]; `cargo test --release -- --ignored --test-threads=1 gpu_`):
 //!   gpu_t     kernel parity against the CPU references, small guarded sizes
@@ -27,5 +28,6 @@ mod rope_t;
 mod ngram_t;
 mod kvpool_t;
 mod kvfmt_t;
+mod gemm_t;
 mod gpu_t;
 mod dense_gpu_t;

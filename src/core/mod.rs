@@ -4,6 +4,7 @@
 //! (mixed modules: prefill, kvpool, shared); later phases move them to src/models/.
 pub mod chat;
 pub mod engine;
+pub mod gemm;
 pub mod gguf;
 pub mod hip;
 pub mod kvpool;
