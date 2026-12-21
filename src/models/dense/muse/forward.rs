@@ -23,10 +23,9 @@ pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P
 /// the Muse-Glimmer run-time part: attention gate values [n_head * head_dim] f32, a vector of ones [n_embd] (the
 /// weight of the embedding RMSNorm, which has none: x * 1.0 is exact), the LM head scale and cap, the eps of the post norms
 /// and the kernels of the code object dense_muse; the outputs of the fused decode GEMVs: qkv [(n_head + 2 n_kv) * d] f32
-/// (Q, K, V of one token) and gu [2 * n_ff] f32 (gate, up); fuse: the decode step uses the fused small kernels of stage 4
-/// (dense_muse: n_embd % 256 == 0 and <= 8192, n_ff % 256 == 0, head dim 128), else the separate dense kernels
+/// (Q, K, V of one token) and gu [2 * n_ff] f32 (gate, up)
 pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels,
-                    pub qkv: P, pub gu: P, pub fuse: bool }
+                    pub qkv: P, pub gu: P }
 
 /// Q|K|V (and gate|up) of a layer as one matrix: the matrices follow each other in memory and have one type and one row
 /// length (the weight plan places them so); None: separate GEMVs
@@ -72,8 +71,7 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
             h.h2d_ptr(ones, &vec![1f32; e].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
             let (qkv, gu) = (ar.alloc(h, qkvn * 4, "muse_qkv")?, ar.alloc(h, 2 * hp.n_ff * 4, "muse_gate_up")?);
             h.memset_ptr(qkv, 0, qkvn * 4)?; h.memset_ptr(gu, 0, 2 * hp.n_ff * 4)?;
-            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu,
-                          fuse: e % 256 == 0 && e <= 8192 && hp.n_ff % 256 == 0 && hp.head_dim == 128 })
+            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu })
         }
     })
 }
@@ -108,28 +106,17 @@ impl DenseModel {
             let _o = prof::op(|| eop("embed", e * 144 / 256 + 4 * e));
             self.embed(h, mz, self.tok, self.x, 1)?;
         }
-        // fused: the embedding norm, the attention norm of layer 0 and the q8 quantisation in one launch; every later norm
-        // and quantisation of the activations is part of the post-norm launch before it
-        let nq8 = |t: P, wt: P, eps_t: f32, add: bool, wn: P| -> Result<()> {
-            let _o = prof::op(|| eop("norm_add_norm_q8", 16 * e + e * 9 / 8));
-            mz.k.norm_add_norm_q8(h, t, wt, eps_t, self.x, add, wn, hp.eps, self.xq_e.q.ptr, self.xq_e.d.ptr, e)
-        };
-        if mz.fuse {
-            nq8(self.x, mz.ones, hp.eps, false, self.w.layers[0].attn_norm)?;
-        } else {
+        {
             let _o = prof::op(|| eop("norm", 8 * e));
             self.k.rmsnorm(h, self.x, mz.ones, self.x, e, 1, hp.eps)?;
         }
-        let nl = self.w.layers.len();
         for (l, lw) in self.w.layers.iter().enumerate() {
             let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
             let lh = &hp.layers[l];
             let _ly = prof::layer(l as i32, if lh.window.is_some() { "local" } else { "global" });
             let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
-            if !mz.fuse {
-                { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?; }
-                { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-            }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?; }
+            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
             // Q, K, V: one GEMV over the three matrices (one matrix in memory) into mz.qkv, else three GEMVs into the same
             // places; every row is computed as in a separate GEMV (same config: default_cfg depends on the type and K only)
             let (qp, kp, vp) = (mz.qkv, off(mz.qkv, qd * 4), off(mz.qkv, (qd + nkv * d) * 4));
@@ -142,20 +129,15 @@ impl DenseModel {
                 }
             }
             { let _o = prof::op(|| wop("attn_gate", &mw.gate)); self.mv(h, &mw.gate, &self.xq_e, mz.g)?; }
-            // QK-norm (one RMSNorm per head of d values, in place: the arithmetic of dn_rmsnorm), RoPE (window layers) and the
-            // KV store; fused: one launch, else the two launches
-            let ra = RopeArgs { q: qp, q_stride: hp.n_head * d, k: kp, v: vp, kv_stride: nkv * d, kc, vc, kv_ctx,
-                pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 };
-            if mz.fuse {
-                let _o = prof::op(|| eop("qk_norm_rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
-                mz.k.qk_norm_rope_kv(h, d, &ra, mw.q_norm, mw.k_norm, hp.eps)?;
-            } else {
-                {
-                    let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
-                    mz.k.rmsnorm_heads(h, qp, qd + 2 * nkv * d, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, 1, hp.eps)?;
-                }
+            // QK-norm: one RMSNorm per head of d values, in place, Q and K heads in one launch (the arithmetic of dn_rmsnorm)
+            {
+                let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
+                mz.k.rmsnorm_heads(h, qp, qd + 2 * nkv * d, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, 1, hp.eps)?;
+            }
+            {
                 let _o = prof::op(|| eop("rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
-                self.k.rope_kv(h, d, &ra)?;
+                self.k.rope_kv(h, d, &RopeArgs { q: qp, q_stride: hp.n_head * d, k: kp, v: vp, kv_stride: nkv * d, kc, vc, kv_ctx,
+                    pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?;
             }
             {
                 // (the KV bytes depend on the depth and the window: the report computes them, tools/prof_dense.py)
@@ -165,14 +147,10 @@ impl DenseModel {
             }
             { let _o = prof::op(|| eop("quant", 4 * hp.n_head * d + hp.n_head * d * 9 / 8)); self.quant(h, self.att, &self.xq_a)?; }
             { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv(h, &lw.o, &self.xq_a, self.t)?; }
-            if mz.fuse {
-                nq8(self.t, mw.post_attn, mz.post_eps, true, lw.ffn_norm)?;
-            } else {
-                { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_attn, self.t, e, 1, mz.post_eps)?; }
-                { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
-                { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.ffn_norm, self.xn, e, 1, hp.eps)?; }
-                { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-            }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_attn, self.t, e, 1, mz.post_eps)?; }
+            { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.ffn_norm, self.xn, e, 1, hp.eps)?; }
+            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
             // gate and up: one GEMV over the two matrices into mz.gu (gate rows, then up rows), else two GEMVs
             let (gp, up) = (mz.gu, off(mz.gu, hp.n_ff * 4));
             match fused(&[&lw.gate, &lw.up]) {
@@ -182,27 +160,15 @@ impl DenseModel {
                     { let _o = prof::op(|| wop("ffn_up", &lw.up)); self.mv(h, &lw.up, &self.xq_e, up)?; }
                 }
             }
-            if mz.fuse {
-                let _o = prof::op(|| eop("swiglu_q8", 8 * hp.n_ff + hp.n_ff * 9 / 8));
-                mz.k.swiglu_q8(h, gp, up, self.xq_f.q.ptr, self.xq_f.d.ptr, hp.n_ff)?;
-            } else {
-                { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, gp, up, self.act, hp.n_ff)?; }
-                { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
-            }
+            { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, gp, up, self.act, hp.n_ff)?; }
+            { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
             { let _o = prof::op(|| wop("ffn_down", &lw.down)); self.mv(h, &lw.down, &self.xq_f, self.t)?; }
-            if mz.fuse {
-                // the next norm: the attention norm of the next layer, or the output norm after the last layer
-                nq8(self.t, mw.post_ffn, mz.post_eps, true, if l + 1 < nl { self.w.layers[l + 1].attn_norm } else { self.w.out_norm })?;
-            } else {
-                { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_ffn, self.t, e, 1, mz.post_eps)?; }
-                { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
-            }
+            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_ffn, self.t, e, 1, mz.post_eps)?; }
+            { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
         }
         let n = hp.n_vocab;
-        if !mz.fuse {
-            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?; }
-            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-        }
+        { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?; }
+        { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
         { let _o = prof::op(|| wop("lm_head", &self.w.lm_head)); self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?; }
         { let _o = prof::op(|| eop("softcap", 8 * n)); mz.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?; }
         let _o = prof::op(|| eop("argmax", 4 * n));
