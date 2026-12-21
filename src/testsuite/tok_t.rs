@@ -190,3 +190,20 @@ fn real_qwen4_eog_has_no_llama_tokens() {
     assert!(t.id("<|eom_id|>").is_none() && t.id("<|eot_id|>").is_none());
     assert!(!t.add_bos);
 }
+
+#[test]
+fn completion_prompt_bos_follows_the_vocabulary() {
+    // llama-server add_special: one BOS before a leading string when the vocabulary adds one (Llama 3), none for Qwen4
+    use crate::core::serve::http::prompt_of_tk;
+    use serde_json::json;
+    if let Some(t) = real_dense() {
+        let p = prompt_of_tk(t, &json!({"prompt": "Hello"})).unwrap();
+        assert_eq!(p[0], 128000);
+        assert_eq!(&p[1..], &t.encode("Hello", true)[..]);
+        assert_eq!(prompt_of_tk(t, &json!({"prompt": ["Hello", 13]})).unwrap()[0], 128000);
+        assert_eq!(prompt_of_tk(t, &json!({"prompt": [9906, 13]})).unwrap(), vec![9906, 13]);
+    }
+    if let Some(t) = real() {
+        assert_eq!(prompt_of_tk(t, &json!({"prompt": "Hello"})).unwrap(), t.encode("Hello", true));
+    }
+}

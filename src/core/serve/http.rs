@@ -706,8 +706,15 @@ pub(crate) fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, can
     Ok(())
 }
 
-fn prompt_of_tk(tk: &Tokenizer, b: &Value) -> Result<Vec<i32>> {
-    let mut prompt = vec![];
+/// the prompt of a completion request: strings and token ids, as llama-server tokenizes them (add_special: a BOS once
+/// before a leading string when the vocabulary adds one; the first model's vocabulary does not)
+pub(crate) fn prompt_of_tk(tk: &Tokenizer, b: &Value) -> Result<Vec<i32>> {
+    let lead_str = match b.get("prompt") {
+        Some(Value::String(_)) => true,
+        Some(Value::Array(a)) => matches!(a.first(), Some(Value::String(_))) || matches!(a.first(), Some(Value::Array(i)) if matches!(i.first(), Some(Value::String(_)))),
+        _ => false,
+    };
+    let mut prompt: Vec<i32> = if lead_str { tk.bos.filter(|_| tk.add_bos).into_iter().collect() } else { vec![] };
     let mut add = |v: &Value| -> Result<()> {
         match v {
             Value::String(s) => prompt.extend(tk.encode(s, true)),
