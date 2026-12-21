@@ -130,8 +130,10 @@ trace_run() {
   [ $rc -eq 124 ] && { echo "$run: timeout after 600 s, see $log" >&2; return 2; }
   [ $rc -eq 0 ] || { echo "$run failed (rc $rc), see $log" >&2; tail -3 "$log" >&2; return 2; }
   [ -s "$out" ] || { echo "no trace written by $tree/$BIN: the build has no launch trace hook (src/core/trace.rs, XTX_LAUNCH_TRACE)" >&2; return 2; }
-  local info
+  local info=
   case "$run" in
+    dense-decode) info=$(grep -o '^prefill (batched.*' "$log" | head -1);;
+    dense-gen) info=$(grep -c '^generated text' "$log")" generated text(s)";;
     decode*) info=$(grep -o 'identity vs plain greedy.*' "$log" | head -1);;
     batch*) info="$(grep -c '\[PASS\]' "$log") tests PASS";;
     ngram) info=$(grep -o 'MTP: .*rounds.*' "$log" | head -1);;
