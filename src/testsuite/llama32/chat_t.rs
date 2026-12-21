@@ -1,12 +1,12 @@
-//! Tier 0: the Llama 3 chat format (models/dense/chat.rs) against llama.cpp upstream's rendering of the same request bodies
-//! (tests/ref/llama32_chat_cases.json, tools/gen_dense_fixtures.py): prompt text, generation prompt and error cases need no
+//! Tier 0: the Llama 3 chat format (models/dense/llama/chat.rs) against llama.cpp upstream's rendering of the same request bodies
+//! (tests/ref/llama32/chat_cases.json, tools/llama32/gen_fixtures.py): prompt text, generation prompt and error cases need no
 //! model; prompt token ids (BOS + text) and the grammar prefill tokens are checked with the real vocabulary (model-gated).
-use super::util::repo;
+use super::super::util::repo;
 use crate::models::dense::llama::chat::{render, today, LlamaChat};
 use serde_json::{json, Value};
 
 fn cases() -> Vec<Value> {
-    let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/llama32_chat_cases.json")).unwrap()).unwrap();
+    let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/llama32/chat_cases.json")).unwrap()).unwrap();
     f["cases"].as_array().unwrap().clone()
 }
 
@@ -45,7 +45,7 @@ fn llama3_date_and_kwargs() {
 
 #[test]
 fn llama3_prompt_tokens_match_llama_cpp() {
-    let Some(tk) = super::tok_t::real_dense() else { return };
+    let Some(tk) = super::real() else { return };
     let mut bad = vec![];
     for (i, c) in cases().iter().enumerate() {
         if c.get("error").is_some() { continue; }

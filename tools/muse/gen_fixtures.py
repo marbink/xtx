@@ -2,22 +2,22 @@
 """Generate the tokenizer and chat-template fixtures of Muse-Glimmer-1.5-30B (GGUF arch `muse-glimmer`, pre-tokenizer
 `inkling2` = llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O) from llama.cpp upstream master (tools/llama_chat_oracle_up.sh: CPU
 only, vocabulary only, no GPU device in the container):
-  tests/ref/muse_tokenizer_cases.json  texts and their token ids (add_special false, parse_special true), the BOS / EOS
+  tests/ref/muse/tokenizer_cases.json  texts and their token ids (add_special false, parse_special true), the BOS / EOS
                                        ids and the end-of-generation ids of the vocabulary (oracle "pieces")
-  tests/ref/muse_chat_cases.json       request bodies and the oracle's apply output: prompt text, generation prompt,
+  tests/ref/muse/chat_cases.json       request bodies and the oracle's apply output: prompt text, generation prompt,
                                        prompt token ids (with BOS), prefill tokens, tool grammar summary (or the error)
 The template writes the current date when `current_date` is not given (strftime_now). Every body here gives
 chat_template_kwargs.current_date, so the fixtures do not depend on the date.
 Run on the host from the repository root (needs the oracle build: tools/llama_chat_oracle_up.sh build):
-  MUSE_MODEL=/models/<path of the Muse-Glimmer GGUF in the container> python3 tools/gen_muse_fixtures.py
+  MUSE_MODEL=/models/<path of the Muse-Glimmer GGUF in the container> python3 tools/muse/gen_fixtures.py
 Regenerate only on purpose (a template or vocabulary change); the tests compare xtx against these files."""
 import hashlib
 import json
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import gen_dense_fixtures as gdf  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dense_gen_lib as gdf  # noqa: E402
 
 gdf.MODEL = os.environ.get("MUSE_MODEL", "/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf")
 
@@ -95,8 +95,8 @@ def main():
         p = l.split()
         if len(p) >= 2 and p[0].isdigit() and p[1] == "1":
             eog.append(int(p[0]))
-    with open("tests/ref/muse_tokenizer_cases.json", "w") as fh:
-        json.dump({"generator": "tools/gen_muse_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
+    with open("tests/ref/muse/tokenizer_cases.json", "w") as fh:
+        json.dump({"generator": "tools/muse/gen_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
                    "model": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf (unsloth)", "pre": "inkling2", "bos": 200000, "eos": 200001, "eog_ids": eog,
                    "cases": [{"text": t, "ids": i} for t, i in zip(TEXTS, ids)]}, fh, ensure_ascii=False, indent=0)
         fh.write("\n")
@@ -115,8 +115,8 @@ def main():
             c["grammar_lazy"] = r["lazy"]
             c["triggers"] = [t["value"] for t in r["triggers"]]
         cases.append(c)
-    with open("tests/ref/muse_chat_cases.json", "w") as fh:
-        json.dump({"generator": "tools/gen_muse_fixtures.py (llama.cpp upstream master, oaicompat_chat_params_parse)", "cases": cases},
+    with open("tests/ref/muse/chat_cases.json", "w") as fh:
+        json.dump({"generator": "tools/muse/gen_fixtures.py (llama.cpp upstream master, oaicompat_chat_params_parse)", "cases": cases},
                   fh, ensure_ascii=False, indent=0)
         fh.write("\n")
     print(f"wrote {len(TEXTS)} tokenizer cases ({len(eog)} eog ids), {len(cases)} chat cases ({sum('error' in c for c in cases)} errors)")

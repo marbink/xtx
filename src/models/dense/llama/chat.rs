@@ -9,8 +9,8 @@
 //!   - `date_string` from chat_template_kwargs, else today as "%d %b %Y" (the template's strftime_now); tools in the first
 //!     user message unless chat_template_kwargs.tools_in_user_message is false.
 //! The prompt text never holds the BOS: the prompt tokens are BOS + the text tokens (Tokenizer::encode_prompt), as
-//! llama-server tokenizes with add_special. Checked against llama.cpp upstream by tests/ref/llama32_chat_cases.json
-//! (tools/gen_dense_fixtures.py). The tool grammar and the JSON tool-call parser are not written yet
+//! llama-server tokenizes with add_special. Checked against llama.cpp upstream by tests/ref/llama32/chat_cases.json
+//! (tools/llama32/gen_fixtures.py). The tool grammar and the JSON tool-call parser are not written yet
 //! (docs/REFACTOR_PLAN.md 10.9): `chat_setup` refuses a request with tools.
 use crate::core::chat::{tojson, ChatFormat};
 use crate::core::serve::http::{bad, ChatSetup};

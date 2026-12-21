@@ -3,10 +3,8 @@
 //!     the "qwen4" ignore_merges rule;
 //!   - real Qwen4 vocabulary (model-gated: skipped without the GGUF): token ids equal llama.cpp upstream's on the texts
 //!     of tests/ref/tokenizer_cases.json (tools/gen_text_fixtures.py), decode(encode(text)) == text;
-//!   - the llama3 pre-tokenizer ("llama-bpe"): splitter rules on the synthetic vocabulary; the real Llama-3.2-1B vocabulary
-//!     (model-gated, $XTX_DENSE_MODEL) against tests/ref/llama32_tokenizer_cases.json (tools/gen_dense_fixtures.py);
-//!     the GPT4O splitter ("inkling2") and the Muse-Glimmer vocabulary (model-gated, $XTX_MUSE_MODEL) against
-//!     tests/ref/muse_tokenizer_cases.json (tools/gen_muse_fixtures.py).
+//!   - the llama3 pre-tokenizer ("llama-bpe") and the GPT4O splitter ("inkling2"): splitter rules on the synthetic
+//!     vocabulary (the real vocabularies of the dense models: src/testsuite/<model>/).
 use super::util::{model_path, repo, GgufWriter, TempDir, KV};
 use crate::core::gguf::Gguf;
 use crate::core::tok::tokenizer::Tokenizer;
@@ -187,79 +185,10 @@ fn gpt4o_pre_tokenizer_rules() {
     assert!(tb.add_bos && tb.encode_prompt("hello") == [256, tb.id("hello").unwrap()]);
 }
 
-/// the GGUF of the dense validation model (Llama-3.2-1B-Instruct Q8_0) used by the model-gated tests: $XTX_DENSE_MODEL or
-/// the dev container default; None (test skipped with a note) when absent
-pub fn dense_model_path() -> Option<String> {
-    let p = std::env::var("XTX_DENSE_MODEL").unwrap_or_else(|_| "/models/bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q8_0.gguf".into());
-    if std::path::Path::new(&p).exists() { Some(p) } else { eprintln!("SKIPPED (model-gated): {p} not found (set XTX_DENSE_MODEL)"); None }
-}
-
-/// the real Llama-3.2-1B tokenizer (model-gated)
-pub fn real_dense() -> Option<&'static Tokenizer> {
-    static T: OnceLock<Option<Tokenizer>> = OnceLock::new();
-    T.get_or_init(|| dense_model_path().map(|p| Tokenizer::from_gguf(&Gguf::open(&p).unwrap()).unwrap())).as_ref()
-}
-
 #[test]
-fn real_llama32_vocab_matches_llama_cpp_ids() {
-    let Some(t) = real_dense() else { return };
-    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/llama32_tokenizer_cases.json")).unwrap()).unwrap();
-    assert_eq!(t.bos, Some(f["bos"].as_i64().unwrap() as i32));
-    assert_eq!(t.eos, f["eos"].as_i64().unwrap() as i32);
-    assert!(t.add_bos);
-    let mut eog = t.eog_ids(); eog.sort();
-    let want: Vec<i32> = f["eog_ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
-    assert_eq!(eog, want, "end-of-generation ids");
-    let mut bad = vec![];
-    for c in f["cases"].as_array().unwrap() {
-        let text = c["text"].as_str().unwrap();
-        let want: Vec<i32> = c["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
-        let got = t.encode(text, true);
-        if got != want { bad.push(format!("{text:?}: xtx {got:?} llama.cpp {want:?}")); }
-        assert_eq!(t.decode(&got), text, "round trip {text:?}");
-    }
-    assert!(bad.is_empty(), "{} of {} texts differ:\n{}", bad.len(), f["cases"].as_array().unwrap().len(), bad.join("\n"));
-}
-
-/// the GGUF of Muse-Glimmer-1.5-30B used by the model-gated tests: $XTX_MUSE_MODEL or the dev container default; None
-/// (test skipped with a note) when absent. The tests read only the header (metadata and tensor directory).
-pub fn muse_model_path() -> Option<String> {
-    let p = std::env::var("XTX_MUSE_MODEL").unwrap_or_else(|_| "/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf".into());
-    if std::path::Path::new(&p).exists() { Some(p) } else { eprintln!("SKIPPED (model-gated): {p} not found (set XTX_MUSE_MODEL)"); None }
-}
-
-/// the real Muse-Glimmer tokenizer (model-gated)
-pub fn real_muse() -> Option<&'static Tokenizer> {
-    static T: OnceLock<Option<Tokenizer>> = OnceLock::new();
-    T.get_or_init(|| muse_model_path().map(|p| Tokenizer::from_gguf(&Gguf::open(&p).unwrap()).unwrap())).as_ref()
-}
-
-#[test]
-fn real_muse_vocab_matches_llama_cpp_ids() {
-    let Some(t) = real_muse() else { return };
-    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse_tokenizer_cases.json")).unwrap()).unwrap();
-    assert_eq!(t.bos, Some(f["bos"].as_i64().unwrap() as i32));
-    assert_eq!(t.eos, f["eos"].as_i64().unwrap() as i32);
-    assert!(t.add_bos);
-    let mut eog = t.eog_ids(); eog.sort();
-    let want: Vec<i32> = f["eog_ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
-    assert_eq!(eog, want, "end-of-generation ids (<|end_of_text|>, <|eot|>; not <|eom|>)");
-    assert!(t.id("<|eom|>").is_some() && !eog.contains(&t.id("<|eom|>").unwrap()));
-    let mut bad = vec![];
-    for c in f["cases"].as_array().unwrap() {
-        let text = c["text"].as_str().unwrap();
-        let want: Vec<i32> = c["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
-        let got = t.encode(text, true);
-        if got != want { bad.push(format!("{text:?}: xtx {got:?} llama.cpp {want:?}")); }
-        assert_eq!(t.decode(&got), text, "round trip {text:?}");
-    }
-    assert!(bad.is_empty(), "{} of {} texts differ:\n{}", bad.len(), f["cases"].as_array().unwrap().len(), bad.join("\n"));
-}
-
-#[test]
-fn real_qwen4_eog_has_no_llama_tokens() {
-    // "<|eom_id|>" (Llama 3) and "<|eot|>" (Muse-Glimmer) joined the end-of-generation texts: the Qwen4 vocabulary has no
-    // such token, so its list is unchanged
+fn real_qwen4_eog_list_unchanged() {
+    // the end-of-generation texts of other vocabularies ("<|eom_id|>", "<|eot_id|>", "<|eot|>"): the Qwen4 vocabulary
+    // has no such token, so its list is unchanged
     let Some(t) = real() else { return };
     assert!(t.id("<|eom_id|>").is_none() && t.id("<|eot_id|>").is_none() && t.id("<|eot|>").is_none());
     assert!(!t.add_bos);
@@ -267,16 +196,9 @@ fn real_qwen4_eog_has_no_llama_tokens() {
 
 #[test]
 fn completion_prompt_bos_follows_the_vocabulary() {
-    // llama-server add_special: one BOS before a leading string when the vocabulary adds one (Llama 3), none for Qwen4
+    // llama-server add_special: no BOS for Qwen4 (a vocabulary that adds one: src/testsuite/<model>/)
     use crate::core::serve::http::prompt_of_tk;
     use serde_json::json;
-    if let Some(t) = real_dense() {
-        let p = prompt_of_tk(t, &json!({"prompt": "Hello"})).unwrap();
-        assert_eq!(p[0], 128000);
-        assert_eq!(&p[1..], &t.encode("Hello", true)[..]);
-        assert_eq!(prompt_of_tk(t, &json!({"prompt": ["Hello", 13]})).unwrap()[0], 128000);
-        assert_eq!(prompt_of_tk(t, &json!({"prompt": [9906, 13]})).unwrap(), vec![9906, 13]);
-    }
     if let Some(t) = real() {
         assert_eq!(prompt_of_tk(t, &json!({"prompt": "Hello"})).unwrap(), t.encode("Hello", true));
     }

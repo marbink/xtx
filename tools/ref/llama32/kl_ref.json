@@ -1,5 +1,5 @@
 {
-"generator": "tools/gen_dense_refs.py (tools/llama_ref.sh run: reference llama.cpp build, CPU, f16 KV, one token per decode)",
+"generator": "tools/llama32/gen_refs.py (tools/llama_ref.sh run: reference llama.cpp build, CPU, f16 KV, one token per decode)",
 "ids": [
 128000,
 32,

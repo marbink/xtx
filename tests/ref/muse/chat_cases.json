@@ -1,5 +1,5 @@
 {
-"generator": "tools/gen_muse_fixtures.py (llama.cpp upstream master, oaicompat_chat_params_parse)",
+"generator": "tools/muse/gen_fixtures.py (llama.cpp upstream master, oaicompat_chat_params_parse)",
 "cases": [
 {
 "body": {

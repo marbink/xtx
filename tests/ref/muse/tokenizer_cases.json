@@ -1,5 +1,5 @@
 {
-"generator": "tools/gen_muse_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
+"generator": "tools/muse/gen_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
 "model": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf (unsloth)",
 "pre": "inkling2",
 "bos": 200000,

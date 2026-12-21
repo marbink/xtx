@@ -1,7 +1,7 @@
 //! Dense weight plan (docs/REFACTOR_PLAN.md 10.7): where each GGUF tensor goes in the device weight blocks, and the matrix
 //! descriptors that the GEMV launches get. `plan` is pure (GGUF tensor table and hyper-parameters in, blocks out; no GPU),
 //! so a Tier 0 test checks it. The layout lines use the format of tools/layout_hash.py (`B`, `C`, `M`); their FNV-1a hash
-//! is the layout hash of the model (tests/ref/llama32_model.json).
+//! is the layout hash of the model (tests/ref/llama32/model.json).
 use super::hparams::{dims, Hp};
 use crate::core::gguf::{Gguf, QType};
 use anyhow::{Context, Result};

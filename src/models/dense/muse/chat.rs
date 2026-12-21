@@ -19,7 +19,7 @@
 //!     with tool calls are errors.
 //! The generation prompt is `<|start|>assistant`: the model writes ` to=RECIPIENT<|message|>` itself. The prompt text never
 //! holds the BOS: the prompt tokens are BOS + the text tokens (Tokenizer::encode_prompt). Checked against llama.cpp upstream
-//! by tests/ref/muse_chat_cases.json (tools/gen_muse_fixtures.py). Not written yet: the tool definitions in the system
+//! by tests/ref/muse/chat_cases.json (tools/muse/gen_fixtures.py). Not written yet: the tool definitions in the system
 //! message and the response-format line (a request with `tools` or a JSON-schema `response_format` is refused), the output
 //! parser of the recipients (docs/REFACTOR_PLAN.md section 11).
 use crate::core::chat::{tojson, ChatFormat};

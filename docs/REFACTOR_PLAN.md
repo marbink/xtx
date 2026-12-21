@@ -1183,7 +1183,7 @@ Plan (pure function of the GGUF tensor table, the hyper-parameters and the load 
 layer in the tensor order above, each copy at a 256-byte aligned offset; one head block (`output_norm`, `output` when
 present); one `token_embd` block (also the LM head when tied: no second copy); one block for the global F32 tensors
 (`rope_freqs`). The plan writes layout lines in the format of `tools/layout_hash.py` (`B`, `C`, `M` lines) and an FNV-1a
-layout hash; the Tier 0 test with the model compares the lines and the hash with `tests/ref/llama32_model.json` (19 blocks,
+layout hash; the Tier 0 test with the model compares the lines and the hash with `tests/ref/llama32/model.json` (19 blocks,
 1252.4 MiB, hash `e198ce1fd37219c4`). A matrix type without
 a GEMV kernel (`QType::kname` is None) is an error of `check`.
 
@@ -1212,11 +1212,11 @@ The tool grammar (lazy, triggers `{"name":` and `{"type": "function",`) and the 
 
 | Asset | File | Made by | Status |
 |---|---|---|---|
-| tokenizer cases (59 texts: the Qwen4 texts and 21 llama-bpe cases), BOS, EOS, end-of-generation ids | `tests/ref/llama32_tokenizer_cases.json` | `tools/gen_dense_fixtures.py` (llama.cpp upstream oracle, CPU, vocabulary only) | done |
-| chat cases (20 bodies, 1 error; fixed `date_string`) | `tests/ref/llama32_chat_cases.json` | same | done |
-| greedy text (5 chat prompts, 3 raw prompts, 64 tokens, top-1/top-2 gap per step) | `tools/ref/llama32/greedy_ref.json` | `tools/gen_dense_refs.py` (`LLAMA_BIN`, CPU, `tools/llama_ref.sh gen`) | done |
+| tokenizer cases (59 texts: the Qwen4 texts and 21 llama-bpe cases), BOS, EOS, end-of-generation ids | `tests/ref/llama32/tokenizer_cases.json` | `tools/llama32/gen_fixtures.py` (llama.cpp upstream oracle, CPU, vocabulary only) | done |
+| chat cases (20 bodies, 1 error; fixed `date_string`) | `tests/ref/llama32/chat_cases.json` | same | done |
+| greedy text (5 chat prompts, 3 raw prompts, 64 tokens, top-1/top-2 gap per step) | `tools/ref/llama32/greedy_ref.json` | `tools/llama32/gen_refs.py` (`LLAMA_BIN`, CPU, `tools/llama_ref.sh gen`) | done |
 | teacher-forced logits (273 tokens, last 64 positions: top-1, top-5, NLL) | `tools/ref/llama32/kl_ref.json`; full logits local in `out/dense_ref/kl/` | same (`tools/llama_ref.sh run`) | done |
-| model description (hyper-parameters, tensor map, layout hash) | `tests/ref/llama32_model.json` | `XTX_REGEN_REF=1 cargo test dense_model_description` | done |
+| model description (hyper-parameters, tensor map, layout hash) | `tests/ref/llama32/model.json` | `XTX_REGEN_REF=1 cargo test llama32_model_description` | done |
 | identity reference of xtx, KL of xtx, perf baseline, launch trace, kernel resources of `dense` | `tools/ref/llama32/*`, `tools/ref/kernel_resources.json` | the gate tools with a profile (C5) | stage 2 |
 
 The greedy reference has steps with a small top-1/top-2 gap (0.011 to 0.14 logits). A correct GPU build can choose the
@@ -1291,7 +1291,7 @@ done and checked on the GPU: 2.1 and 2.2 (Q5_K kernels C10, the new dense kernel
 layers, the device memory check `need_bytes`, `dense-forward`), 2.4 (graph decode, `generate`, `decode-bench`), 2.5
 (batched prefill `prefill_muse`), 2.6 (tool profile `muse` and its references). `xtx serve` for `muse-glimmer` (single
 slot, tools refused, no KV ring) passes the serve smoke test. The references come from the reference llama.cpp build on
-the GPU (`tools/gen_muse_refs.py`). Qwen4 G1 (CLI and server) and Llama G1 pass on the final code. Results in 11.13, known
+the GPU (`tools/muse/gen_refs.py`). Qwen4 G1 (CLI and server) and Llama G1 pass on the final code. Results in 11.13, known
 limits and next tasks in 11.14. This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
 context, the core changes, the kernels and tests, and the stage 2 order.
 
@@ -1299,7 +1299,7 @@ context, the core changes, the kernels and tests, and the stage 2 order.
 
 File: `Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf` (unsloth), 13124419872 bytes, GGUF v3, 731 tensors, tensor data
 13111281664 bytes (12.21 GiB). The header was read without numpy and with the xtx reader (`xtx dense-check`, Tier 0
-`muse_model_description`, `tests/ref/muse_model.json`).
+`muse_model_description`, `tests/ref/muse/model.json`).
 
 | Item | GGUF value | Model card |
 |---|---|---|
@@ -1491,7 +1491,7 @@ on every process, small sizes first (ctx 4096), a check of free VRAM against the
 
 ### 11.13 Stage 2 results (RX 7900 XTX)
 
-The references come from the reference llama.cpp build on the GPU (full offload, `tools/gen_muse_refs.py` with
+The references come from the reference llama.cpp build on the GPU (full offload, `tools/muse/gen_refs.py` with
 `LLAMA_REF_GPU=1`; the owner runs llama.cpp and xtx one after the other, never at the same time). Files:
 `tools/ref/muse/kl_ref.json` (top-1 and top-5 of the last 64 positions of the 273-token KL sequence) and
 `tools/ref/muse/greedy_ref.json` (4 prompts, 64 tokens, top-1 / top-2 gaps); the full logits stay local

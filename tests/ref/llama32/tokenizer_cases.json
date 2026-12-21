@@ -1,5 +1,5 @@
 {
-"generator": "tools/gen_dense_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
+"generator": "tools/llama32/gen_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
 "model": "Llama-3.2-1B-Instruct-Q8_0.gguf (bartowski)",
 "pre": "llama-bpe",
 "bos": 128000,

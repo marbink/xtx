@@ -5,8 +5,8 @@
 //! BEFORE and AFTER it, filled with a sentinel that must be unchanged after the launch; the KV caches are filled with the
 //! sentinel and only the slots that a launch must write may change; token ids and positions are range-checked on the
 //! host; a hipMalloc failure means the GPU is busy (the test fails with a note, no retry).
-use super::qref;
-use super::util::{f16_to_f32, f32_to_f16, Rng};
+use super::super::qref;
+use super::super::util::{f16_to_f32, f32_to_f16, Rng};
 use crate::core::gguf::QType;
 use crate::core::hip::{DevBuf, Hip};
 use crate::core::rope::{llama3_freq_factors, theta_scale, Llama3Scaling};

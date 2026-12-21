@@ -2,25 +2,25 @@
 """Generate the tokenizer and chat-template fixtures of the dense validation model (Llama-3.2-1B-Instruct, GGUF arch
 `llama`, pre-tokenizer `llama-bpe`) from llama.cpp upstream master (tools/llama_chat_oracle_up.sh: CPU only, vocabulary
 only, no GPU device in the container):
-  tests/ref/llama32_tokenizer_cases.json  texts and their token ids (add_special false, parse_special true), the BOS / EOS
+  tests/ref/llama32/tokenizer_cases.json  texts and their token ids (add_special false, parse_special true), the BOS / EOS
                                           ids and the end-of-generation ids of the vocabulary (oracle "pieces")
-  tests/ref/llama32_chat_cases.json       request bodies and the oracle's apply output: prompt text, generation prompt,
+  tests/ref/llama32/chat_cases.json       request bodies and the oracle's apply output: prompt text, generation prompt,
                                           prompt token ids (with BOS), prefill tokens, tool grammar summary (or the error)
 The Llama 3 template writes the current date when `date_string` is not given (strftime_now). Every body here gives
 chat_template_kwargs.date_string, so the fixtures do not depend on the date.
 Run on the host from the repository root (needs the oracle build: tools/llama_chat_oracle_up.sh build):
-  DENSE_MODEL=/models/<path of the Llama-3.2-1B-Instruct-Q8_0.gguf in the container> python3 tools/gen_dense_fixtures.py
+  DENSE_MODEL=/models/<path of the Llama-3.2-1B-Instruct-Q8_0.gguf in the container> python3 tools/llama32/gen_fixtures.py
 Regenerate only on purpose (a template or vocabulary change); the tests compare xtx against these files."""
 import hashlib
 import json
 import os
-import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen_text_fixtures import TEXTS as BASE_TEXTS  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dense_gen_lib as lib  # noqa: E402
+from dense_gen_lib import BASE_TEXTS, lines_json, oracle  # noqa: E402
 
-MODEL = os.environ.get("DENSE_MODEL", "/models/bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q8_0.gguf")
+lib.MODEL = os.environ.get("DENSE_MODEL", "/models/bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q8_0.gguf")
 
 # llama-bpe (LLAMA3 regex) edge cases: digit groups of 1 to 3, marks outside letter runs, case-insensitive contractions,
 # special tokens of the Llama 3 vocabulary, whitespace runs before a non-space, ZWJ / ZWNJ
@@ -69,18 +69,6 @@ for _b in BODIES:  # a fixed date for every body (see the docstring)
         _b["chat_template_kwargs"].setdefault(_k, _v)
 
 
-def oracle(*args):
-    env = dict(os.environ, XTX_Q4_MODEL=MODEL)
-    r = subprocess.run(["tools/llama_chat_oracle_up.sh", *args], capture_output=True, text=True, env=env)
-    if r.returncode not in (0, 2):
-        sys.exit("oracle failed: " + r.stderr[-2000:])
-    return r.stdout
-
-
-def lines_json(out):
-    return [json.loads(l) for l in out.splitlines() if l.strip().startswith(("[", "{"))]
-
-
 def main():
     os.makedirs("out/fixtures", exist_ok=True)
     json.dump(TEXTS, open("out/fixtures/dense_texts.json", "w"))
@@ -91,8 +79,8 @@ def main():
         p = l.split()
         if len(p) >= 2 and p[0].isdigit() and p[1] == "1":
             eog.append(int(p[0]))
-    with open("tests/ref/llama32_tokenizer_cases.json", "w") as fh:
-        json.dump({"generator": "tools/gen_dense_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
+    with open("tests/ref/llama32/tokenizer_cases.json", "w") as fh:
+        json.dump({"generator": "tools/llama32/gen_fixtures.py (llama.cpp upstream master, common_tokenize parse_special)",
                    "model": "Llama-3.2-1B-Instruct-Q8_0.gguf (bartowski)", "pre": "llama-bpe", "bos": 128000, "eos": 128009, "eog_ids": eog,
                    "cases": [{"text": t, "ids": i} for t, i in zip(TEXTS, ids)]}, fh, ensure_ascii=False, indent=0)
         fh.write("\n")
@@ -112,8 +100,8 @@ def main():
             c["grammar_lazy"] = r["lazy"]
             c["triggers"] = [t["value"] for t in r["triggers"]]
         cases.append(c)
-    with open("tests/ref/llama32_chat_cases.json", "w") as fh:
-        json.dump({"generator": "tools/gen_dense_fixtures.py (llama.cpp upstream master, oaicompat_chat_params_parse)", "cases": cases},
+    with open("tests/ref/llama32/chat_cases.json", "w") as fh:
+        json.dump({"generator": "tools/llama32/gen_fixtures.py (llama.cpp upstream master, oaicompat_chat_params_parse)", "cases": cases},
                   fh, ensure_ascii=False, indent=0)
         fh.write("\n")
     print(f"wrote {len(TEXTS)} tokenizer cases ({len(eog)} eog ids), {len(cases)} chat cases ({sum('error' in c for c in cases)} errors)")

@@ -1,13 +1,13 @@
-//! Tier 0: the Muse-Glimmer chat format (models/dense/muse_chat.rs) against llama.cpp upstream's rendering of the same
-//! request bodies (tests/ref/muse_chat_cases.json, tools/gen_muse_fixtures.py): prompt text, generation prompt and error
+//! Tier 0: the Muse-Glimmer chat format (models/dense/muse/chat.rs) against llama.cpp upstream's rendering of the same
+//! request bodies (tests/ref/muse/chat_cases.json, tools/muse/gen_fixtures.py): prompt text, generation prompt and error
 //! cases need no model; prompt token ids (BOS + text) and the prefill tokens are checked with the real vocabulary
 //! (model-gated, $XTX_MUSE_MODEL). Bodies with `tools` are refused by xtx (tool definitions not written yet).
-use super::util::repo;
+use super::super::util::repo;
 use crate::models::dense::muse::chat::{render, MuseChat, GEN_PROMPT};
 use serde_json::{json, Value};
 
 fn cases() -> Vec<Value> {
-    let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse_chat_cases.json")).unwrap()).unwrap();
+    let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse/chat_cases.json")).unwrap()).unwrap();
     f["cases"].as_array().unwrap().clone()
 }
 fn has_tools(b: &Value) -> bool { b.get("tools").and_then(|t| t.as_array()).map(|t| !t.is_empty()).unwrap_or(false) }
@@ -77,7 +77,7 @@ fn muse_date_effort_and_errors() {
 
 #[test]
 fn muse_prompt_tokens_match_llama_cpp() {
-    let Some(tk) = super::tok_t::real_muse() else { return };
+    let Some(tk) = super::real() else { return };
     use crate::core::chat::ChatFormat;
     let mut bad = vec![];
     for (i, c) in cases().iter().enumerate() {
@@ -99,7 +99,7 @@ fn muse_prompt_tokens_match_llama_cpp() {
 /// the recipient text around them stays (no output parser yet)
 #[test]
 fn muse_server_text_hides_control_tokens() {
-    let Some(tk) = super::tok_t::real_muse() else { return };
+    let Some(tk) = super::real() else { return };
     let ids = tk.encode(" to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Paris.", true);
     for s in ["<|message|>", "<|eom|>", "<|start|>"] {
         let id = tk.encode(s, true);

@@ -1,5 +1,5 @@
 {
-  "note": "Llama-3.2-1B-Instruct-Q8_0.gguf: the dense hyper-parameters, tensor map check and weight plan xtx derives; regenerate with XTX_REGEN_REF=1 cargo test dense_model_description",
+  "note": "Llama-3.2-1B-Instruct-Q8_0.gguf: the dense hyper-parameters, tensor map check and weight plan xtx derives; regenerate with XTX_REGEN_REF=1 cargo test llama32_model_description",
   "arch": "llama",
   "n_layer": 16,
   "n_embd": 2048,

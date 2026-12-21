@@ -1,5 +1,5 @@
 {
-"generator": "tools/gen_muse_refs.py (tools/llama_ref.sh run: reference llama.cpp build, GPU (NGL 99), f16 KV, one token per decode)",
+"generator": "tools/muse/gen_refs.py (tools/llama_ref.sh run: reference llama.cpp build, GPU (NGL 99), f16 KV, one token per decode)",
 "ids": [
 200000,
 45,

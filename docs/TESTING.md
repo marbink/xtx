@@ -79,11 +79,11 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 | Dequantization reference for 14 quant types (Q5_K since C10) | `quant_t.rs`, `qref.rs` | gguf-py output in `tests/ref/quant_fixtures.json` |
 | Tokenizer (synthetic vocabulary, real vocabulary) | `tok_t.rs` | llama.cpp token ids in `tests/ref/tokenizer_cases.json` |
 | Chat template (22 requests, 3 errors) | `chat_t.rs` | llama.cpp output in `tests/ref/chat4_cases.json` |
-| Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS; real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `tok_t.rs` | llama.cpp token ids in `tests/ref/llama32_tokenizer_cases.json` |
-| Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash; the engine layout (the weight addresses of the forward pass, made with fake addresses) is equal to the plan | `dense_t.rs` | `tests/ref/llama32_model.json` |
-| Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `dense_chat_t.rs` | llama.cpp output in `tests/ref/llama32_chat_cases.json` |
-| Muse-Glimmer: tokenizer (`inkling2`, 59 texts), chat format (33 bodies; tools refused), prompt token ids, the content text of `xtx serve` (control tokens not rendered, as llama.cpp); model description, window pattern, KV slots and memory need, engine layout (hash `8edfff4c9406fbb6`) | `tok_t.rs`, `muse_chat_t.rs`, `dense_t.rs` | `tests/ref/muse_tokenizer_cases.json`, `tests/ref/muse_chat_cases.json`, `tests/ref/muse_model.json` |
-| RoPE llama3 frequency factors | `rope_t.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
+| Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS (`tok_t.rs`); real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `llama32/mod.rs` | llama.cpp token ids in `tests/ref/llama32/tokenizer_cases.json` |
+| Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash; the engine layout (the weight addresses of the forward pass, made with fake addresses) is equal to the plan | `llama32/mod.rs`, `dense/mod.rs` | `tests/ref/llama32/model.json` |
+| Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `llama32/chat_t.rs` | llama.cpp output in `tests/ref/llama32/chat_cases.json` |
+| Muse-Glimmer: tokenizer (`inkling2`, 59 texts), chat format (33 bodies; tools refused), prompt token ids, the content text of `xtx serve` (control tokens not rendered, as llama.cpp); model description, window pattern, KV slots and memory need, engine layout (hash `8edfff4c9406fbb6`) | `tok_t.rs` (`inkling2` rules), `muse/mod.rs`, `muse/chat_t.rs` | `tests/ref/muse/tokenizer_cases.json`, `tests/ref/muse/chat_cases.json`, `tests/ref/muse/model.json` |
+| RoPE llama3 frequency factors | `rope_t.rs`, `llama32/mod.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
 | KV cache byte sizes with a head-dim parameter | `kvfmt_t.rs` | the old formulas (head dim 256) |
 | N-gram and suffix drafter | `ngram_t.rs` | brute-force search |
 | Paged KV pool and prefix cache | `kvpool_t.rs` | shadow model (random operations) |
@@ -94,8 +94,8 @@ If a test fails:
 - Fixture tests (`tests/ref/*.json`): the code no longer agrees with gguf-py or llama.cpp. Find the error in the code.
   Change a fixture only if the reference itself changed. The generators are `tools/gen_quant_fixtures.py` and
   `tools/gen_text_fixtures.py`.
-- `dense_model_description`: the dense model description changed. If the change is correct, run
-  `XTX_REGEN_REF=1 cargo test dense_model_description` with the model and examine the diff of `tests/ref/llama32_model.json`.
+- `llama32_model_description`: the Llama 3.2 model description changed. If the change is correct, run
+  `XTX_REGEN_REF=1 cargo test llama32_model_description` with the model and examine the diff of `tests/ref/llama32/model.json`.
 - `model_description_*`: the model description changed. If the change is correct, run
   `XTX_REGEN_REF=1 cargo test model_description_fixture` with the model and examine the diff of `tests/ref/qwen4_model.json`.
 - Server shape tests: a client can stop working. Examine the JSON field that the message names.
@@ -133,7 +133,7 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 | `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | 1.7e-7, bit-exact |
 | `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding; denominator at least 2^-14, the smallest normal f16) | 5.8e-4 |
 
-The dense tests (`src/testsuite/dense_gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
+The dense tests (`src/testsuite/dense/gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
 caches with the sentinel and check that a launch writes only its own slots. Run them alone with
 `cargo test --release -- --ignored --test-threads=1 gpu_dense_`.
 
@@ -851,13 +851,13 @@ baseline (3 rounds).
 | `tests/ref/quant_fixtures.json` | `tools/gen_quant_fixtures.py` | random blocks and gguf-py dequantization |
 | `tests/ref/tokenizer_cases.json`, `tests/ref/chat4_cases.json` | `tools/gen_text_fixtures.py` | llama.cpp output |
 | `tests/ref/qwen4_model.json` | `XTX_REGEN_REF=1 cargo test model_description_fixture` | model description |
-| `tests/ref/llama32_tokenizer_cases.json`, `tests/ref/llama32_chat_cases.json` | `tools/gen_dense_fixtures.py` | llama.cpp upstream output for the dense validation model (CPU, vocabulary only) |
-| `tests/ref/llama32_model.json` | `XTX_REGEN_REF=1 cargo test dense_model_description` | dense model description (hyperparameters, weight plan layout lines and hash) |
-| `tests/ref/muse_tokenizer_cases.json`, `tests/ref/muse_chat_cases.json` | `tools/gen_muse_fixtures.py` | llama.cpp upstream output for Muse-Glimmer-1.5-30B (CPU, vocabulary only): token ids of 59 texts (pre-tokenizer `inkling2`), 33 chat bodies |
-| `tests/ref/muse_model.json` | `XTX_REGEN_REF=1 cargo test muse_model_description` | Muse-Glimmer model description (hyperparameters, window pattern, tensor map problems, weight plan layout lines and hash). The model-gated tests read only the GGUF header (`XTX_MUSE_MODEL`) |
-| `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/gen_dense_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
+| `tests/ref/llama32/tokenizer_cases.json`, `tests/ref/llama32/chat_cases.json` | `tools/llama32/gen_fixtures.py` | llama.cpp upstream output for the dense validation model (CPU, vocabulary only) |
+| `tests/ref/llama32/model.json` | `XTX_REGEN_REF=1 cargo test llama32_model_description` | dense model description (hyperparameters, weight plan layout lines and hash) |
+| `tests/ref/muse/tokenizer_cases.json`, `tests/ref/muse/chat_cases.json` | `tools/muse/gen_fixtures.py` | llama.cpp upstream output for Muse-Glimmer-1.5-30B (CPU, vocabulary only): token ids of 59 texts (pre-tokenizer `inkling2`), 33 chat bodies |
+| `tests/ref/muse/model.json` | `XTX_REGEN_REF=1 cargo test muse_model_description` | Muse-Glimmer model description (hyperparameters, window pattern, tensor map problems, weight plan layout lines and hash). The model-gated tests read only the GGUF header (`XTX_MUSE_MODEL`) |
+| `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/llama32/gen_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
 | `tools/ref/llama32/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | `tools/ident_gate.sh --update`, `tools/trace_gate.sh capture`, `tools/kl_gate.sh capture`, `tools/perf_gate.sh --write-baseline`, each with `--profile llama32` | xtx references of the dense validation model (see "Tool profiles"). Local: `out/llama32/ids128k.txt`, `out/kl_ref_llama32/`, `out/trace/llama32-reference-*.txt` |
-| `tools/ref/muse/greedy_ref.json`, `tools/ref/muse/kl_ref.json` | `tools/gen_muse_refs.py` | greedy text (4 prompts, 64 tokens, top-1 / top-2 gaps) and teacher-forced logits summary (273 tokens, last 64 positions) of the reference llama.cpp build on the GPU (`LLAMA_REF_GPU=1`, full offload; llama.cpp and xtx never run at the same time). The full logits are local: `out/muse_ref/kl/` |
+| `tools/ref/muse/greedy_ref.json`, `tools/ref/muse/kl_ref.json` | `tools/muse/gen_refs.py` | greedy text (4 prompts, 64 tokens, top-1 / top-2 gaps) and teacher-forced logits summary (273 tokens, last 64 positions) of the reference llama.cpp build on the GPU (`LLAMA_REF_GPU=1`, full offload; llama.cpp and xtx never run at the same time). The full logits are local: `out/muse_ref/kl/` |
 | `tools/ref/muse/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | the gate tools with `--profile muse` | xtx references of Muse-Glimmer (see "Tool profiles"). Local: `out/muse/ids128k.txt`, `out/kl_ref_muse/`, `out/trace/muse-reference-*.txt` |
 | `tools/ref/ident_gate.ref` | `tools/ident_gate.sh --update` | greedy output hashes |
 | `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
