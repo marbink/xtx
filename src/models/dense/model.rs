@@ -9,6 +9,7 @@ use super::hparams::Hp;
 use super::kernels::{AttnArgs, DnKernels, RopeArgs, ATTN_SHAPES};
 use super::weights::{plan, Plan};
 use crate::core::gemm::Gemm;
+use crate::core::prof;
 use crate::core::gguf::{Gguf, QType};
 use crate::core::hip::{Args, DevBuf, Hip, Kernel, Module};
 use crate::core::quant::gemv::{GemvArgs, QKernels, Xq};
@@ -302,6 +303,7 @@ impl DenseModel {
         let (e, d) = (hp.n_embd, hp.head_dim);
         let nkv = hp.layers[0].n_head_kv;
         let g = hp.n_head / nkv;
+        if prof::seg_on() { prof::seg(h, "decode step"); }
         self.k.embed_q8_0(h, self.w.embd.w, self.tok, self.x, e, hp.n_vocab, 1)?;
         for (l, lw) in self.w.layers.iter().enumerate() {
             let (kc, vc) = self.kv[l];
@@ -354,6 +356,7 @@ impl DenseModel {
         for ch in toks.chunks(pr.ub) {
             let t = ch.len();
             h.sync()?;
+            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", pr.ub, prof::depth_bucket(p0))); }
             h.h2d_ptr(pr.tokb, &ch.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
             self.put_pos(h, p0)?;
             self.k.embed_q8_0(h, self.w.embd.w, pr.tokb, pr.xb, e, nv, t)?;
