@@ -434,6 +434,40 @@ fn gpu_dense_attn_decode() {
     }
 }
 
+/// the QK-norm of the batched prefill (dn_rmsnorm_heads, rows with a stride: Q heads, then K heads after an offset) gives
+/// the values of dn_rmsnorm on each head row (the decode QK-norm), bit for bit; the V part and the padding are unchanged
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_rmsnorm_heads() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(72);
+    let (d, nq, nk, t, eps) = (128usize, 32usize, 2usize, 5usize, 1e-5f32);
+    let stride = nq * d + 2 * nk * d + 8; // Q, K, V of a fused QKV row and padding
+    let x: Vec<f32> = (0..t * stride).map(|i| r.f32() * if i % 5 == 0 { 6.0 } else { 1.0 }).collect();
+    let (wq, wk): (Vec<f32>, Vec<f32>) = ((0..d).map(|_| 1.0 + r.f32()).collect(), (0..d).map(|_| 1.0 + r.f32()).collect());
+    let (dx, dwq, dwk) = (g.up(&fb(&x)), g.up(&fb(&wq)), g.up(&fb(&wk)));
+    k.rmsnorm_heads(&g.h, dx.p(), stride, nq * d, dwq.p(), dwk.p(), nq, nk, d, t, eps).unwrap();
+    let got = g.f32s(&dx, "dn_rmsnorm_heads");
+    // the reference: dn_rmsnorm over the same rows copied to a contiguous buffer
+    let rows_q: Vec<f32> = (0..t).flat_map(|z| x[z * stride..z * stride + nq * d].to_vec()).collect();
+    let rows_k: Vec<f32> = (0..t).flat_map(|z| x[z * stride + nq * d..z * stride + nq * d + nk * d].to_vec()).collect();
+    let (dq, dk) = (g.up(&fb(&rows_q)), g.up(&fb(&rows_k)));
+    k.rmsnorm(&g.h, dq.p(), dwq.p(), dq.p(), d, t * nq, eps).unwrap();
+    k.rmsnorm(&g.h, dk.p(), dwk.p(), dk.p(), d, t * nk, eps).unwrap();
+    let (rq, rk) = (g.f32s(&dq, "rmsnorm q"), g.f32s(&dk, "rmsnorm k"));
+    for z in 0..t {
+        for i in 0..stride {
+            let gv = got[z * stride + i];
+            let want = if i < nq * d { rq[z * nq * d + i] } else if i < (nq + nk) * d { rk[z * nk * d + i - nq * d] } else { x[z * stride + i] };
+            assert!(gv.to_bits() == want.to_bits(), "rmsnorm_heads token {z} element {i}: gpu {gv} want {want}");
+        }
+    }
+    eprintln!("dn_rmsnorm_heads d={d} heads {nq}+{nk} T={t}: equal to dn_rmsnorm per head row, V and padding unchanged");
+    for b in [dx, dwq, dwk, dq, dk] { g.free(b); }
+}
+
 #[test]
 #[ignore = "GPU"]
 fn gpu_dense_rmsnorm_h() {

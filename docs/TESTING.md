@@ -125,8 +125,9 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 | `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 2e-6 relative, bit-exact | 1.6e-7, bit-exact |
 | `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 6e-6 relative to the mean of p \|V\| | 5.9e-7 |
 | `gpu_dense_rmsnorm_h` | dense: RMSNorm with an f16 output (input of the prefill GEMMs) | bit-exact against f16 of `dn_rmsnorm` | bit-exact |
+| `gpu_dense_rmsnorm_heads` | dense: QK-norm of the batched prefill (`dn_rmsnorm_heads`, Q and K heads of a fused QKV row with a stride) | bit-exact against `dn_rmsnorm` per head row; V and padding unchanged | not measured yet |
 | `gpu_dense_attn_prefill` | dense: causal prefill attention of T tokens and merge with f16 output, head dim 64 / group 4 and 128 / group 16, start positions 0 to 300, 1 to 3 splits | 6e-4 relative (one f16 rounding is at most 4.9e-4) | 4.8e-4 |
-| `gpu_dense_rope_nope` | dense (Muse): a layer without RoPE (`n_rot` 0): Q unchanged, K and V stored as f16 at the ring slot, the same at every position, no other slot written | bit-exact | not measured yet |
+| `gpu_dense_rope_nope` | dense (Muse): a layer without RoPE (`n_rot` 0): Q unchanged, K and V stored as f16 at the ring slot, the same at every position, no other slot written | bit-exact | bit-exact (2.3 run) |
 | `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | bit-exact |
 | `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | 1.7e-7, bit-exact |
 | `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding; denominator at least 2^-14, the smallest normal f16) | 5.8e-4 |
@@ -834,6 +835,10 @@ The gate tools have values for the first model built in. A second model gives it
 | `kl_gate.sh` | `dense-forward`, depths 4096 and 32768, ub 512. `capture` also stores the KL of the decode-step prefill against the batched prefill at 4096 |
 | `perf_gate.sh` | decode-bench at depths 4096 and 32768: 4 runs in one process (run 1 cold, runs 2 to 4 warm), 128 tokens. There is no MTP2 metric, so the MTP2 identity check is not done |
 
+The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS) has the same runs as `llama32`, with these differences: vocabulary
+202048, about 16 GiB of free VRAM, token ids `out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed
+date `2024-07-26`, the references in `tools/ref/muse/` and the local KL references in `out/kl_ref_muse/`.
+
 ## Reference files
 
 | File | Written by | Content |
@@ -847,6 +852,8 @@ The gate tools have values for the first model built in. A second model gives it
 | `tests/ref/muse_model.json` | `XTX_REGEN_REF=1 cargo test muse_model_description` | Muse-Glimmer model description (hyperparameters, window pattern, tensor map problems, weight plan layout lines and hash). The model-gated tests read only the GGUF header (`XTX_MUSE_MODEL`) |
 | `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/gen_dense_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
 | `tools/ref/llama32/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | `tools/ident_gate.sh --update`, `tools/trace_gate.sh capture`, `tools/kl_gate.sh capture`, `tools/perf_gate.sh --write-baseline`, each with `--profile llama32` | xtx references of the dense validation model (see "Tool profiles"). Local: `out/llama32/ids128k.txt`, `out/kl_ref_llama32/`, `out/trace/llama32-reference-*.txt` |
+| `tools/ref/muse/greedy_ref.json`, `tools/ref/muse/kl_ref.json` | `tools/gen_muse_refs.py` | greedy text (4 prompts, 64 tokens, top-1 / top-2 gaps) and teacher-forced logits summary (273 tokens, last 64 positions) of the reference llama.cpp build on the GPU (`LLAMA_REF_GPU=1`, full offload; llama.cpp and xtx never run at the same time). The full logits are local: `out/muse_ref/kl/` |
+| `tools/ref/muse/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | the gate tools with `--profile muse` | xtx references of Muse-Glimmer (see "Tool profiles"). Local: `out/muse/ids128k.txt`, `out/kl_ref_muse/`, `out/trace/muse-reference-*.txt` |
 | `tools/ref/ident_gate.ref` | `tools/ident_gate.sh --update` | greedy output hashes |
 | `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
 | `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |

@@ -15,7 +15,7 @@ type P = *mut c_void;
 
 pub struct DnKernels {
     _m: Module,
-    embed: Kernel, embed_q4_k: Kernel, softcap: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
+    embed: Kernel, embed_q4_k: Kernel, softcap: Kernel, rmsnorm: Kernel, rmsnorm_heads: Kernel, rmsnorm_h: Kernel, swiglu: Kernel, add: Kernel,
     rope: [Kernel; 2],
     dec: [Kernel; 2],
     merge: [Kernel; 2], merge_gate: Kernel,
@@ -61,7 +61,7 @@ impl DnKernels {
         let m = h.load_module(&std::fs::read("kernels/dense.hsaco").context("kernels/dense.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
         Ok(DnKernels {
-            embed: k("dn_embed_q8_0")?, embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm: k("dn_rmsnorm")?, rmsnorm_h: k("dn_rmsnorm_h")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
+            embed: k("dn_embed_q8_0")?, embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?, rmsnorm: k("dn_rmsnorm")?, rmsnorm_h: k("dn_rmsnorm_h")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
             rope: [k("dn_rope_kv_d64")?, k("dn_rope_kv_d128")?],
             dec: [k("dn_attn_dec_d64_g4")?, k("dn_attn_dec_d128_g16")?],
             merge: [k("dn_attn_merge_d64")?, k("dn_attn_merge_d128")?], merge_gate: k("dn_attn_merge_d128_gate")?,
@@ -91,6 +91,13 @@ impl DnKernels {
     /// `rows` rows of n values: y = rmsnorm(x) * w (y may be x)
     pub fn rmsnorm(&self, h: &Hip, x: P, w: P, y: P, n: usize, rows: usize, eps: f32) -> Result<()> {
         h.run(&self.rmsnorm, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y).i32(n as i32).i64(fbits(eps)))
+    }
+    /// QK-norm of t tokens in place: per token z (row x + z * stride) the n_q Q heads at offset 0 and the n_k K heads at
+    /// offset koff (floats), d values each; weights wq / wk [d]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_heads(&self, h: &Hip, x: P, stride: usize, koff: usize, wq: P, wk: P, n_q: usize, n_k: usize, d: usize, t: usize, eps: f32) -> Result<()> {
+        h.run(&self.rmsnorm_heads, ((n_q + n_k) as u32, t as u32, 1), 256, &mut Args::new().ptr(x).i32(stride as i32).i32(koff as i32).ptr(wq).ptr(wk)
+            .i32(n_q as i32).i32(d as i32).i64(fbits(eps)))
     }
     /// rmsnorm with an f16 output y16 [rows][n]
     pub fn rmsnorm_h(&self, h: &Hip, x: P, w: P, y16: P, n: usize, rows: usize, eps: f32) -> Result<()> {

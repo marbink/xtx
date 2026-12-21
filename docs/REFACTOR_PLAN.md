@@ -1511,6 +1511,20 @@ Decode speed (graph replay, prompt as decode steps, 2.4):
 | 4k | 28.1 | 35.5 | 38 |
 | 32k | 43.7 | 22.9 | 29 |
 
+Steps after 2.4 (written, the GPU runs are open):
+
+- 2.5 batched prefill (`DenseModel::prefill_muse`): the f16-input GEMMs (Q, K, V as one GEMM when they are one matrix;
+  the gate projection as its own GEMM), the QK-norm of the chunk (`dn_rmsnorm_heads`), RoPE on the window layers only,
+  the KV store in the ring slots (a window layer has `roundup(window + ub, 256)` slots: the keys of the window before the
+  chunk stay valid while the chunk is written), the prefill attention with the window and the gated f16 merge. The
+  logits rows use the decode LM head row by row (the vocabulary 202048 is not a multiple of the GEMM tile of 128 rows).
+  The prefill attention reads the whole history per query on the 13 global layers (no tiled flash attention yet): it is
+  measured at 4k and 32k, not tuned. Checks: KL against the decode-step prefill < 0.002, ring = no ring.
+- 2.6 tool profile `tools/profiles/muse.sh` (ident, trace, KL, perf) and its references in `tools/ref/muse/`.
+- `xtx serve`: single slot, tools refused, the Muse chat format; the window layers get ctx KV slots (no ring), because
+  the prompt cache keeps the KV in place and reuses a prefix after a longer sequence. The output is not split by
+  recipient yet (11.12).
+
 Later optimisation targets (not tuned in stage 2):
 
 - Decode is far below the bandwidth bound: 13 GB of weights at 917 GB/s is about 14 ms per token; 22.5 ms at depth 128.

@@ -73,6 +73,22 @@ extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm(const float * x, co
     for (int i = threadIdx.x; i < n; i += 256) yr[i] = (xr[i] * sc) * w[i];
 }
 
+// QK-norm of T tokens in place (Muse-Glimmer batched prefill): grid (n_q + n_k, T), block 256. Head row hb of token z:
+// Q head hb at x + z * stride + hb * d (hb < n_q), K head hb - n_q at x + z * stride + koff + (hb - n_q) * d; weight wq or
+// wk ([d]). The arithmetic of dn_rmsnorm on one row of d values.
+extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_heads(float * x, int stride, int koff, const float * __restrict__ wq,
+        const float * __restrict__ wk, int n_q, int d, float eps) {
+    __shared__ float red[32];
+    const int hb = blockIdx.x, z = blockIdx.y;
+    float * xr = x + (size_t) z * stride + (hb < n_q ? (size_t) hb * d : (size_t) koff + (size_t)(hb - n_q) * d);
+    const float * w = hb < n_q ? wq : wk;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < d; i += 256) s += xr[i] * xr[i];
+    s = block_sum<256>(s, red);
+    const float sc = 1.0f / sqrtf(s / (float) d + eps);
+    for (int i = threadIdx.x; i < d; i += 256) xr[i] = (xr[i] * sc) * w[i];
+}
+
 // dn_rmsnorm with an f16 output (the input of the prefill GEMMs): one workgroup per row, y16 row stride n
 extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_h(const float * __restrict__ x, const float * __restrict__ w, __half * __restrict__ y, int n, float eps) {
     __shared__ float red[32];
