@@ -2,9 +2,13 @@
 //! `DenseModel` and the load sequence. Single slot (-np 1), contiguous KV (no pages): the prompt cache reuses a prefix
 //! through device snapshots that hold only the position (the KV stays in place) and through the host-RAM copies of the
 //! KV ranges. No speculative decoding (C6: `no_spec!`), the core device sampler (`core::sampler::DevSampler`), the
-//! Llama 3 chat format (`LlamaChat`), stop on the end-of-generation ids of the vocabulary. Requests with tools are
-//! refused (no tool grammar and no tool-call parser for this format yet).
+//! Llama 3 chat format (`LlamaChat`) or the Muse-Glimmer chat format (`MuseChat`), stop on the end-of-generation ids of
+//! the vocabulary. Requests with tools are refused (no tool grammar and no tool-call parser for these formats yet).
+//! Muse-Glimmer: the window layers get ctx KV slots (no ring): the prompt cache keeps the KV in place and reuses a prefix
+//! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet (the
+//! reasoning `to=self` message and the `to=user` message both go to the content; docs/REFACTOR_PLAN.md 11.12).
 use super::chat::LlamaChat;
+use super::muse_chat::MuseChat;
 use super::model::DenseModel;
 use crate::core::chat::grammar::GVocab;
 use crate::core::chat::ChatFormat;
@@ -37,9 +41,10 @@ impl SlotState for DenseModel {
         if slot != 0 { return vec![]; }
         let (d, nkv) = (self.hp.head_dim, self.hp.layers[0].n_head_kv);
         let mut r = vec![];
-        for &(kc, vc) in &self.kv {
+        // (per layer its slot count: ctx; serve_entry loads without a ring, so every layer has ctx slots)
+        for (&(kc, vc), &n) in self.kv.iter().zip(&self.kvc) {
             for c in [kc, vc] {
-                for kh in 0..nkv { r.push((off(c, kh * self.ctx * d * 2), pos.min(self.ctx) * d * 2)); }
+                for kh in 0..nkv { r.push((off(c, kh * n * d * 2), pos.min(n) * d * 2)); }
             }
         }
         r
@@ -99,10 +104,13 @@ impl DeviceSampling for DenseModel {
     fn sample_tok(&self, h: &Hip) -> Result<()> { self.smp()?.sample(h, self.logits, self.pos, self.tok, self.htok.ptr) }
 }
 
-/// The chat side: the Llama 3 format, the grammar vocabulary (no grammar is built: tools are refused), the token text
-pub struct DensePrep { gv: GVocab }
+/// The chat side: the Llama 3 or the Muse-Glimmer format, the grammar vocabulary (no grammar is built: tools are refused),
+/// the token text
+pub struct DensePrep { gv: GVocab, muse: bool }
 impl ChatFormat for DensePrep {
-    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> { LlamaChat.chat_setup(tk, b) }
+    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
+        if self.muse { MuseChat.chat_setup(tk, b) } else { LlamaChat.chat_setup(tk, b) }
+    }
 }
 impl ServePrep for DensePrep {
     fn gv(&self) -> &GVocab { &self.gv }
@@ -167,7 +175,12 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let ub = c.ub.clamp(64, 2048);
-    let mut m = DenseModel::load(&h, &g, &hp, ctx, ub)?;
+    // muse-glimmer: no KV ring (see the module comment); the need is checked before the load
+    let muse = hp.muse_hp().is_some();
+    let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, false);
+    if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
+    let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, false)?;
+    if m.kvc.iter().any(|&n| n != ctx) { bail!("dense model: a KV ring in xtx serve (the prompt cache needs ctx slots per layer)"); }
     m.smp = Some(crate::core::sampler::DevSampler::new(&h, hp.n_vocab, ctx)?);
     let graphs = !crate::flag(a, "--no-graph");
     let mut dec = crate::core::engine::Decoder::new(&m, &h, graphs)?;
@@ -181,18 +194,18 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     if c.vram_limit > 0 && (used_load >> 20) > c.vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {}", used_load >> 20, c.vram_limit); }
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
-    *sh.info.lock().unwrap() = json!({"model": super::ENTRY.family, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
+    *sh.info.lock().unwrap() = json!({"model": super::ENTRY.family, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": 0, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "kv": "K f16 V f16", "tools": "not supported",
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
-    let prep = Arc::new(DensePrep { gv });
+    let prep = Arc::new(DensePrep { gv, muse });
     let _ = sh.chat.set(prep.clone());
     let mut e = Engine::new(&m, &h, &tk, prep, None, dec, ub, pc, eog, sh.clone(), c.log, total - free0, used_load, total, None, false);
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
-    *sh.stats.cfg.lock().unwrap() = json!({"arch": super::ENTRY.arch, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "mtp": 0, "kv": "K f16 V f16",
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": hp.arch, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "mtp": 0, "kv": "K f16 V f16",
         "cache_ram_mb": c.cache_ram, "snapshots": nsnap, "anchors": e.pc.ac.on, "host_page_mb": HPAGE >> 20});
     sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);
