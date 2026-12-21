@@ -28,7 +28,7 @@ use crate::core::tok::tokenizer::Tokenizer;
 use anyhow::{bail, Result};
 use serde_json::Value;
 
-pub use super::chat::Rendered;
+pub use super::super::chat::Rendered;
 
 /// the generation prompt of a request without a continuation
 pub const GEN_PROMPT: &str = "<|start|>assistant";
@@ -222,7 +222,13 @@ impl ChatFormat for MuseChat {
         if b.get("tools").and_then(|t| t.as_array()).map(|t| !t.is_empty()).unwrap_or(false) {
             return Err(bad("tools: tool calls are not supported for this model yet"));
         }
-        let r = render(b, &super::chat::today_fmt("%Y-%m-%d")).map_err(|e| bad(format!("{e:#}")))?;
+        let r = render(b, &today()).map_err(|e| bad(format!("{e:#}")))?;
         Ok((ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar: None, q4_prefix: None }, false))
     }
 }
+
+/// today as "%Y-%m-%d" (the Muse template's strftime_now format; XTX_CHAT_DATE wins, see chat::today_fmt)
+pub fn today() -> String { super::super::chat::today_fmt("%Y-%m-%d") }
+
+/// the dense chat format entry of muse-glimmer (models/dense/chat.rs FORMATS)
+pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "muse-glimmer", fmt: &MuseChat, render, date: today };

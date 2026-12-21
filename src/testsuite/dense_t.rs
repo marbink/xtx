@@ -262,7 +262,8 @@ fn synth_muse(edit: impl Fn(GgufWriter) -> GgufWriter, skip: &str, type_of: impl
 
 #[test]
 fn muse_hparams_check_and_plan_on_a_synthetic_file() {
-    use crate::models::dense::hparams::{Variant, MUSE_POST_NORM_EPS};
+    use crate::models::dense::hparams::Variant;
+    use crate::models::dense::muse::hparams::MUSE_POST_NORM_EPS;
     let g = open(synth_muse(|w| w, "", |_| None), &TempDir::new("muse"));
     let hp = Hp::from_gguf(&g).unwrap();
     assert_eq!((hp.n_layer, hp.n_embd, hp.n_ff, hp.n_head, hp.head_dim, hp.n_head_kv(), hp.n_vocab, hp.tied), (4, 64, 128, 4, 16, Some(1), 96, false));

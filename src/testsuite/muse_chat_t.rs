@@ -3,7 +3,7 @@
 //! cases need no model; prompt token ids (BOS + text) and the prefill tokens are checked with the real vocabulary
 //! (model-gated, $XTX_MUSE_MODEL). Bodies with `tools` are refused by xtx (tool definitions not written yet).
 use super::util::repo;
-use crate::models::dense::muse_chat::{render, MuseChat, GEN_PROMPT};
+use crate::models::dense::muse::chat::{render, MuseChat, GEN_PROMPT};
 use serde_json::{json, Value};
 
 fn cases() -> Vec<Value> {
@@ -47,7 +47,7 @@ fn muse_date_effort_and_errors() {
         let p = render(&json!({"messages": [u], "chat_template_kwargs": {"current_date": d}}), "2031-03-02").unwrap().prompt;
         assert!(!p.contains("Current date"), "{p:?}");
     }
-    let d = crate::models::dense::chat::today_fmt("%Y-%m-%d");
+    let d = crate::models::dense::muse::chat::today();
     assert!(d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-', "{d:?}");
     // reasoning effort: kwargs, top-level override, "none" -> default, a bad value is an error
     let strength = |b: Value| { let p = render(&b, "d").unwrap().prompt; p.split("Reasoning strength: ").nth(1).unwrap().split('.').next().unwrap().to_string() };

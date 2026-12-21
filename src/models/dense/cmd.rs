@@ -18,12 +18,7 @@ pub fn check(a: &[String], path: &str) -> Result<()> {
     println!("  attention: {} heads / {} KV heads, head dim {} (V {}), rope {} dims base {} (angle step {:.6}) factors {}, eps {:e}, LM head {}",
              hp.n_head, kv, hp.head_dim, hp.head_dim_v, hp.n_rot, hp.rope_base, theta_scale(hp.rope_base, hp.n_rot), hp.rope_kind(), hp.eps,
              if hp.tied { "tied (token_embd)" } else { "output.weight" });
-    if let Some(m) = hp.muse_hp() {
-        let global: Vec<usize> = hp.layers.iter().enumerate().filter(|(_, l)| l.window.is_none()).map(|(i, _)| i).collect();
-        let w = hp.layers.iter().find_map(|l| l.window).unwrap_or(0);
-        println!("  muse-glimmer: window {w} with RoPE on {windows} layers, {} global layers without RoPE {global:?}; embedding RMSNorm, QK-norm, attention gate, post norms (eps {:e}); logit scale {}, soft cap {:?}",
-                 global.len(), m.post_norm_eps, m.logit_scale, m.softcap);
-    }
+    super::muse::hparams::describe(&hp); // @model muse
     let bad = hp.check(&g);
     println!("tensor map: {} expected, {} present, {} problems", hp.expected().len(), g.tensors.len(), bad.len());
     for b in &bad { println!("  {b}"); }
@@ -42,13 +37,9 @@ pub fn chat(a: &[String], path: &str) -> Result<()> {
     if path.is_empty() { bail!("usage: xtx dense-chat <gguf> (--body B.json | --cases F.json)"); }
     let g = Gguf::open(path)?;
     let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
-    // the chat format of the architecture: Llama 3 or Muse-Glimmer
-    let muse = g.get_s("general.architecture") == Some("muse-glimmer");
-    let (fmt, render, day): (&dyn ChatFormat, fn(&serde_json::Value, &str) -> Result<super::chat::Rendered>, String) = if muse {
-        (&super::muse_chat::MuseChat, super::muse_chat::render, super::chat::today_fmt("%Y-%m-%d"))
-    } else {
-        (&super::chat::LlamaChat, super::chat::render, super::chat::today())
-    };
+    // the chat format of the architecture (models/dense/chat.rs FORMATS)
+    let cf = super::chat::format_of(g.get_s("general.architecture").unwrap_or(""))?;
+    let (fmt, render, day): (&dyn ChatFormat, _, String) = (cf.fmt, cf.render, (cf.date)());
     let read = |f: &str| -> Result<serde_json::Value> { Ok(serde_json::from_str(&std::fs::read_to_string(f)?)?) };
     match (opt(a, "--body"), opt(a, "--cases")) {
         (Some(f), _) => {
@@ -269,15 +260,11 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
         for f in fs.split(',') {
             let text = std::fs::read_to_string(f)?;
             let toks = if flag(a, "--chat") {
-                // the chat format of the architecture (Llama 3 or Muse-Glimmer), the date in its format
+                // the chat format of the architecture (models/dense/chat.rs FORMATS), the date in its format
                 let body = serde_json::json!({"messages": [{"role": "user", "content": text}]});
-                let prompt = if hp.muse_hp().is_some() {
-                    let date = opt(a, "--date").map(|d| d.to_string()).unwrap_or_else(|| super::chat::today_fmt("%Y-%m-%d"));
-                    super::muse_chat::render(&body, &date)?.prompt
-                } else {
-                    let date = opt(a, "--date").map(|d| d.to_string()).unwrap_or_else(super::chat::today);
-                    super::chat::render(&body, &date)?.prompt
-                };
+                let cf = super::chat::format_of(&hp.arch)?;
+                let date = opt(a, "--date").map(|d| d.to_string()).unwrap_or_else(cf.date);
+                let prompt = (cf.render)(&body, &date)?.prompt;
                 tk.encode_prompt(&prompt)
             } else { tk.encode_prompt(&text) };
             prompts.push((f.to_string(), toks, None));

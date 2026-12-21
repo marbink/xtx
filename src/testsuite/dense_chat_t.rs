@@ -2,7 +2,7 @@
 //! (tests/ref/llama32_chat_cases.json, tools/gen_dense_fixtures.py): prompt text, generation prompt and error cases need no
 //! model; prompt token ids (BOS + text) and the grammar prefill tokens are checked with the real vocabulary (model-gated).
 use super::util::repo;
-use crate::models::dense::chat::{render, today, LlamaChat};
+use crate::models::dense::llama::chat::{render, today, LlamaChat};
 use serde_json::{json, Value};
 
 fn cases() -> Vec<Value> {

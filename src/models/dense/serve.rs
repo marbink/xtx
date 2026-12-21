@@ -9,8 +9,6 @@
 //! content is the raw text of all generated messages with the control tokens removed (as llama-server renders tokens
 //! without a chat parser), e.g. ` to=selfREASONING assistant to=userANSWER`; reasoning_content stays empty
 //! (docs/REFACTOR_PLAN.md 11.12).
-use super::chat::LlamaChat;
-use super::muse_chat::MuseChat;
 use super::model::DenseModel;
 use crate::core::chat::grammar::GVocab;
 use crate::core::chat::ChatFormat;
@@ -106,13 +104,11 @@ impl DeviceSampling for DenseModel {
     fn sample_tok(&self, h: &Hip) -> Result<()> { self.smp()?.sample(h, self.logits, self.pos, self.tok, self.htok.ptr) }
 }
 
-/// The chat side: the Llama 3 or the Muse-Glimmer format, the grammar vocabulary (no grammar is built: tools are refused),
-/// the token text
-pub struct DensePrep { gv: GVocab, muse: bool }
+/// The chat side: the chat format of the architecture (models/dense/chat.rs FORMATS), the grammar vocabulary (no grammar
+/// is built: tools are refused), the token text
+pub struct DensePrep { gv: GVocab, fmt: &'static (dyn ChatFormat + Sync) }
 impl ChatFormat for DensePrep {
-    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
-        if self.muse { MuseChat.chat_setup(tk, b) } else { LlamaChat.chat_setup(tk, b) }
-    }
+    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> { self.fmt.chat_setup(tk, b) }
 }
 impl ServePrep for DensePrep {
     fn gv(&self) -> &GVocab { &self.gv }
@@ -186,8 +182,8 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let ub = c.ub.clamp(64, 2048);
-    // muse-glimmer: no KV ring (see the module comment); the need is checked before the load
-    let muse = hp.muse_hp().is_some();
+    // no KV ring (see the module comment); the need is checked before the load
+    let fmt = super::chat::format_of(&hp.arch)?.fmt;
     let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, false);
     if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
     let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, false)?;
@@ -205,12 +201,12 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     if c.vram_limit > 0 && (used_load >> 20) > c.vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {}", used_load >> 20, c.vram_limit); }
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
-    *sh.info.lock().unwrap() = json!({"model": super::ENTRY.family, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
+    *sh.info.lock().unwrap() = json!({"model": super::FAMILY, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": 0, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "kv": "K f16 V f16", "tools": "not supported",
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
-    let prep = Arc::new(DensePrep { gv, muse });
+    let prep = Arc::new(DensePrep { gv, fmt });
     let _ = sh.chat.set(prep.clone());
     let mut e = Engine::new(&m, &h, &tk, prep, None, dec, ub, pc, eog, sh.clone(), c.log, total - free0, used_load, total, None, false);
     e.rss_base = rss_anon_mb();

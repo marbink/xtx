@@ -67,11 +67,9 @@ impl Arena {
 #[derive(Clone, Copy, Debug)]
 pub struct Mat { pub w: P, pub q: QType, pub k: usize, pub rows: usize }
 pub struct LayerW { pub attn_norm: P, pub q: Mat, pub k: Mat, pub v: Mat, pub o: Mat, pub ffn_norm: P, pub gate: Mat, pub up: Mat, pub down: Mat,
-                    /// the Muse-Glimmer tensors of the layer (None for llama)
-                    pub mx: Option<MuseW> }
-/// the extra tensors of a Muse-Glimmer layer: QK-norm weights ([head dim]), the attention gate matrix, the post norms
-#[derive(Clone, Copy, Debug)]
-pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P, pub post_ffn: P }
+                    /// the Muse-Glimmer tensors of the layer (None for the other architectures)
+                    pub mx: Option<super::muse::forward::MuseW>, // @model muse
+}
 /// the device addresses of all weights (from the plan and the block base addresses)
 pub struct Bind {
     /// per plan block: label, base address, bytes
@@ -96,17 +94,15 @@ impl Bind {
         let t = |n: &str| at.get(n).copied().with_context(|| format!("bind: {n} not in the plan"));
         let m = |blk: &str, r: &str| mats.get(&(blk.to_string(), r)).copied().with_context(|| format!("bind: matrix {r} not in block {blk}"));
         let mut layers = vec![];
-        let muse = hp.muse_hp().is_some();
+        let muse = hp.muse_hp().is_some(); // @model muse
         for i in 0..hp.n_layer {
             let l = format!("layer_{i}");
             let tn = |n: &str| t(&format!("blk.{i}.{n}.weight"));
-            let mx = if muse {
-                Some(MuseW { q_norm: tn("attn_q_norm")?, k_norm: tn("attn_k_norm")?, gate: m(&l, "attn_gate")?, post_attn: tn("post_attention_norm")?,
-                             post_ffn: tn("post_ffw_norm")? })
-            } else { None };
+            let mx = if muse { Some(super::muse::forward::bind_layer(&tn, &|r: &str| m(&l, r))?) } else { None }; // @model muse
             layers.push(LayerW {
                 attn_norm: tn("attn_norm")?, ffn_norm: tn("ffn_norm")?,
-                q: m(&l, "q")?, k: m(&l, "k")?, v: m(&l, "v")?, o: m(&l, "o")?, gate: m(&l, "gate")?, up: m(&l, "up")?, down: m(&l, "down")?, mx,
+                q: m(&l, "q")?, k: m(&l, "k")?, v: m(&l, "v")?, o: m(&l, "o")?, gate: m(&l, "gate")?, up: m(&l, "up")?, down: m(&l, "down")?,
+                mx, // @model muse
             });
         }
         Ok(Bind {
@@ -135,16 +131,12 @@ impl Bind {
                 let i: usize = i.parse()?;
                 let l = &self.layers[i];
                 // the copies and matrices in the order of the plan (Hp::expected)
-                let cs: Vec<(&str, P)> = match &l.mx {
-                    None => vec![("attn_norm", l.attn_norm), ("attn_q", l.q.w), ("attn_k", l.k.w), ("attn_v", l.v.w), ("attn_output", l.o.w),
-                                 ("ffn_norm", l.ffn_norm), ("ffn_gate", l.gate.w), ("ffn_up", l.up.w), ("ffn_down", l.down.w)],
-                    Some(x) => vec![("attn_norm", l.attn_norm), ("attn_q", l.q.w), ("attn_k", l.k.w), ("attn_v", l.v.w), ("attn_q_norm", x.q_norm),
-                                    ("attn_k_norm", x.k_norm), ("attn_gate", x.gate.w), ("attn_output", l.o.w), ("post_attention_norm", x.post_attn),
-                                    ("ffn_norm", l.ffn_norm), ("ffn_gate", l.gate.w), ("ffn_up", l.up.w), ("ffn_down", l.down.w), ("post_ffw_norm", x.post_ffn)],
-                };
+                let cs: Vec<(&str, P)> = vec![("attn_norm", l.attn_norm), ("attn_q", l.q.w), ("attn_k", l.k.w), ("attn_v", l.v.w), ("attn_output", l.o.w),
+                                              ("ffn_norm", l.ffn_norm), ("ffn_gate", l.gate.w), ("ffn_up", l.up.w), ("ffn_down", l.down.w)];
+                let cs = match &l.mx { Some(x) => super::muse::forward::layout_copies(l, x), None => cs }; // @model muse
                 for (n, p) in cs { c(format!("blk.{i}.{n}.weight"), p)?; }
                 ms = vec![("q", l.q), ("k", l.k), ("v", l.v)];
-                if let Some(x) = &l.mx { ms.push(("attn_gate", x.gate)); }
+                if let Some(x) = &l.mx { ms.push(("attn_gate", x.gate)); } // @model muse
                 ms.extend([("o", l.o), ("gate", l.gate), ("up", l.up), ("down", l.down)]);
             } else if label == "head" {
                 c("output_norm.weight".into(), self.out_norm)?;
@@ -167,14 +159,17 @@ impl Bind {
 /// buffers of the batched prefill (stage 2b): ub tokens per chunk
 pub struct Pre {
     pub ub: usize,
-    tokb: P, xb: P, xh: P, qkv: P, qkvw: usize, att16: P, tb: P, act16: P, op: P, ml: P, lg: P,
-    /// Muse-Glimmer: the attention gate values of the chunk [ub][n_head * head_dim] f32 (null for llama)
-    gq: P,
+    pub(in crate::models::dense) tokb: P, pub(in crate::models::dense) xb: P, pub(in crate::models::dense) xh: P,
+    pub(in crate::models::dense) qkv: P, pub(in crate::models::dense) qkvw: usize, pub(in crate::models::dense) att16: P,
+    pub(in crate::models::dense) tb: P, pub(in crate::models::dense) act16: P, pub(in crate::models::dense) op: P,
+    pub(in crate::models::dense) ml: P, lg: P,
+    /// Muse-Glimmer: the attention gate values of the chunk [ub][n_head * head_dim] f32 (null for the other architectures)
+    pub(in crate::models::dense) gq: P,
     /// Q, K, V of every layer are one matrix in memory (one GEMM)
-    qkv_fused: bool,
+    pub(in crate::models::dense) qkv_fused: bool,
 }
 
-fn mat_bytes(m: &Mat) -> usize { let (be, bb) = m.q.block(); m.rows * (m.k / be * bb) }
+pub(in crate::models::dense) fn mat_bytes(m: &Mat) -> usize { let (be, bb) = m.q.block(); m.rows * (m.k / be * bb) }
 
 /// the dense model on the device
 pub struct DenseModel {
@@ -183,31 +178,30 @@ pub struct DenseModel {
     pub plan: Plan,
     pub arena: Arena,
     pub w: Bind,
-    k: DnKernels,
-    qk: QKernels,
+    pub(in crate::models::dense) k: DnKernels,
+    pub(in crate::models::dense) qk: QKernels,
     _sm: Module,
-    argmax: Kernel,
+    pub(in crate::models::dense) argmax: Kernel,
     // activations (f32) and the q8 activations of the three GEMV input sizes
-    x: P, xn: P, q: P, kx: P, vx: P, att: P, t: P, gt: P, up: P, act: P, pub logits: P,
-    xq_e: Xq, xq_a: Xq, xq_f: Xq,
-    op: P, ml: P,
+    pub(in crate::models::dense) x: P, pub(in crate::models::dense) xn: P, pub(in crate::models::dense) q: P,
+    pub(in crate::models::dense) kx: P, pub(in crate::models::dense) vx: P, pub(in crate::models::dense) att: P,
+    pub(in crate::models::dense) t: P, pub(in crate::models::dense) gt: P, pub(in crate::models::dense) up: P,
+    pub(in crate::models::dense) act: P, pub logits: P,
+    pub(in crate::models::dense) xq_e: Xq, pub(in crate::models::dense) xq_a: Xq, pub(in crate::models::dense) xq_f: Xq,
+    pub(in crate::models::dense) op: P, pub(in crate::models::dense) ml: P,
     /// input token, position (device int); argmax partials and counter; host-mapped copy of the sampled token
-    pub tok: P, pub pos: P, part: P, cnt: P, pub htok: DevBuf,
+    pub tok: P, pub pos: P, pub(in crate::models::dense) part: P, pub(in crate::models::dense) cnt: P, pub htok: DevBuf,
     /// per layer: K and V cache and its slots (kv_ctx: ctx, or the ring of a window layer)
     pub(super) kv: Vec<(P, P)>,
     pub kvc: Vec<usize>,
-    /// Muse-Glimmer only: the device buffers and constants of record_muse
-    mz: Option<MuseRt>,
-    scale: f32, ts: f32,
+    /// Muse-Glimmer only: the device buffers and constants of its forward pass
+    pub(in crate::models::dense) mz: Option<super::muse::forward::MuseRt>, // @model muse
+    pub(in crate::models::dense) scale: f32, pub(in crate::models::dense) ts: f32,
     /// the device sampler of the server (None outside `xtx serve`: the other commands use the argmax only)
     pub smp: Option<crate::core::sampler::DevSampler>,
     /// batched prefill (None: ub 0, prefill as decode steps only)
-    pub pre: Option<Pre>, gm: Option<Gemm>,
+    pub pre: Option<Pre>, pub(in crate::models::dense) gm: Option<Gemm>,
 }
-
-/// the Muse-Glimmer run-time part: attention gate values [n_head * head_dim] f32, a vector of ones [n_embd] (the
-/// weight of the embedding RMSNorm, which has none: x * 1.0 is exact), the LM head scale and cap, the eps of the post norms
-struct MuseRt { g: P, ones: P, logit_scale: f32, softcap: Option<f32>, post_eps: f32 }
 
 /// slots of the KV cache of a layer: a window layer with `ring` keeps a ring of window + ub slots, rounded up to 256 (a
 /// chunk of ub tokens stores its keys before its attention; docs/REFACTOR_PLAN.md 11.7), at most ctx; else ctx
@@ -244,15 +238,16 @@ pub fn kv_check(a: &[String]) -> Result<()> {
 impl DenseModel {
     /// the model shape checks of the forward pass (stage 2: what the kernels support)
     pub fn supported(g: &Gguf, hp: &Hp) -> Result<()> {
-        let muse = hp.muse_hp().is_some();
         let bad = hp.check(g);
         if !bad.is_empty() { bail!("tensor map: {}", bad.join("; ")); }
         let Some(nkv) = hp.n_head_kv() else { bail!("per-layer KV head counts are not supported yet") };
-        if !muse && hp.layers.iter().any(|l| l.window.is_some()) { bail!("window layers are not supported yet"); }
+        // window layers: only in an architecture whose forward pass has them
+        let windows_ok = false;
+        let windows_ok = windows_ok || hp.muse_hp().is_some(); // @model muse
+        if !windows_ok && hp.layers.iter().any(|l| l.window.is_some()) { bail!("window layers are not supported yet"); }
         if hp.head_dim_v != hp.head_dim { bail!("head dim of V {} != head dim of K {}", hp.head_dim_v, hp.head_dim); }
         if !ATTN_SHAPES.contains(&(hp.head_dim, hp.n_head / nkv)) { bail!("attention shape: head dim {}, group {} (instantiated: {ATTN_SHAPES:?})", hp.head_dim, hp.n_head / nkv); }
-        // the gated merge is instantiated for head dim 128 only
-        if muse && hp.head_dim != 128 { bail!("muse-glimmer: head dim {} (the gated attention merge is instantiated for 128)", hp.head_dim); }
+        super::muse::forward::supported(hp)?; // @model muse
         let e = g.tensor("token_embd.weight")?;
         match e.qtype {
             QType::Q8_0 => {}
@@ -318,28 +313,24 @@ impl DenseModel {
             kv.push((kc, vc));
             kv_bytes += 2 * kvb;
         }
-        let mz = match hp.muse_hp() {
-            None => None,
-            Some(mh) => {
-                let (gb, ones) = (ar.alloc(h, qd * 4, "attn_gate")?, ar.alloc(h, e * 4, "ones")?);
-                h.memset_ptr(gb, 0, qd * 4)?;
-                h.h2d_ptr(ones, &vec![1f32; e].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-                Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps })
-            }
-        };
+        let mz = super::muse::forward::runtime(h, &mut ar, hp)?; // @model muse
         for (pp, n) in [(tok, 4), (pos, 4), (cnt, 64), (part, 2048)] { h.memset_ptr(pp, 0, n)?; }
         let pre = if ub == 0 { None } else {
             let ub = ub.min(ctx);
             let l0 = &w.layers[0];
             for (i, l) in w.layers.iter().enumerate() {
-                let mg = l.mx.as_ref().map(|x| x.gate);
-                for m in [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down].into_iter().chain(mg.as_ref()) {
+                let ms = vec![&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down];
+                let mg = l.mx.as_ref().map(|x| x.gate); // @model muse
+                let ms: Vec<&Mat> = ms.into_iter().chain(mg.as_ref()).collect(); // @model muse
+                for m in ms {
                     if !crate::core::prefill::GEMM_TYPES.contains(&m.q) || m.rows % 128 != 0 || m.k % 64 != 0 { bail!("batched prefill: layer {i}: matrix {:?} {}x{} has no GEMM", m.q, m.rows, m.k); }
                 }
                 if l.up.w as usize != l.gate.w as usize + mat_bytes(&l.gate) || l.up.q != l.gate.q { bail!("batched prefill: layer {i}: ffn_gate and ffn_up are not one matrix in memory (swiglu GEMM)"); }
             }
-            // (muse-glimmer: the logits rows of the prefill use the decode LM head GEMV, any row count)
-            if hp.muse_hp().is_none() && (w.lm_head.rows % 128 != 0 || !crate::core::prefill::GEMM_TYPES.contains(&w.lm_head.q)) { bail!("batched prefill: LM head has no GEMM"); }
+            // the LM head GEMM of the plain prefill (muse-glimmer: the logits rows use the decode LM head GEMV, any row count)
+            let lm_gemm = true;
+            let lm_gemm = lm_gemm && hp.muse_hp().is_none(); // @model muse
+            if lm_gemm && (w.lm_head.rows % 128 != 0 || !crate::core::prefill::GEMM_TYPES.contains(&w.lm_head.q)) { bail!("batched prefill: LM head has no GEMM"); }
             let qkv_fused = w.layers.iter().all(|l| l.k.w as usize == l.q.w as usize + mat_bytes(&l.q) && l.v.w as usize == l.k.w as usize + mat_bytes(&l.k)
                 && l.q.q == l.k.q && l.k.q == l.v.q);
             let qkvw = l0.q.rows + l0.k.rows + l0.v.rows;
@@ -350,7 +341,7 @@ impl DenseModel {
                 qkv: ar.alloc(h, ub * qkvw * 4, "pre_qkv")?, att16: ar.alloc(h, ub * qd * 2, "pre_att16")?, tb: ar.alloc(h, ub * e * 4, "pre_t")?,
                 act16: ar.alloc(h, ub * ff * 2, "pre_act16")?, op: ar.alloc(h, ub * hp.n_head * ns * hp.head_dim * 4, "pre_op")?,
                 ml: ar.alloc(h, ub * hp.n_head * ns * 2 * 4, "pre_ml")?, lg: ar.alloc(h, LROWS * hp.n_vocab * 4, "pre_logits")?,
-                gq: if hp.muse_hp().is_some() { ar.alloc(h, ub * qd * 4, "pre_gate")? } else { null() },
+                gq: if hp.muse_hp().is_some() { ar.alloc(h, ub * qd * 4, "pre_gate")? } else { null() }, // @model muse
             })
         };
         let gm = if pre.is_some() { Some(Gemm::load(h)?) } else { None };
@@ -363,22 +354,23 @@ impl DenseModel {
                  if rings > 0 { format!(", {rings} window layers with a ring of {} slots", kvc.iter().min().unwrap()) } else { String::new() }, ar.bytes() as f64 / 1048576.0);
         Ok(DenseModel {
             k: DnKernels::load(h)?, qk: QKernels::load(h)?, _sm: sm, argmax,
-            x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv, kvc, mz,
+            x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv, kvc,
+            mz, // @model muse
             scale: 1.0 / (hp.head_dim as f32).sqrt(), ts: theta_scale(hp.rope_base, hp.n_rot),
             hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm, smp: None,
         })
     }
 
-    fn mv(&self, h: &Hip, m: &Mat, xq: &Xq, y: P) -> Result<()> {
+    pub(in crate::models::dense) fn mv(&self, h: &Hip, m: &Mat, xq: &Xq, y: P) -> Result<()> {
         let a = GemvArgs { w: m.w, k: m.k, nrows: m.rows, expert_stride: 0, ids: null(), nslots: 1, x_stride: 0 };
         self.qk.gemv_raw(h, m.q, QKernels::default_cfg(m.q, m.k), &a, xq.q.ptr, xq.d.ptr, y)
     }
-    fn quant(&self, h: &Hip, x: P, xq: &Xq) -> Result<()> { self.qk.quantize(h, &DevBuf { ptr: x, bytes: xq.n * 4 }, xq) }
+    pub(in crate::models::dense) fn quant(&self, h: &Hip, x: P, xq: &Xq) -> Result<()> { self.qk.quantize(h, &DevBuf { ptr: x, bytes: xq.n * 4 }, xq) }
 
     /// all launches of one decode step: token from `tok`, position from `pos`; ends with the argmax -> tok (and htok),
     /// pos += 1. Eager or inside a graph capture (fixed arguments only).
     pub fn record(&self, h: &Hip) -> Result<()> {
-        if let Some(mz) = &self.mz { return self.record_muse(h, mz); }
+        if let Some(mz) = &self.mz { return self.record_muse(h, mz); } // @model muse
         let hp = &self.hp;
         let (e, d) = (hp.n_embd, hp.head_dim);
         let nkv = hp.layers[0].n_head_kv;
@@ -418,7 +410,7 @@ impl DenseModel {
     }
 
     /// the embedding rows of `t` token ids at tok -> y [t][n_embd] f32 (the kernel of the table type)
-    fn embed(&self, h: &Hip, tok: P, y: P, t: usize) -> Result<()> {
+    pub(in crate::models::dense) fn embed(&self, h: &Hip, tok: P, y: P, t: usize) -> Result<()> {
         let (e, nv) = (self.hp.n_embd, self.hp.n_vocab);
         match self.w.embd.q {
             QType::Q4K => self.k.embed_q4_k(h, self.w.embd.w, tok, y, e, nv, t),
@@ -426,81 +418,6 @@ impl DenseModel {
         }
     }
 
-    /// One Muse-Glimmer decode step (docs/REFACTOR_PLAN.md 11.3, the order of llama.cpp src/models/muse-glimmer.cpp):
-    /// embedding and its RMSNorm (no weight); per layer: attn_norm, Q / K / V and the gate projection, QK-norm per head,
-    /// RoPE on the window layers only (n_rot 0 on a global layer: K and V are only stored), the attention (window or
-    /// global) with the sigmoid gate in the merge, O, the post-attention norm (eps 1e-8), the residual add, ffn_norm,
-    /// SwiGLU FFN, the post-FFN norm, the residual add; then the final norm, the LM head, the logit scale and soft cap
-    /// (the logits that leave the GPU are the capped ones) and the argmax. Fixed arguments only (graph capture).
-    fn record_muse(&self, h: &Hip, mz: &MuseRt) -> Result<()> {
-        let hp = &self.hp;
-        let (e, d) = (hp.n_embd, hp.head_dim);
-        let nkv = hp.layers[0].n_head_kv;
-        let g = hp.n_head / nkv;
-        // profiler tags (src/core/prof.rs; inert without --profile): role, layer kind, quant type and weight bytes
-        let wop = |role: &'static str, m: &Mat| prof::Op::new(role).q(m.q.kname().unwrap_or("?")).bytes(mat_bytes(m) as u64).flops(2.0 * (m.rows * m.k) as f64);
-        let eop = |role: &'static str, bytes: usize| prof::Op::new(role).bytes(bytes as u64);
-        if prof::seg_on() { prof::seg(h, "decode step"); }
-        {
-            let _o = prof::op(|| eop("embed", e * 144 / 256 + 4 * e));
-            self.embed(h, self.tok, self.x, 1)?;
-        }
-        {
-            let _o = prof::op(|| eop("norm", 8 * e));
-            self.k.rmsnorm(h, self.x, mz.ones, self.x, e, 1, hp.eps)?;
-        }
-        for (l, lw) in self.w.layers.iter().enumerate() {
-            let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
-            let lh = &hp.layers[l];
-            let _ly = prof::layer(l as i32, if lh.window.is_some() { "local" } else { "global" });
-            let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
-            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?; }
-            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-            { let _o = prof::op(|| wop("attn_q", &lw.q)); self.mv(h, &lw.q, &self.xq_e, self.q)?; }
-            { let _o = prof::op(|| wop("attn_k", &lw.k)); self.mv(h, &lw.k, &self.xq_e, self.kx)?; }
-            { let _o = prof::op(|| wop("attn_v", &lw.v)); self.mv(h, &lw.v, &self.xq_e, self.vx)?; }
-            { let _o = prof::op(|| wop("attn_gate", &mw.gate)); self.mv(h, &mw.gate, &self.xq_e, mz.g)?; }
-            // QK-norm: one RMSNorm per head of d values, in place
-            {
-                let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
-                self.k.rmsnorm(h, self.q, mw.q_norm, self.q, d, hp.n_head, hp.eps)?;
-                self.k.rmsnorm(h, self.kx, mw.k_norm, self.kx, d, nkv, hp.eps)?;
-            }
-            {
-                let _o = prof::op(|| eop("rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
-                self.k.rope_kv(h, d, &RopeArgs { q: self.q, q_stride: hp.n_head * d, k: self.kx, v: self.vx, kv_stride: nkv * d, kc, vc, kv_ctx,
-                    pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?;
-            }
-            {
-                // (the KV bytes depend on the depth and the window: the report computes them, tools/prof_dense.py)
-                let _o = prof::op(|| prof::Op::new(if lh.window.is_some() { "attn_local" } else { "attn_global" }));
-                self.k.attn_dec(h, d, g, &AttnArgs { q: self.q, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: self.op,
-                    ml: self.ml, ns: ATT_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
-            }
-            { let _o = prof::op(|| eop("quant", 4 * hp.n_head * d + hp.n_head * d * 9 / 8)); self.quant(h, self.att, &self.xq_a)?; }
-            { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv(h, &lw.o, &self.xq_a, self.t)?; }
-            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_attn, self.t, e, 1, mz.post_eps)?; }
-            { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
-            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, lw.ffn_norm, self.xn, e, 1, hp.eps)?; }
-            { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-            { let _o = prof::op(|| wop("ffn_gate", &lw.gate)); self.mv(h, &lw.gate, &self.xq_e, self.gt)?; }
-            { let _o = prof::op(|| wop("ffn_up", &lw.up)); self.mv(h, &lw.up, &self.xq_e, self.up)?; }
-            { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, self.gt, self.up, self.act, hp.n_ff)?; }
-            { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
-            { let _o = prof::op(|| wop("ffn_down", &lw.down)); self.mv(h, &lw.down, &self.xq_f, self.t)?; }
-            { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.t, mw.post_ffn, self.t, e, 1, mz.post_eps)?; }
-            { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
-        }
-        let n = hp.n_vocab;
-        { let _o = prof::op(|| eop("norm", 12 * e)); self.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?; }
-        { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-        { let _o = prof::op(|| wop("lm_head", &self.w.lm_head)); self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?; }
-        { let _o = prof::op(|| eop("softcap", 8 * n)); self.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?; }
-        let _o = prof::op(|| eop("argmax", 4 * n));
-        let gr = n.div_ceil(1024).clamp(1, 256) as u32;
-        h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(self.logits).i32(n as i32).ptr(self.tok).ptr(self.pos).ptr(self.part).ptr(self.cnt)
-            .ptr(null()).ptr(null()).ptr(self.htok.ptr))
-    }
 
     /// Batched prefill (stage 2b, eager) of `toks` at positions 0..len: chunks of ub tokens (embedding, per layer the
     /// f16-input GEMMs, RoPE + KV store of the chunk, causal prefill attention, residual adds), then the final norm and the
@@ -514,7 +431,7 @@ impl DenseModel {
     /// and the index given to `rows` count from the first token of `toks`
     pub fn prefill_at(&self, h: &Hip, pos0: usize, toks: &[i32], from: usize, mut rows: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<i32> {
         let (Some(pr), Some(gm)) = (&self.pre, &self.gm) else { bail!("batched prefill: the model was loaded with ub 0") };
-        if let Some(mz) = &self.mz { return self.prefill_muse(h, pr, gm, mz, pos0, toks, from, rows); }
+        if let Some(mz) = &self.mz { return self.prefill_muse(h, pr, gm, mz, pos0, toks, from, rows); } // @model muse
         let hp = &self.hp;
         if toks.is_empty() || pos0 + toks.len() > self.ctx { bail!("prefill of {} tokens at position {pos0} (ctx {})", toks.len(), self.ctx); }
         if let Some(t) = toks.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
@@ -577,77 +494,6 @@ impl DenseModel {
         Ok(unsafe { *(self.htok.ptr as *const i32) })
     }
 
-    /// The batched prefill of Muse-Glimmer (the order of record_muse for a chunk of t tokens): embedding and its norm, per
-    /// layer the f16-input GEMMs (Q, K, V as one GEMM when they are one matrix, the gate projection), the QK-norm per head,
-    /// RoPE (window layers) and the KV store of the chunk in the layer's slots (ring), the causal prefill attention with
-    /// the window and the gated f16 merge, O, the post norms and residual adds, the SwiGLU FFN. The logits of the positions
-    /// >= from come from the decode LM head (RMSNorm, q8 GEMV, scale and soft cap) row by row (the vocabulary 202048 is
-    /// not a multiple of the GEMM tile); the argmax of the last row gives the first token and the position len.
-    #[allow(clippy::too_many_arguments)]
-    fn prefill_muse(&self, h: &Hip, pr: &Pre, gm: &Gemm, mz: &MuseRt, pos0: usize, toks: &[i32], from: usize,
-                    mut rows: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<i32> {
-        let hp = &self.hp;
-        if toks.is_empty() || pos0 + toks.len() > self.ctx { bail!("prefill of {} tokens at position {pos0} (ctx {})", toks.len(), self.ctx); }
-        if let Some(t) = toks.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
-        let (e, d, ff, nv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab);
-        let nkv = hp.layers[0].n_head_kv;
-        let (g, qd, kd) = (hp.n_head / nkv, hp.n_head * d, nkv * d);
-        let from = from.min(toks.len() - 1);
-        let mut p0 = 0;
-        for ch in toks.chunks(pr.ub) {
-            let t = ch.len();
-            h.sync()?;
-            if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", pr.ub, prof::depth_bucket(pos0 + p0))); }
-            h.h2d_ptr(pr.tokb, &ch.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-            self.put_pos(h, pos0 + p0)?;
-            self.embed(h, pr.tokb, pr.xb, t)?;
-            self.k.rmsnorm(h, pr.xb, mz.ones, pr.xb, e, t, hp.eps)?;
-            for (l, lw) in self.w.layers.iter().enumerate() {
-                let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
-                let lh = &hp.layers[l];
-                let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
-                self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?;
-                if pr.qkv_fused {
-                    gm.gemm(h, lw.q.q, lw.q.w, e, pr.qkvw, pr.xh, e, pr.qkv, pr.qkvw, t)?;
-                } else {
-                    for (m, o) in [(&lw.q, 0), (&lw.k, qd), (&lw.v, qd + kd)] { gm.gemm(h, m.q, m.w, e, m.rows, pr.xh, e, off(pr.qkv, o * 4), pr.qkvw, t)?; }
-                }
-                gm.gemm(h, mw.gate.q, mw.gate.w, e, qd, pr.xh, e, pr.gq, qd, t)?;
-                self.k.rmsnorm_heads(h, pr.qkv, pr.qkvw, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
-                self.k.rope_kv(h, d, &RopeArgs { q: pr.qkv, q_stride: pr.qkvw, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), kv_stride: pr.qkvw,
-                    kc, vc, kv_ctx, pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?;
-                self.k.attn_pre(h, d, g, &AttnArgs { q: pr.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: pr.op,
-                    ml: pr.ml, ns: PRE_SPLITS, n_kv: nkv, gate: pr.gq, out: pr.att16 }, pr.qkvw, t)?;
-                gm.gemm(h, lw.o.q, lw.o.w, qd, e, pr.att16, qd, pr.tb, e, t)?;
-                self.k.rmsnorm(h, pr.tb, mw.post_attn, pr.tb, e, t, mz.post_eps)?;
-                self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
-                self.k.rmsnorm_h(h, pr.xb, lw.ffn_norm, pr.xh, e, t, hp.eps)?;
-                gm.gemm_sw(h, lw.gate.q, lw.gate.w, e, 2 * ff, pr.xh, e, pr.act16, ff, t)?;
-                gm.gemm(h, lw.down.q, lw.down.w, ff, e, pr.act16, ff, pr.tb, e, t)?;
-                self.k.rmsnorm(h, pr.tb, mw.post_ffn, pr.tb, e, t, mz.post_eps)?;
-                self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
-            }
-            // logits of the chunk's positions >= from: the decode LM head per row
-            for r in from.saturating_sub(p0).min(t)..t {
-                self.k.rmsnorm(h, off(pr.xb, r * e * 4), self.w.out_norm, self.xn, e, 1, hp.eps)?;
-                self.quant(h, self.xn, &self.xq_e)?;
-                self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?;
-                self.k.softcap(h, self.logits, self.logits, nv, mz.logit_scale, mz.softcap)?;
-                let l = self.read_logits(h)?;
-                rows(p0 + r, &l)?;
-                if p0 + r + 1 == toks.len() {
-                    // the first generated token: argmax of the last row; the argmax advances the position to len
-                    self.put_pos(h, pos0 + toks.len() - 1)?;
-                    let gr = nv.div_ceil(1024).clamp(1, 256) as u32;
-                    h.run(&self.argmax, (gr, 1, 1), 256, &mut Args::new().ptr(self.logits).i32(nv as i32).ptr(self.tok).ptr(self.pos)
-                        .ptr(self.part).ptr(self.cnt).ptr(null()).ptr(null()).ptr(self.htok.ptr))?;
-                }
-            }
-            p0 += t;
-        }
-        h.stream_sync()?;
-        Ok(unsafe { *(self.htok.ptr as *const i32) })
-    }
 
     /// input token and position of the next step (synchronous host -> device copies)
     pub fn put_token(&self, h: &Hip, t: i32) -> Result<()> {
