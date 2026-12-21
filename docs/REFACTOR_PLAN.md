@@ -1597,8 +1597,13 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
 Start (build `960dfff`, graph replay, 2.4 and 2.6): 22.5 / 28.1 / 43.7 ms per token at depth 128 / 4k / 32k (44.4 /
 35.5 / 22.9 tok/s). Rules: every stable gain is kept, also a small one. The decode output stays bit-identical to the
 current graph; a change that must change the rounding shows KL against llama.cpp < 0.002 and top-1 100 % (and says
-so). Qwen4 does not change: the shared core kernels stay as they are; a new kernel goes into `kernels/models/dense`; every
-core change is listed and gets the Qwen4 G1.
+so). Owner rule: all Muse work lives in the dense files (`src/models/dense`, `kernels/models/dense`,
+`tools/profiles/muse.sh`, `tools/prof_dense.py`, their tests and docs). `src/core`, `kernels/core`, `kernels/lib`,
+`src/models/qwen4` and `kernels/models/qwen4` are not edited; the dense code may call the core and include the
+`kernels/lib` headers. A change that cannot avoid one of these files stops before the edit and goes to the owner (file,
+reason, smallest change, a dense-only copy or a hook as the alternative). Expected exceptions: the pluggable tool-call
+output parser and paged KV / multi-slot for the dense family. All candidates below fit the rule: 2 selects among the
+GEMV kernels that the core already compiles (no core edit), 5 is a dense copy of the template.
 
 **What one decode step does** (`DenseModel::record_muse`): 1255 launches = embedding and its norm (2), per layer 24
 (attention norm, quant of the activations, 4 GEMVs Q / K / V / gate, QK-norm of Q and of K, RoPE + KV store, split
