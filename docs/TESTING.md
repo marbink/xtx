@@ -109,11 +109,11 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 
 | Test | Kernels | Limit | Worst value |
 |---|---|---|---|
-| `gpu_dequant_matches_cpu_reference` | dequant, 13 types | bit-exact | bit-exact |
+| `gpu_dequant_matches_cpu_reference` | dequant, 14 types (Q5_K since C10) | bit-exact | bit-exact |
 | `gpu_quantize_q8_activations` | q8 activation quantization | exact rule | exact |
-| `gpu_gemv_matches_cpu_reference` | GEMV, 13 types, dense and MoE expert ids, K 512 / 2048 | 3e-7 relative (same q8 x), 1e-2 (f32 x) | 2.9e-8, 1.2e-3 |
+| `gpu_gemv_matches_cpu_reference` | GEMV, 14 types (Q5_K: 2.1e-8, 8.0e-4), dense and MoE expert ids, K 512 / 2048 | 3e-7 relative (same q8 x), 1e-2 (f32 x) | 2.9e-8, 1.2e-3 |
 | (same test) | f32-activation GEMV (F32, F16, BF16) | 3e-7 | 2.2e-8 |
-| `gpu_gemm_matches_cpu_reference` | WMMA GEMM, 10 types, BM 64 / 128 / 256, f16 epilogue, SwiGLU epilogue, grouped MoE tiles | 1e-5 relative, 1 to 2 f16 ulp | 1.3e-6 |
+| `gpu_gemm_matches_cpu_reference` | WMMA GEMM, 11 types (Q5_K: 1.1e-6), BM 64 / 128 / 256, f16 epilogue, SwiGLU epilogue, grouped MoE tiles | 1e-5 relative, 1 to 2 f16 ulp | 1.3e-6 |
 | `gpu_argmax_rows_ties_and_infinities` | argmax over 248320 values | exact (lowest index wins) | exact |
 | `gpu_moe_route_top8` | MoE router top-8 and weights | exact ids | exact |
 | `gpu_qsa_topk_select` | QSA indexer top-k selection, decode and batched | exact rule | exact |
@@ -126,9 +126,9 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 | `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 6e-6 relative to the mean of p \|V\| | 5.9e-7 |
 | `gpu_dense_rmsnorm_h` | dense: RMSNorm with an f16 output (input of the prefill GEMMs) | bit-exact against f16 of `dn_rmsnorm` | bit-exact |
 | `gpu_dense_attn_prefill` | dense: causal prefill attention of T tokens and merge with f16 output, head dim 64 / group 4 and 128 / group 16, start positions 0 to 300, 1 to 3 splits | 6e-4 relative (one f16 rounding is at most 4.9e-4) | 4.8e-4 |
-| `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | not measured yet |
-| `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | not measured yet |
-| `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding) | not measured yet |
+| `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | bit-exact |
+| `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | 1.7e-7, bit-exact |
+| `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding; denominator at least 2^-14, the smallest normal f16) | 5.8e-4 |
 
 The dense tests (`src/testsuite/dense_gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
 caches with the sentinel and check that a launch writes only its own slots. Run them alone with

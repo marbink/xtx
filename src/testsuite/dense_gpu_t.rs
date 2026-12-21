@@ -32,8 +32,11 @@ const TOL_ATTN: f64 = 6e-6;
 /// |v| + 0.01 * mean p |V| (no 10x margin is possible over a rounding bound)
 const TOL_F16: f64 = 6e-4;
 /// LM head soft cap vs f64 tanh of the same f32 argument, relative to max(|y|, 1e-3 cap): tanhf (a few ulp) and one
-/// product [not measured yet]
+/// product [1.7e-7]
 const TOL_SOFTCAP: f64 = 2e-6;
+
+/// the smallest normal f16 (2^-14): below it the f16 rounding error is absolute (at most 2^-25)
+const F16_MIN_NORMAL: f64 = 6.103515625e-5;
 
 const GUARD: usize = 64 << 10;
 const SENT: u8 = 0xA5;
@@ -495,7 +498,8 @@ fn gpu_dense_attn_prefill_window_gate() {
                     let gv = f16_to_f32(u16::from_le_bytes([got[2 * o], got[2 * o + 1]])) as f64;
                     let sg = if gated { 1.0 / (1.0 + (-(gate[o] as f64)).exp()) } else { 1.0 };
                     let (v, mag) = (want[i].0 * sg, want[i].1 * sg);
-                    let e = (gv - v).abs() / (v.abs() + mag * 0.01).max(1e-6);
+                    // gated outputs can be f16 subnormals (absolute spacing 2^-24): relative to at least 2^-14
+                    let e = (gv - v).abs() / (v.abs() + mag * 0.01).max(F16_MIN_NORMAL);
                     worst = worst.max(e);
                     assert!(e <= TOL_F16, "attn_pre d128 kv_ctx {kv_ctx} win {win} pos {pos} gate {gated} head {hq} dim {i}: gpu {gv} cpu {v} rel {e:.2e}");
                 }
