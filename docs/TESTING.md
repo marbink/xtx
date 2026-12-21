@@ -105,7 +105,7 @@ Command: `tools/test_all.sh --gpu` (the tests have `#[ignore]`; they run with `c
 Time: 30 s. VRAM: less than 300 MiB, so the tests can run while a different process holds most of the GPU.
 
 Each test gives random input to one kernel family and compares the output with a CPU reference. The table shows the
-limit and the worst value of the first run (2026-12-18, RX 7900 XTX).
+limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests 2026-12-21).
 
 | Test | Kernels | Limit | Worst value |
 |---|---|---|---|
@@ -119,11 +119,11 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX).
 | `gpu_qsa_topk_select` | QSA indexer top-k selection, decode and batched | exact rule | exact |
 | `gpu_attn_prep_norm_rope_kv_store` | Q/K RMSNorm, partial RoPE (64 of 256), KV store f16 and q8_0 | f16 storage rounding | 4.9e-4 |
 | `gpu_gdn_scan_matches_recurrence` | GDN scan, sequential and chunked | 2e-6 / 5e-3 | 1.4e-7 / 5.5e-4 |
-| `gpu_dense_embed_q8_0` | dense: embedding of Q8_0 rows (an id out of range gives a row of zeros) | bit-exact | not measured yet |
-| `gpu_dense_rmsnorm` | dense: RMSNorm, also in place | 1e-5 relative | not measured yet |
-| `gpu_dense_rope_kv_store` | dense: RoPE "norm" with the llama3 frequency factors on Q and K, the K and V store (f16, ring slot), head dim 64 and 128 | 2e-3 (Q), 3e-3 (K, f16) relative to the pair | not measured yet |
-| `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 1e-5 relative, bit-exact | not measured yet |
-| `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 3e-4 relative to the mean of p \|V\| | not measured yet |
+| `gpu_dense_embed_q8_0` | dense: embedding of Q8_0 rows (an id out of range gives a row of zeros) | bit-exact | bit-exact |
+| `gpu_dense_rmsnorm` | dense: RMSNorm, also in place | 2e-6 relative | 1.3e-7 |
+| `gpu_dense_rope_kv_store` | dense: RoPE "norm" with the llama3 frequency factors on Q and K, the K and V store (f16, ring slot), head dim 64 and 128 | 1e-3 (Q), 3e-3 (K, f16) relative to the pair | 1.0e-4, 3.7e-4 |
+| `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 2e-6 relative, bit-exact | 1.6e-7, bit-exact |
+| `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 6e-6 relative to the mean of p \|V\| | 5.9e-7 |
 
 The dense tests (`src/testsuite/dense_gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
 caches with the sentinel and check that a launch writes only its own slots. Run them alone with

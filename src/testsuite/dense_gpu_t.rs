@@ -14,18 +14,20 @@ use crate::models::dense::kernels::{AttnArgs, DnKernels, RopeArgs};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-// Tolerances (limit about 10x the measured worst value; see docs/TESTING.md).
-/// RMSNorm vs f64: f32 sum of squares in another order, one rsqrt, two multiplications
-const TOL_NORM: f64 = 1e-5;
+// Tolerances: measured worst value of the first run (2026-12-21, RX 7900 XTX) in brackets, limit about 10x above
+// (docs/TESTING.md).
+/// RMSNorm vs f64: f32 sum of squares in another order, one rsqrt, two multiplications [1.3e-7]
+const TOL_NORM: f64 = 2e-6;
 /// RoPE vs the f32 angle of the CPU (same formula): the GPU powf / cosf / sinf differ by a few ulp of the angle (an angle
 /// of 4000 rad has an ulp of 2.4e-4); relative to |x0| + |x1| of the pair. K also has the f16 rounding (4.9e-4).
-const TOL_ROPE_Q: f64 = 2e-3;
+/// [Q 1.0e-4 at position 4000, K 3.7e-4]
+const TOL_ROPE_Q: f64 = 1e-3;
 const TOL_ROPE_K: f64 = 3e-3;
-/// SwiGLU vs f64 (expf), relative
-const TOL_SWIGLU: f64 = 1e-5;
+/// SwiGLU vs f64 (expf), relative [1.6e-7]
+const TOL_SWIGLU: f64 = 2e-6;
 /// decode attention vs f64, relative to sum_j p_j |V_j| / sum_j p_j: f32 sums of up to 4096 terms (bound n * 2^-24 = 2.4e-4
-/// for one split of 4096 tokens; typical errors are 100x smaller)
-const TOL_ATTN: f64 = 3e-4;
+/// for one split of 4096 tokens; the measured errors are far smaller) [5.9e-7]
+const TOL_ATTN: f64 = 6e-6;
 
 const GUARD: usize = 64 << 10;
 const SENT: u8 = 0xA5;
