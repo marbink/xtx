@@ -1485,3 +1485,38 @@ on every process, small sizes first (ctx 4096), a check of free VRAM against the
   not written; the core parser is not pluggable yet (10.12 item 1).
 - `<|start|>` and `<|message|>` are user-defined tokens in llama.cpp (always parsed, also with `parse_special` off);
   xtx parses them only with `parse_special` (the chat path always uses it).
+
+### 11.13 Stage 2 results (RX 7900 XTX)
+
+The references come from the reference llama.cpp build on the GPU (full offload, `tools/gen_muse_refs.py` with
+`LLAMA_REF_GPU=1`; the owner runs llama.cpp and xtx one after the other, never at the same time). Files:
+`tools/ref/muse/kl_ref.json` (top-1 and top-5 of the last 64 positions of the 273-token KL sequence) and
+`tools/ref/muse/greedy_ref.json` (4 prompts, 64 tokens, top-1 / top-2 gaps); the full logits stay local
+(`out/muse_ref/kl/logits.f32`).
+
+| Check | Result |
+|---|---|
+| 2.1, 2.2 Tier 1 (Q5_K, new dense kernels, window and ring attention) | pass |
+| 2.3 engine layout (device addresses) | = plan `8edfff4c9406fbb6` (1203 lines), guard zones unchanged |
+| 2.3 KL against llama.cpp (273 tokens, last 64 positions) | KL mean 0.00053, max 0.0016, top-1 100 %, NLL 2.1289 -> 2.1342 |
+| 2.3 ring check (3001 tokens, ring of 2048 slots against ctx slots) | logits of positions 2993 to 3000 byte-identical |
+| 2.4 greedy text against llama.cpp | chat0 (60 steps compared), raw0 (64), raw1 (52), raw2 (48): all MATCH |
+| 2.4 graph = eager | tokens and logits bit-identical on all 5 prompts |
+
+Decode speed (graph replay, prompt as decode steps, 2.4):
+
+| Depth | Decode ms / token | Decode tok/s | Prefill as decode steps, tok/s |
+|---|---|---|---|
+| 128 | 22.5 | 44.4 | 45 |
+| 4k | 28.1 | 35.5 | 38 |
+| 32k | 43.7 | 22.9 | 29 |
+
+Later optimisation targets (not tuned in stage 2):
+
+- Decode is far below the bandwidth bound: 13 GB of weights at 917 GB/s is about 14 ms per token; 22.5 ms at depth 128.
+  Find the GEMV efficiency of the main types (IQ3_S, Q4_K, IQ2_S, IQ3_XXS; Q5_K has no wide unit) on the Muse shapes
+  (K 6656 and 19968, 4096 rows), and the cost of the about 1150 launches per step (fusions: QKV + gate in one GEMV,
+  QK-norm and RoPE in one kernel, the post norm with the residual add).
+- Decode slows down strongly with depth (+21 ms from 128 to 32k): the split-K attention of the 13 global layers reads
+  the whole history with 16 fixed splits; more splits at long depth, the K and V reads of the 16 query heads of a KV
+  head, and a tiled flash decode are the candidates.
