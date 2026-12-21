@@ -23,6 +23,7 @@ pub static ENTRY: ModelEntry = ModelEntry {
         ("dense-forward", |a| cmd::forward(a, crate::positional(a).get(2).copied().unwrap_or(""))),
         ("generate", |a| cmd::generate(a, crate::positional(a).get(2).copied().unwrap_or(""))),
         ("decode-bench", |a| cmd::decode_bench(a, crate::positional(a).get(2).copied().unwrap_or(""))),
+        ("dense-gemv-sweep", super::gemv_sweep::sweep),
     ],
     serve: serve::serve_entry,
 };
@@ -33,4 +34,5 @@ const USAGE: &str = "  xtx dense-check <muse-glimmer gguf> [--layout]   (muse-gl
   xtx generate <muse-glimmer gguf> (--tokens ids | --tokens-file F | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--out-json F] [--n 64] [--ctx C] [--ub U] [--no-graph] [--check-eager] [--ignore-eos]
                   (greedy decode, hipGraph replay; the prompt as decode steps, or batched with --ub U)
   xtx decode-bench <muse-glimmer gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C] [--ub U] [--profile F.json]   (prefill and decode tok/s; --profile: per-kernel profile of n more steps)
-  xtx serve <muse-glimmer gguf> [-c C] [-ub U]   (single slot, tools refused, no KV ring)";
+  xtx serve <muse-glimmer gguf> [-c C] [-ub U]   (single slot, tools refused, no KV ring)
+  xtx dense-gemv-sweep <gguf> TENSOR[+TENSOR..] [...] [--out F.json] [--reps 7] [--ms 30] [--cold-mb 512]   (GEMV configs with a verified output; GPU)";

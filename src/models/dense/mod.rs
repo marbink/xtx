@@ -7,6 +7,7 @@
 //! `@model <name> begin` and `@model <name> end` (tools/model_remove_check.sh removes them with the model).
 pub mod chat;
 pub mod cmd;
+pub mod gemv_sweep;
 pub mod hparams;
 pub mod kernels;
 pub mod llama; // @model llama32
