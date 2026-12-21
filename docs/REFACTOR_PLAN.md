@@ -1377,7 +1377,7 @@ logits = 20 * tanh(logit_scale * (Wout (rmsnorm(x, eps) * output_norm)) / 20)
 | IQ3_S | 120 | yes (+ `x2`, `x4`) | yes | yes | yes |
 | IQ3_XXS | 52 | yes (+ `x2`, `x4`) | yes | yes | yes |
 | IQ2_S | 16 | yes (+ `x2`, `x4`) | yes | **no** (plain only: slower prefill of layers 0 to 3 and 12 to 15) | yes |
-| Q5_K | 16 | **no** | **no** | **no** | **no** |
+| Q5_K | 16 | yes (C10; `t8` to `t32`, no wide unit) | yes (C10) | **no** (plain only, as IQ2_S) | yes (C10) |
 
 Gap: Q5_K (q, k, v of layers 32 to 35; o of layers 36 to 39). Plan: a `T_Q5_K` trait in `kernels/lib/qtypes.h` (Q4_K
 plus the high bit plane `qh[32]`) added to `XTX_FOR_TYPES` and to `QUANT_TYPES` (core addition C10). The new kernels add

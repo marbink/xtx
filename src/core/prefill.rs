@@ -116,8 +116,8 @@ static KV_FMT: std::sync::OnceLock<KvFmt> = std::sync::OnceLock::new();
 pub fn set_kv_fmt(k: KvFmt) { let _ = KV_FMT.set(k); }
 pub fn kv_fmt() -> KvFmt { KV_FMT.get().copied().unwrap_or_default() }
 
-pub const GEMM_TYPES: [QType; 10] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
-                                     QType::IQ3XXS, QType::Q4K, QType::IQ4NL];
+pub const GEMM_TYPES: [QType; 11] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
+                                     QType::IQ3XXS, QType::Q4K, QType::IQ4NL, QType::Q5K];
 
 /// types with fast-dequantisation GEMM kernels (gemm_*_fd, kernels/lib/gemm.h FDQ): bit-identical outputs, less VALU work
 pub const FD_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];

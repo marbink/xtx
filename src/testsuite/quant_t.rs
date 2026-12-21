@@ -8,7 +8,7 @@ fn qtype(name: &str) -> QType {
     match name {
         "F32" => QType::F32, "F16" => QType::F16, "BF16" => QType::BF16, "Q8_0" => QType::Q8_0, "Q2_K" => QType::Q2K, "Q3_K" => QType::Q3K,
         "Q4_K" => QType::Q4K, "Q6_K" => QType::Q6K, "IQ2_S" => QType::IQ2S, "IQ3_XXS" => QType::IQ3XXS, "IQ3_S" => QType::IQ3S,
-        "IQ4_NL" => QType::IQ4NL, "IQ4_XS" => QType::IQ4XS, _ => panic!("unknown type {name}"),
+        "IQ4_NL" => QType::IQ4NL, "IQ4_XS" => QType::IQ4XS, "Q5_K" => QType::Q5K, _ => panic!("unknown type {name}"),
     }
 }
 

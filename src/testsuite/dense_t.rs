@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 const Q8_0: u32 = 8;
 const F32: u32 = 0;
-const Q5_K: u32 = 13;
+const IQ2_XXS: u32 = 16; // a matrix type without kernels
 
 /// a small llama GGUF: 2 layers, 64 dims, 4 heads (head dim 16), 2 KV heads, ffn 128, vocab 96; zero tensor data
 fn synth(edit: impl Fn(GgufWriter) -> GgufWriter, skip: &str, type_of: impl Fn(&str) -> Option<u32>) -> GgufWriter {
@@ -27,7 +27,7 @@ fn synth(edit: impl Fn(GgufWriter) -> GgufWriter, skip: &str, type_of: impl Fn(&
         if n == skip { return w; }
         let ty = type_of(n).unwrap_or(ty);
         let elems: u64 = d.iter().product();
-        let bytes = match ty { 0 => elems * 4, 8 => elems / 32 * 34, 13 => elems / 256 * 176, _ => unreachable!() };
+        let bytes = match ty { 0 => elems * 4, 8 => elems / 32 * 34, 16 => elems / 256 * 66, 13 => elems / 256 * 176, _ => unreachable!() };
         w.tensor(n, d, ty, vec![0u8; bytes as usize])
     };
     w = add(w, "token_embd.weight", &[e, v], Q8_0);
@@ -93,8 +93,8 @@ fn dense_rejects_bad_files() {
     // a missing tensor, a matrix type without GEMV kernels, a norm that is not F32
     let r = check(synth(|w| w, "blk.1.attn_k.weight", |_| None)).unwrap();
     assert_eq!(r, ["missing blk.1.attn_k.weight"]);
-    let r = check(synth(|w| w, "", |n| (n == "blk.0.ffn_down.weight").then_some(Q5_K))).unwrap();
-    assert!(r.len() == 1 && r[0].contains("blk.0.ffn_down.weight: type Q5K"), "{r:?}");
+    let r = check(synth(|w| w, "", |n| (n == "blk.0.ffn_down.weight").then_some(IQ2_XXS))).unwrap();
+    assert!(r.len() == 1 && r[0].contains("blk.0.ffn_down.weight: type IQ2XXS"), "{r:?}");
     let r = check(synth(|w| w, "", |n| (n == "output_norm.weight").then_some(Q8_0)));
     assert!(r.is_err() || !r.unwrap().is_empty());
     // an unexpected tensor
@@ -210,7 +210,7 @@ fn synth_muse(edit: impl Fn(GgufWriter) -> GgufWriter, skip: &str, type_of: impl
         if n == skip { return w; }
         let ty = type_of(n).unwrap_or(ty);
         let elems: u64 = d.iter().product();
-        let bytes = match ty { 0 => elems * 4, 8 => elems / 32 * 34, 13 => elems / 256 * 176, _ => unreachable!() };
+        let bytes = match ty { 0 => elems * 4, 8 => elems / 32 * 34, 16 => elems / 256 * 66, 13 => elems / 256 * 176, _ => unreachable!() };
         // 4 dims for every tensor, as the writer of the real file (trailing 1s)
         let d4: Vec<u64> = (0..4).map(|i| d.get(i).copied().unwrap_or(1)).collect();
         w.tensor(n, &d4, ty, vec![0u8; bytes as usize])
@@ -307,8 +307,8 @@ fn describe_muse(g: &Gguf) -> Value {
            "check": hp.check(g), "total_bytes": p.total_bytes(), "layout_hash": format!("{:016x}", layout_hash(&lines)), "layout": lines})
 }
 
-/// Muse-Glimmer-1.5-30B (model-gated, header only): hyper-parameters, the tensor map check (the 16 Q5_K matrices have no
-/// kernels yet) and the layout of the weight plan against tests/ref/muse_model.json
+/// Muse-Glimmer-1.5-30B (model-gated, header only): hyper-parameters, the tensor map check and the layout of the weight
+/// plan against tests/ref/muse_model.json
 #[test]
 fn muse_model_description() {
     let Some(path) = super::tok_t::muse_model_path() else { return };
@@ -325,6 +325,6 @@ fn muse_model_description() {
     let w = got["window"].as_array().unwrap();
     assert_eq!(w.iter().filter(|x| x.as_u64() == Some(2048)).count(), 39);
     assert!(w.iter().enumerate().all(|(i, x)| (x.as_u64() == Some(0)) == (i % 4 == 3)));
-    let check = got["check"].as_array().unwrap();
-    assert!(check.len() == 16 && check.iter().all(|c| c.as_str().unwrap().contains("type Q5K not supported")), "{check:?}");
+    // every tensor loadable (the 16 Q5_K matrices have kernels since C10)
+    assert_eq!(got["check"], json!([]));
 }

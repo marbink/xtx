@@ -29,6 +29,7 @@ TYPES = {
     "IQ3_S": (T.IQ3_S, 256, 110, [0]),
     "IQ4_NL": (T.IQ4_NL, 32, 18, [0]),
     "IQ4_XS": (T.IQ4_XS, 256, 136, [0]),
+    "Q5_K": (T.Q5_K, 256, 176, [0, 2]),   # last: the random draws of the types above do not change
 }
 N_ELEMS = 512  # per type
 

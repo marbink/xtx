@@ -116,6 +116,20 @@ fn block(q: QType, b: &[u8], y: &mut Vec<f32>) {
                 for l in 0..32 { y.push(d2 * (q[l] >> 4) as f32 - mm2); }
             }
         }
+        QType::Q5K => {
+            // ggml dequantize_row_q5_K: as Q4_K, plus bit (2 j) / (2 j + 1) of qh[l] as bit 4 of the value
+            let (d, dmin, sc, qh, qs) = (h(b, 0), h(b, 2), &b[4..16], &b[16..48], &b[48..176]);
+            let get = |j: usize| -> (u8, u8) {
+                if j < 4 { (sc[j] & 63, sc[j + 4] & 63) } else { ((sc[j + 4] & 0xf) | ((sc[j - 4] >> 6) << 4), (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)) }
+            };
+            for j in 0..4 {
+                let q = &qs[32 * j..32 * j + 32];
+                let (s1, m1) = get(2 * j); let (s2, m2) = get(2 * j + 1);
+                let (d1, mm1, d2, mm2) = (d * s1 as f32, dmin * m1 as f32, d * s2 as f32, dmin * m2 as f32);
+                for l in 0..32 { y.push(d1 * ((q[l] & 0xf) + 16 * ((qh[l] >> (2 * j)) & 1)) as f32 - mm1); }
+                for l in 0..32 { y.push(d2 * ((q[l] >> 4) + 16 * ((qh[l] >> (2 * j + 1)) & 1)) as f32 - mm2); }
+            }
+        }
         QType::Q6K => {
             let (ql, qh, sc, d) = (&b[0..128], &b[128..192], &b[192..208], h(b, 208));
             for n in 0..2 {
@@ -205,15 +219,16 @@ fn block(q: QType, b: &[u8], y: &mut Vec<f32>) {
 }
 
 /// types with an engine dequant kernel (QKernels::load: QUANT_TYPES + FLOAT_TYPES)
-pub const KERNEL_TYPES: [QType; 13] = [QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q4K, QType::Q6K,
-                                       QType::IQ2S, QType::IQ3XXS, QType::IQ3S, QType::IQ4NL, QType::IQ4XS];
+pub const KERNEL_TYPES: [QType; 14] = [QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q4K, QType::Q6K,
+                                       QType::IQ2S, QType::IQ3XXS, QType::IQ3S, QType::IQ4NL, QType::IQ4XS, QType::Q5K];
 /// types present in the Qwen4-35B-A3B UD-IQ3_XXS GGUF (xtx info)
 pub const MODEL_TYPES: [QType; 10] = [QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q4K, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4NL, QType::IQ4XS];
 
 /// offsets of the f16 scale fields in a block (random blocks get finite scales there)
 pub fn f16_fields(q: QType) -> &'static [usize] {
     match q {
-        QType::Q8_0 | QType::Q4K | QType::IQ2S | QType::IQ3XXS | QType::IQ3S | QType::IQ4NL | QType::IQ4XS => if q == QType::Q4K { &[0, 2] } else { &[0] },
+        QType::Q4K | QType::Q5K => &[0, 2],
+        QType::Q8_0 | QType::IQ2S | QType::IQ3XXS | QType::IQ3S | QType::IQ4NL | QType::IQ4XS => &[0],
         QType::Q2K => &[80, 82], QType::Q3K => &[108], QType::Q6K => &[208],
         _ => &[],
     }

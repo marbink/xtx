@@ -133,24 +133,7 @@
     "Q4K": 214,
     "Q5K": 16
   },
-  "check": [
-    "blk.32.attn_q.weight: type Q5K not supported for a mat tensor",
-    "blk.32.attn_k.weight: type Q5K not supported for a mat tensor",
-    "blk.32.attn_v.weight: type Q5K not supported for a mat tensor",
-    "blk.33.attn_q.weight: type Q5K not supported for a mat tensor",
-    "blk.33.attn_k.weight: type Q5K not supported for a mat tensor",
-    "blk.33.attn_v.weight: type Q5K not supported for a mat tensor",
-    "blk.34.attn_q.weight: type Q5K not supported for a mat tensor",
-    "blk.34.attn_k.weight: type Q5K not supported for a mat tensor",
-    "blk.34.attn_v.weight: type Q5K not supported for a mat tensor",
-    "blk.35.attn_q.weight: type Q5K not supported for a mat tensor",
-    "blk.35.attn_k.weight: type Q5K not supported for a mat tensor",
-    "blk.35.attn_v.weight: type Q5K not supported for a mat tensor",
-    "blk.36.attn_output.weight: type Q5K not supported for a mat tensor",
-    "blk.37.attn_output.weight: type Q5K not supported for a mat tensor",
-    "blk.38.attn_output.weight: type Q5K not supported for a mat tensor",
-    "blk.39.attn_output.weight: type Q5K not supported for a mat tensor"
-  ],
+  "check": [],
   "total_bytes": 13111281664,
   "layout_hash": "8edfff4c9406fbb6",
   "layout": [

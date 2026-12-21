@@ -33,8 +33,8 @@ pub struct QKernels {
     pub lds_wgs: usize,
 }
 
-pub const QUANT_TYPES: [QType; 10] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
-                                      QType::IQ3XXS, QType::Q4K, QType::IQ4NL];
+pub const QUANT_TYPES: [QType; 11] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q6K, QType::IQ2S, QType::IQ3S, QType::IQ4XS,
+                                      QType::IQ3XXS, QType::Q4K, QType::IQ4NL, QType::Q5K];
 pub const FLOAT_TYPES: [QType; 3] = [QType::F32, QType::BF16, QType::F16];
 /// weights read through the f32-activation path only (no int8 kernels)
 pub fn is_float(q: QType) -> bool { FLOAT_TYPES.contains(&q) }

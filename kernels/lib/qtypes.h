@@ -480,6 +480,56 @@ struct T_Q4_K {
     }
 };
 
+// ---------------------------------------------------------------- Q5_K: d @0, dmin @2, scales[12] @4 (as Q4_K), qh[32] @16,
+// qs[128] @48 (ggml block_q5_K). Sub-block c (32 weights): pair j = c / 2, low (c even) or high (c odd) nibble of
+// qs[32 j + l], bit c of qh[l] is bit 4 of the value: y = d * sc_c * (q + 16 h) - dmin * m_c. Units as Q4_K: unit u =
+// 16 bytes of qs (pair j = u / 2, half u % 2) = 16 weights of sub-block 2j and 16 of 2j + 1, with qh[16 (u % 2) ..+16].
+struct T_Q5_K {
+    static constexpr int QK = 256, BYTES = 176, UNITS = 8;
+    static constexpr int TAB_BYTES = 0;
+    static __device__ __forceinline__ const uint8_t * TAB() { return nullptr; }
+    static __device__ __forceinline__ void deq(const uint8_t * b, int c, float * o) {
+        const int j = c / 2, hi = c % 2;
+        int sc, m; q4k_scale_min(b + 4, c, sc, m);
+        const float d1 = ldh(b) * (float) sc, m1 = ldh(b + 2) * (float) m;
+        for (int l = 0; l < 32; ++l)
+            o[l] = d1 * (float)(((b[48 + 32*j + l] >> (4*hi)) & 0xF) | (((b[16 + l] >> c) & 1) << 4)) - m1;
+    }
+    struct R { uint2 qa, qb; uint4 h; uint32_t sc[3]; uint32_t dm; };
+    static __device__ __forceinline__ R load(const uint8_t * b, int u) {
+        const int j = u >> 1, m = u & 1;
+        R r; r.qa = ld64(b + 48 + 32*j + 16*m); r.qb = ld64(b + 56 + 32*j + 16*m);
+        const uint2 h0 = ld64(b + 16 + 16*m), h1 = ld64(b + 24 + 16*m);
+        r.h = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        r.sc[0] = ld32(b + 4); r.sc[1] = ld32(b + 8); r.sc[2] = ld32(b + 12); r.dm = ld32(b);
+        return r;
+    }
+    static __device__ __forceinline__ float dotr(const R & r, int u, const int8_t * xq, const float * xd, const uint8_t *) {
+#pragma clang fp contract(off)
+        const int j = u >> 1, m = u & 1;
+        const uint32_t q[4] = {r.qa.x, r.qa.y, r.qb.x, r.qb.y};
+        const uint32_t hb[4] = {r.h.x, r.h.y, r.h.z, r.h.w};
+        const int4 xl = *(const int4 *)(xq + 64*j + 16*m), xh = *(const int4 *)(xq + 64*j + 32 + 16*m);
+        const int ul[4] = {xl.x, xl.y, xl.z, xl.w}, uh[4] = {xh.x, xh.y, xh.z, xh.w};
+        int sl = 0, sh = 0, xsl = 0, xsh = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            // bit 2j (low sub-block) / 2j + 1 (high sub-block) of each qh byte -> bit 4 of the byte
+            const uint32_t bl = ((hb[k] >> (2*j)) & 0x01010101u) << 4, bh = ((hb[k] >> (2*j + 1)) & 0x01010101u) << 4;
+            sl = DOT4US((q[k] & 0x0F0F0F0Fu) | bl, ul[k], sl);
+            sh = DOT4US(((q[k] >> 4) & 0x0F0F0F0Fu) | bh, uh[k], sh);
+            xsl = DOT4US(0x01010101u, ul[k], xsl);
+            xsh = DOT4US(0x01010101u, uh[k], xsh);
+        }
+        int sc0, m0, sc1, m1;
+        q4k_sm_reg(r.sc, 2*j, sc0, m0);
+        q4k_sm_reg(r.sc, 2*j + 1, sc1, m1);
+        const float d0 = xd[2*j], d1 = xd[2*j + 1];
+        return h2f(r.dm & 0xFFFF) * (d0 * (float) __mul24(sl, sc0) + d1 * (float) __mul24(sh, sc1))
+             - h2f(r.dm >> 16) * (d0 * (float) __mul24(xsl, m0) + d1 * (float) __mul24(xsh, m1));
+    }
+};
+
 // ---------------------------------------------------------------- IQ4_NL: d @0, qs[16] @2 (32 weights per block)
 // element j = kvalues[qs[j] & 0xF], j + 16 = kvalues[qs[j] >> 4]
 struct T_IQ4_NL {
@@ -580,7 +630,7 @@ struct Wide : T {
 // IQ3_XXS (expert gate/up), Q4_K (draft block), IQ4_NL (token / per-layer embeddings) and F16 (conv weights) are also listed
 #define XTX_FOR_TYPES(X) X(q8_0, T_Q8_0) X(q2_k, T_Q2_K) X(q3_k, T_Q3_K) X(q6_k, T_Q6_K) \
                          X(iq2_s, T_IQ2_S) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) \
-                         X(iq3_xxs, T_IQ3_XXS) X(q4_k, T_Q4_K) X(iq4_nl, T_IQ4_NL)
+                         X(iq3_xxs, T_IQ3_XXS) X(q4_k, T_Q4_K) X(iq4_nl, T_IQ4_NL) X(q5_k, T_Q5_K)
 typedef Wide<T_Q2_K, 4> T_Q2_K_X4;   typedef Wide<T_Q3_K, 4> T_Q3_K_X4;   typedef Wide<T_Q6_K, 4> T_Q6_K_X4;
 typedef Wide<T_IQ4_XS, 4> T_IQ4_XS_X4; typedef Wide<T_Q4_K, 4> T_Q4_K_X4; typedef Wide<T_IQ3_XXS, 4> T_IQ3_XXS_X4;
 // IQ2_S / IQ3_S half blocks (128 weights) with explicit 16-byte loads: the generic Wide<> leaves them as dword loads
