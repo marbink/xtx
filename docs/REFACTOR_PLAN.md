@@ -1011,7 +1011,12 @@ D1 coarse traits; D2 modules plus a grep lint (workspace optional at the end of 
 ## 10. P6 design: a dense model behind the model interface
 
 Status (branch `p6-dense`, 2026-12-20): stage 1 (no GPU) done: references, core additions C1 to C3, `models/dense`
-(hyper-parameters, tensor map, weight plan, chat format, `dense-check`, `dense-chat`). This section is the design of step 6.2. It says what a dense
+(hyper-parameters, tensor map, weight plan, chat format, `dense-check`, `dense-chat`). Stage 2 (2026-12-21): steps 2.1 to 2.3 done
+and checked on the GPU. Tier 1 of the dense kernels passes (worst values in docs/TESTING.md). The eager forward of
+Llama-3.2-1B-Instruct-Q8_0 (273 tokens, logits of the last 64 positions) against the llama.cpp CPU reference: KL mean
+0.00062, max 0.0024, top-1 63 of 64 (98.4 %), NLL 3.2521 -> 3.2547. The one different top-1 (position 22) is a near tie
+in the reference: its top-1 / top-2 gap is 0.006 logits. The engine layout from the device addresses equals the plan
+(hash e198ce1fd37219c4). This section is the design of step 6.2. It says what a dense
 model implements, what it takes from the core, which core changes it needs, and in which order the work is done.
 Section 10.11 lists what is not verified.
 
