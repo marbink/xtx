@@ -4,21 +4,21 @@
   "dense-decode": {
    "schema": "xtx-launch-trace/1",
    "source": "muse-reference-dense-decode.txt",
-   "setup": {"M": 2691, "Y": 2},
+   "setup": {"M": 2697, "Y": 2},
    "run": {
-    "n": 87111,
-    "hash": "79b572c9b189",
-    "kernels": {"[M d2h]": 389, "[M h2d]": 17, "[Y device]": 18, "[Y event]": 1, "[Y stream]": 33, "dn_add": 7488, "dn_attn_dec_d128_g16": 3328, "dn_attn_merge_d128_gate": 3328, "dn_attn_merge_pre_d128_gate": 416, "dn_attn_pre_d128_g16": 416, "dn_embed_q4_k": 72, "dn_rmsnorm": 20937, "dn_rmsnorm_h": 832, "dn_rmsnorm_heads": 416, "dn_rope_kv_d128": 3744, "dn_softcap": 65, "dn_swiglu": 3328, "gemm_iq2_s_m128_sw": 64, "gemm_iq3_s_m128_fd_pl1": 512, "gemm_iq3_s_m128_sw_fd_pl1": 224, "gemm_iq3_xxs_m128_fd_pl1": 352, "gemm_iq3_xxs_m128_sw_fd_pl1": 32, "gemm_q4_k_m128_fd_pl1": 736, "gemm_q4_k_m128_sw_fd_pl1": 96, "gemm_q5_k_m128": 64, "gemv_iq2_s_x2_t16_w4_u1": 1024, "gemv_iq3_s_x2_t16_w4_u1": 7680, "gemv_iq3_xxs_x2_t16_w4_u1": 3328, "gemv_q4_k_x4_t16_w4_u1": 13633, "gemv_q5_k_t32_w4_u2": 1024, "q4_argmax_mb_h": 65, "quantize_q8": 13377}
+    "n": 73803,
+    "hash": "915c82e50a70",
+    "kernels": {"[M d2h]": 393, "[M h2d]": 17, "[Y device]": 18, "[Y event]": 1, "[Y stream]": 33, "dn_add": 7488, "dn_attn_dec_d128_g16": 3328, "dn_attn_merge_d128_gate": 3328, "dn_attn_merge_pre_d128_gate": 416, "dn_attn_pre_d128_g16": 416, "dn_embed_q4_k": 72, "dn_rmsnorm": 14281, "dn_rmsnorm_h": 832, "dn_rmsnorm_heads": 3744, "dn_rope_kv_d128": 3744, "dn_softcap": 65, "dn_swiglu": 3328, "gemm_iq2_s_m128_sw": 64, "gemm_iq3_s_m128_fd_pl1": 512, "gemm_iq3_s_m128_sw_fd_pl1": 224, "gemm_iq3_xxs_m128_fd_pl1": 352, "gemm_iq3_xxs_m128_sw_fd_pl1": 32, "gemm_q4_k_m128_fd_pl1": 736, "gemm_q4_k_m128_sw_fd_pl1": 96, "gemm_q5_k_m128": 64, "gemv_iq2_s_x2_t16_w4_u1": 512, "gemv_iq3_s_x2_t16_w4_u1": 5888, "gemv_iq3_xxs_x2_t16_w4_u1": 3072, "gemv_q4_k_x4_t16_w4_u1": 6721, "gemv_q5_k_t32_w4_u2": 512, "q4_argmax_mb_h": 65, "quantize_q8": 13377}
    },
    "graphs": [
     {
      "index": 0,
      "id": 1,
      "label": "decode step",
-     "n": 1255,
-     "hash": "2c35411429d7",
-     "kernels": {"dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 314, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 16, "gemv_iq3_s_x2_t16_w4_u1": 120, "gemv_iq3_xxs_x2_t16_w4_u1": 52, "gemv_q4_k_x4_t16_w4_u1": 213, "gemv_q5_k_t32_w4_u2": 16, "q4_argmax_mb_h": 1, "quantize_q8": 209},
-     "khash": {"dn_add": "a23ba8", "dn_attn_dec_d128_g16": "e407b7", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "dbac5a", "dn_rope_kv_d128": "8b6d3b", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "edbc94", "gemv_iq3_s_x2_t16_w4_u1": "7ecd68", "gemv_iq3_xxs_x2_t16_w4_u1": "bd9f36", "gemv_q4_k_x4_t16_w4_u1": "93a0f1", "gemv_q5_k_t32_w4_u2": "c24892", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
+     "n": 1047,
+     "hash": "20a594df3fdb",
+     "kernels": {"dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 210, "dn_rmsnorm_heads": 52, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 8, "gemv_iq3_s_x2_t16_w4_u1": 92, "gemv_iq3_xxs_x2_t16_w4_u1": 48, "gemv_q4_k_x4_t16_w4_u1": 105, "gemv_q5_k_t32_w4_u2": 8, "q4_argmax_mb_h": 1, "quantize_q8": 209},
+     "khash": {"dn_add": "a23ba8", "dn_attn_dec_d128_g16": "e407b7", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "7cc82f", "dn_rmsnorm_heads": "4cab56", "dn_rope_kv_d128": "8b6d3b", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "8f465c", "gemv_iq3_s_x2_t16_w4_u1": "851c36", "gemv_iq3_xxs_x2_t16_w4_u1": "77c412", "gemv_q4_k_x4_t16_w4_u1": "3daf38", "gemv_q5_k_t32_w4_u2": "4c4426", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
     }
    ],
    "labels": {
@@ -45,10 +45,10 @@
     },
     "decode step": {
      "instances": 64,
-     "variants": [{"hash": "951d031d5742", "count": 31, "n": 1255}, {"hash": "d21912f0dba3", "count": 1, "n": 1256}, {"hash": "5d3a3ee6e7a1", "count": 31, "n": 1256}, {"hash": "da2cc1128547", "count": 1, "n": 1645}],
-     "steady": "951d031d5742",
-     "kernels": {"dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 314, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 16, "gemv_iq3_s_x2_t16_w4_u1": 120, "gemv_iq3_xxs_x2_t16_w4_u1": 52, "gemv_q4_k_x4_t16_w4_u1": 213, "gemv_q5_k_t32_w4_u2": 16, "q4_argmax_mb_h": 1, "quantize_q8": 209},
-     "khash": {"dn_add": "a23ba8", "dn_attn_dec_d128_g16": "e407b7", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "dbac5a", "dn_rope_kv_d128": "8b6d3b", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "edbc94", "gemv_iq3_s_x2_t16_w4_u1": "7ecd68", "gemv_iq3_xxs_x2_t16_w4_u1": "bd9f36", "gemv_q4_k_x4_t16_w4_u1": "93a0f1", "gemv_q5_k_t32_w4_u2": "c24892", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
+     "variants": [{"hash": "2ad554a27b42", "count": 31, "n": 1047}, {"hash": "663cb58b5bbc", "count": 1, "n": 1048}, {"hash": "edae0f980860", "count": 31, "n": 1048}, {"hash": "fb8df2b703ed", "count": 1, "n": 1441}],
+     "steady": "2ad554a27b42",
+     "kernels": {"dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 210, "dn_rmsnorm_heads": 52, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 8, "gemv_iq3_s_x2_t16_w4_u1": 92, "gemv_iq3_xxs_x2_t16_w4_u1": 48, "gemv_q4_k_x4_t16_w4_u1": 105, "gemv_q5_k_t32_w4_u2": 8, "q4_argmax_mb_h": 1, "quantize_q8": 209},
+     "khash": {"dn_add": "a23ba8", "dn_attn_dec_d128_g16": "e407b7", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "7cc82f", "dn_rmsnorm_heads": "4cab56", "dn_rope_kv_d128": "8b6d3b", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "8f465c", "gemv_iq3_s_x2_t16_w4_u1": "851c36", "gemv_iq3_xxs_x2_t16_w4_u1": "77c412", "gemv_q4_k_x4_t16_w4_u1": "3daf38", "gemv_q5_k_t32_w4_u2": "4c4426", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
     }
    },
    "full_trace": "out/trace/muse-reference-dense-decode.txt",
@@ -57,21 +57,21 @@
   "dense-gen": {
    "schema": "xtx-launch-trace/1",
    "source": "muse-reference-dense-gen.txt",
-   "setup": {"M": 2691, "Y": 2},
+   "setup": {"M": 2697, "Y": 2},
    "run": {
-    "n": 121776,
-    "hash": "57f44e025171",
-    "kernels": {"[M d2h]": 777, "[M h2d]": 5, "[Y device]": 7, "[Y stream]": 96, "dn_add": 10088, "dn_attn_dec_d128_g16": 4940, "dn_attn_merge_d128_gate": 4940, "dn_attn_merge_pre_d128_gate": 104, "dn_attn_pre_d128_g16": 104, "dn_embed_q4_k": 97, "dn_rmsnorm": 30041, "dn_rmsnorm_h": 208, "dn_rmsnorm_heads": 104, "dn_rope_kv_d128": 5044, "dn_softcap": 96, "dn_swiglu": 4940, "gemm_iq2_s_m128_sw": 16, "gemm_iq3_s_m128_fd_pl1": 128, "gemm_iq3_s_m128_sw_fd_pl1": 56, "gemm_iq3_xxs_m128_fd_pl1": 88, "gemm_iq3_xxs_m128_sw_fd_pl1": 8, "gemm_q4_k_m128_fd_pl1": 184, "gemm_q4_k_m128_sw_fd_pl1": 24, "gemm_q5_k_m128": 16, "gemv_iq2_s_x2_t16_w4_u1": 1520, "gemv_iq3_s_x2_t16_w4_u1": 11400, "gemv_iq3_xxs_x2_t16_w4_u1": 4940, "gemv_q4_k_x4_t16_w4_u1": 20236, "gemv_q5_k_t32_w4_u2": 1520, "q4_argmax_mb_h": 96, "quantize_q8": 19856}
+    "n": 102024,
+    "hash": "baeec06d6522",
+    "kernels": {"[M d2h]": 785, "[M h2d]": 5, "[Y device]": 7, "[Y stream]": 96, "dn_add": 10088, "dn_attn_dec_d128_g16": 4940, "dn_attn_merge_d128_gate": 4940, "dn_attn_merge_pre_d128_gate": 104, "dn_attn_pre_d128_g16": 104, "dn_embed_q4_k": 97, "dn_rmsnorm": 20161, "dn_rmsnorm_h": 208, "dn_rmsnorm_heads": 5044, "dn_rope_kv_d128": 5044, "dn_softcap": 96, "dn_swiglu": 4940, "gemm_iq2_s_m128_sw": 16, "gemm_iq3_s_m128_fd_pl1": 128, "gemm_iq3_s_m128_sw_fd_pl1": 56, "gemm_iq3_xxs_m128_fd_pl1": 88, "gemm_iq3_xxs_m128_sw_fd_pl1": 8, "gemm_q4_k_m128_fd_pl1": 184, "gemm_q4_k_m128_sw_fd_pl1": 24, "gemm_q5_k_m128": 16, "gemv_iq2_s_x2_t16_w4_u1": 760, "gemv_iq3_s_x2_t16_w4_u1": 8740, "gemv_iq3_xxs_x2_t16_w4_u1": 4560, "gemv_q4_k_x4_t16_w4_u1": 9976, "gemv_q5_k_t32_w4_u2": 760, "q4_argmax_mb_h": 96, "quantize_q8": 19856}
    },
    "graphs": [
     {
      "index": 0,
      "id": 1,
      "label": "decode step",
-     "n": 1255,
-     "hash": "50658c919327",
-     "kernels": {"dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 314, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 16, "gemv_iq3_s_x2_t16_w4_u1": 120, "gemv_iq3_xxs_x2_t16_w4_u1": 52, "gemv_q4_k_x4_t16_w4_u1": 213, "gemv_q5_k_t32_w4_u2": 16, "q4_argmax_mb_h": 1, "quantize_q8": 209},
-     "khash": {"dn_add": "a23ba8", "dn_attn_dec_d128_g16": "fa9114", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "dbac5a", "dn_rope_kv_d128": "85665c", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "edbc94", "gemv_iq3_s_x2_t16_w4_u1": "7ecd68", "gemv_iq3_xxs_x2_t16_w4_u1": "bd9f36", "gemv_q4_k_x4_t16_w4_u1": "93a0f1", "gemv_q5_k_t32_w4_u2": "c24892", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
+     "n": 1047,
+     "hash": "bb56e41d6dec",
+     "kernels": {"dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 210, "dn_rmsnorm_heads": 52, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 8, "gemv_iq3_s_x2_t16_w4_u1": 92, "gemv_iq3_xxs_x2_t16_w4_u1": 48, "gemv_q4_k_x4_t16_w4_u1": 105, "gemv_q5_k_t32_w4_u2": 8, "q4_argmax_mb_h": 1, "quantize_q8": 209},
+     "khash": {"dn_add": "a23ba8", "dn_attn_dec_d128_g16": "fa9114", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "7cc82f", "dn_rmsnorm_heads": "4cab56", "dn_rope_kv_d128": "85665c", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "8f465c", "gemv_iq3_s_x2_t16_w4_u1": "851c36", "gemv_iq3_xxs_x2_t16_w4_u1": "77c412", "gemv_q4_k_x4_t16_w4_u1": "3daf38", "gemv_q5_k_t32_w4_u2": "4c4426", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
     }
    ],
    "labels": {
@@ -84,10 +84,10 @@
     },
     "decode step": {
      "instances": 95,
-     "variants": [{"hash": "9c3eb6aed1b0", "count": 94, "n": 1256}, {"hash": "3cffee1b22b9", "count": 1, "n": 2034}],
-     "steady": "9c3eb6aed1b0",
-     "kernels": {"[Y stream]": 1, "dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 314, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 16, "gemv_iq3_s_x2_t16_w4_u1": 120, "gemv_iq3_xxs_x2_t16_w4_u1": 52, "gemv_q4_k_x4_t16_w4_u1": 213, "gemv_q5_k_t32_w4_u2": 16, "q4_argmax_mb_h": 1, "quantize_q8": 209},
-     "khash": {"[Y stream]": "8b55cf", "dn_add": "a23ba8", "dn_attn_dec_d128_g16": "fa9114", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "dbac5a", "dn_rope_kv_d128": "85665c", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "edbc94", "gemv_iq3_s_x2_t16_w4_u1": "7ecd68", "gemv_iq3_xxs_x2_t16_w4_u1": "bd9f36", "gemv_q4_k_x4_t16_w4_u1": "93a0f1", "gemv_q5_k_t32_w4_u2": "c24892", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
+     "variants": [{"hash": "d231ddc8c53a", "count": 94, "n": 1048}, {"hash": "f6663a5b5f30", "count": 1, "n": 1834}],
+     "steady": "d231ddc8c53a",
+     "kernels": {"[Y stream]": 1, "dn_add": 104, "dn_attn_dec_d128_g16": 52, "dn_attn_merge_d128_gate": 52, "dn_embed_q4_k": 1, "dn_rmsnorm": 210, "dn_rmsnorm_heads": 52, "dn_rope_kv_d128": 52, "dn_softcap": 1, "dn_swiglu": 52, "gemv_iq2_s_x2_t16_w4_u1": 8, "gemv_iq3_s_x2_t16_w4_u1": 92, "gemv_iq3_xxs_x2_t16_w4_u1": 48, "gemv_q4_k_x4_t16_w4_u1": 105, "gemv_q5_k_t32_w4_u2": 8, "q4_argmax_mb_h": 1, "quantize_q8": 209},
+     "khash": {"[Y stream]": "8b55cf", "dn_add": "a23ba8", "dn_attn_dec_d128_g16": "fa9114", "dn_attn_merge_d128_gate": "3b532f", "dn_embed_q4_k": "7459c6", "dn_rmsnorm": "7cc82f", "dn_rmsnorm_heads": "4cab56", "dn_rope_kv_d128": "85665c", "dn_softcap": "ed9209", "dn_swiglu": "0cf69b", "gemv_iq2_s_x2_t16_w4_u1": "8f465c", "gemv_iq3_s_x2_t16_w4_u1": "851c36", "gemv_iq3_xxs_x2_t16_w4_u1": "77c412", "gemv_q4_k_x4_t16_w4_u1": "3daf38", "gemv_q5_k_t32_w4_u2": "4c4426", "q4_argmax_mb_h": "e55761", "quantize_q8": "967260"}
     }
    },
    "full_trace": "out/trace/muse-reference-dense-gen.txt",

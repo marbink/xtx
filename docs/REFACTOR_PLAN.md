@@ -1592,7 +1592,7 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
 9. A KV format other than f16 (q8_0 KV) and the C11 "keep the embedding on the host" placement are optional.
 
 
-### 11.15 Muse decode optimisation (plan; phase A = measure, no change yet)
+### 11.15 Muse decode optimisation (plan, phase A measurement, phase B results)
 
 Start (build `960dfff`, graph replay, 2.4 and 2.6): 22.5 / 28.1 / 43.7 ms per token at depth 128 / 4k / 32k (44.4 /
 35.5 / 22.9 tok/s). Rules: every stable gain is kept, also a small one. The decode output stays bit-identical to the
@@ -1649,3 +1649,27 @@ then 5 when the profile shows a GEMV class far below the bandwidth. Expected end
 (55 to 60 tok/s) and about 18 to 21 ms at 32k (48 to 55 tok/s). Each step: Tier 1 test for a new kernel, the `muse`
 profile gates (identity hash changes only with an accepted KL check), the Llama gates (Llama does not use the Muse
 path: unchanged), the Qwen4 gates only for a core change.
+
+**Phase B, stage 3 (done, `b3d590e`):** one GEMV for Q, K and V (4608 rows) and one GEMV for gate and up (39936 rows),
+when the matrices are one block in memory with one type; one launch for the QK-norm of Q and K (`dn_rmsnorm_heads`).
+The decode step has 1047 launches (before: 1255): 156 GEMV launches less, `dn_rmsnorm` 314 -> 210, `dn_rmsnorm_heads`
+0 -> 52. The output is bit-identical: identity hash 09be1408 is the same, the greedy reference matches, graph = eager.
+The Muse launch trace reference (`tools/ref/muse/launch_trace.json`) is captured again because the kernel counts change.
+Llama: identity 6babcc31, trace and KL do not change. Decode time (graph replay, median of 3 alternating rounds,
+reference `a107052`):
+
+| Depth | Before (ms/token) | After (ms/token) | Change |
+|---|---|---|---|
+| 128 | 22.516 | 21.623 | -0.893 ms (-4.0 %) |
+| 4096 | 28.080 | 27.216 | -0.864 ms (-3.1 %) |
+| 32768 | 43.530 | 42.639 | -0.891 ms (-2.0 %) |
+
+**Phase B, stage 2 (tool done, `d83ea19`; table deferred):** `xtx dense-gemv-sweep` measures only the configurations
+with a verified output (default configuration against an f64 CPU dot product; each configuration against the default:
+bit-equal = OK-BITS, max. relative difference <= 1e-4 = OK-NUM, else REJECT; the load-only probes 99 / 199 / 299 are not
+used). Result on 22 shapes (the 16 tensors of phase A, the fused Q|K|V of Q4_K and Q5_K, gate|up of each FFN type, the
+LM head): the CPU check of each default is about 1e-9. The OK-BITS configurations are at most 0.9 % faster than the
+default (most are below 0.1 %, in the noise): the defaults are the best bit-identical configurations. OK-NUM
+configurations are faster only on Q4_K: attn_q +5.2 %, ffn_gate +4.2 %, fused Q|K|V +7.2 %, gate|up +3.0 %, LM head
++2.6 %; all other shapes are slower or in the noise. The total gain is about 0.2 to 0.3 ms and it changes the numerics
+(KL check). Decision: the per-shape table (stage 2b) is deferred to the last stage, with its KL window.
