@@ -2,7 +2,7 @@
 //! descriptors that the GEMV launches get. `plan` is pure (GGUF tensor table and hyper-parameters in, blocks out; no GPU),
 //! so a Tier 0 test checks it. The layout lines use the format of tools/layout_hash.py (`B`, `C`, `M`); their FNV-1a hash
 //! is the layout hash of the model (tests/ref/llama32_model.json).
-use super::hparams::Hp;
+use super::hparams::{dims, Hp};
 use crate::core::gguf::{Gguf, QType};
 use anyhow::{Context, Result};
 
@@ -23,14 +23,24 @@ pub struct Plan { pub blocks: Vec<Block> }
 /// role of a per-layer matrix in the plan (the tensor name without "blk.N." and ".weight")
 fn role(name: &str) -> Option<&'static str> {
     Some(match name {
-        "attn_q" => "q", "attn_k" => "k", "attn_v" => "v", "attn_output" => "o",
+        "attn_q" => "q", "attn_k" => "k", "attn_v" => "v", "attn_output" => "o", "attn_gate" => "attn_gate",
         "ffn_gate" => "gate", "ffn_up" => "up", "ffn_down" => "down",
         "output" => "lm_head", "token_embd" => "token_embd",
         _ => return None,
     })
 }
 
-/// The blocks: one per layer (attn_norm, q, k, v, o, ffn_norm, gate, up, down), the head (output_norm, output when
+/// the type name of a layout line: the kernel suffix, also for a type without kernels yet (the hash does not change when
+/// its kernels are added)
+fn tname(q: QType) -> &'static str {
+    q.kname().unwrap_or(match q {
+        QType::Q5K => "q5_k", QType::IQ1S => "iq1_s", QType::IQ1M => "iq1_m", QType::IQ2XXS => "iq2_xxs", QType::IQ2XS => "iq2_xs",
+        QType::NVFP4 => "nvfp4", _ => "?",
+    })
+}
+
+/// The blocks: one per layer (the tensors of Hp::expected in order: for llama attn_norm, q, k, v, o, ffn_norm, gate, up,
+/// down), the head (output_norm, output when
 /// present), token_embd (also the LM head when the embeddings are tied: no second copy), and the global F32 tensors
 /// (rope_freqs) when present. Every copy starts at a multiple of ALIGN.
 pub fn plan(g: &Gguf, hp: &Hp) -> Result<Plan> {
@@ -56,9 +66,10 @@ pub fn plan(g: &Gguf, hp: &Hp) -> Result<Plan> {
         b.copies.push(Copy { dst, tensor: ti, len });
         let short = name.trim_end_matches(".weight");
         let short = short.rsplit('.').next().unwrap();
-        if let (Some(r), 2) = (role(short), t.dims.len()) {
-            b.mats.push(MatDesc { role: r, off: dst, qtype: t.qtype, k: t.dims[0] as usize, rows: t.dims[1] as usize });
-            if r == "token_embd" && hp.tied { b.mats.push(MatDesc { role: "lm_head", off: dst, qtype: t.qtype, k: t.dims[0] as usize, rows: t.dims[1] as usize }); }
+        let d = dims(&t.dims);
+        if let (Some(r), 2) = (role(short), d.len()) {
+            b.mats.push(MatDesc { role: r, off: dst, qtype: t.qtype, k: d[0] as usize, rows: d[1] as usize });
+            if r == "token_embd" && hp.tied { b.mats.push(MatDesc { role: "lm_head", off: dst, qtype: t.qtype, k: d[0] as usize, rows: d[1] as usize }); }
         }
         b.bytes = dst + len;
     }
@@ -75,7 +86,7 @@ impl Plan {
         for (i, b) in self.blocks.iter().enumerate() {
             out.push(format!("B {i} {} {}", b.label, b.bytes));
             for c in &b.copies { out.push(format!("C {} {} 0 {}", c.dst, g.tensors[c.tensor].name, c.len)); }
-            for m in &b.mats { out.push(format!("M {} {} {} {} {} 0", m.role, m.off, m.qtype.kname().unwrap_or("?"), m.k, m.rows)); }
+            for m in &b.mats { out.push(format!("M {} {} {} {} {} 0", m.role, m.off, tname(m.qtype), m.k, m.rows)); }
         }
         out
     }

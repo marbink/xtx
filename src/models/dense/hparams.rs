@@ -1,21 +1,49 @@
-//! Dense decoder hyper-parameters and the expected tensor map (docs/REFACTOR_PLAN.md section 10). One `LayerHp` per layer
-//! keeps the per-layer options of later dense models open (window attention, KV heads per layer); Llama 3 has the same
-//! values in every layer.
+//! Dense decoder hyper-parameters and the expected tensor map (docs/REFACTOR_PLAN.md sections 10 and 11). One `LayerHp`
+//! per layer holds the per-layer options (window attention, RoPE, KV heads per layer); Llama 3 has the same values in every
+//! layer. `Variant` holds the graph options of an architecture: `llama` has none; `muse-glimmer` (llama.cpp
+//! src/models/muse-glimmer.cpp) has an RMSNorm of the embeddings, QK-norm, a sigmoid gate on the attention output,
+//! post-attention and post-FFN norms, 3 window layers then 1 global layer without RoPE, a logit scale and a tanh soft cap.
 use crate::core::gguf::{Gguf, QType, Val};
 use crate::core::quant::gemv::QUANT_TYPES;
 use crate::core::rope::{llama3_freq_factors, Llama3Scaling};
 use anyhow::{bail, Context, Result};
 
 /// the GGUF architectures of the dense family
-pub const ARCHS: [&str; 1] = ["llama"];
+pub const ARCHS: [&str; 2] = ["llama", "muse-glimmer"];
 
 /// options of one layer
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerHp {
     pub n_head_kv: usize,
-    /// sliding-window attention: the window in tokens (None = global attention)
+    /// sliding-window attention: the window in tokens (None = global attention). A query at position p sees the keys at
+    /// p - window + 1 ..= p (llama.cpp LLAMA_SWA_TYPE_STANDARD: masked when p - k >= window)
     pub window: Option<usize>,
+    /// RoPE on Q and K of this layer (false: no position encoding)
+    pub rope: bool,
 }
+
+/// the graph options of an architecture (everything that is not a per-layer value)
+#[derive(Clone, Debug, PartialEq)]
+pub enum Variant {
+    /// llama: the plain dense decoder
+    Llama,
+    /// muse-glimmer (eps of the post norms: 1e-8, fixed in llama.cpp's graph)
+    Muse(MuseHp),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuseHp {
+    /// logits = logit_scale * (LM head output), then softcap * tanh(logits / softcap) when softcap is set
+    pub logit_scale: f32,
+    pub softcap: Option<f32>,
+    /// eps of the post-attention and post-FFN RMSNorms (the other norms use Hp::eps)
+    pub post_norm_eps: f32,
+}
+
+/// eps of the Muse-Glimmer post norms (llama.cpp src/models/muse-glimmer.cpp: post_norm_eps = 1e-8f)
+pub const MUSE_POST_NORM_EPS: f32 = 1e-8;
+/// window pattern of muse-glimmer when the GGUF has no attention.sliding_window_pattern (llama.cpp load_swa_pattern(ml, 4))
+pub const MUSE_SWA_PERIOD: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hp {
@@ -38,6 +66,13 @@ pub struct Hp {
     /// no output.weight: the LM head is token_embd.weight
     pub tied: bool,
     pub layers: Vec<LayerHp>,
+    pub variant: Variant,
+}
+
+/// the shape without trailing 1s (some GGUF writers store 4 dims for every tensor; llama.cpp ignores the trailing 1s)
+pub fn dims(d: &[u64]) -> &[u64] {
+    let n = d.iter().rposition(|&x| x != 1).map(|i| i + 1).unwrap_or(1).min(d.len());
+    &d[..n]
 }
 
 /// per-layer value of a key that is a number or an array with one value per layer (llama.cpp accepts both)
@@ -85,9 +120,11 @@ impl Hp {
             n_vocab,
             n_ctx_train: u("context_length")?,
             tied: g.tensor("output.weight").is_err(),
-            layers: kv.iter().map(|&n_head_kv| LayerHp { n_head_kv, window: None }).collect(),
+            layers: kv.iter().map(|&n_head_kv| LayerHp { n_head_kv, window: None, rope: true }).collect(),
+            variant: Variant::Llama,
             arch,
         };
+        let hp = if hp.arch == "muse-glimmer" { hp.muse(g)? } else { hp };
         // the checks of llama.cpp's loader that the kernels rely on
         for (i, l) in hp.layers.iter().enumerate() {
             if l.n_head_kv == 0 || hp.n_head % l.n_head_kv != 0 { bail!("layer {i}: {} query heads are not a multiple of {} KV heads", hp.n_head, l.n_head_kv); }
@@ -97,6 +134,42 @@ impl Hp {
         Ok(hp)
     }
 
+    /// The muse-glimmer options (llama_model_muse_glimmer::load_arch_hparams): window and pattern, RoPE only on the window
+    /// layers (rope_pattern = is_swa; rope.freq_base_swa, when present, must equal rope.freq_base: one base per model here),
+    /// logit scale (required), soft cap (optional, 0 = none). The LM head is output.weight (required, never tied).
+    fn muse(mut self, g: &Gguf) -> Result<Self> {
+        let k = |s: &str| format!("{}.{s}", self.arch);
+        let window = g.get_u(&k("attention.sliding_window")).with_context(|| format!("missing {}", k("attention.sliding_window")))? as usize;
+        if window == 0 { bail!("{}: 0", k("attention.sliding_window")); }
+        let pk = k("attention.sliding_window_pattern");
+        let swa: Vec<bool> = match g.kv.get(&pk) {
+            Some(Val::Arr(_)) => {
+                let v = g.get_arr_u(&pk).with_context(|| format!("{pk}: not a bool array"))?;
+                if v.len() != self.n_layer { bail!("{pk}: {} values, expected {} (one per layer)", v.len(), self.n_layer); }
+                v.iter().map(|&x| x != 0).collect()
+            }
+            // llama_hparams::set_swa_pattern(n): layer il has a window when il % n < n - 1 (n = 0 or 1: no window)
+            other => {
+                let n = match other { Some(_) => g.get_u(&pk).with_context(|| format!("{pk}: not an integer"))? as usize, None => MUSE_SWA_PERIOD };
+                (0..self.n_layer).map(|i| n > 1 && i % n < n - 1).collect()
+            }
+        };
+        if let Some(b) = g.get_f(&k("rope.freq_base_swa")) {
+            if b as f32 != self.rope_base { bail!("rope.freq_base_swa {b} != rope.freq_base {} (one RoPE base per model in this build)", self.rope_base); }
+        }
+        for (l, &w) in self.layers.iter_mut().zip(&swa) { l.window = w.then_some(window); l.rope = w; }
+        let logit_scale = g.get_f(&k("logit_scale")).with_context(|| format!("missing {}", k("logit_scale")))? as f32;
+        let softcap = g.get_f(&k("final_logit_softcapping")).map(|v| v as f32).filter(|&v| v != 0.0);
+        if self.head_dim != self.head_dim_v { bail!("head dim of K {} != head dim of V {}", self.head_dim, self.head_dim_v); }
+        if self.rope_factors.is_some() { bail!("rope_freqs.weight: not used by muse-glimmer"); }
+        self.tied = false;
+        self.variant = Variant::Muse(MuseHp { logit_scale, softcap, post_norm_eps: MUSE_POST_NORM_EPS });
+        Ok(self)
+    }
+
+    /// the muse-glimmer options (None for llama)
+    pub fn muse_hp(&self) -> Option<&MuseHp> { match &self.variant { Variant::Muse(m) => Some(m), Variant::Llama => None } }
+
     /// the KV heads of all layers when they are the same (None: per-layer counts)
     pub fn n_head_kv(&self) -> Option<usize> {
         let n = self.layers[0].n_head_kv;
@@ -104,10 +177,12 @@ impl Hp {
     }
 
     /// Expected tensors in plan order: (name, dims as stored in the GGUF, role). Roles: "norm" (F32 vector), "mat"
-    /// (a matrix of a GEMV), "rope" (F32 factors).
+    /// (a matrix of a GEMV), "rope" (F32 factors). Per layer in the order of the forward pass; muse-glimmer adds the
+    /// QK-norm weights and the attention gate after V, the post-attention norm after O and the post-FFN norm after down.
     pub fn expected(&self) -> Vec<(String, Vec<u64>, &'static str)> {
         let (e, ff, v) = (self.n_embd as u64, self.n_ff as u64, self.n_vocab as u64);
         let (q, vd) = ((self.n_head * self.head_dim) as u64, (self.n_head * self.head_dim_v) as u64);
+        let muse = self.muse_hp().is_some();
         let mut out = vec![];
         for (i, l) in self.layers.iter().enumerate() {
             let (kd, vkd) = ((l.n_head_kv * self.head_dim) as u64, (l.n_head_kv * self.head_dim_v) as u64);
@@ -116,11 +191,18 @@ impl Hp {
             add("attn_q", &[e, q], "mat");
             add("attn_k", &[e, kd], "mat");
             add("attn_v", &[e, vkd], "mat");
+            if muse {
+                add("attn_q_norm", &[self.head_dim as u64], "norm");
+                add("attn_k_norm", &[self.head_dim as u64], "norm");
+                add("attn_gate", &[e, q], "mat");
+            }
             add("attn_output", &[vd, e], "mat");
+            if muse { add("post_attention_norm", &[e], "norm"); }
             add("ffn_norm", &[e], "norm");
             add("ffn_gate", &[e, ff], "mat");
             add("ffn_up", &[e, ff], "mat");
             add("ffn_down", &[ff, e], "mat");
+            if muse { add("post_ffw_norm", &[e], "norm"); }
         }
         out.push(("output_norm.weight".into(), vec![e], "norm"));
         if !self.tied { out.push(("output.weight".into(), vec![e, v], "mat")); }
@@ -138,7 +220,7 @@ impl Hp {
             match g.tensor(n) {
                 Err(_) => bad.push(format!("missing {n}")),
                 Ok(t) => {
-                    if &t.dims != d { bad.push(format!("{n}: shape {:?}, expected {d:?}", t.dims)); }
+                    if dims(&t.dims) != d.as_slice() { bad.push(format!("{n}: shape {:?}, expected {d:?}", dims(&t.dims))); }
                     let ok = match *role { "mat" => QUANT_TYPES.contains(&t.qtype), _ => t.qtype == QType::F32 };
                     if !ok { bad.push(format!("{n}: type {:?} not supported for a {role} tensor", t.qtype)); }
                 }

@@ -1,4 +1,5 @@
-//! Dense decoder family (docs/REFACTOR_PLAN.md section 10): GGUF arch `llama` (validation model Llama-3.2-1B-Instruct).
+//! Dense decoder family (docs/REFACTOR_PLAN.md section 10): GGUF arch `llama` (validation model Llama-3.2-1B-Instruct) and,
+//! as a second registry entry, `muse-glimmer` (section 11; stage 1: hyper-parameters, tensor map, weight plan).
 //! Stage 1 (no GPU): hyper-parameters and tensor map (hparams), the pure weight plan (weights), the Llama 3 chat format
 //! (chat) and the commands `dense-check` and `dense-chat` (cmd). Stage 2: the kernels of kernels/models/dense (kernels), the
 //! model on the GPU and its forward pass (model), `dense-forward`, `generate`, `decode-bench` (cmd). The server glue (stage 3) is serve.rs.
@@ -25,6 +26,19 @@ pub static ENTRY: ModelEntry = ModelEntry {
     ],
     serve: serve::serve_entry,
 };
+/// The registry entry of Muse-Glimmer (arch `muse-glimmer`): the same family module, the graph options in
+/// `hparams::Variant::Muse`. Stage 1 (no GPU): `dense-check` only; the forward pass and `xtx serve` come in stage 2
+/// (docs/REFACTOR_PLAN.md section 11).
+pub static MUSE_ENTRY: ModelEntry = ModelEntry {
+    arch: "muse-glimmer",
+    family: "dense",
+    usage: MUSE_USAGE,
+    commands: &[
+        ("dense-check", |a| cmd::check(a, crate::positional(a).get(2).copied().unwrap_or(""))),
+    ],
+    serve: |_, _| anyhow::bail!("muse-glimmer: xtx serve is not written yet (docs/REFACTOR_PLAN.md section 11)"),
+};
+const MUSE_USAGE: &str = "  xtx dense-check <muse-glimmer gguf> [--layout]   (muse-glimmer: hparams, tensor map, weight plan)";
 const USAGE: &str = "  xtx dense-check <gguf> [--layout]                 (dense / llama: hparams, tensor map, weight plan; --layout prints the layout lines)
   xtx dense-chat <gguf> (--body B.json | --cases F.json)   (Llama 3 chat format: prompt tokens of a request body; per body of a list: text, tokens)
   xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]

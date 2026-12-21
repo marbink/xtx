@@ -193,6 +193,7 @@ pub fn kv_check(a: &[String]) -> Result<()> {
 impl DenseModel {
     /// the model shape checks of the forward pass (stage 2: what the kernels support)
     pub fn supported(g: &Gguf, hp: &Hp) -> Result<()> {
+        if hp.muse_hp().is_some() { bail!("{}: the forward pass is not written yet (docs/REFACTOR_PLAN.md section 11)", hp.arch); }
         let bad = hp.check(g);
         if !bad.is_empty() { bail!("tensor map: {}", bad.join("; ")); }
         let Some(nkv) = hp.n_head_kv() else { bail!("per-layer KV head counts are not supported yet") };

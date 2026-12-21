@@ -1,5 +1,5 @@
-//! Commands of the dense family (no GPU): `dense-check` (hyper-parameters, tensor map, weight plan) and `dense-chat` (the
-//! Llama 3 chat format: prompt text and tokens of request bodies).
+//! Commands of the dense family (no GPU): `dense-check` (hyper-parameters, tensor map, weight plan; llama and
+//! muse-glimmer) and `dense-chat` (the chat format: prompt text and tokens of request bodies).
 use super::hparams::Hp;
 use super::weights::{layout_hash, plan};
 use crate::core::gguf::Gguf;
@@ -18,6 +18,12 @@ pub fn check(a: &[String], path: &str) -> Result<()> {
     println!("  attention: {} heads / {} KV heads, head dim {} (V {}), rope {} dims base {} (angle step {:.6}) factors {}, eps {:e}, LM head {}",
              hp.n_head, kv, hp.head_dim, hp.head_dim_v, hp.n_rot, hp.rope_base, theta_scale(hp.rope_base, hp.n_rot), hp.rope_kind(), hp.eps,
              if hp.tied { "tied (token_embd)" } else { "output.weight" });
+    if let Some(m) = hp.muse_hp() {
+        let global: Vec<usize> = hp.layers.iter().enumerate().filter(|(_, l)| l.window.is_none()).map(|(i, _)| i).collect();
+        let w = hp.layers.iter().find_map(|l| l.window).unwrap_or(0);
+        println!("  muse-glimmer: window {w} with RoPE on {windows} layers, {} global layers without RoPE {global:?}; embedding RMSNorm, QK-norm, attention gate, post norms (eps {:e}); logit scale {}, soft cap {:?}",
+                 global.len(), m.post_norm_eps, m.logit_scale, m.softcap);
+    }
     let bad = hp.check(&g);
     println!("tensor map: {} expected, {} present, {} problems", hp.expected().len(), g.tensors.len(), bad.len());
     for b in &bad { println!("  {b}"); }
