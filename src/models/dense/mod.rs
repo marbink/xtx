@@ -8,6 +8,7 @@ pub mod cmd;
 pub mod hparams;
 pub mod kernels;
 pub mod model;
+pub mod muse_chat;
 pub mod serve;
 pub mod weights;
 
@@ -27,7 +28,7 @@ pub static ENTRY: ModelEntry = ModelEntry {
     serve: serve::serve_entry,
 };
 /// The registry entry of Muse-Glimmer (arch `muse-glimmer`): the same family module, the graph options in
-/// `hparams::Variant::Muse`. Stage 1 (no GPU): `dense-check` only; the forward pass and `xtx serve` come in stage 2
+/// `hparams::Variant::Muse`. Stage 1 (no GPU): `dense-check` and `dense-chat` (models/dense/muse_chat.rs); the forward pass and `xtx serve` come in stage 2
 /// (docs/REFACTOR_PLAN.md section 11).
 pub static MUSE_ENTRY: ModelEntry = ModelEntry {
     arch: "muse-glimmer",
@@ -35,10 +36,12 @@ pub static MUSE_ENTRY: ModelEntry = ModelEntry {
     usage: MUSE_USAGE,
     commands: &[
         ("dense-check", |a| cmd::check(a, crate::positional(a).get(2).copied().unwrap_or(""))),
+        ("dense-chat", |a| cmd::chat(a, crate::positional(a).get(2).copied().unwrap_or(""))),
     ],
     serve: |_, _| anyhow::bail!("muse-glimmer: xtx serve is not written yet (docs/REFACTOR_PLAN.md section 11)"),
 };
-const MUSE_USAGE: &str = "  xtx dense-check <muse-glimmer gguf> [--layout]   (muse-glimmer: hparams, tensor map, weight plan)";
+const MUSE_USAGE: &str = "  xtx dense-check <muse-glimmer gguf> [--layout]   (muse-glimmer: hparams, tensor map, weight plan)
+  xtx dense-chat <muse-glimmer gguf> (--body B.json | --cases F.json)   (Muse-Glimmer chat format: prompt text and tokens)";
 const USAGE: &str = "  xtx dense-check <gguf> [--layout]                 (dense / llama: hparams, tensor map, weight plan; --layout prints the layout lines)
   xtx dense-chat <gguf> (--body B.json | --cases F.json)   (Llama 3 chat format: prompt tokens of a request body; per body of a list: text, tokens)
   xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--layout-out FILE]

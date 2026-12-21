@@ -147,9 +147,13 @@ fn template(msgs: &[Value], tools: Option<&Vec<Value>>, in_user: bool, date: &st
 }
 
 /// today in local time as "%d %b %Y" in the C locale (llama.cpp's strftime_now: std::localtime + std::put_time)
-pub fn today() -> String {
-    // a fixed date for tests (the server and `generate --chat` render the same prompt)
+pub fn today() -> String { today_fmt("%d %b %Y") }
+
+/// today in local time in a strftime format (C locale). XTX_CHAT_DATE, when set, is returned as is (a fixed date for
+/// tests: the server and `generate --chat` render the same prompt; give it in the format of the model's template)
+pub fn today_fmt(fmt: &str) -> String {
     if let Ok(d) = std::env::var("XTX_CHAT_DATE") { if !d.is_empty() { return d; } }
+    let fmt = std::ffi::CString::new(fmt).unwrap_or_default();
     extern "C" {
         fn time(t: *mut i64) -> i64;
         fn localtime_r(t: *const i64, tm: *mut u8) -> *mut u8;
@@ -160,7 +164,7 @@ pub fn today() -> String {
     unsafe {
         let t = time(std::ptr::null_mut());
         if localtime_r(&t, tm.as_mut_ptr() as *mut u8).is_null() { return "26 Jul 2024".into(); }
-        let n = strftime(buf.as_mut_ptr(), buf.len(), b"%d %b %Y\0".as_ptr(), tm.as_ptr() as *const u8);
+        let n = strftime(buf.as_mut_ptr(), buf.len(), fmt.as_ptr() as *const u8, tm.as_ptr() as *const u8);
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 }

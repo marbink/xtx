@@ -39,17 +39,23 @@ pub fn check(a: &[String], path: &str) -> Result<()> {
 /// --cases (a JSON array of bodies): one JSON line per body {prompt, generation_prompt, prompt_tokens, prefill} or {error}
 pub fn chat(a: &[String], path: &str) -> Result<()> {
     use crate::core::chat::ChatFormat;
-    use super::chat::{render, today, LlamaChat};
     if path.is_empty() { bail!("usage: xtx dense-chat <gguf> (--body B.json | --cases F.json)"); }
-    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&Gguf::open(path)?)?;
+    let g = Gguf::open(path)?;
+    let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g)?;
+    // the chat format of the architecture: Llama 3 or Muse-Glimmer
+    let muse = g.get_s("general.architecture") == Some("muse-glimmer");
+    let (fmt, render, day): (&dyn ChatFormat, fn(&serde_json::Value, &str) -> Result<super::chat::Rendered>, String) = if muse {
+        (&super::muse_chat::MuseChat, super::muse_chat::render, super::chat::today_fmt("%Y-%m-%d"))
+    } else {
+        (&super::chat::LlamaChat, super::chat::render, super::chat::today())
+    };
     let read = |f: &str| -> Result<serde_json::Value> { Ok(serde_json::from_str(&std::fs::read_to_string(f)?)?) };
     match (opt(a, "--body"), opt(a, "--cases")) {
         (Some(f), _) => {
-            let (cs, _) = LlamaChat.chat_setup(&tk, &read(f)?)?;
+            let (cs, _) = fmt.chat_setup(&tk, &read(f)?)?;
             println!("{}", cs.prompt.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
         }
         (None, Some(f)) => {
-            let day = today();
             for b in read(f)?.as_array().map(|v| v.to_vec()).unwrap_or_default() {
                 let line = match render(&b, &day) {
                     Ok(r) => serde_json::json!({"prompt": r.prompt, "generation_prompt": r.gen_prompt, "prompt_tokens": tk.encode_prompt(&r.prompt),
