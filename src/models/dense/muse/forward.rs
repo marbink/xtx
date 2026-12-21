@@ -86,7 +86,7 @@ impl DenseModel {
         }
     }
 
-    /// One Muse-Glimmer decode step (docs/REFACTOR_PLAN.md 11.3, the order of llama.cpp src/models/muse-glimmer.cpp):
+    /// One Muse-Glimmer decode step (docs/models/muse-glimmer.md 11.3, the order of llama.cpp src/models/muse-glimmer.cpp):
     /// embedding and its RMSNorm (no weight); per layer: attn_norm, Q / K / V (one GEMV when the three matrices are one in
     /// memory) and the gate projection, QK-norm per head (Q and K in one launch),
     /// RoPE on the window layers only (n_rot 0 on a global layer: K and V are only stored), the attention (window or

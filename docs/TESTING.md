@@ -75,14 +75,11 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 | Area | File | Reference |
 |---|---|---|
 | GGUF read, all value types, alignment, bad files, split files, PLE shard | `gguf_t.rs` | files written by the test |
-| Model description (hyperparameters, expected tensor map, PLE rows) | `gguf_t.rs` | `tests/ref/qwen4_model.json` |
 | Dequantization reference for 14 quant types (Q5_K since C10) | `quant_t.rs`, `qref.rs` | gguf-py output in `tests/ref/quant_fixtures.json` |
 | Tokenizer (synthetic vocabulary, real vocabulary) | `tok_t.rs` | llama.cpp token ids in `tests/ref/tokenizer_cases.json` |
-| Chat template (22 requests, 3 errors) | `chat_t.rs` | llama.cpp output in `tests/ref/chat4_cases.json` |
 | Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS (`tok_t.rs`); real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `llama32/mod.rs` | llama.cpp token ids in `tests/ref/llama32/tokenizer_cases.json` |
 | Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash; the engine layout (the weight addresses of the forward pass, made with fake addresses) is equal to the plan | `llama32/mod.rs`, `dense/mod.rs` | `tests/ref/llama32/model.json` |
 | Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `llama32/chat_t.rs` | llama.cpp output in `tests/ref/llama32/chat_cases.json` |
-| Muse-Glimmer: tokenizer (`inkling2`, 59 texts), chat format (33 bodies; tools refused), prompt token ids, the content text of `xtx serve` (control tokens not rendered, as llama.cpp); model description, window pattern, KV slots and memory need, engine layout (hash `8edfff4c9406fbb6`) | `tok_t.rs` (`inkling2` rules), `muse/mod.rs`, `muse/chat_t.rs` | `tests/ref/muse/tokenizer_cases.json`, `tests/ref/muse/chat_cases.json`, `tests/ref/muse/model.json` |
 | RoPE llama3 frequency factors | `rope_t.rs`, `llama32/mod.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
 | KV cache byte sizes with a head-dim parameter | `kvfmt_t.rs` | the old formulas (head dim 256) |
 | N-gram and suffix drafter | `ngram_t.rs` | brute-force search |
@@ -96,8 +93,6 @@ If a test fails:
   `tools/gen_text_fixtures.py`.
 - `llama32_model_description`: the Llama 3.2 model description changed. If the change is correct, run
   `XTX_REGEN_REF=1 cargo test llama32_model_description` with the model and examine the diff of `tests/ref/llama32/model.json`.
-- `model_description_*`: the model description changed. If the change is correct, run
-  `XTX_REGEN_REF=1 cargo test model_description_fixture` with the model and examine the diff of `tests/ref/qwen4_model.json`.
 - Server shape tests: a client can stop working. Examine the JSON field that the message names.
 
 ## Tier 1: GPU kernel tests
@@ -116,22 +111,13 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX; dense tests
 | (same test) | f32-activation GEMV (F32, F16, BF16) | 3e-7 | 2.2e-8 |
 | `gpu_gemm_matches_cpu_reference` | WMMA GEMM, 11 types (Q5_K: 1.1e-6), BM 64 / 128 / 256, f16 epilogue, SwiGLU epilogue, grouped MoE tiles | 1e-5 relative, 1 to 2 f16 ulp | 1.3e-6 |
 | `gpu_argmax_rows_ties_and_infinities` | argmax over 248320 values | exact (lowest index wins) | exact |
-| `gpu_moe_route_top8` | MoE router top-8 and weights | exact ids | exact |
-| `gpu_qsa_topk_select` | QSA indexer top-k selection, decode and batched | exact rule | exact |
-| `gpu_attn_prep_norm_rope_kv_store` | Q/K RMSNorm, partial RoPE (64 of 256), KV store f16 and q8_0 | f16 storage rounding | 4.9e-4 |
-| `gpu_gdn_scan_matches_recurrence` | GDN scan, sequential and chunked | 2e-6 / 5e-3 | 1.4e-7 / 5.5e-4 |
 | `gpu_dense_embed_q8_0` | dense: embedding of Q8_0 rows (an id out of range gives a row of zeros) | bit-exact | bit-exact |
 | `gpu_dense_rmsnorm` | dense: RMSNorm, also in place | 2e-6 relative | 1.3e-7 |
 | `gpu_dense_rope_kv_store` | dense: RoPE "norm" with the llama3 frequency factors on Q and K, the K and V store (f16, ring slot), head dim 64 and 128 | 1e-3 (Q), 3e-3 (K, f16) relative to the pair | 1.0e-4, 3.7e-4 |
 | `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 2e-6 relative, bit-exact | 1.6e-7, bit-exact |
 | `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 6e-6 relative to the mean of p \|V\| | 5.9e-7 |
 | `gpu_dense_rmsnorm_h` | dense: RMSNorm with an f16 output (input of the prefill GEMMs) | bit-exact against f16 of `dn_rmsnorm` | bit-exact |
-| `gpu_dense_rmsnorm_heads` | dense: QK-norm of the batched prefill (`dn_rmsnorm_heads`, Q and K heads of a fused QKV row with a stride) | bit-exact against `dn_rmsnorm` per head row; V and padding unchanged | bit-exact |
 | `gpu_dense_attn_prefill` | dense: causal prefill attention of T tokens and merge with f16 output, head dim 64 / group 4 and 128 / group 16, start positions 0 to 300, 1 to 3 splits | 6e-4 relative (one f16 rounding is at most 4.9e-4) | 4.8e-4 |
-| `gpu_dense_rope_nope` | dense (Muse): a layer without RoPE (`n_rot` 0): Q unchanged, K and V stored as f16 at the ring slot, the same at every position, no other slot written | bit-exact | bit-exact (2.3 run) |
-| `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | bit-exact |
-| `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | 1.7e-7, bit-exact |
-| `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding; denominator at least 2^-14, the smallest normal f16) | 5.8e-4 |
 
 The dense tests (`src/testsuite/dense/gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
 caches with the sentinel and check that a launch writes only its own slots. Run them alone with
@@ -157,7 +143,8 @@ The gate runs `xtx generate` on the 21 prompts in `tools/m4_prompts/*.txt` and `
 - Run B: the default path (`--mtp 2`, n-gram drafts).
 
 Both runs must give the same text. The hash of the text (md5 of all "generated text" lines, first 8 characters) must
-agree with `tools/ref/ident_gate.ref`. The reference hash is `8567fea1` (build e6f3dfb, default KV cache f16 K and q8_0 V).
+agree with `tools/ref/ident_gate.ref`. The tools use the first model (Qwen4) without `--profile`. The reference values of each model are in its model file
+(`docs/models/`).
 
 Options: `--quick` (run A only), `--logs A.txt [B.txt]` (examine old logs, no GPU), `--update` (write a new reference),
 `-- ENV=VAL` (test a switch).
@@ -204,18 +191,12 @@ MTP2 in `decode-bench` drafts on its own generated text. When the numerics chang
 acceptance and the MTP2 tokens/s change too. `decode-bench` uses no n-gram drafts, so each round has 2 drafts: the time per
 round (`mtp2_ms_round`) does not depend on the text. Use it to compare two builds with different numerics.
 
-Reference values (2026-12-15, same command): warm prefill 7112 / 6685 / 6234 tokens/s, plain decode 170 / 176 / 164.5
-tokens/s, MTP2 268 / 367 / 259 tokens/s, cold prefill 4339 / 6272 / 6155 tokens/s. If your values are more than 5 %
-different, examine the GPU clock and other GPU load before you trust them.
-
 `kl_gate.sh` compares the logits of the last 64 positions of a 4096-token and a 34816-token prompt:
 
 - `capture` writes the reference of the current build: the full logits in `out/kl_ref/` (local, not in git) and a short
   summary in `tools/ref/kl_ref.json` (top-1 tokens, NLL, and the KL of the default path against `XTX_Q4_F16EPI=0`).
 - `check` fails if the KL against the local reference is more than 0.002, if fewer than 98 % of the top-1 tokens agree,
   or if the NLL is more than 0.01 worse. A build with identical numerics gives KL 0.
-- Known value: the f16 epilogue (`XTX_Q4_F16EPI=7`, the default) costs a KL of 0.004 to 0.008 against the exact path
-  (0.0104 at 100k tokens).
 
 If the performance gate fails: run it again one time. If it fails again, run `tools/trace_gate.sh check` and
 `tools/kernel_resources.py check` to find the changed kernels, and compare the profiles (Tier 4) of the old and the new
@@ -249,188 +230,9 @@ to find the kernel.
 
 ## MTP suite
 
-Commands: `tools/mtp_gate.sh` (one build), `tools/mtp_compare.py A_DIR B_DIR` (two builds), `tools/mtp_server_check.sh`
-(server identity, also a mode of `mtp_gate.sh`). `tools/test_all.sh --mtp [--mtp-ref DIR]` runs them in sequence.
-Needs the full GPU.
-
-The suite answers one question: does a change cause an MTP problem? It finds three types of problem:
-
-- A verify row of the speculative path is not equal to a plain decode step. This is always an error.
-- The drafts are accepted less often. Then the decode is slower, but the output does not change.
-- A round takes more time.
-
-### Prompts
-
-The prompts are in `tools/mtp_prompts/prompts.jsonl`. Each line is one JSON object with the fields `id` and `cat`, and
-one of these fields:
-
-- `file`: a prompt file of the identity gate. `xtx generate --auto-chat` renders it from its name, as Tier 2 does.
-- `raw`: raw text. The model continues it. The suite does not apply a chat template.
-- `messages`: an OpenAI chat request body (`messages`, optional `tools` and `chat_template_kwargs`). `xtx chat4`
-  renders it with the full Qwen4 template. The server uses the same renderer.
-
-A text can contain `{{doc:SEED:WORDS}}`. The tool replaces it with a synthetic text of WORDS words
-(`synth_doc` in `tools/mtp_prompts.py`). Do not put private data in the prompts.
-
-| Category | Prompts | Content |
-|---|---|---|
-| gate | 21 | the prompts of Tier 2, so the results stay comparable with the identity gate |
-| prose | 4 | story, description, essay, raw continuation |
-| chat | 4 | questions and answers, one with reasoning on |
-| code | 6 | Rust, Python and shell: instructions and raw code continuation |
-| structured | 4 | JSON with a schema in the prompt, JSON array, YAML, Markdown table |
-| tools | 5 | OpenAI tools: one call, parallel calls, a tool result in the history, reasoning on, nested arguments |
-| math | 4 | two with reasoning on, two with reasoning off |
-| multilingual | 6 | Italian, German, Japanese |
-| translation | 4 | English to Italian, German, Japanese; Italian to English |
-| copy | 4 | copy, rewrite, spelling correction and reformat of a given text (high n-gram reuse) |
-| summary | 4 | summaries of synthetic texts of 1000 to 1500 words |
-| repetitive | 4 | counting, a repeated word, a multiplication table, the alphabet |
-| multiturn | 4 | conversations with earlier assistant turns |
-
-The long-context windows use one synthetic chronicle (`synth_doc`, about 200k tokens). Each window is a chat turn with
-the start of the chronicle and one question at the end. There are 4 windows near 4k tokens (2.5k to 4k), 4 windows
-near 35k tokens and 3 windows near 130k tokens. The corpus mode uses the same text without a question (131584 tokens).
-
-### Modes of `tools/mtp_gate.sh`
-
-| Mode | What it does |
-|---|---|
-| check | `XTX_CHECK=1 generate --mtp 3 --mtp-force`, N + 16 tokens per prompt. Each verify row must be equal to a plain decode step ("X compared, 0 differing"). The plain greedy ids of this run are the fixed text of the teacher-forced mode. |
-| gen | `generate`, N tokens per prompt (default 192), in 4 configurations (see below). The tool records drafted and accepted drafts, rounds, tokens per round, ms per round, decode speed and the n-gram share. |
-| long | check and the configurations m2, m3a and a3 on the long-context windows, 256 tokens per window |
-| tf | teacher-forced (`xtx spec-tf`): this build gets the token sequences of the check run of a different build (`--tf-ref DIR`). The n-gram drafts are off. |
-| corpus | teacher-forced on the long synthetic text: 4 windows of 256 tokens per depth, the last window ends at 4096, 34816 and 130000 tokens |
-| server | `tools/mtp_server_check.sh` (see below) |
-
-| Configuration | Flags | Purpose |
-|---|---|---|
-| g2 | `--mtp 2` | the default path (MTP and gated n-gram drafts), as run B of Tier 2 |
-| m2 | `--mtp 2`, `XTX_Q4_NGRAM=0` | the MTP head only, 2 drafts in each round: the clean measure of the round time |
-| a3 | `--mtp 3 --mtp-adaptive on` | the nearest `generate` setting to the server (`--spec-type draft-mtp --spec-draft-n-max 3 --mtp-adaptive on`) |
-| m3a | `--mtp 3 --mtp-adaptive on`, `XTX_Q4_NGRAM=0` | the adaptive draft count with the MTP head only |
-
-All runs use `-ctk f16 -ctv q8_0`, `--ub 2048`, `--budget-mb 23500`, `--ple on` and `--ignore-eos`. The short prompts
-use `--ctx 8192`, the long windows use `--ctx 133120`. Each prompt list starts with a warmup prompt. The tools do not
-use its numbers.
-
-Differences between `generate` and the server: `generate` does not apply the tool-call grammar, and it does not change
-the draft count inside a tool call (`XTX_Q4_TCDEPTH`). The teacher-forced runs set `XTX_Q4_TCDEPTH=0` for the same
-reason. The server mode tests the real server path.
-
-### Why the teacher-forced mode is necessary
-
-When a change modifies the numerics on purpose, the greedy text changes. Then the acceptance of the generated text
-changes because the text changes, not only because the drafter changes. Example: at 130k tokens one text gave 84.4 % for
-one build and 64.0 % for the other build, but the two texts were different.
-
-The teacher-forced mode removes this effect. For a build that decodes its own greedy text, the teacher-forced counters
-are equal to the generated counters. Thus the comparison is:
-
-- build A: the generated counters of A on the text of A (`gen_m2`, `gen_m3a`, `long_m2`, `long_m3a`);
-- build B: `xtx spec-tf` of B on the same text (the prompt ids and the plain greedy ids of the check run of A).
-
-The tf mode also runs B on its own text for 12 prompts (`--tf-self`). There the teacher-forced counters must be equal to
-the generated counters. If they are not equal, `mtp_compare.py` gives a warning: then the method is not exact for this
-build.
-
-`xtx spec-tf` is in the builds from commit 48078c4 (2026-12-14) on. The reference build (c844031) does not have it. For that
-build, use the order above: run the reference build without the tf mode, then run the new build with `--tf-ref`.
-
-### Server check
-
-`tools/mtp_server_check.sh` starts `xtx serve` in the development container on port 8091 (never 8080), on 127.0.0.1
-only. It uses `-c 16384` and `--kv-pool-tokens 49152` for `-np 3`, so it needs approximately 18 GB of VRAM. It sends all
-prompts at temperature 0, with `max_tokens` 96:
-
-| Server | Passes |
-|---|---|
-| off1: `--spec-type none`, `-np 1` | sequential (the reference outputs) |
-| on1: `--spec-type draft-mtp --spec-draft-n-max 3 --mtp-adaptive on`, `-np 1` | sequential, 3 concurrent |
-| off3: `--spec-type none`, `-np 3` | sequential, 3 concurrent |
-| on3: draft-mtp, `-np 3` | sequential, 3 concurrent |
-
-Options for the launch trace (`tools/trace_gate.sh --runs server` uses them):
-
-- `--servers LIST`: start only these servers (for example `"off1 on1"`). Without `off1`, the tool does not compare the
-  outputs.
-- `--trace`: each server writes a launch trace to `OUT/<server>.trace.txt` (OUT must be in the tree). Only the sequential
-  passes run, because the order of concurrent requests depends on the timing. Before the tool stops a server, it waits
-  until the trace file does not grow for 3 s (the engine can save the prompt cache after the last response).
-
-All passes must give the outputs of off1: content, reasoning and tool calls. A build that serves only one slot skips
-`-np 3` and the tool writes a note. The prompt cache is on, so the later passes also test the cache restore with
-speculative decoding.
-
-### How to compare two builds
-
-1. Stop the service that holds the GPU.
-2. Run the reference build: `tools/mtp_gate.sh --tree REF_TREE --out REF_TREE/out/mtp/ref`.
-3. Run the new build: `tools/mtp_gate.sh --out out/mtp/new --tf-ref REF_TREE/out/mtp/ref`.
-4. Compare: `python3 tools/mtp_compare.py REF_TREE/out/mtp/ref out/mtp/new`.
-5. Start the service again.
-
-The result directory must be inside the tree, because the container sees only the tree. `--quick` runs only the gate
-prompts with the modes check and gen (configurations g2 and m2). Use `--modes` and `--configs` to select other parts.
-
-`mtp_compare.py` pairs the prompts of the two builds. It shows the acceptance, the tokens per round and the ms per round
-for each category and for all prompts. The confidence interval (CI) is a 95 % bootstrap interval of the paired
-difference: the tool takes random samples of the prompts with replacement and calculates the ratio of the sums for
-both builds on the same sample.
-
-| Rule | Result |
-|---|---|
-| A verify row differs from a plain decode step (A or B) | FAIL |
-| A speculative output differs from the plain greedy output of the same build | FAIL |
-| The server check of A or B finds a different output | FAIL |
-| Teacher-forced tokens per round, all short prompts: the CI is fully below -3 % | FAIL |
-| Teacher-forced tokens per round: the point value is below -1.5 % (all short prompts, or one long-context depth) | WARN |
-| Teacher-forced tokens per round in one category: the CI is fully below -3 % | WARN |
-| ms per round of configuration m2 is more than 3 % worse and the CI does not include 0 | FAIL |
-| ms per round of configuration m2 is more than 1.5 % worse | WARN |
-| The teacher-forced self check is not exact | WARN |
-
-The options `--tf-fail`, `--tf-warn`, `--ms-fail` and `--ms-warn` change the limits. The acceptance and the tokens per
-round of the generated mode are only information, because the texts can be different.
-
-Why these limits:
-
-- The teacher-forced counters are deterministic. Two runs of one build give the same values. Thus the CI shows only the
-  differences between the prompts. A known numerics change (the f16 epilogue, KL 0.004 to 0.008) changed the
-  teacher-forced tokens per round by -0.3 % to -0.4 % at 4k and 130k tokens. A limit of -3 % is approximately 10 times
-  this effect.
-- ms per round: two runs of one build on the gate prompts differed by 0.4 % (all prompts) and by approximately 1 % for
-  one prompt, after the first two prompts. The first prompt of a process includes the graph capture. Thus each list
-  starts with a warmup prompt. Measure the noise again on your computer before you make the limits smaller.
-
-### Time
-
-| Part | Time (approximately) |
-|---|---|
-| render (CPU, first run only) | 10 s |
-| check, 74 prompts | 4 min |
-| gen, 4 configurations | 5 min |
-| long, 4 runs of 11 windows | 10 min |
-| tf, 74 prompts + 11 windows + 12 self prompts (one process each) | 20 to 30 min |
-| corpus | 3 min |
-| server | 8 min |
-| reference build (no tf, no corpus) | 27 min |
-| new build with `--tf-ref` | 55 min |
-| `--quick` | 4 min |
-
-Each `spec-tf` process loads the model again. This load time controls the time of the tf mode. The values are
-estimates: measure them on the first run.
-
-### If the suite fails
-
-- "verify rows differ": the speculative path does not agree with plain decode. Run Tier 2 and `xtx q4-sample-test`.
-- "speculative output differs from the plain greedy output": the same error, seen in the generated text.
-- "SERVER CHECK FAIL": the server output changes with speculative decoding, with the slot count or with concurrent
-  requests. The tool shows the first different character for each prompt. Examine the batched MTP path and the prompt
-  cache.
-- Teacher-forced tokens per round FAIL: the drafter (MTP head, draft head, n-gram drafter) or the hidden state that it
-  uses changed. Examine the categories: a problem in one category (for example tools) points to a special path.
-- ms per round FAIL: compare the profiles (Tier 4) of the two builds.
+The MTP suite tests the speculative decoding of Qwen4 (`tools/test_all.sh --mtp`). Its prompts, modes, limits and
+time are in the Qwen4 model file.
+[docs/models/qwen4.md](models/qwen4.md), section "MTP suite". <!-- @model qwen4 -->
 
 ## Refactor safety
 
@@ -791,6 +593,10 @@ code line (comments are not checked) of:
 
 `--enforce` and `--strict` fail on a violation.
 
+Model variables: `tools/model_manifest.py envdoc` (part of `--enforce`) finds the `XTX_*` variables that only the code of a
+model reads (the `src/` paths of its manifest) and checks that each one is in the model file (`docfile` in the manifest).
+A variable that is not documented there is a violation.
+
 ### Model removal check
 
 Command: `tools/model_remove_check.sh <name> [--no-kernels] [--keep]` (no GPU; about 5 minutes).
@@ -799,6 +605,8 @@ The tool makes a detached worktree of HEAD in `out/model_rm/<name>`, deletes the
 says (`tools/model_manifest.py strip`), then:
 
 1. scans the rest for the model names: a code line is FAIL, a source comment is WARN, docs and data are INFO;
+   then checks that no remaining file links to a deleted model file (`docs/models/<name>.md`): a link is FAIL. A line of a
+   shared document that links to the model file must end with `<!-- @model <name> -->`, so that the removal deletes it;
 2. in the dev container without the GPU: `cargo build --release` (0 warnings), `cargo test --release`,
    `kernels/build_kernels.sh` and `tools/kernel_resources.py check --code` against the baseline without the kernels of the
    deleted code objects;
@@ -863,13 +671,7 @@ The gate tools have values for the first model built in. A second model gives it
 | `kl_gate.sh` | `dense-forward`, depths 4096 and 32768, ub 512. `capture` also stores the KL of the decode-step prefill against the batched prefill at 4096 |
 | `perf_gate.sh` | decode-bench at depths 4096 and 32768: 4 runs in one process (run 1 cold, runs 2 to 4 warm), 128 tokens. There is no MTP2 metric, so the MTP2 identity check is not done |
 
-The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS) has the same runs as `llama32`, with these differences: vocabulary
-202048, about 16 GiB of free VRAM, token ids `out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed
-date `2024-07-26`, the references in `tools/ref/muse/` and the local KL references in `out/kl_ref_muse/`.
-The reference values (build `99ef575`): identity hash `09be1408`; KL of the decode-step prefill against the batched
-prefill at 4096 is 0.00155 (top-1 100 %); prefill warm 729 tok/s at 4096 and 321 tok/s at 32768, decode 35.6 and
-22.9 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
-baseline (3 rounds).
+Each other model gives its profile values in its model file (`docs/models/<model>.md`).
 
 ## Reference files
 
@@ -877,21 +679,12 @@ baseline (3 rounds).
 |---|---|---|
 | `tests/ref/quant_fixtures.json` | `tools/gen_quant_fixtures.py` | random blocks and gguf-py dequantization |
 | `tests/ref/tokenizer_cases.json`, `tests/ref/chat4_cases.json` | `tools/gen_text_fixtures.py` | llama.cpp output |
-| `tests/ref/qwen4_model.json` | `XTX_REGEN_REF=1 cargo test model_description_fixture` | model description |
 | `tests/ref/llama32/tokenizer_cases.json`, `tests/ref/llama32/chat_cases.json` | `tools/llama32/gen_fixtures.py` | llama.cpp upstream output for the dense validation model (CPU, vocabulary only) |
 | `tests/ref/llama32/model.json` | `XTX_REGEN_REF=1 cargo test llama32_model_description` | dense model description (hyperparameters, weight plan layout lines and hash) |
-| `tests/ref/muse/tokenizer_cases.json`, `tests/ref/muse/chat_cases.json` | `tools/muse/gen_fixtures.py` | llama.cpp upstream output for Muse-Glimmer-1.5-30B (CPU, vocabulary only): token ids of 59 texts (pre-tokenizer `inkling2`), 33 chat bodies |
-| `tests/ref/muse/model.json` | `XTX_REGEN_REF=1 cargo test muse_model_description` | Muse-Glimmer model description (hyperparameters, window pattern, tensor map problems, weight plan layout lines and hash). The model-gated tests read only the GGUF header (`XTX_MUSE_MODEL`) |
 | `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/llama32/gen_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
 | `tools/ref/llama32/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | `tools/ident_gate.sh --update`, `tools/trace_gate.sh capture`, `tools/kl_gate.sh capture`, `tools/perf_gate.sh --write-baseline`, each with `--profile llama32` | xtx references of the dense validation model (see "Tool profiles"). Local: `out/llama32/ids128k.txt`, `out/kl_ref_llama32/`, `out/trace/llama32-reference-*.txt` |
-| `tools/ref/muse/greedy_ref.json`, `tools/ref/muse/kl_ref.json` | `tools/muse/gen_refs.py` | greedy text (4 prompts, 64 tokens, top-1 / top-2 gaps) and teacher-forced logits summary (273 tokens, last 64 positions) of the reference llama.cpp build on the GPU (`LLAMA_REF_GPU=1`, full offload; llama.cpp and xtx never run at the same time). The full logits are local: `out/muse_ref/kl/` |
-| `tools/ref/muse/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | the gate tools with `--profile muse` | xtx references of Muse-Glimmer (see "Tool profiles"). Local: `out/muse/ids128k.txt`, `out/kl_ref_muse/`, `out/trace/muse-reference-*.txt` |
-| `tools/ref/ident_gate.ref` | `tools/ident_gate.sh --update` | greedy output hashes |
-| `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
-| `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |
-| `tools/ref/prof_baseline.json` | `tools/prof_gate.sh --write-baseline` | GPU time per group |
-| `tools/ref/launch_trace.json` | `tools/trace_gate.sh capture [--runs LIST]` | launch trace summary, one entry per trace run (the full traces are local: `out/trace/reference.txt`, `out/trace/reference-RUN.txt`) |
 | `tools/ref/kernel_resources.json` | `tools/kernel_resources.py write-baseline` | resources and code hash of each kernel (one line per kernel) |
 | `tools/ref/weight_layout.json` | `tools/layout_hash.py write-baseline` | weight-layout hash of each loader configuration, block hashes of `main` |
 | `tools/ref/model_lint.txt` | `tools/model_lint.sh --write-baseline` | model lint counts of each scanned file |
-| `tools/mtp_prompts/prompts.jsonl` | by hand (no generator) | MTP suite prompts |
+
+The reference files of one model (the gate references of a profile, the model fixtures) are in its model file.

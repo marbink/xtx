@@ -1,5 +1,5 @@
 //! `xtx dense-gemv-sweep`: a GEMV config sweep of the core GEMV kernels that only accepts configs with a verified output
-//! (docs/REFACTOR_PLAN.md 11.15, phase B stage 2). The core `bench-gemv` times every config but does not check the
+//! (the Muse-Glimmer model file, section 11.15, phase B stage 2). The core `bench-gemv` times every config but does not check the
 //! output, and its variant 99 / 199 / 299 are load-only probes (gemvraw_*, wrong results). This sweep:
 //!   - takes one shape per argument: a tensor, or tensors joined with "+" (one matrix with the rows of all of them, as
 //!     the fused Q|K|V and gate|up GEMVs of the Muse decode step: same type and row length);

@@ -7,7 +7,8 @@
 #   2. tools/model_manifest.py strip NAME: delete the paths of manifests/NAME.manifest, the marker lines and blocks
 #      ("@model NAME", "@model NAME begin" ... "@model NAME end"), the `lines` patterns, and the manifest;
 #   3. tools/model_manifest.py scan NAME: no line of code may name the model (FAIL); source comments (WARN) and docs or
-#      data files (INFO) are listed for the manual update (the `doc` lines of the manifest);
+#      data files (INFO) are listed for the manual update (the `doc` lines of the manifest); tools/model_manifest.py refs
+#      NAME: no remaining file may link to a deleted model file (docs/models/<name>.md; mark such lines "<!-- @model NAME -->");
 #   4. in the dev container without the GPU: cargo build --release with 0 warnings, cargo test --release (Tier 0),
 #      kernels/build_kernels.sh and tools/kernel_resources.py check --code against the baseline without the kernels of
 #      the code objects that the removal deleted from kernels/build.list (--no-kernels: skip the kernel steps);
@@ -43,6 +44,9 @@ python3 tools/model_manifest.py scan "$NAME" --root "$WT" > "$OUT/$NAME.scan" 2>
 sc=$?; tail -1 "$OUT/$NAME.scan" | tee -a "$LOG"
 grep '^FAIL' "$OUT/$NAME.scan" | head -40 | tee -a "$LOG"
 [ $sc -eq 0 ] && res PASS "scan: no code line names $NAME" || res FAIL "scan: code lines still name $NAME (out/model_rm/$NAME.scan)"
+python3 tools/model_manifest.py refs "$NAME" --root "$WT" > "$OUT/$NAME.refs" 2>&1
+rr=$?; tail -1 "$OUT/$NAME.refs" | tee -a "$LOG"; grep '^FAIL' "$OUT/$NAME.refs" | head -20 | tee -a "$LOG"
+[ $rr -eq 0 ] && res PASS "refs: no link to a deleted model file" || res FAIL "refs: links to the deleted model files remain (out/model_rm/$NAME.refs)"
 
 # the kernel baseline without the code objects that the removal deleted from kernels/build.list
 python3 - "$OUT/build.list.before" "$WT/kernels/build.list" tools/ref/kernel_resources.json "$WT/out_kernel_ref.json" <<'PY' >> "$LOG"

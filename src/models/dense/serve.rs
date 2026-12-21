@@ -8,7 +8,7 @@
 //! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet: the
 //! content is the raw text of all generated messages with the control tokens removed (as llama-server renders tokens
 //! without a chat parser), e.g. ` to=selfREASONING assistant to=userANSWER`; reasoning_content stays empty
-//! (docs/REFACTOR_PLAN.md 11.12).
+//! (the Muse-Glimmer model file, section 11.12).
 use super::model::DenseModel;
 use crate::core::chat::grammar::GVocab;
 use crate::core::chat::ChatFormat;

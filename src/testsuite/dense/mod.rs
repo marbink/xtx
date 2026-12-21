@@ -15,7 +15,7 @@ pub const F32: u32 = 0;
 /// write a synthetic GGUF into d and open it
 pub fn open(w: GgufWriter, d: &TempDir) -> Gguf { w.write(&d.path("m.gguf")); Gguf::open(&d.s("m.gguf")).unwrap() }
 
-/// the KV slots per layer (docs/REFACTOR_PLAN.md 11.7): a window layer keeps a ring of window + ub slots rounded up to
+/// the KV slots per layer (the Muse-Glimmer model file, section 11.7): a window layer keeps a ring of window + ub slots rounded up to
 /// 256 (at most ctx); a global layer, or every layer without the ring, has ctx slots
 #[test]
 fn dense_kv_slots() {

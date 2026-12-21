@@ -2,9 +2,9 @@
 
 Instructions for AI coding agents and for people who work on this repository.
 `xtx` is a single-GPU LLM inference engine (Rust host, HIP kernels) for the AMD RX 7900 XTX (`gfx1100`).
-It runs Qwen4-35B-A3B (`qwen4exp`, GGUF `UD-IQ3_XXS`, the main model) and the dense family: Llama 3 (`llama`, validation
-model Llama-3.2-1B-Instruct Q8_0) and Muse-Glimmer-1.5-30B (`muse-glimmer`, GGUF `UD-IQ3_XXS`). The README describes what
-the engine does. This file describes how to work on it without breaking speed or output.
+It runs Qwen4-35B-A3B (`qwen4exp`) and the dense family: Muse-Glimmer-1.5-30B (`muse-glimmer`) and, as the control
+model until the end of the Muse-Glimmer work, Llama 3 (`llama`, Llama-3.2-1B-Instruct Q8_0). Each model has a model file in
+`docs/models/` with all its details and its environment variables. The README describes what the engine does. This file describes how to work on it without breaking speed or output.
 
 ## Hard rules
 
@@ -34,8 +34,10 @@ The Rust toolchain and `hipcc` live in a dev container. Do not install them on t
 - `./build.sh` builds the kernels (the code objects of `kernels/build.list`, to `kernels/<stem>.hsaco`) and the Rust binary
   (`target/release/xtx`). `kernels/build_kernels.sh` does the kernel part; the Dockerfile calls it too.
 - `./run.sh <command...>` runs a command in the container with the GPU and the models directory (read-only).
-- Models: `XTX_Q4_MODEL` (Qwen4), `XTX_DENSE_MODEL` (Llama 3.2 1B) and `XTX_MUSE_MODEL` (Muse-Glimmer) are the model paths
   inside the container. The model-gated Tier 0 tests use them when the file exists.
+- Model files: the path of each model is an environment variable (`XTX_<MODEL>_MODEL`), listed in its model file
+  (`docs/models/<model>.md`); the Llama control model uses `XTX_DENSE_MODEL` (Llama 3.2 1B). The model-gated Tier 0 tests
+  use them when the file exists.
 - Kernels are loaded from `kernels/` relative to the working directory. A second build tree (for example a git worktree
   under `out/`) needs its own `kernels/`, its own `tools/env.local.sh` and a real copy (not a symlink) of
   `out/q6w/ids128k.txt`. `tools/tree_lib.sh` prepares this.
@@ -46,14 +48,15 @@ The Rust toolchain and `hipcc` live in a dev container. Do not install them on t
 |---|---|
 | `src/core/` | Model-free Rust host: `engine.rs` (model traits, generic `Decoder`, `ModelEntry` and registry lookup), `hip.rs` (HIP wrappers, graphs), `quant/gemv.rs` (GEMV, dequant), `prefill.rs` (GEMM, attention launchers), `kvpool.rs`, `trace.rs`, `prof.rs`, `gguf.rs`, `tok/`, `chat/` (GBNF, parser, `ChatFormat` trait), `spec/` (n-gram, draft policies, adaptive draft vocabulary and the `DraftVocab` trait), `serve/` (`http.rs`, `stats.rs`; the generic engine: `engine.rs` with `Engine<M>`, `ServeModel` and the single-slot path, `sched.rs` multi-slot scheduler and swap, `cache.rs` snapshot pool and host-RAM cache with `PromptKv`, `policy.rs` pure policies, `boot.rs` start-up helpers). `prefill.rs`, `kvpool.rs`, `shared.rs`, `serve/http.rs` and `serve/stats.rs` still hold Qwen4 parts |
 | `src/models/mod.rs` | `REGISTRY`: one `ModelEntry` per GGUF architecture (`qwen4exp`, `llama`, `muse-glimmer`; model commands, `serve`). `main.rs` and `xtx serve` find the model here |
-| `src/models/qwen4/` | Qwen4: `mod.rs` (`ENTRY`, model command usage), `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/engine.rs` (the `Model`/`Decode` impls), `model/spec.rs`, `model/batch.rs` and `model/weights.rs` (forward, speculative decode, batching, the pure weight plan), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (chat setup and load sequence of `xtx serve`), `serve_impl.rs` (the `ServeModel`, `PromptKv`, `ServeSpec`, `ServePrep`, `DraftVocab` impls for the generic engine) |
-| `src/models/dense/` | Dense family. The shared engine: `hparams.rs` (hyperparameters, tensor map, `Variant`), `weights.rs` (weight plan), `model.rs` (`DenseModel`: the plain decode step `record`, batched prefill `prefill_at`, KV slots with the window ring), `kernels.rs` (launchers of `kernels/models/dense/common`), `chat.rs` (the chat format list `FORMATS`), `cmd.rs` (`dense-check`, `dense-chat`, `dense-forward`, `generate`, `decode-bench`), `serve.rs` (`xtx serve`: single slot, tools refused). One sub-module per model: `llama/` (`ENTRY`, Llama 3 chat format), `muse/` (`ENTRY`, `hparams.rs` variant, `chat.rs`, `kernels.rs`: launchers of `dense_muse`, `forward.rs`: `record_muse`, `prefill_muse`). A shared line that belongs to one model ends with `@model <name>` |
-| `kernels/` | HIP kernels. `build.list`: one line per code object (stem, source, flags); the output is `kernels/<stem>.hsaco`. `lib/`: templates and helpers, no kernels (`qtypes.h`, `wave.h`, `wmma.h`, `gemm.h`, `attn.h`). `core/`: model-free kernels (`dequant`, `gemv` and `gemv_nt`, `gemm`, `sample`, `prof`). `models/qwen4/`: Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`; headers `model.h`, `gdn.h`). `models/dense/common/`: the dense kernels (`dn_*`: embedding, norms, RoPE, decode and prefill attention with window and gate); `models/dense/muse/`: the Muse kernels (code object `dense_muse`: Q4_K embedding, soft cap, QK-norm of the prefill). A new model adds only its own directory under `kernels/models/` and lines in `build.list` |
+| `src/models/qwen4/` | Qwen4: the files are listed in [docs/models/qwen4.md](docs/models/qwen4.md) | <!-- @model qwen4 -->
+| `src/models/dense/` | Dense family. The shared engine: `hparams.rs` (hyperparameters, tensor map, `Variant`), `weights.rs` (weight plan), `model.rs` (`DenseModel`: the plain decode step `record`, batched prefill `prefill_at`, KV slots with the window ring), `kernels.rs` (launchers of `kernels/models/dense/common`), `chat.rs` (the chat format list `FORMATS`), `cmd.rs` (`dense-check`, `dense-chat`, `dense-forward`, `generate`, `decode-bench`), `serve.rs` (`xtx serve`: single slot, tools refused). One sub-module per model: `llama/` (`ENTRY`, Llama 3 chat format), `muse/` (Muse-Glimmer, see its model file). A shared line that belongs to one model ends with `@model <name>` |
+| `kernels/` | HIP kernels. `build.list`: one line per code object (stem, source, flags); the output is `kernels/<stem>.hsaco`. `lib/`: templates and helpers, no kernels (`qtypes.h`, `wave.h`, `wmma.h`, `gemm.h`, `attn.h`). `core/`: model-free kernels (`dequant`, `gemv` and `gemv_nt`, `gemm`, `sample`, `prof`). `models/qwen4/`: the Qwen4 kernels. `models/dense/common/`: the dense kernels (`dn_*`: embedding, norms, RoPE, decode and prefill attention with window and gate); `models/dense/muse/`: the Muse-Glimmer kernels. A new model adds only its own directory under `kernels/models/` and lines in `build.list` |
 | `src/testsuite/`, `tests/ref/` | Tier 0 and Tier 1 tests and their fixtures. The dense models: `src/testsuite/dense/` (shared engine, Tier 1 kernels), `src/testsuite/<model>/`, `tests/ref/<model>/` |
 | `manifests/` | One manifest per model (`<name>.manifest`): its paths, marker, registry line, doc sections and shared parts |
 | `tools/` | Gates, benchmarks, comparison tools. `tools/ref/` holds the saved references (`tools/ref/llama32/` and `tools/ref/muse/` for the dense models). `tools/profiles/` holds the tool profiles of the second and third model (`--profile llama32`, `--profile muse`); `tools/<model>/` their fixture and reference generators (`tools/dense_gen_lib.py`: the shared parts) |
 | `docs/TESTING.md` | All test tiers and gates (read it before you change code) |
-| `docs/REFACTOR_PLAN.md` | Plan to move model-specific code behind a model interface, phase by phase; section 10 (dense family, Llama), section 11 (Muse-Glimmer, results and known limits) |
+| `docs/REFACTOR_PLAN.md` | Plan to move model-specific code behind a model interface, phase by phase; section 10 (dense family, Llama) |
+| `docs/models/` | One file per model: architecture, quantisation and VRAM, performance, limits, chat format and tool calls, tests and references, environment variables |
 | `out/` | Local results and extra build trees. Not tracked |
 
 ## Check order for a change
@@ -124,7 +127,13 @@ Add a model:
    `tools/model_lint.allow` with the reason.
 4. Write `manifests/<name>.manifest` (format: `tools/model_manifest.py --help`): `names` (the regex of the model names),
    `lint strict`, every `path`, the `marker`, the `registry` line, the `doc` sections and the `shared` parts.
-5. Run `tools/model_lint.sh --enforce` and `tools/model_remove_check.sh <name>`. Both must pass. Then run the removal check
+5. Write the model file `docs/models/<name>.md`: architecture and parameters, quantisation and VRAM, performance, known
+   limits, chat format and tool calls, the test, profile and reference files, and every environment variable of the model
+   (name, default, effect). Put it in the manifest twice: `path docs/models/<name>.md` (the removal deletes it) and
+   `docfile docs/models/<name>.md` (the lint checks the variables against it). A line of a shared document that links to
+   the file ends with `<!-- @model <name> -->`: the removal deletes the line, and the removal check fails when a link to a
+   deleted file remains.
+6. Run `tools/model_lint.sh --enforce` and `tools/model_remove_check.sh <name>`. Both must pass. Then run the removal check
    of the other models of the family.
 
 Remove a model:
@@ -141,5 +150,7 @@ Remove a model:
   one idea per sentence, active voice, no idioms.
 - Commit messages: a short subject, then the reason. Keep generated files and logs out of git.
 - Keep new environment switches rare and name them `XTX_*`. A switch that stays must be read once (not in a hot loop) and
-  must be documented. Put it in the options struct of its owner: `src/models/qwen4/opts.rs` (Qwen4) or `src/core/opts.rs`
-  (core). Each struct reads the environment once; the `*_opts_defaults` Tier 0 tests pin the defaults.
+  must be documented. Put it in the options struct of its owner: the model (for example `src/models/qwen4/opts.rs`) or the core
+  (`src/core/opts.rs`). Each struct reads the environment once; the `*_opts_defaults` Tier 0 tests pin the defaults.
+- A switch of one model is documented in its model file (`docs/models/<model>.md`: name, default, effect).
+  `tools/model_lint.sh --enforce` fails when a variable that only the model code reads is not in that file.

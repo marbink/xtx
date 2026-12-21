@@ -10,6 +10,11 @@ tools/model_lint.sh. No GPU, no container.
                                               FAIL = in code, WARN = in a source comment, INFO = in docs (*.md),
                                               data files and tools/model_lint.allow entries. Exit 1 when a FAIL line
                                               is found.
+  model_manifest.py refs NAME --root DIR     after strip: the model files (*.md) of the manifest paths may not be named
+                                              by a remaining tracked file of DIR (a link to a deleted file). Exit 1 if one is.
+  model_manifest.py envdoc                    for each manifest with `docfile`: every XTX_* variable that only the code of
+                                              the model reads (string literals in the .rs files of its src/ paths, and in
+                                              no other src file) must be named in the docfile. Exit 1 on a violation.
   model_manifest.py lint [--list]             the model-name check of model_lint.sh: for each manifest with `lint strict`,
                                               a line of a shared file that names the model must carry its marker (family
                                               files) or be in tools/model_lint.allow; core and generic kernel files may not
@@ -21,10 +26,12 @@ Manifest lines ("#" starts a comment; the first word is the key):
   names REGEX         Python regex of the model names (used by scan and lint, on code lines)
   lint strict|none    strict: model_lint enforces the marker rule for the names
   path P              a file or directory (ends with /) of the model, relative to the repository root
-  marker NAME         lines that end with "@model NAME" (with the /// doc comments and #[...] attributes right above
+  marker NAME         lines that end with "@model NAME" (Markdown: "<!-- @model NAME -->") (with the /// doc comments and #[...] attributes right above
                       them) and blocks "@model NAME begin" ... "@model NAME end" in shared files
   lines FILE REGEX    lines of a shared file that belong to the model (for files without a comment syntax at the line end)
   registry FILE TEXT  the registry line (must be a marker line or a `lines` match; checked by `show`)
+  docfile P           the model file (docs/models/<name>.md): its environment variables are checked by envdoc (list
+                      it also as a path, so that the removal deletes it)
   doc TEXT            a documentation section to update by hand when the model goes (not changed by strip)
   shared TEXT         a shared part that the model uses and that stays (information)
 """
@@ -46,7 +53,7 @@ def parse(name, root=ROOT):
     if not os.path.exists(path):
         sys.exit(f"no manifest {path}")
     m = {"model": name, "arch": "", "names": None, "lint": "none", "path": [], "marker": [], "lines": [], "registry": [],
-         "doc": [], "shared": []}
+         "doc": [], "shared": [], "docfile": []}
     for raw in open(path, encoding="utf-8"):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -57,7 +64,7 @@ def parse(name, root=ROOT):
             m[key] = val
         elif key == "names":
             m["names"] = val
-        elif key in ("path", "marker", "doc", "shared"):
+        elif key in ("path", "marker", "doc", "shared", "docfile"):
             m[key].append(val)
         elif key in ("lines", "registry"):
             f, _, rest = val.partition(" ")
@@ -84,7 +91,7 @@ def in_paths(f, paths):
 
 
 def marker_re(n):
-    return re.compile(r"@model\s+" + re.escape(n) + r"(\s+(begin|end))?\s*$")
+    return re.compile(r"@model\s+" + re.escape(n) + r"(\s+(begin|end))?\s*(-->)?\s*$")
 
 
 def owned_lines(lines, m):
@@ -252,6 +259,49 @@ def lint(root, listing):
     return viol
 
 
+def refs(m, root):
+    """remaining references to the deleted model files (*.md paths of the manifest)"""
+    docs = [p for p in m["path"] if p.endswith(".md")]
+    out = []
+    for f in tracked(root):
+        try:
+            lines = read(os.path.join(root, f))
+        except (UnicodeDecodeError, IsADirectoryError):
+            continue
+        for i, l in enumerate(lines):
+            for p in docs:
+                # the path, or the path relative to docs/ (links inside docs/)
+                if p in l or (p.startswith("docs/") and p[5:] in l):
+                    out.append(f"{f}:{i + 1}: {l.strip()[:160]}")
+    return out
+
+
+ENV_RX = re.compile(r'"(XTX_[A-Z0-9_]+)')
+
+
+def envdoc(root):
+    viol = []
+    rs = [f for f in tracked(root) if f.startswith("src/") and f.endswith(".rs")]
+    for name in manifests(root):
+        m = parse(name, root)
+        if not m["docfile"]:
+            continue
+        code = [p for p in m["path"] if p.startswith("src/")]
+        own, other = set(), set()
+        for f in rs:
+            names = set(ENV_RX.findall("".join(read(os.path.join(root, f)))))
+            (own if in_paths(f, code) else other).update(names)
+        text = "".join(open(os.path.join(root, d), encoding="utf-8").read() for d in m["docfile"] if os.path.exists(os.path.join(root, d)))
+        for d in m["docfile"]:
+            if not os.path.exists(os.path.join(root, d)):
+                viol.append(f"{name}: docfile {d} does not exist")
+        for v in sorted(own - other):
+            if f"`{v}`" not in text:
+                viol.append(f"{name}: {v} (read only by the model code) is not documented in {', '.join(m['docfile'])}")
+        print(f"model {name}: {len(own - other)} model-specific XTX_* variables, {len([v for v in own - other if f'`{v}`' in text])} documented")
+    return viol
+
+
 def main():
     a = sys.argv[1:]
     if not a or a[0] in ("-h", "--help"):
@@ -261,6 +311,12 @@ def main():
     if "--root" in a:
         root = os.path.abspath(a[a.index("--root") + 1])
     cmd = a[0]
+    if cmd == "envdoc":
+        v = envdoc(root)
+        for x in v:
+            print("  " + x)
+        print(f"model variables: {len(v)} undocumented")
+        return 1 if v else 0
     if cmd == "lint":
         v = lint(root, "--list" in a)
         for x in v:
@@ -270,7 +326,7 @@ def main():
     if len(a) < 2:
         sys.exit("usage: model_manifest.py show|strip|scan NAME [--root DIR]")
     # the manifest of the repository of this tool (strip deletes the copy in DIR; scan runs after strip)
-    m = parse(a[1], ROOT if cmd in ("strip", "scan") else root)
+    m = parse(a[1], ROOT if cmd in ("strip", "scan", "refs") else root)
     if cmd == "show":
         for k in ("model", "arch", "names", "lint"):
             print(f"{k:9}{m[k]}")
@@ -305,6 +361,12 @@ def main():
         for f, n in changed:
             print(f"stripped {f}: {n} lines")
         return 0
+    if cmd == "refs":
+        r = refs(m, root)
+        for x in r:
+            print(f"FAIL {x}")
+        print(f"links to the deleted model files of {m['model']}: {len(r)}")
+        return 1 if r else 0
     if cmd == "scan":
         fail, warn, info = scan(m, root)
         for tag, rows in (("FAIL", fail), ("WARN", warn), ("INFO", info)):

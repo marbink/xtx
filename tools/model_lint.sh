@@ -23,6 +23,8 @@
 # (family files: src/models/mod.rs, src/models/dense/*.rs, kernels/models/dense/common, src/testsuite/mod.rs), and in core
 # files (src/core, kernels/core, kernels/lib, src/main.rs, the shared src/testsuite files) it is not allowed at all; the
 # allow-list below applies. Comments are not checked.
+# Model variables (tools/model_manifest.py envdoc; part of --enforce and --strict): for each manifest with `docfile`, every
+# XTX_* variable that only the code of the model reads must be named in its model file (docs/models/<name>.md).
 # Optional allow-list tools/model_lint.allow: one entry per line, "path:text" (text is a fixed string; a line of that file that
 # contains it is not counted), then " # reason". Lines that start with "#" are comments.
 #
@@ -41,7 +43,7 @@ cd "$(dirname "$0")/.."
 STRICT=0; ENFORCE=0; LIST=0; WRITE=0; REF=tools/ref/model_lint.txt
 while [ $# -gt 0 ]; do case "$1" in
   --strict) STRICT=1;; --enforce) ENFORCE=1;; --list) LIST=1;; --write-baseline) WRITE=1;; --ref) REF=$2; shift;;
-  -h|--help) sed -n 2,39p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+  -h|--help) sed -n 2,41p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 
 PAT='qwen|Qwen|qwen4exp|XTX_Q4_|\bq4[bv]?_(?!(k(?![a-z])|0|1))|\bPLE\b|\bple_|\bQSA\b|indexer|hyper.?conn|\bhc_|nextn|\bMTP\b'
 PAT="$PAT"'|\bQ4\b|\bq4(model|spec|batch|cmd|ple)\b|\b(big4|chat4|grammar4|server4)\b|Engine4|Toks4'
@@ -120,9 +122,11 @@ fi
 MN=0
 if [ $ENFORCE -eq 1 ] || [ $STRICT -eq 1 ] || [ $LIST -eq 1 ]; then
   python3 tools/model_manifest.py lint || MN=1
+  python3 tools/model_manifest.py envdoc || MN=2
 fi
 if [ $ENFORCE -eq 1 ]; then
   [ $MN -eq 1 ] && VIOL+=("model-name check: a shared file names a dense model without its marker (tools/model_manifest.py lint)")
+  [ $MN -eq 2 ] && VIOL+=("model variables: a variable that only the model code reads is not in its model file (tools/model_manifest.py envdoc)")
   if [ ${#VIOL[@]} -gt 0 ]; then
     printf '  %s\n' "${VIOL[@]}" | sort -u
     echo "MODEL LINT FAIL (--enforce): a count went up, or a generic kernel file names a model (see --list)"; exit 1

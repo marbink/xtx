@@ -10,8 +10,12 @@ path     src/models/qwen4/
 path     kernels/models/qwen4/
 path     tests/ref/qwen4_model.json
 path     tests/ref/chat4_cases.json
+# the model file (docs; its links in shared docs end with "<!-- @model qwen4 -->")
+path     docs/models/qwen4.md
+docfile  docs/models/qwen4.md
 marker   qwen4
 lines    kernels/build.list ^(q4|attn_q4|prefill_q4|big4|paged)\|
 registry src/models/mod.rs &qwen4::ENTRY
-doc      README.md, AGENTS.md, docs/REFACTOR_PLAN.md, docs/TESTING.md: the main model of the project (most sections)
+doc      README.md (table rows, link line: marked), AGENTS.md, docs/REFACTOR_PLAN.md (sections 1 to 9: the refactor of the core),
+doc      docs/TESTING.md (the tools without --profile use Qwen4): the main model of the project
 shared   src/core: the engine, the server, the GEMV / GEMM / attention kernels

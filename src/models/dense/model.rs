@@ -7,7 +7,7 @@
 //! equal the plan's layout lines (the layout hash of each model is in its tests, src/testsuite/<model>/).
 //! A model with more graph options (a `hparams::Variant`) has its own decode step and prefill in models/dense/<model>/;
 //! `record` and `prefill_at` dispatch to them through the marked lines. Window layers keep their K and V in a ring of
-//! `kv_ctx` slots (docs/REFACTOR_PLAN.md 11.7); the global layers have ctx slots.
+//! `kv_ctx` slots (the Muse-Glimmer model file, section 11.7); the global layers have ctx slots.
 use super::hparams::Hp;
 use super::kernels::{AttnArgs, DnKernels, RopeArgs, ATTN_SHAPES};
 use super::weights::{plan, Plan};
@@ -206,7 +206,7 @@ pub struct DenseModel {
 }
 
 /// slots of the KV cache of a layer: a window layer with `ring` keeps a ring of window + ub slots, rounded up to 256 (a
-/// chunk of ub tokens stores its keys before its attention; docs/REFACTOR_PLAN.md 11.7), at most ctx; else ctx
+/// chunk of ub tokens stores its keys before its attention; the Muse-Glimmer model file, section 11.7), at most ctx; else ctx
 pub fn kv_slots(window: Option<usize>, ctx: usize, ub: usize, ring: bool) -> usize {
     match window { Some(w) if ring => ((w + ub).div_ceil(256) * 256).min(ctx), _ => ctx }
 }

@@ -21,7 +21,7 @@
 //! holds the BOS: the prompt tokens are BOS + the text tokens (Tokenizer::encode_prompt). Checked against llama.cpp upstream
 //! by tests/ref/muse/chat_cases.json (tools/muse/gen_fixtures.py). Not written yet: the tool definitions in the system
 //! message and the response-format line (a request with `tools` or a JSON-schema `response_format` is refused), the output
-//! parser of the recipients (docs/REFACTOR_PLAN.md section 11).
+//! parser of the recipients (docs/models/muse-glimmer.md 11).
 use crate::core::chat::{tojson, ChatFormat};
 use crate::core::serve::http::{bad, ChatSetup};
 use crate::core::tok::tokenizer::Tokenizer;

@@ -79,7 +79,7 @@ fn layout_compare(g: &Gguf, hp: &Hp, p: &super::weights::Plan, w: &super::model:
 
 /// `xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--no-ring] [--layout-out FILE]`
 /// (--ub U: the batched prefill in chunks of U tokens instead of the decode steps; --no-ring: the window layers get ctx
-/// KV slots instead of a ring, for the ring check of docs/REFACTOR_PLAN.md 11.10):
+/// KV slots instead of a ring, for the ring check of the Muse-Glimmer model file, section 11.10):
 /// without tokens: the engine layout with fake addresses against the plan (no GPU). With tokens: load (upload and upload
 /// check), the engine layout with the real addresses, then one eager decode step per token (teacher-forced) with the
 /// logits of the last N positions -> DIR/logits.f32 [N, vocab] (tools/kl_compare.py --vocab). The guard zones of all

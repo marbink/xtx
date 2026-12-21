@@ -177,7 +177,7 @@ fn muse_model_description() {
     }
     let want: Value = serde_json::from_str(&std::fs::read_to_string(repo(MUSE_FIXTURE)).expect("tests/ref/muse/model.json (XTX_REGEN_REF=1 with the model)")).unwrap();
     for k in want.as_object().unwrap().keys() { assert_eq!(got[k], want[k], "model description field {k}"); }
-    // facts of the GGUF header (docs/REFACTOR_PLAN.md 11.1), independent of the fixture
+    // facts of the GGUF header (docs/models/muse-glimmer.md 11.1), independent of the fixture
     assert_eq!((got["n_layer"].as_u64(), got["n_embd"].as_u64(), got["n_ff"].as_u64(), got["n_vocab"].as_u64()), (Some(52), Some(6656), Some(19968), Some(202048)));
     let w = got["window"].as_array().unwrap();
     assert_eq!(w.iter().filter(|x| x.as_u64() == Some(2048)).count(), 39);

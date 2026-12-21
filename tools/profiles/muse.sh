@@ -1,4 +1,4 @@
-# Tool profile of the model Muse-Glimmer-1.5-30B UD-IQ3_XXS (docs/REFACTOR_PLAN.md 11, stage 2.6).
+# Tool profile of the model Muse-Glimmer-1.5-30B UD-IQ3_XXS (docs/models/muse-glimmer.md 11, stage 2.6).
 # Sourced by tools/ident_gate.sh, tools/kl_gate.sh, tools/trace_gate.sh and tools/perf_gate.sh with --profile muse.
 # Without --profile the tools use the first model (their built-in values); a profile changes only the values below.
 # The references of this profile are in tools/ref/muse/ (each file < 200 KB); the full logits and traces are local.
