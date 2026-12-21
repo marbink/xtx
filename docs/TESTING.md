@@ -780,6 +780,33 @@ the launch trace and the host loaders use, such as `q4_argmax_rows` in `kernels/
 a command-line option). Give the reason for each entry. A kernel name must not change, so it gets an entry instead of a
 rename.
 
+Model names of the dense models. The lint also runs `tools/model_manifest.py lint` (python3). For each manifest with
+`lint strict` (`manifests/llama32.manifest`, `manifests/muse.manifest`), the `names` regex of the model must not match a
+code line (comments are not checked) of:
+
+- a core file (`src/core`, `kernels/core`, `kernels/lib`, `src/main.rs`, the shared files of `src/testsuite`): never, except
+  an allow-list entry;
+- a family file (`src/models/mod.rs`, `src/models/dense/*.rs`, `kernels/models/dense/common`, `src/testsuite/mod.rs`): only
+  on a line with the marker `@model <name>` or inside a block `@model <name> begin` ... `@model <name> end`.
+
+`--enforce` and `--strict` fail on a violation.
+
+### Model removal check
+
+Command: `tools/model_remove_check.sh <name> [--no-kernels] [--keep]` (no GPU; about 5 minutes).
+
+The tool makes a detached worktree of HEAD in `out/model_rm/<name>`, deletes the model as `manifests/<name>.manifest`
+says (`tools/model_manifest.py strip`), then:
+
+1. scans the rest for the model names: a code line is FAIL, a source comment is WARN, docs and data are INFO;
+2. in the dev container without the GPU: `cargo build --release` (0 warnings), `cargo test --release`,
+   `kernels/build_kernels.sh` and `tools/kernel_resources.py check --code` against the baseline without the kernels of the
+   deleted code objects;
+3. `tools/model_lint.sh --enforce` in the worktree.
+
+The log is `out/model_rm/<name>.log`. Run it for each model after a change to a family file or a manifest. The Qwen4
+check fails today: the core still holds Qwen4 parts (see the model lint baseline).
+
 ### A/B comparison
 
 Command: `tools/ab_compare.sh --ref-tree DIR [--new-tree DIR] [--quick | --full] [--rounds N] [--ident]`.

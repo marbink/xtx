@@ -47,10 +47,11 @@ The Rust toolchain and `hipcc` live in a dev container. Do not install them on t
 | `src/core/` | Model-free Rust host: `engine.rs` (model traits, generic `Decoder`, `ModelEntry` and registry lookup), `hip.rs` (HIP wrappers, graphs), `quant/gemv.rs` (GEMV, dequant), `prefill.rs` (GEMM, attention launchers), `kvpool.rs`, `trace.rs`, `prof.rs`, `gguf.rs`, `tok/`, `chat/` (GBNF, parser, `ChatFormat` trait), `spec/` (n-gram, draft policies, adaptive draft vocabulary and the `DraftVocab` trait), `serve/` (`http.rs`, `stats.rs`; the generic engine: `engine.rs` with `Engine<M>`, `ServeModel` and the single-slot path, `sched.rs` multi-slot scheduler and swap, `cache.rs` snapshot pool and host-RAM cache with `PromptKv`, `policy.rs` pure policies, `boot.rs` start-up helpers). `prefill.rs`, `kvpool.rs`, `shared.rs`, `serve/http.rs` and `serve/stats.rs` still hold Qwen4 parts |
 | `src/models/mod.rs` | `REGISTRY`: one `ModelEntry` per GGUF architecture (`qwen4exp`, `llama`, `muse-glimmer`; model commands, `serve`). `main.rs` and `xtx serve` find the model here |
 | `src/models/qwen4/` | Qwen4: `mod.rs` (`ENTRY`, model command usage), `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/engine.rs` (the `Model`/`Decode` impls), `model/spec.rs`, `model/batch.rs` and `model/weights.rs` (forward, speculative decode, batching, the pure weight plan), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (chat setup and load sequence of `xtx serve`), `serve_impl.rs` (the `ServeModel`, `PromptKv`, `ServeSpec`, `ServePrep`, `DraftVocab` impls for the generic engine) |
-| `src/models/dense/` | Dense family (one module, two registry entries `ENTRY` and `MUSE_ENTRY`): `hparams.rs` (hyperparameters, tensor map, the Muse variant), `weights.rs` (weight plan), `model.rs` (`DenseModel`: decode step `record` / `record_muse`, batched prefill `prefill_at` / `prefill_muse`, KV slots with the window ring), `kernels.rs` (launchers of `kernels/models/dense`), `chat.rs` (Llama 3 format), `muse_chat.rs` (Muse format), `cmd.rs` (`dense-check`, `dense-chat`, `dense-forward`, `generate`, `decode-bench`), `serve.rs` (`xtx serve`: single slot, tools refused) |
-| `kernels/` | HIP kernels. `build.list`: one line per code object (stem, source, flags); the output is `kernels/<stem>.hsaco`. `lib/`: templates and helpers, no kernels (`qtypes.h`, `wave.h`, `wmma.h`, `gemm.h`, `attn.h`). `core/`: model-free kernels (`dequant`, `gemv` and `gemv_nt`, `gemm`, `sample`, `prof`). `models/qwen4/`: Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`; headers `model.h`, `gdn.h`). `models/dense/`: the dense kernels (`dn_*`: embedding, norms, RoPE, decode and prefill attention with window and gate, soft cap). A new model adds only its own directory under `kernels/models/` and lines in `build.list` |
-| `src/testsuite/`, `tests/ref/` | Tier 0 and Tier 1 tests and their fixtures |
-| `tools/` | Gates, benchmarks, comparison tools. `tools/ref/` holds the saved references (`tools/ref/llama32/` and `tools/ref/muse/` for the dense models). `tools/profiles/` holds the tool profiles of the second and third model (`--profile llama32`, `--profile muse`) |
+| `src/models/dense/` | Dense family. The shared engine: `hparams.rs` (hyperparameters, tensor map, `Variant`), `weights.rs` (weight plan), `model.rs` (`DenseModel`: the plain decode step `record`, batched prefill `prefill_at`, KV slots with the window ring), `kernels.rs` (launchers of `kernels/models/dense/common`), `chat.rs` (the chat format list `FORMATS`), `cmd.rs` (`dense-check`, `dense-chat`, `dense-forward`, `generate`, `decode-bench`), `serve.rs` (`xtx serve`: single slot, tools refused). One sub-module per model: `llama/` (`ENTRY`, Llama 3 chat format), `muse/` (`ENTRY`, `hparams.rs` variant, `chat.rs`, `kernels.rs`: launchers of `dense_muse`, `forward.rs`: `record_muse`, `prefill_muse`). A shared line that belongs to one model ends with `@model <name>` |
+| `kernels/` | HIP kernels. `build.list`: one line per code object (stem, source, flags); the output is `kernels/<stem>.hsaco`. `lib/`: templates and helpers, no kernels (`qtypes.h`, `wave.h`, `wmma.h`, `gemm.h`, `attn.h`). `core/`: model-free kernels (`dequant`, `gemv` and `gemv_nt`, `gemm`, `sample`, `prof`). `models/qwen4/`: Qwen4 kernels (`q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`; headers `model.h`, `gdn.h`). `models/dense/common/`: the dense kernels (`dn_*`: embedding, norms, RoPE, decode and prefill attention with window and gate); `models/dense/muse/`: the Muse kernels (code object `dense_muse`: Q4_K embedding, soft cap, QK-norm of the prefill). A new model adds only its own directory under `kernels/models/` and lines in `build.list` |
+| `src/testsuite/`, `tests/ref/` | Tier 0 and Tier 1 tests and their fixtures. The dense models: `src/testsuite/dense/` (shared engine, Tier 1 kernels), `src/testsuite/<model>/`, `tests/ref/<model>/` |
+| `manifests/` | One manifest per model (`<name>.manifest`): its paths, marker, registry line, doc sections and shared parts |
+| `tools/` | Gates, benchmarks, comparison tools. `tools/ref/` holds the saved references (`tools/ref/llama32/` and `tools/ref/muse/` for the dense models). `tools/profiles/` holds the tool profiles of the second and third model (`--profile llama32`, `--profile muse`); `tools/<model>/` their fixture and reference generators (`tools/dense_gen_lib.py`: the shared parts) |
 | `docs/TESTING.md` | All test tiers and gates (read it before you change code) |
 | `docs/REFACTOR_PLAN.md` | Plan to move model-specific code behind a model interface, phase by phase; section 10 (dense family, Llama), section 11 (Muse-Glimmer, results and known limits) |
 | `out/` | Local results and extra build trees. Not tracked |
@@ -104,6 +105,35 @@ Read `docs/REFACTOR_PLAN.md` first. In short:
 - A kernel that moves to another file keeps the compile flags of its old file (`kernels/build.list`). After a move, check the
   code hash of the whole object: removing a kernel from a file can change other kernels of that file.
 - Make small steps. After each step the identity hash, the launch trace and the kernel code hashes must be unchanged.
+
+## Adding / removing a model
+
+Everything of one model is listed in `manifests/<name>.manifest`. `tools/model_remove_check.sh <name>` proves that the list
+is complete: it deletes the model in a temporary worktree and builds and tests what is left (no GPU).
+
+Add a model:
+1. Put its code in its own directories: `src/models/<family>/<name>/` (or `src/models/<name>/`), `kernels/models/<family>/<name>/`
+   (only for kernels that no other model can use), `src/testsuite/<name>/`, `tests/ref/<name>/`, `tools/ref/<name>/`,
+   `tools/<name>/` (generators), `tools/profiles/<name>.sh`.
+2. A line of a shared file that belongs to the model gets the marker `@model <name>` at its end (in the comment syntax of the
+   file); a group of lines is framed by `@model <name> begin` and `@model <name> end`. Use markers only in the family files
+   (`src/models/mod.rs`, `src/models/<family>/*.rs`, `src/testsuite/mod.rs`). Prefer a hook or a list entry (for example
+   `REGISTRY`, `hparams::ARCHS`, `dense::chat::FORMATS`) to a name test in shared code.
+3. Core files (`src/core`, `kernels/core`, `kernels/lib`, `src/main.rs`, the shared `src/testsuite` files) never name a model.
+   A generic scheme name of llama.cpp (a RoPE scaling, a pre-tokenizer) that has a model name in it goes into
+   `tools/model_lint.allow` with the reason.
+4. Write `manifests/<name>.manifest` (format: `tools/model_manifest.py --help`): `names` (the regex of the model names),
+   `lint strict`, every `path`, the `marker`, the `registry` line, the `doc` sections and the `shared` parts.
+5. Run `tools/model_lint.sh --enforce` and `tools/model_remove_check.sh <name>`. Both must pass. Then run the removal check
+   of the other models of the family.
+
+Remove a model:
+1. `tools/model_remove_check.sh <name>` must pass on the current HEAD.
+2. Run `python3 tools/model_manifest.py strip <name>`: it deletes the paths, the marker lines and blocks, the `lines`
+   patterns and the manifest.
+3. Update the `doc` sections of the manifest by hand. `python3 tools/model_manifest.py scan <name>` lists the comments and
+   docs that still name the model (WARN, INFO).
+4. Run the no-GPU checks and the GPU gates of the models that stay (`--profile <name>`).
 
 ## Style
 
