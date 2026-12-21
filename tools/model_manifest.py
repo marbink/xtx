@@ -20,7 +20,8 @@ Manifest lines ("#" starts a comment; the first word is the key):
   names REGEX         Python regex of the model names (used by scan and lint, on code lines)
   lint strict|none    strict: model_lint enforces the marker rule for the names
   path P              a file or directory (ends with /) of the model, relative to the repository root
-  marker NAME         lines that end with "@model NAME" and blocks "@model NAME begin" ... "@model NAME end" in shared files
+  marker NAME         lines that end with "@model NAME" (with the /// doc comments and #[...] attributes right above
+                      them) and blocks "@model NAME begin" ... "@model NAME end" in shared files
   lines FILE REGEX    lines of a shared file that belong to the model (for files without a comment syntax at the line end)
   registry FILE TEXT  the registry line (must be a marker line or a `lines` match; checked by `show`)
   doc TEXT            a documentation section to update by hand when the model goes (not changed by strip)
@@ -104,6 +105,11 @@ def owned_lines(lines, m):
                 start = None
             elif start is None:
                 own.add(i)
+                # the doc comments and attributes right above a marker line belong to it (Rust)
+                j = i - 1
+                while j >= 0 and lines[j].lstrip().startswith(("///", "#[")) and j not in own:
+                    own.add(j)
+                    j -= 1
         if start is not None:
             raise SystemExit(f"@model {n} begin without end (line {start + 1})")
     return own

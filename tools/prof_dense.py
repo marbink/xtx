@@ -8,7 +8,7 @@ Groups: GEMV per quant type (all weight roles except the LM head), GEMV per role
 ("local") and global layers (split kernel and merge kernel), small kernels (norms, QK-norm, RoPE + KV store, quant of the
 activations, add, SwiGLU, embedding, soft cap, argmax), and the time outside the attributed launches.
 Times: "attributed" = kernel + one launch boundary per launch (the profiler method). The attention bytes are computed
-here: one key costs kv-key-bytes (K and V f16 of all KV heads; Muse: 2 heads x 128 x 2 B x 2 = 1024 B), a window layer
+here: one key costs kv-key-bytes (K and V f16 of all KV heads; for example 2 heads x 128 x 2 B x 2 = 1024 B), a window layer
 reads min(depth, win) keys, a global layer depth keys. GB/s = bytes / attributed time; % = of the peak (917 GB/s).
 Output: a text table (stdout) and, with --json, the numbers.
 """
