@@ -63,20 +63,20 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin:/opt/rocm/bin \
   -e CARGO_TARGET_DIR=/t -e CARGO_NET_OFFLINE=true -v "$PWD/rust-home:/rh" -v "$PWD/$WT:/w" -v "$PWD/$TGT:/t" \
   -v "$XTX_MODELS":/models:ro -w /w "$XTX_IMAGE" bash -c '
-  echo "== build"; cargo build --release 2>&1 | tee /tmp/b.log | tail -3; [ ${PIPESTATUS[0]} -eq 0 ] || exit 10
+  echo "== build"; cargo build --release 2>&1 | tee /tmp/b.log | tail -3; [ ${PIPESTATUS[0]} -eq 0 ] || { grep -E "^error" -A14 /tmp/b.log | head -80; exit 10; }
   w=$(grep -c "^warning" /tmp/b.log); echo "warnings: $w"; [ "$w" -eq 0 ] || { grep -A6 "^warning" /tmp/b.log | head -40; exit 11; }
-  echo "== test"; cargo test --release 2>&1 | tee /tmp/t.log | grep -E "^test result|FAILED|panicked|^error" | head -20; [ ${PIPESTATUS[0]} -eq 0 ] || exit 12
+  echo "== test"; cargo test --release 2>&1 | tee /tmp/t.log | grep -E "^test result|FAILED|panicked|^error" | head -20; [ ${PIPESTATUS[0]} -eq 0 ] || { grep -E "^error|panicked" -A14 /tmp/t.log | head -80; exit 12; }
   w=$(grep -c "^warning" /tmp/t.log); echo "test warnings: $w"; [ "$w" -eq 0 ] || exit 11
   '"$KCMD"'
   exit 0' >> "$LOG" 2>&1
 rc=$?
 grep -E "^(warnings|test warnings|test result|KERNEL|code hash|[0-9]+ -> [0-9]+ kernels|kernel baseline)" "$LOG" | sed 's/^/  /'
+if [ $rc -ne 0 ] && [ $rc -le 12 ]; then sed -n '/^== build/,$p' "$LOG" | grep -E "^error|^warning|panicked" -A14 | head -60; fi
 case $rc in
   0) res PASS "build (0 warnings), cargo test$([ $KERN -eq 1 ] && echo ', kernel build, kernel_resources check --code')";;
   10) res FAIL "cargo build (see $LOG)";; 11) res FAIL "compiler warnings (see $LOG)";; 12) res FAIL "cargo test (see $LOG)";;
   13) res FAIL "kernel build (see $LOG)";; 14) res FAIL "kernel_resources check (see $LOG)";; *) res FAIL "container step rc $rc (see $LOG)";;
 esac
-if [ $rc -le 12 ] && [ $rc -ne 0 ]; then grep -E "^error" -A8 "$LOG" | head -60; fi
 
 if bash "$WT/tools/model_lint.sh" --enforce >> "$LOG" 2>&1; then res PASS "model_lint --enforce"; else
   grep -E "^  |MODEL LINT" "$LOG" | tail -15; res FAIL "model_lint --enforce (see $LOG)"; fi

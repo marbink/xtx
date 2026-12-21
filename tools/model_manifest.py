@@ -145,7 +145,9 @@ def strip(m, root):
             with open(os.path.join(root, f), "w", encoding="utf-8", errors="surrogateescape") as fh:
                 fh.writelines(l for i, l in enumerate(lines) if i not in own)
             changed.append((f, len(own)))
-    os.remove(os.path.join(root, "manifests", m["model"] + ".manifest"))
+    mf = os.path.join(root, "manifests", m["model"] + ".manifest")
+    if os.path.exists(mf):
+        os.remove(mf)
     return gone, changed
 
 
@@ -256,7 +258,8 @@ def main():
         return 1 if v else 0
     if len(a) < 2:
         sys.exit("usage: model_manifest.py show|strip|scan NAME [--root DIR]")
-    m = parse(a[1], root)
+    # the manifest of the repository of this tool (strip deletes the copy in DIR; scan runs after strip)
+    m = parse(a[1], ROOT if cmd in ("strip", "scan") else root)
     if cmd == "show":
         for k in ("model", "arch", "names", "lint"):
             print(f"{k:9}{m[k]}")
