@@ -4,6 +4,8 @@
   kl_compare.py compare REF_DIR CUR_DIR IDS_FILE       KL(ref || cur) per position, top-1 agreement, next-token NLL
   kl_compare.py summary DIR IDS_FILE                   compact summary (top-1 ids, NLL) as JSON on stdout
   kl_compare.py check-summary SUMMARY.json DIR IDS_FILE   top-1 agreement and NLL against a stored compact summary
+Option --vocab N (any position): the row length of logits.f32 (default 248320, the Qwen4 vocabulary; the dense validation
+model Llama 3.2 1B has 128256). A file whose size is not a multiple of N rows is an error.
 Prints one JSON line per call (and a human line on stderr). Needs numpy (run inside the dev container)."""
 import json
 import sys
@@ -15,7 +17,9 @@ V = 248320
 
 def load(d):
     a = np.fromfile(f"{d}/logits.f32", dtype=np.float32)
-    return a[: len(a) // V * V].reshape(-1, V)
+    if len(a) % V:
+        sys.exit(f"{d}/logits.f32: {len(a)} values, not a multiple of the vocabulary {V} (use --vocab N)")
+    return a.reshape(-1, V)
 
 
 def logp(x):
@@ -36,7 +40,12 @@ def nll(lp, ids):
 
 
 def main():
+    global V
     a = sys.argv[1:]
+    if "--vocab" in a:
+        i = a.index("--vocab")
+        V = int(a[i + 1])
+        del a[i:i + 2]
     if a[:1] == ["compare"]:
         r, c, ids = logp(load(a[1])), logp(load(a[2])), ids_of(a[3])
         n = min(len(r), len(c))
