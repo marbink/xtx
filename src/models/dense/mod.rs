@@ -4,6 +4,9 @@
 pub mod chat;
 pub mod cmd;
 pub mod hparams;
+// the launch code of kernels/models/dense; the forward pass (stage 2 step 3) is its first non-test user
+#[allow(dead_code)]
+pub mod kernels;
 pub mod weights;
 
 use crate::core::engine::ModelEntry;

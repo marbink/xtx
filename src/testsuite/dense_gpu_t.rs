@@ -1,0 +1,233 @@
+//! Tier 1 (GPU, #[ignore]): the dense kernels (kernels/models/dense/dense.hip) against CPU references, through the launch
+//! code of the forward pass (models::dense::kernels). Run: `cargo test --release -- --ignored --test-threads=1 gpu_dense_`
+//! (part of tools/test_all.sh --gpu).
+//! Guards (a GPU page fault can freeze the machine): small sizes first; every buffer (inputs too) has a 64 KiB guard zone
+//! BEFORE and AFTER it, filled with a sentinel that must be unchanged after the launch; the KV caches are filled with the
+//! sentinel and only the slots that a launch must write may change; token ids and positions are range-checked on the
+//! host; a hipMalloc failure means the GPU is busy (the test fails with a note, no retry).
+use super::qref;
+use super::util::{f16_to_f32, f32_to_f16, Rng};
+use crate::core::gguf::QType;
+use crate::core::hip::{DevBuf, Hip};
+use crate::core::rope::{llama3_freq_factors, theta_scale, Llama3Scaling};
+use crate::models::dense::kernels::{DnKernels, RopeArgs};
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+// Tolerances (limit about 10x the measured worst value; see docs/TESTING.md).
+/// RMSNorm vs f64: f32 sum of squares in another order, one rsqrt, two multiplications
+const TOL_NORM: f64 = 1e-5;
+/// RoPE vs the f32 angle of the CPU (same formula): the GPU powf / cosf / sinf differ by a few ulp of the angle (an angle
+/// of 4000 rad has an ulp of 2.4e-4); relative to |x0| + |x1| of the pair. K also has the f16 rounding (4.9e-4).
+const TOL_ROPE_Q: f64 = 2e-3;
+const TOL_ROPE_K: f64 = 3e-3;
+/// SwiGLU vs f64 (expf), relative
+const TOL_SWIGLU: f64 = 1e-5;
+
+const GUARD: usize = 64 << 10;
+const SENT: u8 = 0xA5;
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// a device buffer of n bytes with a guard zone before and after it
+struct Gb { d: DevBuf, n: usize }
+impl Gb { fn p(&self) -> *mut c_void { unsafe { (self.d.ptr as *mut u8).add(GUARD) as *mut c_void } } }
+
+struct Dg { h: Hip }
+impl Dg {
+    fn new() -> Dg {
+        assert!(std::path::Path::new("kernels/dense.hsaco").exists(), "kernels/dense.hsaco missing: build the kernels first (./build.sh)");
+        let h = Hip::new().expect("HIP init failed (no GPU / no ROCm runtime?)");
+        let (free, _) = h.mem_info().unwrap();
+        assert!(free > (256 << 20), "GPU busy: only {} MiB free (another process holds the VRAM); run when the GPU is free", free >> 20);
+        Dg { h }
+    }
+    fn buf(&self, n: usize) -> Gb {
+        let d = self.h.alloc(n + 2 * GUARD).unwrap_or_else(|e| panic!("hipMalloc {} bytes failed ({e}): GPU busy?", n + 2 * GUARD));
+        self.h.memset(&d, SENT).unwrap();
+        Gb { d, n }
+    }
+    fn up(&self, b: &[u8]) -> Gb { let g = self.buf(b.len()); self.put(&g, b); g }
+    fn put(&self, g: &Gb, b: &[u8]) { assert!(b.len() <= g.n); if !b.is_empty() { self.h.h2d_ptr(g.p(), b).unwrap(); } }
+    /// all n bytes, after a check of both guard zones
+    fn get(&self, g: &Gb, what: &str) -> Vec<u8> {
+        self.h.sync().unwrap();
+        let mut b = vec![0u8; g.n + 2 * GUARD];
+        self.h.d2h(&mut b, &g.d).unwrap();
+        assert!(b[..GUARD].iter().all(|&x| x == SENT), "{what}: write before the buffer (front guard zone changed)");
+        assert!(b[GUARD + g.n..].iter().all(|&x| x == SENT), "{what}: write beyond the buffer (back guard zone changed)");
+        b[GUARD..GUARD + g.n].to_vec()
+    }
+    fn f32s(&self, g: &Gb, what: &str) -> Vec<f32> { self.get(g, what).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() }
+    fn free(&self, g: Gb) { self.h.free(g.d).unwrap(); }
+}
+fn fb(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+fn ib(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+fn null() -> *mut c_void { std::ptr::null_mut() }
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_embed_q8_0() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(61);
+    for (n, n_vocab) in [(256usize, 7usize), (2048, 50)] {
+        let raw = qref::random_blocks(QType::Q8_0, n_vocab * n / 32, &mut r);
+        let table = qref::dequant(QType::Q8_0, &raw);
+        let toks = [0i32, n_vocab as i32 - 1, 3, n_vocab as i32, -1]; // the last two are out of range: rows of zeros
+        let (w, dt, y) = (g.up(&raw), g.up(&ib(&toks)), g.buf(toks.len() * n * 4));
+        k.embed_q8_0(&g.h, w.p(), dt.p(), y.p(), n, n_vocab, toks.len()).unwrap();
+        let got = g.f32s(&y, "dn_embed_q8_0");
+        for (t, &id) in toks.iter().enumerate() {
+            for i in 0..n {
+                let want = if (0..n_vocab as i32).contains(&id) { table[id as usize * n + i] } else { 0.0 };
+                assert!(got[t * n + i].to_bits() == want.to_bits(), "embed n={n} token {t} (id {id}) element {i}: gpu {} cpu {want}", got[t * n + i]);
+            }
+        }
+        eprintln!("dn_embed_q8_0 n={n} vocab={n_vocab}: {} rows bit-exact (2 ids out of range -> zeros)", toks.len());
+        for b in [w, dt, y] { g.free(b); }
+    }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_rmsnorm() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(62);
+    let eps = 1e-5f32;
+    for (n, rows) in [(64usize, 1usize), (2048, 3), (8192, 2)] {
+        let x: Vec<f32> = (0..n * rows).map(|i| r.f32() * if i % 7 == 0 { 8.0 } else { 1.0 }).collect();
+        let w: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * r.f32()).collect();
+        let want: Vec<f64> = (0..rows).flat_map(|rr| {
+            let xr = &x[rr * n..(rr + 1) * n];
+            let ss: f64 = xr.iter().map(|&v| v as f64 * v as f64).sum();
+            let sc = 1.0 / (ss / n as f64 + eps as f64).sqrt();
+            xr.iter().zip(&w).map(move |(&v, &wv)| v as f64 * sc * wv as f64).collect::<Vec<_>>()
+        }).collect();
+        for inplace in [false, true] {
+            let (dx, dw) = (g.up(&fb(&x)), g.up(&fb(&w)));
+            let dy = if inplace { None } else { Some(g.buf(n * rows * 4)) };
+            let yp = dy.as_ref().map(|b| b.p()).unwrap_or(dx.p());
+            k.rmsnorm(&g.h, dx.p(), dw.p(), yp, n, rows, eps).unwrap();
+            let got = g.f32s(dy.as_ref().unwrap_or(&dx), "dn_rmsnorm");
+            let mut worst = 0f64;
+            for i in 0..n * rows {
+                let e = (got[i] as f64 - want[i]).abs() / want[i].abs().max(1e-6);
+                worst = worst.max(e);
+                assert!(e <= TOL_NORM, "rmsnorm n={n} in-place {inplace} element {i}: gpu {} cpu {} rel {e:.2e}", got[i], want[i]);
+            }
+            eprintln!("dn_rmsnorm n={n} rows={rows} in-place {inplace}: worst rel {worst:.1e}");
+            g.free(dx); g.free(dw); if let Some(b) = dy { g.free(b); }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_rope_kv_store() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(63);
+    let base = 500000f32;
+    let sc = Llama3Scaling { factor: 32.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_ctx: 8192.0 };
+    // (head dim, query heads, KV heads, tokens, first position, KV slots, factors)
+    let cases = [(64usize, 8usize, 2usize, 1usize, 0usize, 16usize, true), (64, 8, 2, 3, 5, 64, true), (64, 32, 8, 1, 4000, 4096, true),
+                 (64, 8, 2, 2, 4000, 128, false), (128, 32, 2, 3, 77, 256, true), (128, 32, 2, 1, 3000, 4096, false)];
+    for &(d, nh, nkv, t, pos0, kv_ctx, with_ff) in &cases {
+        let n_rot = d;
+        let ts = theta_scale(base, n_rot);
+        let ff = llama3_freq_factors(base, n_rot, &sc);
+        let (qs, ks) = (nh * d + 16, nkv * d + 8); // row strides with padding
+        let q: Vec<f32> = (0..t * qs).map(|_| r.f32() * 2.0).collect();
+        let kx: Vec<f32> = (0..t * ks).map(|_| r.f32() * 2.0).collect();
+        let vx: Vec<f32> = (0..t * ks).map(|_| r.f32() * 2.0).collect();
+        let cache = nkv * kv_ctx * d * 2;
+        let (dq, dk, dv, dff, dpos) = (g.up(&fb(&q)), g.up(&fb(&kx)), g.up(&fb(&vx)), g.up(&fb(&ff)), g.up(&ib(&[pos0 as i32])));
+        let (kc, vc) = (g.buf(cache), g.buf(cache));
+        let a = RopeArgs { q: dq.p(), q_stride: qs, k: dk.p(), v: dv.p(), kv_stride: ks, kc: kc.p(), vc: vc.p(), kv_ctx, pos: dpos.p(),
+                           ff: if with_ff { dff.p() } else { null() }, theta_scale: ts, n_rot, n_head: nh, n_kv: nkv, t };
+        k.rope_kv(&g.h, d, &a).unwrap();
+        let gq = g.f32s(&dq, "rope q");
+        let (gk, gv) = (g.get(&kc, "k cache"), g.get(&vc, "v cache"));
+        let h16 = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+        // the angle in f32 as the kernel: pos * theta_scale^i / ff[i]
+        let ang = |pos: usize, i: usize| -> f64 { let mut th = pos as f32 * ts.powf(i as f32); if with_ff { th /= ff[i]; } th as f64 };
+        let rot = |x: &[f32], pos: usize, i: usize| -> (f64, f64) {
+            let (c, s) = (ang(pos, i).cos(), ang(pos, i).sin());
+            let (x0, x1) = (x[2 * i] as f64, x[2 * i + 1] as f64);
+            (x0 * c - x1 * s, x0 * s + x1 * c)
+        };
+        let (mut wq, mut wk) = (0f64, 0f64);
+        let mut written = vec![false; nkv * kv_ctx * d];
+        for tk in 0..t {
+            let pos = pos0 + tk;
+            let slot = pos % kv_ctx;
+            for hd in 0..nh {
+                let x = &q[tk * qs + hd * d..tk * qs + (hd + 1) * d];
+                for i in 0..d / 2 {
+                    let (r0, r1) = rot(x, pos, i);
+                    let m = (x[2 * i].abs() + x[2 * i + 1].abs()) as f64;
+                    let o = tk * qs + hd * d + 2 * i;
+                    let e = (gq[o] as f64 - r0).abs().max((gq[o + 1] as f64 - r1).abs()) / m.max(1e-6);
+                    wq = wq.max(e);
+                    assert!(e <= TOL_ROPE_Q, "rope q d={d} pos {pos} head {hd} pair {i}: gpu ({}, {}) cpu ({r0}, {r1}) rel {e:.2e}", gq[o], gq[o + 1]);
+                }
+            }
+            for hk in 0..nkv {
+                let x = &kx[tk * ks + hk * d..tk * ks + (hk + 1) * d];
+                for i in 0..d / 2 {
+                    let (r0, r1) = rot(x, pos, i);
+                    let m = (x[2 * i].abs() + x[2 * i + 1].abs()) as f64;
+                    let o = (hk * kv_ctx + slot) * d + 2 * i;
+                    let (k0, k1) = (f16_to_f32(h16(&gk, o)) as f64, f16_to_f32(h16(&gk, o + 1)) as f64);
+                    let e = (k0 - r0).abs().max((k1 - r1).abs()) / m.max(1e-6);
+                    wk = wk.max(e);
+                    assert!(e <= TOL_ROPE_K, "rope k d={d} pos {pos} kv head {hk} pair {i}: gpu ({k0}, {k1}) cpu ({r0}, {r1}) rel {e:.2e}");
+                    for j in 0..2 {
+                        let want = f32_to_f16(vx[tk * ks + hk * d + 2 * i + j]);
+                        assert_eq!(h16(&gv, o + j), want, "v store d={d} pos {pos} kv head {hk} dim {}", 2 * i + j);
+                        written[o + j] = true;
+                    }
+                }
+            }
+        }
+        // no other slot of the caches changed
+        for (i, &w) in written.iter().enumerate() {
+            if !w { assert!(gk[2 * i] == SENT && gk[2 * i + 1] == SENT && gv[2 * i] == SENT && gv[2 * i + 1] == SENT, "rope d={d}: cache element {i} written (not a slot of this launch)"); }
+        }
+        eprintln!("dn_rope_kv_d{d} heads {nh}/{nkv} T={t} pos {pos0} kv_ctx {kv_ctx} factors {with_ff}: worst q {wq:.1e}, k (f16) {wk:.1e}");
+        for b in [dq, dk, dv, dff, dpos, kc, vc] { g.free(b); }
+    }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_swiglu_add() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(64);
+    for n in [37usize, 8192 + 37] {
+        let a: Vec<f32> = (0..n).map(|_| r.f32() * 6.0).collect();
+        let b: Vec<f32> = (0..n).map(|_| r.f32() * 3.0).collect();
+        let (da, db, dy) = (g.up(&fb(&a)), g.up(&fb(&b)), g.buf(n * 4));
+        k.swiglu(&g.h, da.p(), db.p(), dy.p(), n).unwrap();
+        let y = g.f32s(&dy, "dn_swiglu");
+        let mut worst = 0f64;
+        for i in 0..n {
+            let x = a[i] as f64;
+            let want = x / (1.0 + (-x).exp()) * b[i] as f64;
+            let e = (y[i] as f64 - want).abs() / want.abs().max(1e-6);
+            worst = worst.max(e);
+            assert!(e <= TOL_SWIGLU, "swiglu element {i}: gpu {} cpu {want} rel {e:.2e}", y[i]);
+        }
+        k.add(&g.h, da.p(), db.p(), da.p(), n).unwrap(); // in place: a += b
+        let s = g.f32s(&da, "dn_add");
+        for i in 0..n { assert!(s[i].to_bits() == (a[i] + b[i]).to_bits(), "add element {i}: gpu {} cpu {}", s[i], a[i] + b[i]); }
+        eprintln!("dn_swiglu n={n}: worst rel {worst:.1e}; dn_add bit-exact");
+        for x in [da, db, dy] { g.free(x); }
+    }
+}

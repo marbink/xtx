@@ -119,6 +119,14 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX).
 | `gpu_qsa_topk_select` | QSA indexer top-k selection, decode and batched | exact rule | exact |
 | `gpu_attn_prep_norm_rope_kv_store` | Q/K RMSNorm, partial RoPE (64 of 256), KV store f16 and q8_0 | f16 storage rounding | 4.9e-4 |
 | `gpu_gdn_scan_matches_recurrence` | GDN scan, sequential and chunked | 2e-6 / 5e-3 | 1.4e-7 / 5.5e-4 |
+| `gpu_dense_embed_q8_0` | dense: embedding of Q8_0 rows (an id out of range gives a row of zeros) | bit-exact | not measured yet |
+| `gpu_dense_rmsnorm` | dense: RMSNorm, also in place | 1e-5 relative | not measured yet |
+| `gpu_dense_rope_kv_store` | dense: RoPE "norm" with the llama3 frequency factors on Q and K, the K and V store (f16, ring slot), head dim 64 and 128 | 2e-3 (Q), 3e-3 (K, f16) relative to the pair | not measured yet |
+| `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 1e-5 relative, bit-exact | not measured yet |
+
+The dense tests (`src/testsuite/dense_gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
+caches with the sentinel and check that a launch writes only its own slots. Run them alone with
+`cargo test --release -- --ignored --test-threads=1 gpu_dense_`.
 
 Not in Tier 1: the sampled (non-greedy) path, the flash-attention decode kernels, and the fused Qwen4 kernels (hc mixer,
 PLE). Tier 2 tests them end to end.

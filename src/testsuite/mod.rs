@@ -14,6 +14,7 @@
 //!   (server JSON shapes: src/testsuite/server_t.rs, included from server.rs because the types are private there)
 //! Tier 1 (GPU, #[ignore]; `cargo test --release -- --ignored --test-threads=1 gpu_`):
 //!   gpu_t     kernel parity against the CPU references, small guarded sizes
+//!   dense_gpu_t  the dense kernels (embedding, RMSNorm, RoPE + KV store, SwiGLU, add), guarded buffers
 pub mod util;
 pub mod qref;
 mod gguf_t;
@@ -27,3 +28,4 @@ mod ngram_t;
 mod kvpool_t;
 mod kvfmt_t;
 mod gpu_t;
+mod dense_gpu_t;
