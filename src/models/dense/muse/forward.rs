@@ -24,7 +24,7 @@ pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P
 /// weight of the embedding RMSNorm, which has none: x * 1.0 is exact), the LM head scale and cap, the eps of the post norms
 /// and the kernels of the code object dense_muse; the outputs of the fused decode GEMVs: qkv [(n_head + 2 n_kv) * d] f32
 /// (Q, K, V of one token) and gu [2 * n_ff] f32 (gate, up); fuse: the decode step uses the fused small kernels of stage 4
-/// (dense_muse: n_embd % 256 == 0 and <= 8192), else the separate dense kernels
+/// (dense_muse: n_embd % 256 == 0 and <= 8192, n_ff % 256 == 0), else the separate dense kernels
 pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels,
                     pub qkv: P, pub gu: P, pub fuse: bool }
 
@@ -73,7 +73,7 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
             let (qkv, gu) = (ar.alloc(h, qkvn * 4, "muse_qkv")?, ar.alloc(h, 2 * hp.n_ff * 4, "muse_gate_up")?);
             h.memset_ptr(qkv, 0, qkvn * 4)?; h.memset_ptr(gu, 0, 2 * hp.n_ff * 4)?;
             Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu,
-                          fuse: e % 256 == 0 && e <= 8192 })
+                          fuse: e % 256 == 0 && e <= 8192 && hp.n_ff % 256 == 0 })
         }
     })
 }
@@ -177,8 +177,13 @@ impl DenseModel {
                     { let _o = prof::op(|| wop("ffn_up", &lw.up)); self.mv(h, &lw.up, &self.xq_e, up)?; }
                 }
             }
-            { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, gp, up, self.act, hp.n_ff)?; }
-            { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
+            if mz.fuse {
+                let _o = prof::op(|| eop("swiglu_q8", 8 * hp.n_ff + hp.n_ff * 9 / 8));
+                mz.k.swiglu_q8(h, gp, up, self.xq_f.q.ptr, self.xq_f.d.ptr, hp.n_ff)?;
+            } else {
+                { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, gp, up, self.act, hp.n_ff)?; }
+                { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
+            }
             { let _o = prof::op(|| wop("ffn_down", &lw.down)); self.mv(h, &lw.down, &self.xq_f, self.t)?; }
             if mz.fuse {
                 // the next norm: the attention norm of the next layer, or the output norm after the last layer

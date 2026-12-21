@@ -181,3 +181,27 @@ fn gpu_dense_norm_add_norm_q8() {
     assert!(k.norm_add_norm_q8(&g.h, null(), null(), 0.0, null(), true, null(), 0.0, null(), null(), 6656 + 32).is_err(), "n % 256 != 0 must be refused");
     assert!(k.norm_add_norm_q8(&g.h, null(), null(), 0.0, null(), true, null(), 0.0, null(), null(), 8448).is_err(), "n > 8192 must be refused");
 }
+
+/// dn_swiglu_q8 = dn_swiglu + quantize_q8, bit for bit (q8 values and scales)
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_swiglu_q8() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let (k, dn, rq) = (MuseKernels::load(&g.h).unwrap(), DnKernels::load(&g.h).unwrap(), Q8Ref::new(&g));
+    let mut r = Rng::new(74);
+    for n in [256usize, 19968] {
+        let gv: Vec<f32> = (0..n).map(|i| r.f32() * if i % 13 == 0 { 30.0 } else { 4.0 }).collect();
+        let uv: Vec<f32> = (0..n).map(|i| r.f32() * if i % 5 == 0 { 20.0 } else { 2.0 }).collect();
+        let (dg, du, y, xq, xd) = (g.up(&fb(&gv)), g.up(&fb(&uv)), g.buf(n * 4), g.buf(n), g.buf(n / 32 * 4));
+        dn.swiglu(&g.h, dg.p(), du.p(), y.p(), n).unwrap();
+        let want = rq.quant(&g, &y, n);
+        k.swiglu_q8(&g.h, dg.p(), du.p(), xq.p(), xd.p(), n).unwrap();
+        let got = q8_of(&g, &xq, &xd, n);
+        assert!(got.0 == want.0, "swiglu_q8 n={n}: q8 values differ");
+        assert!(got.1 == want.1, "swiglu_q8 n={n}: q8 scales differ");
+        eprintln!("dn_swiglu_q8 n={n}: q8 values and scales bit-equal to dn_swiglu + quantize_q8");
+        for b in [dg, du, y, xq, xd] { g.free(b); }
+    }
+    assert!(k.swiglu_q8(&g.h, null(), null(), null(), null(), 19968 + 32).is_err(), "n % 256 != 0 must be refused");
+}

@@ -7,14 +7,15 @@ use std::ffi::c_void;
 fn fbits(v: f32) -> i64 { v.to_bits() as i64 }
 type P = *mut c_void;
 
-pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel, norm_add_norm_q8: Kernel }
+pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel, norm_add_norm_q8: Kernel,
+                         swiglu_q8: Kernel }
 
 impl MuseKernels {
     pub fn load(h: &Hip) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/dense_muse.hsaco").context("kernels/dense_muse.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
         Ok(MuseKernels { embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?,
-                      norm_add_norm_q8: k("dn_norm_add_norm_q8")?, _m: m })
+                      norm_add_norm_q8: k("dn_norm_add_norm_q8")?, swiglu_q8: k("dn_swiglu_q8")?, _m: m })
     }
 
     /// rows tok[0..t) of the Q4_K table w ([n_vocab][n], n % 256 == 0) -> y [t][n] f32
@@ -44,5 +45,11 @@ impl MuseKernels {
         if n % 256 != 0 || n > 8192 { bail!("dn_norm_add_norm_q8: n {n} must be a multiple of 256 and <= 8192"); }
         h.run(&self.norm_add_norm_q8, (1, 1, 1), 256, &mut Args::new().ptr(t).ptr(wt).i64(fbits(eps_t)).ptr(x).i32(add as i32).ptr(wn).i64(fbits(eps))
             .ptr(xq).ptr(xd).i32(n as i32))
+    }
+    /// n values (n % 256 == 0): y = silu(g) * u quantised to q8 (xq [n] int8, xd [n / 32] f32); the values of dn_swiglu and
+    /// quantize_q8 bit for bit
+    pub fn swiglu_q8(&self, h: &Hip, g: P, u: P, xq: P, xd: P, n: usize) -> Result<()> {
+        if n % 256 != 0 { bail!("dn_swiglu_q8: n {n} is not a multiple of 256"); }
+        h.run(&self.swiglu_q8, ((n / 256) as u32, 1, 1), 256, &mut Args::new().ptr(g).ptr(u).ptr(xq).ptr(xd))
     }
 }

@@ -146,6 +146,7 @@
 "dense_muse:dn_norm_add_norm_q8":[103,47,0,0,128,0,256,76,22360,"aaa502d06ccd"],
 "dense_muse:dn_rmsnorm_heads":[12,18,0,0,128,0,256,44,1140,"a45fd2a40513"],
 "dense_muse:dn_softcap":[7,18,0,0,0,0,256,32,428,"ac3a72e29aea"],
+"dense_muse:dn_swiglu_q8":[11,18,0,0,0,0,256,32,844,"983d4f921ea5"],
 "dequant:dequant_bf16":[34,18,0,0,0,0,1024,280,448,"3236371aa6d1"],
 "dequant:dequant_f16":[34,18,0,0,0,0,1024,280,384,"5f1ad819d9b3"],
 "dequant:dequant_f32":[34,18,0,0,0,0,1024,280,292,"788a932744e9"],

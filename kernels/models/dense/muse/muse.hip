@@ -105,3 +105,13 @@ extern "C" __global__ void __launch_bounds__(256) dn_norm_add_norm_q8(const floa
         }
     }
 }
+
+// SwiGLU and q8 quantisation (n % 256 == 0): grid n / 256, block 256. Replaces dn_swiglu + quantize_q8:
+// y = silu(g) * u (rounded to f32 as dn_swiglu stores it); xq, xd = q8(y).
+extern "C" __global__ void __launch_bounds__(256) dn_swiglu_q8(const float * __restrict__ g, const float * __restrict__ u,
+        int8_t * __restrict__ xq, float * __restrict__ xd) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    float y = silu(g[i]) * u[i];
+    asm volatile("" : "+v"(y));
+    wave_quant(y, xq, xd, i);
+}
