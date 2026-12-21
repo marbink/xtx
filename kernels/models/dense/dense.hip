@@ -1,5 +1,5 @@
 // Dense decoder kernels (docs/REFACTOR_PLAN.md 10.4), code object `dense`: embedding, RMSNorm, RoPE with the KV store,
-// SwiGLU, residual add. f32 activations, f16 KV cache. The matrix-vector multiplications use
+// SwiGLU, residual add, and the decode attention of attn_dense.h. f32 activations, f16 KV cache. The matrix-vector multiplications use
 // the core GEMV (kernels/core/gemv.hip) and the core q8 activation quantisation; the argmax is the core one.
 // Arithmetic order of llama.cpp where it matters: RMSNorm = (x * 1/sqrt(mean(x^2) + eps)) * w; RoPE "norm" (adjacent
 // pairs) with theta = pos * theta_scale^i / freq_factor[i] (ggml_rope_ext, ext_factor 0, freq_scale 1).
@@ -8,6 +8,7 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include "lib/wave.h"
+#include "models/dense/attn_dense.h"
 
 // token ids tok[0..T) -> rows of a Q8_0 [n_vocab][n] table, dequantised to y[T][n] (f32). An id out of range gives a
 // row of zeros (no read outside the table).
@@ -89,3 +90,16 @@ extern "C" __global__ void __launch_bounds__(256) dn_add(const float * a, const 
     if (i < n) y[i] = a[i] + b[i];
 }
 
+// decode attention (grid (n_kv, NS), block 256) and the merge of the splits (grid n_head, block D); see attn_dense.h
+#define DN_ATTN(D, G) \
+extern "C" __global__ void __launch_bounds__(dn::ATT_NT) dn_attn_dec_d##D##_g##G(const float * q, const __half * kc, const __half * vc, \
+        int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml) { \
+    dn::attn_dec<D, G>(q, kc, vc, kv_ctx, win, pos_p, scale, op, ml); }
+DN_ATTN(64, 4)
+DN_ATTN(128, 16)
+#define DN_MERGE(D, GATE, SUF) \
+extern "C" __global__ void __launch_bounds__(D) dn_attn_merge_d##D##SUF(const float * op, const float * ml, const float * gate, float * out, int ns) { \
+    dn::attn_merge<D, GATE>(op, ml, gate, out, ns); }
+DN_MERGE(64, false, )
+DN_MERGE(128, false, )
+DN_MERGE(128, true, _gate)

@@ -123,6 +123,7 @@ limit and the worst value of the first run (2026-12-18, RX 7900 XTX).
 | `gpu_dense_rmsnorm` | dense: RMSNorm, also in place | 1e-5 relative | not measured yet |
 | `gpu_dense_rope_kv_store` | dense: RoPE "norm" with the llama3 frequency factors on Q and K, the K and V store (f16, ring slot), head dim 64 and 128 | 2e-3 (Q), 3e-3 (K, f16) relative to the pair | not measured yet |
 | `gpu_dense_swiglu_add` | dense: SwiGLU and the residual add | 1e-5 relative, bit-exact | not measured yet |
+| `gpu_dense_attn_decode` | dense: split-K decode attention and merge over an f16 KV cache, head dim 64 / group 4 and 128 / group 16, global and window (ring) layers, 1 to 32 splits, gated merge | 3e-4 relative to the mean of p \|V\| | not measured yet |
 
 The dense tests (`src/testsuite/dense_gpu_t.rs`) put a guard zone before and after every buffer. They also fill the KV
 caches with the sentinel and check that a launch writes only its own slots. Run them alone with

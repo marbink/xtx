@@ -10,7 +10,7 @@ use super::util::{f16_to_f32, f32_to_f16, Rng};
 use crate::core::gguf::QType;
 use crate::core::hip::{DevBuf, Hip};
 use crate::core::rope::{llama3_freq_factors, theta_scale, Llama3Scaling};
-use crate::models::dense::kernels::{DnKernels, RopeArgs};
+use crate::models::dense::kernels::{AttnArgs, DnKernels, RopeArgs};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -23,6 +23,9 @@ const TOL_ROPE_Q: f64 = 2e-3;
 const TOL_ROPE_K: f64 = 3e-3;
 /// SwiGLU vs f64 (expf), relative
 const TOL_SWIGLU: f64 = 1e-5;
+/// decode attention vs f64, relative to sum_j p_j |V_j| / sum_j p_j: f32 sums of up to 4096 terms (bound n * 2^-24 = 2.4e-4
+/// for one split of 4096 tokens; typical errors are 100x smaller)
+const TOL_ATTN: f64 = 3e-4;
 
 const GUARD: usize = 64 << 10;
 const SENT: u8 = 0xA5;
@@ -62,6 +65,7 @@ impl Dg {
 }
 fn fb(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 fn ib(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+fn hb(v: &[u16]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 fn null() -> *mut c_void { std::ptr::null_mut() }
 
 #[test]
@@ -229,5 +233,79 @@ fn gpu_dense_swiglu_add() {
         for i in 0..n { assert!(s[i].to_bits() == (a[i] + b[i]).to_bits(), "add element {i}: gpu {} cpu {}", s[i], a[i] + b[i]); }
         eprintln!("dn_swiglu n={n}: worst rel {worst:.1e}; dn_add bit-exact");
         for x in [da, db, dy] { g.free(x); }
+    }
+}
+
+/// f64 attention of one query head over the visible positions; returns per dimension (value, sum p|V| / sum p)
+fn cpu_attn(q: &[f32], scale: f32, kc: &[u16], vc: &[u16], hk: usize, kv_ctx: usize, d: usize, p0: usize, pos: usize) -> Vec<(f64, f64)> {
+    let qs: Vec<f64> = q.iter().map(|&v| (v * scale) as f64).collect();
+    let row = |c: &[u16], p: usize| -> Vec<f64> { let o = (hk * kv_ctx + p % kv_ctx) * d; c[o..o + d].iter().map(|&x| f16_to_f32(x) as f64).collect() };
+    let s: Vec<f64> = (p0..=pos).map(|p| row(kc, p).iter().zip(&qs).map(|(a, b)| a * b).sum()).collect();
+    let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let w: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+    let z: f64 = w.iter().sum();
+    let mut out = vec![(0f64, 0f64); d];
+    for (j, p) in (p0..=pos).enumerate() {
+        let v = row(vc, p);
+        for i in 0..d { out[i].0 += w[j] * v[i]; out[i].1 += w[j] * v[i].abs(); }
+    }
+    out.iter().map(|&(a, b)| (a / z, b / z)).collect()
+}
+
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_attn_decode() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = DnKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(65);
+    let nkv = 2usize;
+    // (head dim, group, KV slots, window, positions, splits, q magnitude, gate): global layers first (small positions
+    // first), then window (ring) layers
+    let cases: Vec<(usize, usize, usize, usize, Vec<usize>, Vec<usize>, f32, bool)> = vec![
+        (64, 4, 64, 0, vec![0, 1, 31, 62, 63], vec![1, 3], 1.0, false),
+        (64, 4, 4096, 0, vec![64, 255, 256, 1000, 4095], vec![1, 7, 32], 1.0, false),
+        (64, 4, 4096, 0, vec![300, 4095], vec![16], 8.0, false),
+        (64, 4, 128, 100, vec![50, 99, 100, 1000, 4000], vec![1, 5], 4.0, false),
+        (128, 16, 64, 0, vec![0, 1, 15, 16, 63], vec![1, 3], 1.0, false),
+        (128, 16, 4096, 0, vec![64, 257, 2048, 4095], vec![1, 7, 32], 4.0, false),
+        (128, 16, 4096, 0, vec![1000], vec![8], 1.0, true),
+        (128, 16, 2048, 2048, vec![2047, 2048, 3000], vec![8], 1.0, false),
+    ];
+    for (d, gq, kv_ctx, win, positions, splits, qmag, gated) in cases {
+        let nh = nkv * gq;
+        let kc: Vec<u16> = (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect();
+        let vc: Vec<u16> = (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect();
+        let (dk, dv) = (g.up(&hb(&kc)), g.up(&hb(&vc)));
+        let scale = 1.0 / (d as f32).sqrt();
+        for &pos in &positions {
+            let q: Vec<f32> = (0..nh * d).map(|_| r.f32() * qmag).collect();
+            let gate: Vec<f32> = (0..nh * d).map(|_| r.f32() * 4.0).collect();
+            let p0 = if win > 0 { (pos + 1).saturating_sub(win) } else { 0 };
+            assert!(pos - p0 + 1 <= kv_ctx, "case error: visible tokens exceed the KV slots");
+            let want: Vec<Vec<(f64, f64)>> = (0..nh).map(|hq| cpu_attn(&q[hq * d..(hq + 1) * d], scale, &kc, &vc, hq / gq, kv_ctx, d, p0, pos)).collect();
+            for &ns in &splits {
+                let (dq, dpos, dg) = (g.up(&fb(&q)), g.up(&ib(&[pos as i32])), g.up(&fb(&gate)));
+                let (op, ml, out) = (g.buf(nh * ns * d * 4), g.buf(nh * ns * 8), g.buf(nh * d * 4));
+                let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv,
+                                   gate: if gated { dg.p() } else { null() }, out: out.p() };
+                k.attn_dec(&g.h, d, gq, &a).unwrap();
+                let got = g.f32s(&out, "attention out");
+                g.get(&op, "attention partials"); g.get(&ml, "attention m / l");
+                let mut worst = 0f64;
+                for hq in 0..nh {
+                    for i in 0..d {
+                        let (v, mag) = want[hq][i];
+                        let v = if gated { v / (1.0 + (-(gate[hq * d + i] as f64)).exp()) } else { v };
+                        let e = (got[hq * d + i] as f64 - v).abs() / mag.max(1e-6);
+                        worst = worst.max(e);
+                        assert!(e <= TOL_ATTN, "attn d={d} g={gq} kv_ctx {kv_ctx} win {win} pos {pos} splits {ns} head {hq} dim {i}: gpu {} cpu {v} rel {e:.2e}", got[hq * d + i]);
+                    }
+                }
+                eprintln!("dn_attn_dec_d{d}_g{gq} kv_ctx {kv_ctx} win {win} pos {pos} splits {ns} q x{qmag}{}: worst rel {worst:.1e}", if gated { " gated" } else { "" });
+                for b in [dq, dpos, dg, op, ml, out] { g.free(b); }
+            }
+        }
+        g.free(dk); g.free(dv);
     }
 }

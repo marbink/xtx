@@ -1,9 +1,14 @@
 //! The kernels of the dense code object (kernels/models/dense/dense.hip) and their launch code. The forward pass and the
 //! Tier 1 tests (src/testsuite/dense_gpu_t.rs) use the same launch functions. The kernel shapes (head dim D, group size
-//! G) are compile-time instantiations: `rope_kv` selects the instantiation and refuses other shapes.
+//! G) are compile-time instantiations: `rope_kv` and `attn_dec` select the instantiation and refuse other shapes.
 use crate::core::hip::{Args, Hip, Kernel, Module};
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
+
+/// threads of a decode-attention workgroup (dn::ATT_NT in attn_dense.h)
+pub const ATT_NT: u32 = 256;
+/// the (head dim, group size) pairs of dn_attn_dec_d{D}_g{G}
+pub const ATTN_SHAPES: [(usize, usize); 2] = [(64, 4), (128, 16)];
 
 fn fbits(v: f32) -> i64 { v.to_bits() as i64 }
 type P = *mut c_void;
@@ -12,6 +17,8 @@ pub struct DnKernels {
     _m: Module,
     embed: Kernel, rmsnorm: Kernel, swiglu: Kernel, add: Kernel,
     rope: [Kernel; 2],
+    dec: [Kernel; 2],
+    merge: [Kernel; 2], merge_gate: Kernel,
 }
 
 /// arguments of dn_rope_kv_d{D}: T tokens from the position in `pos` (device int)
@@ -25,11 +32,26 @@ pub struct RopeArgs {
     pub theta_scale: f32, pub n_rot: usize, pub n_head: usize, pub n_kv: usize, pub t: usize,
 }
 
-fn shape_idx(d: usize) -> Result<usize> {
-    match d {
-        64 => Ok(0),
-        128 => Ok(1),
-        _ => bail!("dense kernels: no instantiation for head dim {d} (instantiated: 64, 128)"),
+/// arguments of dn_attn_dec_d{D}_g{G} and the merge
+pub struct AttnArgs {
+    /// q [n_kv * G][D] f32; out [n_kv * G][D] f32
+    pub q: P, pub kc: P, pub vc: P, pub kv_ctx: usize,
+    /// window in tokens, 0 = global
+    pub win: usize,
+    pub pos: P, pub scale: f32,
+    /// split partials: op [n_head][ns][D] f32, ml [n_head][ns][2] f32
+    pub op: P, pub ml: P, pub ns: usize,
+    pub n_kv: usize,
+    /// element-wise sigmoid gate [n_head][D] (f32) or null (no gate)
+    pub gate: P,
+    pub out: P,
+}
+
+fn shape_idx(d: usize, g: Option<usize>) -> Result<usize> {
+    match (d, g) {
+        (64, None) | (64, Some(4)) => Ok(0),
+        (128, None) | (128, Some(16)) => Ok(1),
+        _ => bail!("dense kernels: no instantiation for head dim {d}{} (instantiated: {ATTN_SHAPES:?})", g.map(|g| format!(", group {g}")).unwrap_or_default()),
     }
 }
 
@@ -40,6 +62,8 @@ impl DnKernels {
         Ok(DnKernels {
             embed: k("dn_embed_q8_0")?, rmsnorm: k("dn_rmsnorm")?, swiglu: k("dn_swiglu")?, add: k("dn_add")?,
             rope: [k("dn_rope_kv_d64")?, k("dn_rope_kv_d128")?],
+            dec: [k("dn_attn_dec_d64_g4")?, k("dn_attn_dec_d128_g16")?],
+            merge: [k("dn_attn_merge_d64")?, k("dn_attn_merge_d128")?], merge_gate: k("dn_attn_merge_d128_gate")?,
             _m: m,
         })
     }
@@ -61,10 +85,19 @@ impl DnKernels {
     }
     /// RoPE on Q and K, K and V stored in the layer cache (head dim d)
     pub fn rope_kv(&self, h: &Hip, d: usize, a: &RopeArgs) -> Result<()> {
-        let k = &self.rope[shape_idx(d)?];
+        let k = &self.rope[shape_idx(d, None)?];
         if a.n_rot > d || a.n_rot % 2 != 0 { bail!("dn_rope_kv: n_rot {} for head dim {d}", a.n_rot); }
         h.run(k, ((a.n_head + a.n_kv) as u32, a.t as u32, 1), (d / 2) as u32, &mut Args::new().ptr(a.q).i32(a.q_stride as i32).ptr(a.k).ptr(a.v)
             .i32(a.kv_stride as i32).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).ptr(a.pos).ptr(a.ff).i64(fbits(a.theta_scale)).i32(a.n_rot as i32)
             .i32(a.n_head as i32))
+    }
+    /// decode attention of one token (head dim d, group size g): the splits, then the merge (gated when a.gate is not null)
+    pub fn attn_dec(&self, h: &Hip, d: usize, g: usize, a: &AttnArgs) -> Result<()> {
+        let i = shape_idx(d, Some(g))?;
+        if a.ns == 0 { bail!("dn_attn_dec: 0 splits"); }
+        h.run(&self.dec[i], (a.n_kv as u32, a.ns as u32, 1), ATT_NT, &mut Args::new().ptr(a.q).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32)
+            .i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml))?;
+        let m = if a.gate.is_null() { &self.merge[i] } else if i == 1 { &self.merge_gate } else { bail!("dn_attn_merge: no gated instantiation for head dim {d}") };
+        h.run(m, ((a.n_kv * g) as u32, 1, 1), d as u32, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
     }
 }
