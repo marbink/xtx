@@ -18,6 +18,8 @@
 #   --bench-args "ARGS"  extra arguments for `xtx decode-bench` (for example "-ctk f16 -ctv q8_0" to pin the KV cache type)
 #   --write-baseline   store this run as tools/ref/perf_baseline.json (explicit only; never done silently)
 #   ENV=VAL            extra environment of every run (A/B of switches)
+#   --profile P        tool profile of another model (tools/profiles/P.sh, C5): its decode-bench command, depths, token
+#                      ids and baseline (PROF_PERF_BASE); no MTP2 metric
 # Exit: 0 pass (warnings allowed), 1 regression, 2 run error, 3 GPU busy. Runtime: about 18 min for 3 rounds (one round of
 # the three depths: 63 s + 97 s + 202 s).
 # Before trusting a number: no other GPU load (tools/gpu_wait.sh refuses to start otherwise), default clocks.
@@ -27,28 +29,40 @@ cd "$(dirname "$0")/.."
 . tools/gpu_wait.sh
 . tools/tree_lib.sh
 BARGS=; WAIT=0; ROUNDS=3; DEPTHS="4096 34816 130000"; BIN=./target/release/xtx; IDS=out/q6w/ids128k.txt; OUT=out/gate/perf-$(date +%Y%m%d-%H%M%S)
-WRITE=0; FAIL=3; WARN=1.5; COLD=10; TREE=$PWD; COMPARE=1; EXTRA=()
+WRITE=0; FAIL=3; WARN=1.5; COLD=10; TREE=$PWD; COMPARE=1; PROFILE=; DEPTHSARG=; IDSARG=; EXTRA=()
 while [ $# -gt 0 ]; do case "$1" in
-  --wait) WAIT=$2; shift 2;; --rounds) ROUNDS=$2; shift 2;; --depths) DEPTHS=$2; shift 2;; --bin) BIN=$2; shift 2;; --bench-args) BARGS=$2; shift 2;; --ids) IDS=$2; shift 2;;
+  --wait) WAIT=$2; shift 2;; --rounds) ROUNDS=$2; shift 2;; --depths) DEPTHSARG=$2; shift 2;; --profile) PROFILE=$2; shift 2;; --bin) BIN=$2; shift 2;; --bench-args) BARGS=$2; shift 2;; --ids) IDSARG=$2; shift 2;;
   --out) OUT=$2; shift 2;; --write-baseline) WRITE=1; shift;; --fail) FAIL=$2; shift 2;; --warn) WARN=$2; shift 2;;
   --cold-warn) COLD=$2; shift 2;; --tree) TREE=$2; shift 2;; --no-compare) COMPARE=0; shift;;
   --) shift; EXTRA=("$@"); break;; *) echo "unknown option $1" >&2; exit 2;; esac; done
 BASE=tools/ref/perf_baseline.json
+if [ -n "$PROFILE" ]; then
+  . tools/profiles/$PROFILE.sh || exit 2
+  DEPTHS=$PROF_PERF_DEPTHS; BASE=$PROF_PERF_BASE
+  [ -n "$IDSARG" ] || { IDS=$PROF_IDS; prof_ids || exit 2; }
+fi
+[ -n "$DEPTHSARG" ] && DEPTHS=$DEPTHSARG
+[ -n "$IDSARG" ] && IDS=$IDSARG
 TREE=$(realpath "$TREE"); BIN=${BIN#./}
 [ -f "$IDS" ] || { echo "no token file $IDS (--ids FILE: >= 130k token ids of real text)" >&2; exit 2; }
 case "$IDS" in /*) echo "--ids must be a path inside the repository (relative): the container sees only the tree" >&2; exit 2;; esac
 tree_prep "$TREE" "$BIN" "$IDS" || exit 2
 GITREV=$(git -C "$TREE" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -C "$TREE" diff --quiet HEAD -- src kernels 2>/dev/null || echo '+dirty')
 mkdir -p "$OUT"
-gpu_wait 23000 "$WAIT" || exit 3
+gpu_wait ${PROF_VRAM_MB:-23000} "$WAIT" || exit 3
 IDS_MD5=$(md5sum "$IDS" | cut -c1-12)
 echo "perf gate: $GITREV tree $TREE bin $BIN (md5 $(md5sum "$TREE/$BIN" | cut -c1-12)), ids $IDS ($IDS_MD5), rounds $ROUNDS, depths $DEPTHS, env ${EXTRA[*]:-default}"
 echo "GPU: $(gpu_status)"
 for r in $(seq 1 "$ROUNDS"); do for d in $DEPTHS; do
   f=$OUT/d${d}_r$r.txt
   t0=$SECONDS
+  if [ -n "$PROFILE" ]; then
+    # shellcheck disable=SC2046
+    (cd "$TREE" && timeout 1500 ./run.sh env ${EXTRA[@]+"${EXTRA[@]}"} $BIN $(prof_perf_cmd "$IDS" "$d") $BARGS) > "$f" 2>&1
+  else
   (cd "$TREE" && timeout 1500 ./run.sh env ${EXTRA[@]+"${EXTRA[@]}"} $BIN decode-bench "$XTX_Q4_MODEL" --ctx 133120 --budget-mb 23500 --ple on --n 128 \
     --tokens-file "/w/$IDS" --prompt-len "$d" --ub 2048 --runs 1 --pp-reps 3 --mtp 2 $BARGS) > "$f" 2>&1
+  fi
   rc=$?
   if grep -qi 'out of memory' "$f"; then echo "d$d r$r: hipMalloc out of memory: the GPU is busy (another process), not an engine bug" >&2; exit 3; fi
   [ $rc -eq 0 ] || { echo "d$d r$r: decode-bench failed (rc $rc), see $f" >&2; tail -3 "$f" >&2; exit 2; }

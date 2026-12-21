@@ -44,6 +44,8 @@
 #   --server-cats  prompt categories of the server runs (default tools,repetitive,multiturn: 13 prompts); --server-n
 #                  max_tokens (default 64). The reference entries of the server runs are valid only for these settings.
 #   ENV=VAL        extra environment of every cli run (not the server runs)
+#   --profile P    tool profile of another model (tools/profiles/P.sh, C5): its runs (PROF_TRACE_RUNS, group cli = all),
+#                  token ids, reference summary (PROF_TRACE_REF) and full traces out/trace/P-reference-RUN.txt
 # The token file is out/q6w/ids128k.txt of this repository; a tree without it gets a real copy (symbolic links outside the
 # tree do not resolve in the container). Full traces stay under DIR/out/trace/ (local, 3 to 30 MB each).
 # Exit: 0 identical, 1 different, 2 run error, 3 GPU busy (the first error stops the tool; with several runs the verdict
@@ -57,24 +59,32 @@ cd "$HERE"
 . tools/tree_lib.sh
 MODE=${1:-}; shift || true
 TREE=$HERE; BIN=target/release/xtx; REFTREE=; REF=tools/ref/launch_trace.json; TRACE=; OUT=; WAIT=0; BARGS=; MAXL=60; EXTRA=()
-RUNS=decode; CMODE=; SCATS=tools,repetitive,multiturn; SN=64
+RUNS=decode; PROFILE=; CMODE=; SCATS=tools,repetitive,multiturn; SN=64
 while [ $# -gt 0 ]; do case "$1" in
   --tree) TREE=$2; shift 2;; --bin) BIN=${2#./}; shift 2;; --ref-tree) REFTREE=$2; shift 2;; --ref) REF=$2; shift 2;;
   --trace) TRACE=$2; shift 2;; --out) OUT=$2; shift 2;; --wait) WAIT=$2; shift 2;; --bench-args) BARGS=$2; shift 2;;
   --runs) RUNS=$2; shift 2;; --graphs-only) CMODE=--graphs-only; shift;; --full) CMODE=--full; shift;;
-  --server-cats) SCATS=$2; shift 2;; --server-n) SN=$2; shift 2;;
+  --server-cats) SCATS=$2; shift 2;; --profile) PROFILE=$2; shift 2;; --server-n) SN=$2; shift 2;;
   --max-lines) MAXL=$2; shift 2;; --) shift; EXTRA=("$@"); break;; *) echo "unknown option $1" >&2; exit 2;; esac; done
-case "$MODE" in capture|check|det) ;; *) sed -n 2,51p "$0"; exit 2;; esac
+case "$MODE" in capture|check|det) ;; *) sed -n 2,53p "$0"; exit 2;; esac
 IDS=out/q6w/ids128k.txt
+if [ -n "$PROFILE" ]; then
+  . tools/profiles/$PROFILE.sh || exit 2
+  IDS=$PROF_IDS; prof_ids || exit 2
+  [ "$REF" = tools/ref/launch_trace.json ] && REF=$PROF_TRACE_REF
+  [ "$RUNS" = decode ] && RUNS=cli
+fi
 NGP=out/trace/ngram_prompt.txt
 STAMP=$(date +%Y%m%d-%H%M%S)
 CLI_RUNS="decode decode-pleoff ngram batch batch-sampled"
 SERVER_RUNS="server-off1 server-on1"
+[ -n "$PROFILE" ] && { CLI_RUNS=$PROF_TRACE_RUNS; SERVER_RUNS=; }
 LIST=
 for r in ${RUNS//,/ }; do case "$r" in
   cli) LIST="$LIST $CLI_RUNS";; server) LIST="$LIST $SERVER_RUNS";; all) LIST="$LIST $CLI_RUNS $SERVER_RUNS";;
-  decode|decode-pleoff|ngram|batch|batch-sampled|server-off1|server-on1) LIST="$LIST $r";;
-  *) echo "unknown trace run $r (runs: $CLI_RUNS $SERVER_RUNS; groups cli, server, all)" >&2; exit 2;; esac; done
+  decode|decode-pleoff|ngram|batch|batch-sampled|server-off1|server-on1) [ -z "$PROFILE" ] || { echo "run $r is not a run of profile $PROFILE ($CLI_RUNS)" >&2; exit 2; }; LIST="$LIST $r";;
+  *) [ -n "$PROFILE" ] && [[ " $CLI_RUNS " == *" $r "* ]] && { LIST="$LIST $r"; continue; }
+     echo "unknown trace run $r (runs: $CLI_RUNS $SERVER_RUNS; groups cli, server, all)" >&2; exit 2;; esac; done
 LIST=$(echo $LIST | tr ' ' '\n' | awk '!s[$0]++' | tr '\n' ' ')
 [ -z "$TRACE" ] || [ "$(echo $LIST | wc -w)" = 1 ] || { echo "--trace needs exactly one run" >&2; exit 2; }
 
@@ -88,6 +98,7 @@ ngram_prompt() {
 
 # run_cmd RUN: the xtx command line of a cli run (after the binary); paths are container paths
 run_cmd() {
+  [ -n "$PROFILE" ] && { prof_trace_cmd "$1" "$IDS" "$NGP"; return; }
   local dec="decode-bench $XTX_Q4_MODEL --ctx 8192 --budget-mb 23500"
   local tail="--n 32 --tokens-file /w/$IDS --prompt-len 4096 --ub 2048 --runs 1 --pp-reps 0 --mtp 2 -ctk f16 -ctv q8_0 $BARGS"
   local bt="batch-test $XTX_Q4_MODEL --np 3 --mtp 2 --depths 3072,1024,256 --n 32 --ctx 8192 --ub 2048 --budget-mb 23500 --ple on --tokens-file /w/$IDS -ctk f16 -ctv q8_0"
@@ -109,8 +120,8 @@ trace_run() {
   case "$out" in "$tree"/*) ;; *) echo "trace file $out must be inside $tree" >&2; return 2;; esac
   rel=${out#"$tree"/}; log=${out%.txt}.log
   mkdir -p "$(dirname "$out")"; rm -f "$out"
-  [ "$run" = ngram ] && ngram_prompt "$tree/$NGP"
-  gpu_wait 23000 "$WAIT" || return 3
+  case "$run" in ngram|dense-gen) ngram_prompt "$tree/$NGP";; esac
+  gpu_wait ${PROF_VRAM_MB:-23000} "$WAIT" || return 3
   local t0=$SECONDS
   # shellcheck disable=SC2046
   (cd "$tree" && timeout 600 ./run.sh env XTX_LAUNCH_TRACE="/w/$rel" $(run_env "$run") ${EXTRA[@]+"${EXTRA[@]}"} "$BIN" $(run_cmd "$run")) > "$log" 2>&1
@@ -179,7 +190,7 @@ echo "trace gate $MODE: runs $LIST; tree $TREE, out $OUT, env ${EXTRA[*]:-defaul
 worst=0
 note() { local rc=$1; [ "$rc" -gt "$worst" ] && worst=$rc; }
 # legacy single-run file names of the decode run (the first version of this tool)
-full_ref() { [ "$1" = decode ] && echo out/trace/reference.txt || echo "out/trace/reference-$1.txt"; }
+full_ref() { [ -n "$PROFILE" ] && { echo "out/trace/$PROFILE-reference-$1.txt"; return; }; [ "$1" = decode ] && echo out/trace/reference.txt || echo "out/trace/reference-$1.txt"; }
 
 case "$MODE" in
 capture)

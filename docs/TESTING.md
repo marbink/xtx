@@ -815,6 +815,21 @@ the best-round aggregate tg of a scenario drops more than 3 %. The shared-prefix
 or miss, about 5 % apart), so the gate uses the best round of each build. The result goes to `report.txt` in the output
 directory. The server check (`tools/mtp_server_check.sh`, `--np "1 3"`) covers the correctness of the same paths.
 
+### Tool profiles
+
+The gate tools have values for the first model built in. A second model gives its values in a tool profile,
+`tools/profiles/<name>.sh` (core addition C5). Use `--profile <name>` with `tools/ident_gate.sh`, `tools/trace_gate.sh`,
+`tools/kl_gate.sh` and `tools/perf_gate.sh`. Without `--profile` the tools do the same as before. The profile
+`llama32` (Llama-3.2-1B-Instruct Q8_0) sets:
+
+| Tool | Profile values |
+|---|---|
+| all | model file, vocabulary 128256, about 4 GiB of free VRAM, token ids `out/llama32/ids128k.txt` (BOS and the first 131071 tokens of the first `CORPUS` file, made by the profile with the tokenizer of the model file, no GPU) |
+| `ident_gate.sh` | the 21 prompts of the first model in the Llama 3 chat template with the fixed date `26-Jul-2024`, 128 greedy tokens, batched prefill (ub 512). Run A uses graph replay, run B uses eager launches: both must give the same text. There are no verify rows (no speculative decoding) |
+| `trace_gate.sh` | runs `dense-decode` (decode-bench, 4096-token prompt, ub 512, 32 steps) and `dense-gen` (generate, the fixed n-gram prompt, 96 tokens). Group `cli` = both runs. There are no server runs yet |
+| `kl_gate.sh` | `dense-forward`, depths 4096 and 32768, ub 512. `capture` also stores the KL of the decode-step prefill against the batched prefill at 4096 |
+| `perf_gate.sh` | decode-bench at depths 4096 and 32768: 4 runs in one process (run 1 cold, runs 2 to 4 warm), 128 tokens. There is no MTP2 metric, so the MTP2 identity check is not done |
+
 ## Reference files
 
 | File | Written by | Content |
@@ -825,6 +840,7 @@ directory. The server check (`tools/mtp_server_check.sh`, `--np "1 3"`) covers t
 | `tests/ref/llama32_tokenizer_cases.json`, `tests/ref/llama32_chat_cases.json` | `tools/gen_dense_fixtures.py` | llama.cpp upstream output for the dense validation model (CPU, vocabulary only) |
 | `tests/ref/llama32_model.json` | `XTX_REGEN_REF=1 cargo test dense_model_description` | dense model description (hyperparameters, weight plan layout lines and hash) |
 | `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/gen_dense_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
+| `tools/ref/llama32/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | `tools/ident_gate.sh --update`, `tools/trace_gate.sh capture`, `tools/kl_gate.sh capture`, `tools/perf_gate.sh --write-baseline`, each with `--profile llama32` | xtx references of the dense validation model (see "Tool profiles"). Local: `out/llama32/ids128k.txt`, `out/kl_ref_llama32/`, `out/trace/llama32-reference-*.txt` |
 | `tools/ref/ident_gate.ref` | `tools/ident_gate.sh --update` | greedy output hashes |
 | `tools/ref/perf_baseline.json` | `tools/perf_gate.sh --write-baseline` | speed baseline |
 | `tools/ref/kl_ref.json` | `tools/kl_gate.sh capture` | logits summary |

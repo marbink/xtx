@@ -127,7 +127,8 @@ def cmd_compare(res_p, base_p, fail, warn, cold_warn):
             print(f"{d:>7} {k:>13} {bv:10.2f} {nv:10.2f} {delta:+7.2f}% {('%.1f%%' % nz) if nz is not None else '-':>9}  {v}")
         if b.get("gen_hash") and e.get("gen_hash") != b["gen_hash"]:
             print(f"{d:>7} greedy output hash {e.get('gen_hash')} != baseline {b['gen_hash']}: FAIL (numerics changed; rebaseline only if intended)"); worst = 2; hash_fail = True
-        if not e.get("mtp2_identical", False):
+        # a model without speculative decoding (no MTP2 metric in the baseline) has no MTP2 identity line
+        if "tg_mtp2" in b["median"] and not e.get("mtp2_identical", False):
             print(f"{d:>7} MTP2 output differs from plain greedy: FAIL"); worst = 2; hash_fail = True
     print({0: "PERF GATE PASS", 1: "PERF GATE PASS with warnings", 2: "PERF GATE FAIL"}[worst] +
           f" (pp_warm / tg_plain / tg_mtp2: fail below -{fail}%, warn below -{warn}%; pp_cold / ttft_s: warn below -{cold_warn}%, never fail)")
