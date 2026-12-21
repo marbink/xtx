@@ -47,6 +47,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = std::getenv("NGL") ? std::atoi(std::getenv("NGL")) : 0; // NGL=99: GPU oracle (needs the GPU free)
+    // XTX_REF_NO_REPACK=1: no CPU weight repacking (extra buffer types): the weights stay in the mmap of the GGUF and are
+    // not copied to anonymous memory (a model of almost the host RAM size: no second copy)
+    if (std::getenv("XTX_REF_NO_REPACK")) mp.use_extra_bufts = false;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     if (!model) return 3;
     const llama_vocab * vocab = llama_model_get_vocab(model);
