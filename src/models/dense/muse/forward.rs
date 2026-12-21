@@ -24,7 +24,7 @@ pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P
 /// weight of the embedding RMSNorm, which has none: x * 1.0 is exact), the LM head scale and cap, the eps of the post norms
 /// and the kernels of the code object dense_muse; the outputs of the fused decode GEMVs: qkv [(n_head + 2 n_kv) * d] f32
 /// (Q, K, V of one token) and gu [2 * n_ff] f32 (gate, up); fuse: the decode step uses the fused small kernels of stage 4
-/// (dense_muse: n_embd % 256 == 0 and <= 8192, n_ff % 256 == 0), else the separate dense kernels
+/// (dense_muse: n_embd % 256 == 0 and <= 8192, n_ff % 256 == 0, head dim 128), else the separate dense kernels
 pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels,
                     pub qkv: P, pub gu: P, pub fuse: bool }
 
@@ -73,7 +73,7 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
             let (qkv, gu) = (ar.alloc(h, qkvn * 4, "muse_qkv")?, ar.alloc(h, 2 * hp.n_ff * 4, "muse_gate_up")?);
             h.memset_ptr(qkv, 0, qkvn * 4)?; h.memset_ptr(gu, 0, 2 * hp.n_ff * 4)?;
             Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu,
-                          fuse: e % 256 == 0 && e <= 8192 && hp.n_ff % 256 == 0 })
+                          fuse: e % 256 == 0 && e <= 8192 && hp.n_ff % 256 == 0 && hp.head_dim == 128 })
         }
     })
 }
@@ -142,15 +142,20 @@ impl DenseModel {
                 }
             }
             { let _o = prof::op(|| wop("attn_gate", &mw.gate)); self.mv(h, &mw.gate, &self.xq_e, mz.g)?; }
-            // QK-norm: one RMSNorm per head of d values, in place, Q and K heads in one launch (the arithmetic of dn_rmsnorm)
-            {
-                let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
-                mz.k.rmsnorm_heads(h, qp, qd + 2 * nkv * d, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, 1, hp.eps)?;
-            }
-            {
+            // QK-norm (one RMSNorm per head of d values, in place: the arithmetic of dn_rmsnorm), RoPE (window layers) and the
+            // KV store; fused: one launch, else the two launches
+            let ra = RopeArgs { q: qp, q_stride: hp.n_head * d, k: kp, v: vp, kv_stride: nkv * d, kc, vc, kv_ctx,
+                pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 };
+            if mz.fuse {
+                let _o = prof::op(|| eop("qk_norm_rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
+                mz.k.qk_norm_rope_kv(h, d, &ra, mw.q_norm, mw.k_norm, hp.eps)?;
+            } else {
+                {
+                    let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
+                    mz.k.rmsnorm_heads(h, qp, qd + 2 * nkv * d, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, 1, hp.eps)?;
+                }
                 let _o = prof::op(|| eop("rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
-                self.k.rope_kv(h, d, &RopeArgs { q: qp, q_stride: hp.n_head * d, k: kp, v: vp, kv_stride: nkv * d, kc, vc, kv_ctx,
-                    pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?;
+                self.k.rope_kv(h, d, &ra)?;
             }
             {
                 // (the KV bytes depend on the depth and the window: the report computes them, tools/prof_dense.py)

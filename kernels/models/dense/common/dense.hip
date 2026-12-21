@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "lib/wave.h"
 #include "models/dense/common/attn_dense.h"
+#include "models/dense/common/rope_dense.h"
 
 // token ids tok[0..T) -> rows of a Q8_0 [n_vocab][n] table, dequantised to y[T][n] (f32). An id out of range gives a
 // row of zeros (no read outside the table).
@@ -55,40 +56,7 @@ extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_h(const float * __r
     }
 }
 
-// RoPE "norm" on Q (in place) and K, and the store of K and V (f16) at slot pos % kv_ctx of the layer cache
-// kc / vc ([n_kv][kv_ctx][D]). grid (n_head + n_kv, T), block D / 2 (one rotation pair per thread). Token t has the
-// position pos_p[0] + t and its rows at q + t * q_stride, k / v + t * kv_stride. Pairs i >= n_rot / 2 are not rotated.
-// ff: frequency factors [n_rot / 2] or null.
-template <int D>
-__device__ __forceinline__ void rope_kv(float * __restrict__ q, int q_stride, const float * __restrict__ k, const float * __restrict__ v,
-        int kv_stride, __half * __restrict__ kc, __half * __restrict__ vc, int kv_ctx, const int * __restrict__ pos_p,
-        const float * __restrict__ ff, float theta_scale, int n_rot, int n_head) {
-    const int t = blockIdx.y, i = threadIdx.x, hb = blockIdx.x;
-    if (i >= D / 2) return;
-    const int pos = pos_p[0] + t;
-    float c = 1.f, s = 0.f;
-    if (2 * i < n_rot) {
-        float th = (float) pos * powf(theta_scale, (float) i);
-        if (ff) th /= ff[i];
-        c = cosf(th); s = sinf(th);
-    }
-    if (hb < n_head) {
-        float * x = q + (size_t) t * q_stride + (size_t) hb * D;
-        const float x0 = x[2 * i], x1 = x[2 * i + 1];
-        x[2 * i] = x0 * c - x1 * s;
-        x[2 * i + 1] = x0 * s + x1 * c;
-        return;
-    }
-    const int hk = hb - n_head;
-    const float * xk = k + (size_t) t * kv_stride + (size_t) hk * D;
-    const float * xv = v + (size_t) t * kv_stride + (size_t) hk * D;
-    const float x0 = xk[2 * i], x1 = xk[2 * i + 1];
-    const size_t o = ((size_t) hk * kv_ctx + (size_t)(pos % kv_ctx)) * D + 2 * i;
-    kc[o] = __float2half(x0 * c - x1 * s);
-    kc[o + 1] = __float2half(x0 * s + x1 * c);
-    vc[o] = __float2half(xv[2 * i]);
-    vc[o + 1] = __float2half(xv[2 * i + 1]);
-}
+// RoPE and the KV store: rope_kv<D> of models/dense/common/rope_dense.h (also used by the fused Muse kernel)
 #define DN_ROPE(D) \
 extern "C" __global__ void __launch_bounds__(D / 2) dn_rope_kv_d##D(float * q, int q_stride, const float * k, const float * v, int kv_stride, \
         __half * kc, __half * vc, int kv_ctx, const int * pos_p, const float * ff, float theta_scale, int n_rot, int n_head) { \

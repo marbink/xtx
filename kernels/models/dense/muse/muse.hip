@@ -6,6 +6,7 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 #include "lib/wave.h"
+#include "models/dense/common/rope_dense.h"
 
 // token ids tok[0..T) -> rows of a Q4_K [n_vocab][n] table (n % 256 == 0), dequantised to y[T][n] (f32); an id out of
 // range gives a row of zeros. Block layout of ggml block_q4_K: d @0, dmin @2, scales[12] @4, qs[128] @16; element i of a
@@ -114,4 +115,29 @@ extern "C" __global__ void __launch_bounds__(256) dn_swiglu_q8(const float * __r
     float y = silu(g[i]) * u[i];
     asm volatile("" : "+v"(y));
     wave_quant(y, xq, xd, i);
+}
+
+// QK-norm, RoPE and the KV store of one decode token (head dim D): grid n_head + n_kv, block D. Replaces dn_rmsnorm_heads
+// (t 1) + dn_rope_kv_d<D>. Block hb normalises its head row in place (Q head hb at q + hb * D, or K head hb - n_head at
+// k + (hb - n_head) * D; weight wq / wk [D]) with the arithmetic of dn_rmsnorm_heads (the threads >= D of its 256-thread
+// block add 0 to the sum: the same value), then, after the barrier, runs rope_kv<D> (rope_dense.h) on the same block
+// index: RoPE of the Q head in place, or RoPE of the K head and the f16 store of K and V at slot pos % kv_ctx.
+template <int D>
+__device__ __forceinline__ void qk_norm_rope_kv(float * q, float * k, const float * v, const float * __restrict__ wq, const float * __restrict__ wk,
+        float eps, __half * kc, __half * vc, int kv_ctx, const int * pos_p, const float * ff, float theta_scale, int n_rot, int n_head) {
+    __shared__ float red[32];
+    const int hb = blockIdx.x, i = threadIdx.x;
+    float * xr = hb < n_head ? q + (size_t) hb * D : k + (size_t)(hb - n_head) * D;
+    const float * w = hb < n_head ? wq : wk;
+    float s = 0.f;
+    if (i < D) s += xr[i] * xr[i];
+    s = block_sum<D>(s, red);
+    const float sc = 1.0f / sqrtf(s / (float) D + eps);
+    if (i < D) xr[i] = (xr[i] * sc) * w[i];
+    __syncthreads();
+    rope_kv<D>(q, 0, k, v, 0, kc, vc, kv_ctx, pos_p, ff, theta_scale, n_rot, n_head);
+}
+extern "C" __global__ void __launch_bounds__(128) dn_qk_norm_rope_kv_d128(float * q, float * k, const float * v, const float * wq, const float * wk,
+        float eps, __half * kc, __half * vc, int kv_ctx, const int * pos_p, const float * ff, float theta_scale, int n_rot, int n_head) {
+    qk_norm_rope_kv<128>(q, k, v, wq, wk, eps, kc, vc, kv_ctx, pos_p, ff, theta_scale, n_rot, n_head);
 }

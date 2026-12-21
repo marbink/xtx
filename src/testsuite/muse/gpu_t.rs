@@ -8,7 +8,7 @@ use super::super::util::Rng;
 use crate::core::gguf::QType;
 use crate::core::hip::DevBuf;
 use crate::core::quant::gemv::QKernels;
-use crate::models::dense::kernels::DnKernels;
+use crate::models::dense::kernels::{DnKernels, RopeArgs};
 use crate::models::dense::muse::kernels::MuseKernels;
 
 /// LM head soft cap vs f64 tanh of the same f32 argument, relative to max(|y|, 1e-3 cap): tanhf (a few ulp) and one
@@ -204,4 +204,49 @@ fn gpu_dense_swiglu_q8() {
         for b in [dg, du, y, xq, xd] { g.free(b); }
     }
     assert!(k.swiglu_q8(&g.h, null(), null(), null(), null(), 19968 + 32).is_err(), "n % 256 != 0 must be refused");
+}
+
+/// dn_qk_norm_rope_kv_d128 = dn_rmsnorm_heads (one token) + dn_rope_kv_d128, bit for bit: Q, K, V of the fused QKV row and
+/// the K and V caches; with RoPE (the window layers) and without (the global layers: n_rot 0)
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_qk_norm_rope_kv() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let (k, dn) = (MuseKernels::load(&g.h).unwrap(), DnKernels::load(&g.h).unwrap());
+    let mut r = Rng::new(75);
+    let (d, nq, nk, kv_ctx, eps) = (128usize, 32usize, 2usize, 64usize, 1e-6f32);
+    let qkv_n = (nq + 2 * nk) * d;
+    let ts = 1e6f32.powf(-2.0 / d as f32);
+    for (n_rot, pos) in [(128usize, 1000i32), (0, 77), (64, 5)] {
+        let x: Vec<f32> = (0..qkv_n).map(|i| r.f32() * if i % 9 == 0 { 12.0 } else { 2.0 }).collect();
+        let (wq, wk): (Vec<f32>, Vec<f32>) = ((0..d).map(|_| 0.5 + r.f32()).collect(), (0..d).map(|_| 0.5 + r.f32()).collect());
+        let cache: Vec<u8> = (0..nk * kv_ctx * d * 2).map(|i| (i * 31 % 251) as u8).collect();
+        let (dwq, dwk, dpos) = (g.up(&fb(&wq)), g.up(&fb(&wk)), g.up(&ib(&[pos])));
+        let mut outs = vec![];
+        for fused in [false, true] {
+            let (dx, kc, vc) = (g.up(&fb(&x)), g.up(&cache), g.up(&cache));
+            let off = |b: usize| unsafe { (dx.p() as *mut u8).add(b) as *mut std::ffi::c_void };
+            let ra = RopeArgs { q: dx.p(), q_stride: nq * d, k: off(nq * d * 4), v: off((nq + nk) * d * 4), kv_stride: nk * d, kc: kc.p(), vc: vc.p(),
+                                kv_ctx, pos: dpos.p(), ff: null(), theta_scale: ts, n_rot, n_head: nq, n_kv: nk, t: 1 };
+            if fused {
+                k.qk_norm_rope_kv(&g.h, d, &ra, dwq.p(), dwk.p(), eps).unwrap();
+            } else {
+                k.rmsnorm_heads(&g.h, dx.p(), qkv_n, nq * d, dwq.p(), dwk.p(), nq, nk, d, 1, eps).unwrap();
+                dn.rope_kv(&g.h, d, &ra).unwrap();
+            }
+            outs.push((bits(&g.f32s(&dx, "qkv")), g.get(&kc, "kc"), g.get(&vc, "vc")));
+            for b in [dx, kc, vc] { g.free(b); }
+        }
+        assert!(outs[0].0 == outs[1].0, "qk_norm_rope_kv n_rot {n_rot}: Q / K / V row differs");
+        assert!(outs[0].1 == outs[1].1, "qk_norm_rope_kv n_rot {n_rot}: K cache differs");
+        assert!(outs[0].2 == outs[1].2, "qk_norm_rope_kv n_rot {n_rot}: V cache differs");
+        assert!(outs[0].1 != cache, "qk_norm_rope_kv n_rot {n_rot}: the K cache was not written");
+        eprintln!("dn_qk_norm_rope_kv_d128 n_rot {n_rot} pos {pos}: QKV row and K / V caches bit-equal to dn_rmsnorm_heads + dn_rope_kv_d128");
+        for b in [dwq, dwk, dpos] { g.free(b); }
+    }
+    let ra = RopeArgs { q: null(), q_stride: 0, k: null(), v: null(), kv_stride: 0, kc: null(), vc: null(), kv_ctx: 1, pos: null(), ff: null(),
+                        theta_scale: 1.0, n_rot: 0, n_head: 1, n_kv: 1, t: 1 };
+    assert!(k.qk_norm_rope_kv(&g.h, 64, &ra, null(), null(), eps).is_err(), "head dim 64 must be refused");
+    assert!(k.qk_norm_rope_kv(&g.h, 128, &RopeArgs { t: 2, ..ra }, null(), null(), eps).is_err(), "2 tokens must be refused");
 }
