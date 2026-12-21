@@ -1673,3 +1673,20 @@ default (most are below 0.1 %, in the noise): the defaults are the best bit-iden
 configurations are faster only on Q4_K: attn_q +5.2 %, ffn_gate +4.2 %, fused Q|K|V +7.2 %, gate|up +3.0 %, LM head
 +2.6 %; all other shapes are slower or in the noise. The total gain is about 0.2 to 0.3 ms and it changes the numerics
 (KL check). Decision: the per-shape table (stage 2b) is deferred to the last stage, with its KL window.
+
+**Phase B, stage 4 (measured, reverted):** five small-kernel fusions in three steps (post norm + residual add + next
+norm + q8; SwiGLU + q8; QK-norm + RoPE + KV store), all bit-identical: identity 09be1408, greedy match, Llama gates
+pass. The decode step had 629 launches (before: 1047). The decode time did not change (reference `d71f3ed`, median of 3
+alternating rounds):
+
+| Depth | Before (ms/token) | After (ms/token) | Change |
+|---|---|---|---|
+| 128 | 21.600 | 21.577 | -0.1 % |
+| 4096 | 27.130 | 27.154 | +0.1 % |
+| 32768 | 42.634 | 42.661 | +0.1 % |
+
+Conclusion: in graph replay the small kernels are not the bottleneck (the profiler adds about 2.5 us to each launch, so it
+made them look expensive). The launch count is not a lever. Code without a gain is not kept: the three commits are
+reverted (local tag `muse-stage4-fused`). At depth 128 the gap to the 13.5 ms floor is the GEMV efficiency (the GEMVs run
+at about 78 % of the peak bandwidth, thus about 17.2 ms is the minimum with the current kernels) and the attention, which
+grows with the depth. Next: stage 1 (decode attention).
