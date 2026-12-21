@@ -216,7 +216,7 @@ fn gpu_dense_rope_kv_store() {
     }
 }
 
-/// a layer without RoPE (the Muse global layers: n_rot 0): Q is unchanged bit for bit, K and V are stored as f16 at slot
+/// a layer without RoPE (a global layer without position encoding: n_rot 0): Q is unchanged bit for bit, K and V are stored as f16 at slot
 /// pos % kv_ctx, the same values at every position (no position encoding); no other cache slot changes
 #[test]
 #[ignore = "GPU"]
@@ -324,7 +324,7 @@ fn gpu_dense_attn_decode() {
         (128, 16, 4096, 0, vec![64, 257, 2048, 4095], vec![1, 7, 32], 4.0, false),
         (128, 16, 4096, 0, vec![1000], vec![8], 1.0, true),
         (128, 16, 2048, 2048, vec![2047, 2048, 3000], vec![8], 1.0, false),
-        // the Muse window layers: window 2048, a ring of kv_ctx = window + ub (ub 64) slots, positions up to 3 x kv_ctx, gated
+        // window layers: window 2048, a ring of kv_ctx = window + ub (ub 64) slots, positions up to 3 x kv_ctx, gated
         (128, 16, 2048 + 64, 2048, vec![0, 2047, 2048, 2111, 2112, 2113, 5000, 3 * 2112 - 1, 3 * 2112], vec![1, 8], 1.0, true),
         (128, 16, 2048 + 64, 2048, vec![4321], vec![8, 32], 4.0, false),
     ];
@@ -432,7 +432,7 @@ fn gpu_dense_attn_prefill() {
     }
 }
 
-/// prefill attention of the Muse layers: d128/g16, window layers (window 2048, ring kv_ctx = window + ub) and global
+/// prefill attention of window and global layers: d128/g16, window layers (window 2048, ring kv_ctx = window + ub) and global
 /// layers, with and without the element-wise sigmoid gate (dn_attn_merge_pre_d128_gate). The ring holds the K / V of
 /// position p in slot p % kv_ctx; kv_ctx >= window + T, so every position a token of the batch sees is in its slot.
 #[test]

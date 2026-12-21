@@ -2,9 +2,9 @@
 //! `DenseModel` and the load sequence. Single slot (-np 1), contiguous KV (no pages): the prompt cache reuses a prefix
 //! through device snapshots that hold only the position (the KV stays in place) and through the host-RAM copies of the
 //! KV ranges. No speculative decoding (C6: `no_spec!`), the core device sampler (`core::sampler::DevSampler`), the
-//! Llama 3 chat format (`LlamaChat`) or the Muse-Glimmer chat format (`MuseChat`), stop on the end-of-generation ids of
-//! the vocabulary. Requests with tools are refused (no tool grammar and no tool-call parser for these formats yet).
-//! Muse-Glimmer: the window layers get ctx KV slots (no ring): the prompt cache keeps the KV in place and reuses a prefix
+//! chat format of the architecture (models/dense/chat.rs FORMATS), stop on the end-of-generation ids of the vocabulary.
+//! Requests with tools are refused (no tool grammar and no tool-call parser for these formats yet).
+//! Window layers get ctx KV slots (no ring): the prompt cache keeps the KV in place and reuses a prefix
 //! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet: the
 //! content is the raw text of all generated messages with the control tokens removed (as llama-server renders tokens
 //! without a chat parser), e.g. ` to=selfREASONING assistant to=userANSWER`; reasoning_content stays empty

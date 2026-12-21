@@ -151,7 +151,7 @@ fn llama3_pre_tokenizer_rules() {
 
 #[test]
 fn gpt4o_pre_tokenizer_rules() {
-    // tokenizer.ggml.pre "inkling2" (Muse-Glimmer): llama.cpp's GPT4O regex as std::regex runs it on the collapsed text
+    // tokenizer.ggml.pre "inkling2" (a GPT4O vocabulary): llama.cpp's GPT4O regex as std::regex runs it on the collapsed text
     let t = synth("inkling2");
     let sp = |s: &str| t.pre_split(s);
     // case runs: upper* lower+ first, then upper+ lower*; a leading space or punctuation joins the word

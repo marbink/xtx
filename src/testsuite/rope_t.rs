@@ -1,5 +1,5 @@
 //! Tier 0: RoPE frequency helpers (core/rope.rs): the llama3 scaling factors against a rope_freqs.weight tensor written by
-//! llama.cpp's converter (a constant here; the real tensor: src/testsuite/llama32/), limits, the angle step.
+//! llama.cpp's converter (a constant here; the real tensor: the model tests), limits, the angle step.
 use crate::core::rope::{llama3_freq_factors, theta_scale, Llama3Scaling};
 
 /// llama.cpp's converter defaults (conversion/llama.py)

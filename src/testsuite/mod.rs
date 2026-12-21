@@ -6,7 +6,7 @@
 //!   tok_t     byte-level BPE tokenizer on a synthetic vocabulary; real-vocabulary goldens when the model GGUF exists
 //!   chat_t    Qwen4 chat-template rendering goldens (tests/ref/chat4_render.json)
 //!   dense/    the shared dense engine: KV slots, KV format, the engine layout check (dense/gpu_t: Tier 1 kernels)
-//!   <model>/  the tests of one dense model (llama32/, muse/): hyper-parameters, tensor map, weight plan, model
+//!   <model>/  the tests of one dense model (one directory per model): hyper-parameters, tensor map, weight plan, model
 //!             description, vocabulary, chat format (tests/ref/<model>/; manifests/<model>.manifest)
 //!   rope_t    RoPE frequency helpers: llama3 scaling factors against a converter tensor
 //!   ngram_t   n-gram / suffix drafter against a brute-force reference

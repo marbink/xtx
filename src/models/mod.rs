@@ -1,5 +1,5 @@
 //! Model modules (docs/REFACTOR_PLAN.md section 2.1). Each model owns its forward pass, kernels launch code, state layout,
-//! speculative decoding and chat format. Models: Qwen4 (qwen4exp) and the dense family (llama, muse-glimmer).
+//! speculative decoding and chat format. Models: one registry line each (below); manifests/<name>.manifest lists their files.
 pub mod dense;
 pub mod qwen4; // @model qwen4
 

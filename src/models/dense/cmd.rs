@@ -1,5 +1,5 @@
-//! Commands of the dense family (no GPU): `dense-check` (hyper-parameters, tensor map, weight plan; llama and
-//! muse-glimmer) and `dense-chat` (the chat format: prompt text and tokens of request bodies).
+//! Commands of the dense family: `dense-check` (no GPU: hyper-parameters, tensor map, weight plan), `dense-chat` (no GPU:
+//! the chat format, prompt text and tokens of request bodies), `dense-forward`, `generate`, `decode-bench`.
 use super::hparams::Hp;
 use super::weights::{layout_hash, plan};
 use crate::core::gguf::Gguf;
@@ -234,7 +234,7 @@ fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core
 
 /// `xtx generate <gguf> (--tokens ids | --tokens-file F[,F..] | --prompt-file F [--chat [--date D]] | --greedy-ref FILE) [--last-dec 1] [--out-json F] [--n 64]
 /// [--ctx C] [--no-graph] [--check-eager] [--ignore-eos]` (dense model; --check-eager: graph = eager check of every prompt): greedy decode through the core Decoder (hipGraph replay; --no-graph: eager launches),
-/// prefill = one decode step per prompt token (stage 2a). --greedy-ref (tools/ref/llama32/greedy_ref.json): every prompt
+/// prefill = one decode step per prompt token (stage 2a). --greedy-ref (tools/ref/<model>/greedy_ref.json): every prompt
 /// of the file with its n, no stop token; the tokens must equal the reference up to the first step whose top-1 / top-2 gap
 /// is below 0.1 (docs/REFACTOR_PLAN.md 10.10), and a second run with eager launches must give the same tokens and
 /// bit-identical logits at every step (graph = eager).

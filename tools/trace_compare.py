@@ -56,7 +56,7 @@ RUN_FOCUS = {
     "ngram": [r"^q4 mtp\d round$", r"^decode step( [AB])?$", r"^prefill ub \d+ d0$"],
     "server-off1": [r"^decode step( [AB])?$", r"^batch step( [AB])?$", r"^prefill ub \d+ d0$"],
     "server-on1": [r"^q4 mtp\d round$", r"^decode step( [AB])?$", r"^batch step( [AB])?$", r"^prefill ub \d+ d0$"],
-    # the runs of the dense profile (tools/profiles/llama32.sh)
+    # the runs of the dense profiles (tools/profiles/<model>.sh)
     "dense-decode": [r"^decode step$", r"^prefill ub \d+ d0$", r"^prefill ub \d+ d2k$"],
     "dense-gen": [r"^decode step$", r"^prefill ub \d+ d0$"],
 }

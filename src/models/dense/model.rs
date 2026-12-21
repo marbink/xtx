@@ -4,10 +4,10 @@
 //! zone before and after it (`Arena`); `Arena::check` finds a write outside a buffer.
 //! `Bind` holds the device pointers that the forward pass uses. It is computed from the plan and the block base
 //! addresses only, so the layout dump of the engine (`Bind::lines`) can be made with fake addresses and no GPU; it must
-//! equal the plan's layout lines (hash e198ce1fd37219c4 for Llama-3.2-1B-Instruct-Q8_0, 8edfff4c9406fbb6 for
-//! Muse-Glimmer-1.5-30B UD-IQ3_XXS).
-//! Muse-Glimmer (docs/REFACTOR_PLAN.md 11.3) has its own decode step (`record_muse`): the Llama step is not changed. Its
-//! window layers keep their K and V in a ring of `kv_ctx` slots (11.7); the global layers have ctx slots.
+//! equal the plan's layout lines (the layout hash of each model is in its tests, src/testsuite/<model>/).
+//! A model with more graph options (a `hparams::Variant`) has its own decode step and prefill in models/dense/<model>/;
+//! `record` and `prefill_at` dispatch to them through the marked lines. Window layers keep their K and V in a ring of
+//! `kv_ctx` slots (docs/REFACTOR_PLAN.md 11.7); the global layers have ctx slots.
 use super::hparams::Hp;
 use super::kernels::{AttnArgs, DnKernels, RopeArgs, ATTN_SHAPES};
 use super::weights::{plan, Plan};
@@ -329,7 +329,7 @@ impl DenseModel {
                 }
                 if l.up.w as usize != l.gate.w as usize + mat_bytes(&l.gate) || l.up.q != l.gate.q { bail!("batched prefill: layer {i}: ffn_gate and ffn_up are not one matrix in memory (swiglu GEMM)"); }
             }
-            // the LM head GEMM of the plain prefill (muse-glimmer: the logits rows use the decode LM head GEMV, any row count)
+            // the LM head GEMM of the plain prefill (a variant prefill can use the decode LM head GEMV for the logits rows)
             let lm_gemm = true;
             let lm_gemm = lm_gemm && hp.muse_hp().is_none(); // @model muse
             if lm_gemm && (w.lm_head.rows % 128 != 0 || !crate::core::prefill::GEMM_TYPES.contains(&w.lm_head.q)) { bail!("batched prefill: LM head has no GEMM"); }
