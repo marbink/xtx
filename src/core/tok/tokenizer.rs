@@ -1,9 +1,10 @@
 //! Byte-level BPE tokenizer from GGUF metadata (tokenizer.ggml.*), a port of llama.cpp's BPE path for the
-//! "qwen35" and "llama3" pre-tokenizers (src/llama-vocab.cpp + src/unicode.cpp, MIT, (c) the ggml authors):
+//! "qwen35", "llama3" and "gpt-4o" pre-tokenizers (src/llama-vocab.cpp + src/unicode.cpp, MIT, (c) the ggml authors):
 //!   1. special-token partition: control / user-defined / unknown tokens, longest text first, split every raw fragment
 //!      at each occurrence (parse_special = true; no lstrip/rstrip attributes for these model families);
 //!   2. pre-tokenizer (`Pre`, chosen by tokenizer.ggml.pre): unicode_regex_split_custom_qwen35 or
-//!      unicode_regex_split_custom_llama3 (hand-written forms of the tokenizer.json regexes);
+//!      unicode_regex_split_custom_llama3 (hand-written forms of the tokenizer.json regexes), or split_gpt4o (a hand-written
+//!      form of what std::regex does with the GPT4O regex in llama.cpp);
 //!   3. GPT-2 byte-to-unicode encoding of each word, BPE merges by rank (lowest rank first, ties: leftmost);
 //!   4. symbol -> token id, unknown symbols fall back to single-byte tokens.
 use crate::core::gguf::{Gguf, Val};
@@ -177,9 +178,97 @@ fn split_llama3(c: &[u32]) -> Vec<usize> {
     out
 }
 
+/// Pre::Gpt4o: llama.cpp has no hand-written form of the LLAMA_VOCAB_PRE_TYPE_GPT4O regex. It runs this regex with
+/// std::regex (ECMAScript: at each start the alternatives in order, greedy quantifiers with backtracking, the first match
+/// wins) on the "collapsed" text (unicode_regex_split: every codepoint >= 128 becomes one byte per category, white space
+/// becomes \v):
+///   [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+///  |[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|...|'[dD])?
+///  |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// After the collapse, [^a-z] and [^A-Z] test ASCII letters only: every letter or mark >= 128 is in both classes. For a
+/// codepoint < 128, \s is the C-locale class (space, \t, \n, \v, \f, \r) and \p{L} / \p{N} are A-Z, a-z / 0-9. Every
+/// codepoint starts a match of one of the alternatives, so the words cover the fragment without gaps.
+fn split_gpt4o(c: &[u32]) -> Vec<usize> {
+    const L: u8 = 1; const M: u8 = 2; const N: u8 = 4; const S: u8 = 8; const LO: u8 = 16; const UP: u8 = 32; const RN: u8 = 64;
+    let class = |x: u32| -> u8 {
+        if x < 128 {
+            let b = x as u8;
+            return match b {
+                b'a'..=b'z' => L | LO, b'A'..=b'Z' => L | UP, b'0'..=b'9' => N,
+                b'\r' | b'\n' => S | RN, b' ' | b'\t' | 0x0b | 0x0c => S, _ => 0,
+            };
+        }
+        let f = flags_of(x);
+        if f.ws { return S; }
+        // unicode_regex_split collapses only single categories (a letter may also carry the case bits)
+        match f.bits & 0x00ff { 0x0004 => L, 0x0010 => M, 0x0002 => N, _ => 0 }
+    };
+    let k: Vec<u8> = c.iter().map(|&x| class(x)).collect();
+    let n = k.len();
+    let is = |p: usize, m: u8| p < n && k[p] & m != 0;
+    let upper = |p: usize| p < n && k[p] & (L | M) != 0 && k[p] & LO == 0;   // (?=[\p{L}\p{M}])[^a-z]
+    let lower = |p: usize| p < n && k[p] & (L | M) != 0 && k[p] & UP == 0;   // (?=[\p{L}\p{M}])[^A-Z]
+    let p0 = |p: usize| p < n && k[p] & (RN | L | N) == 0;                    // [^\r\n\p{L}\p{N}]
+    let run = |mut p: usize, f: &dyn Fn(usize) -> bool| { let s = p; while f(p) { p += 1; } p - s };
+    let lc = |p: usize| if p < n && c[p] < 128 { (c[p] as u8).to_ascii_lowercase() } else { 0 };
+    let contraction = |p: usize| -> usize {
+        if p >= n || c[p] != '\'' as u32 { return 0; }
+        match (lc(p + 1), lc(p + 2)) {
+            (b's' | b't' | b'm' | b'd', _) => 2,
+            (b'r', b'e') | (b'v', b'e') | (b'l', b'l') => 3,
+            _ => 0,
+        }
+    };
+    let mut out = vec![];
+    let mut pos = 0;
+    while pos < n {
+        let lead: &[usize] = if p0(pos) { &[1, 0] } else { &[0] };
+        let mut len = 0;
+        // alternative 1: P? U* L+ C?  (U* backtracks until L+ matches)
+        'a1: for &d in lead {
+            let j = pos + d;
+            let umax = run(j, &upper);
+            for u in (0..=umax).rev() {
+                let lw = run(j + u, &lower);
+                if lw > 0 { let e = j + u + lw; len = e + contraction(e) - pos; break 'a1; }
+            }
+        }
+        // alternative 2: P? U+ L* C?
+        if len == 0 {
+            for &d in lead {
+                let j = pos + d;
+                let u = run(j, &upper);
+                if u > 0 { let e = j + u + run(j + u, &lower); len = e + contraction(e) - pos; break; }
+            }
+        }
+        // \p{N}{1,3}
+        if len == 0 && is(pos, N) { len = run(pos, &|p| is(p, N)).min(3); }
+        //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        if len == 0 {
+            let other = |p: usize| p < n && k[p] & (S | L | N) == 0;
+            let j = if c[pos] == ' ' as u32 && other(pos + 1) { pos + 1 } else { pos };
+            let o = run(j, &other);
+            if o > 0 { let e = j + o; len = e + run(e, &|p| is(p, RN) || (p < n && c[p] == '/' as u32)) - pos; }
+        }
+        if len == 0 {
+            let w = run(pos, &|p| is(p, S));
+            // \s*[\r\n]+: up to the last \r or \n of the white-space run
+            if let Some(r) = (0..w).rev().find(|&i| is(pos + i, RN)) { len = r + 1; }
+            // \s+(?!\S): the run without its last space when a non-space follows
+            else if w > 1 && pos + w < n { len = w - 1; }
+            // \s+
+            else if w > 0 { len = w; }
+        }
+        let len = len.max(1);   // not reached: every codepoint starts a match
+        out.push(len);
+        pos += len;
+    }
+    out
+}
+
 /// the pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_*) of a tokenizer.ggml.pre value
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pre { Qwen35, Llama3 }
+pub enum Pre { Qwen35, Llama3, Gpt4o }
 /// the tokenizer.ggml.pre values this build knows: (value, pre-tokenizer, ignore_merges, add_bos default), as llama.cpp's
 /// vocabulary loader. ignore_merges: a pre-token that is itself a vocabulary entry is emitted as is (llm_tokenizer_bpe_session).
 pub const PRE_NAMES: &[(&str, Pre, bool, bool)] = &[
@@ -188,6 +277,7 @@ pub const PRE_NAMES: &[(&str, Pre, bool, bool)] = &[
     ("llama3", Pre::Llama3, true, true),
     ("llama-v3", Pre::Llama3, true, true),
     ("llama-bpe", Pre::Llama3, true, true),
+    ("inkling2", Pre::Gpt4o, true, false),
 ];
 /// tokenizer.ggml.pre -> (pre-tokenizer, ignore_merges, add_bos default)
 pub fn pre_of(name: Option<&str>) -> Result<(Pre, bool, bool)> {
@@ -292,10 +382,15 @@ impl Tokenizer {
         v
     }
 
+    /// word lengths (in codepoints) of one raw fragment
+    fn split(&self, c: &[u32]) -> Vec<usize> {
+        match self.pre { Pre::Qwen35 => split_qwen35(c), Pre::Llama3 => split_llama3(c), Pre::Gpt4o => split_gpt4o(c) }
+    }
+
     fn bpe_fragment(&self, text: &str, out: &mut Vec<i32>) {
         let c = cpts(text.as_bytes());
         let mut start = 0;
-        let words = match self.pre { Pre::Qwen35 => split_qwen35(&c), Pre::Llama3 => split_llama3(&c) };
+        let words = self.split(&c);
         for len in words {
             let word: String = c[start..start + len].iter().map(|&x| char::from_u32(x).unwrap_or('\u{FFFD}')).collect();
             start += len;
@@ -309,7 +404,7 @@ impl Tokenizer {
     #[cfg(test)]
     pub(crate) fn pre_split(&self, text: &str) -> Vec<String> {
         let c = cpts(text.as_bytes());
-        let words = match self.pre { Pre::Qwen35 => split_qwen35(&c), Pre::Llama3 => split_llama3(&c) };
+        let words = self.split(&c);
         let mut start = 0;
         words.iter().map(|&l| { let w: String = c[start..start + l].iter().map(|&x| char::from_u32(x).unwrap_or('\u{FFFD}')).collect(); start += l; w }).collect()
     }
@@ -370,7 +465,7 @@ impl Tokenizer {
     pub fn eog_ids(&self) -> Vec<i32> {
         let mut v = vec![self.eos];
         for s in ["<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<EOT>", "_<EOT>", "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
-                  "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_utterance>", "<|return|>", "<|call|>", "<|end_of_text|>", "<|eom_id|>"] {
+                  "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_utterance>", "<|return|>", "<|call|>", "<|end_of_text|>", "<|eom_id|>", "<|eot|>"] {
             if let Some(i) = self.id(s) { if !v.contains(&i) { v.push(i); } }
         }
         v

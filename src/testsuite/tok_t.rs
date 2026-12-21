@@ -4,7 +4,9 @@
 //!   - real Qwen4 vocabulary (model-gated: skipped without the GGUF): token ids equal llama.cpp upstream's on the texts
 //!     of tests/ref/tokenizer_cases.json (tools/gen_text_fixtures.py), decode(encode(text)) == text;
 //!   - the llama3 pre-tokenizer ("llama-bpe"): splitter rules on the synthetic vocabulary; the real Llama-3.2-1B vocabulary
-//!     (model-gated, $XTX_DENSE_MODEL) against tests/ref/llama32_tokenizer_cases.json (tools/gen_dense_fixtures.py).
+//!     (model-gated, $XTX_DENSE_MODEL) against tests/ref/llama32_tokenizer_cases.json (tools/gen_dense_fixtures.py);
+//!     the GPT4O splitter ("inkling2") and the Muse-Glimmer vocabulary (model-gated, $XTX_MUSE_MODEL) against
+//!     tests/ref/muse_tokenizer_cases.json (tools/gen_muse_fixtures.py).
 use super::util::{model_path, repo, GgufWriter, TempDir, KV};
 use crate::core::gguf::Gguf;
 use crate::core::tok::tokenizer::Tokenizer;
@@ -149,6 +151,42 @@ fn llama3_pre_tokenizer_rules() {
     for name in ["llama3", "llama-v3"] { assert_eq!(synth(name).pre, l.pre); }
 }
 
+#[test]
+fn gpt4o_pre_tokenizer_rules() {
+    // tokenizer.ggml.pre "inkling2" (Muse-Glimmer): llama.cpp's GPT4O regex as std::regex runs it on the collapsed text
+    let t = synth("inkling2");
+    let sp = |s: &str| t.pre_split(s);
+    // case runs: upper* lower+ first, then upper+ lower*; a leading space or punctuation joins the word
+    assert_eq!(sp("HELLOworld helloWorld"), ["HELLOworld", " hello", "World"]);
+    assert_eq!(sp("ABC DEF"), ["ABC", " DEF"]);
+    // after the collapse every letter or mark >= U+0080 is in both case classes
+    assert_eq!(sp("\u{c9}COLE\u{e9}cole"), ["\u{c9}COLE\u{e9}cole"]);
+    // contractions after a case run, digits in groups of 1 to 3
+    assert_eq!(sp("DON'T don't"), ["DON'T", " don't"]);
+    assert_eq!(sp("1234567"), ["123", "456", "7"]);
+    // punctuation runs take [\r\n/]* after them; one punctuation codepoint can lead a word
+    assert_eq!(sp("a/b//c\n/"), ["a", "/b", "//", "c", "\n", "/"]);
+    assert_eq!(sp("!?/\n\n/x"), ["!?/\n\n/", "x"]);
+    // marks stay in the letter runs; a leading mark leads the word
+    assert_eq!(sp("e\u{301}x \u{301}x"), ["e\u{301}x", " \u{301}x"]);
+    // white space: the run before a word without its last space, a run at the end, NBSP as a leading codepoint
+    assert_eq!(sp("a   b"), ["a", "  ", " b"]);
+    assert_eq!(sp("\t\t"), ["\t\t"]);
+    assert_eq!(sp("trailing   "), ["trailing", "   "]);
+    assert_eq!(sp("x\u{a0}y"), ["x", "\u{a0}y"]);
+    assert_eq!(sp("\r\n\r\n  \n\t x"), ["\r\n\r\n  \n", "\t", " x"]);
+    // the splitter changes the words only
+    for s in ["12345 6.7 1e10", "e\u{301} caf\u{e9} \u{65e5}\u{672c} \u{1F600}", "it's THEY'LL", "  two  spaces\t\ttab ", "", "\u{0}\u{1c}\u{85}"] {
+        assert_eq!(t.decode(&t.encode(s, true)), s);
+        assert_eq!(sp(s).concat(), s);
+    }
+    // ignore_merges as llama.cpp upstream; no BOS by default (the GGUF of the model sets one)
+    assert_eq!(t.encode("xyz", false).len(), 1);
+    assert!(!t.add_bos);
+    let tb = synth_kv("inkling2", vec![("tokenizer.ggml.bos_token_id", KV::U32(256)), ("tokenizer.ggml.add_bos_token", KV::Bool(true))]);
+    assert!(tb.add_bos && tb.encode_prompt("hello") == [256, tb.id("hello").unwrap()]);
+}
+
 /// the GGUF of the dense validation model (Llama-3.2-1B-Instruct Q8_0) used by the model-gated tests: $XTX_DENSE_MODEL or
 /// the dev container default; None (test skipped with a note) when absent
 pub fn dense_model_path() -> Option<String> {
@@ -183,11 +221,47 @@ fn real_llama32_vocab_matches_llama_cpp_ids() {
     assert!(bad.is_empty(), "{} of {} texts differ:\n{}", bad.len(), f["cases"].as_array().unwrap().len(), bad.join("\n"));
 }
 
+/// the GGUF of Muse-Glimmer-1.5-30B used by the model-gated tests: $XTX_MUSE_MODEL or the dev container default; None
+/// (test skipped with a note) when absent. The tests read only the header (metadata and tensor directory).
+pub fn muse_model_path() -> Option<String> {
+    let p = std::env::var("XTX_MUSE_MODEL").unwrap_or_else(|_| "/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf".into());
+    if std::path::Path::new(&p).exists() { Some(p) } else { eprintln!("SKIPPED (model-gated): {p} not found (set XTX_MUSE_MODEL)"); None }
+}
+
+/// the real Muse-Glimmer tokenizer (model-gated)
+pub fn real_muse() -> Option<&'static Tokenizer> {
+    static T: OnceLock<Option<Tokenizer>> = OnceLock::new();
+    T.get_or_init(|| muse_model_path().map(|p| Tokenizer::from_gguf(&Gguf::open(&p).unwrap()).unwrap())).as_ref()
+}
+
+#[test]
+fn real_muse_vocab_matches_llama_cpp_ids() {
+    let Some(t) = real_muse() else { return };
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse_tokenizer_cases.json")).unwrap()).unwrap();
+    assert_eq!(t.bos, Some(f["bos"].as_i64().unwrap() as i32));
+    assert_eq!(t.eos, f["eos"].as_i64().unwrap() as i32);
+    assert!(t.add_bos);
+    let mut eog = t.eog_ids(); eog.sort();
+    let want: Vec<i32> = f["eog_ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
+    assert_eq!(eog, want, "end-of-generation ids (<|end_of_text|>, <|eot|>; not <|eom|>)");
+    assert!(t.id("<|eom|>").is_some() && !eog.contains(&t.id("<|eom|>").unwrap()));
+    let mut bad = vec![];
+    for c in f["cases"].as_array().unwrap() {
+        let text = c["text"].as_str().unwrap();
+        let want: Vec<i32> = c["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
+        let got = t.encode(text, true);
+        if got != want { bad.push(format!("{text:?}: xtx {got:?} llama.cpp {want:?}")); }
+        assert_eq!(t.decode(&got), text, "round trip {text:?}");
+    }
+    assert!(bad.is_empty(), "{} of {} texts differ:\n{}", bad.len(), f["cases"].as_array().unwrap().len(), bad.join("\n"));
+}
+
 #[test]
 fn real_qwen4_eog_has_no_llama_tokens() {
-    // "<|eom_id|>" joined the end-of-generation texts for Llama 3: the Qwen4 vocabulary has no such token, so its list is unchanged
+    // "<|eom_id|>" (Llama 3) and "<|eot|>" (Muse-Glimmer) joined the end-of-generation texts: the Qwen4 vocabulary has no
+    // such token, so its list is unchanged
     let Some(t) = real() else { return };
-    assert!(t.id("<|eom_id|>").is_none() && t.id("<|eot_id|>").is_none());
+    assert!(t.id("<|eom_id|>").is_none() && t.id("<|eot_id|>").is_none() && t.id("<|eot|>").is_none());
     assert!(!t.add_bos);
 }
 
