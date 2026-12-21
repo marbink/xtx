@@ -13,6 +13,9 @@ pub mod prefill;
 pub mod prof;
 pub mod quant;
 pub mod rope;
+// used by the dense model (next commit)
+#[allow(dead_code)]
+pub mod sampler;
 pub mod serve;
 pub mod shared;
 pub mod spec;

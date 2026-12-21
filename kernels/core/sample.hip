@@ -111,6 +111,15 @@ extern "C" __global__ void q4_hist_push(const int * __restrict__ toks, const int
     for (int i = 0; i <= n; ++i) { hist[hc & hmask] = toks[i]; ++hc; }
     hist[hmask + 1] = hc;
 }
+// the penalty-history push of the first model under a model-free name (core/sampler.rs: the device sampler of the other models)
+extern "C" __global__ void hist_push(const int * __restrict__ toks, const int * __restrict__ nacc, int nfix, int * __restrict__ hist, int hmask) {
+    if (threadIdx.x != 0) return;
+    int n = nacc ? nacc[0] : nfix - 1;
+    n = n < 0 ? 0 : (n > 15 ? 15 : n);
+    int hc = hist[hmask + 1];
+    for (int i = 0; i <= n; ++i) { hist[hc & hmask] = toks[i]; ++hc; }
+    hist[hmask + 1] = hc;
+}
 // per-row argmax of B rows (greedy verify sampling): one workgroup per row, ties to the lower index (as argmax_mb).
 // grid B x 1024
 extern "C" __global__ void __launch_bounds__(1024) q4_argmax_rows(const float * __restrict__ x, int n, int * __restrict__ out) {
