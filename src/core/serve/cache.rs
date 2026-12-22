@@ -8,7 +8,7 @@ use crate::core::engine::{Decode, SlotState};
 use crate::core::hip::{DevBuf, Hip};
 use crate::core::kvpool::{KvPoolStats, PAGE_TOKENS};
 use crate::core::serve::http::{lcp, AnchorCfg, CacheStats, SnapKind};
-use crate::core::serve::policy::{branch_lcp, find_superseded_end, is_snap_dominated, pick_snap_slot, plan_host_eviction, should_skip_small_end, HostMeta, SnapMeta};
+use crate::core::serve::policy::{branch_lcp, is_snap_dominated, pick_end_slot, pick_snap_slot, plan_host_eviction, should_skip_small_end, HostMeta, SnapMeta};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::ffi::c_void;
@@ -129,12 +129,7 @@ impl PromptCache {
         let Some((i, spill_victim, was_live)) = ({
             let metas = self.snap_metas(m);
             let (i, replaced_in_place, victim_tier) = if kind == SnapKind::End {
-                if let Some(prev_i) = find_superseded_end(&metas, toks_src) {
-                    (prev_i, true, 0u8)
-                } else {
-                    let (vi, vt) = pick_snap_slot(&metas, kind, self.ac.save_min);
-                    (vi, false, vt)
-                }
+                pick_end_slot(&metas, toks_src, self.ac.save_min, self.ac.save_min)
             } else {
                 let (vi, vt) = pick_snap_slot(&metas, kind, self.ac.save_min);
                 (vi, false, vt)
@@ -451,7 +446,9 @@ impl PromptCache {
         for i in 0..self.snaps.len() { if self.snaps[i].pos <= l && self.live(m, i) { self.snaps[i].used = self.clock; } }
         let dev = (0..self.snaps.len()).filter(|&i| self.snaps[i].pos > 0 && self.snaps[i].pos <= l && self.live(m, i)).max_by_key(|&i| self.snaps[i].pos)
             .map(|i| (i, self.snaps[i].pos));
-        let dpos = dev.map(|d| d.1).unwrap_or(0);
+        // no recurrent state: the caches in place are valid at every position of the common prefix, not only at a snapshot
+        let rewind = !m.paged() && m.state_regions().is_empty() && l > 0;
+        let dpos = if rewind { l } else { dev.map(|d| d.1).unwrap_or(0) };
         if self.ac.on {
             let tip = (0..self.snaps.len()).filter(|&i| self.live(m, i)).map(|i| self.snaps[i].pos).max().unwrap_or(0);
             if tip > l && tip - l >= self.ac.save_min { self.save_to_host(m, h, None)?; }
@@ -488,6 +485,12 @@ impl PromptCache {
                     return Ok((hpos, branch_l0));
                 }
             }
+        }
+        if rewind {
+            m.set_pos(h, l)?;
+            self.cs.hit_end += 1;
+            self.cur.truncate(l);
+            return Ok((l, branch_l0));
         }
         if let Some((i, pos)) = dev {
             self.snap_copy(m, h, i, false)?;

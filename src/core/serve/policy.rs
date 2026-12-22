@@ -72,6 +72,20 @@ pub(crate) fn find_superseded_end(snaps: &[SnapMeta<'_>], toks: &[i32]) -> Optio
         .map(|(i, _)| i)
 }
 
+/// The pool slot for a new End snapshot of `toks`: (slot, replaced in place, victim tier). The previous End of the same
+/// conversation is kept (a later prompt can diverge between the two) when it is at least `keep_gap` tokens after the
+/// next shorter live snapshot of that prefix and a slot is free, dead or redundant (tier <= 4). If not, it is replaced
+/// in place, so a kept End never costs another conversation its snapshot.
+pub(crate) fn pick_end_slot(snaps: &[SnapMeta<'_>], toks: &[i32], keep_gap: usize, small_end_min: usize) -> (usize, bool, u8) {
+    let (vi, vt) = pick_snap_slot(snaps, SnapKind::End, small_end_min);
+    let Some(prev) = find_superseded_end(snaps, toks) else { return (vi, false, vt); };
+    let ppos = snaps[prev].pos;
+    let below = snaps.iter()
+        .filter(|s| s.live && s.pos < ppos && s.toks[..] == toks[..s.pos])
+        .map(|s| s.pos).max().unwrap_or(0);
+    if ppos - below >= keep_gap && vt <= 4 { (vi, false, vt) } else { (prev, true, 0) }
+}
+
 pub(crate) fn snap_slot_tier(snaps: &[SnapMeta<'_>], i: usize, over_anchor_cap: bool, small_end_min: usize) -> u8 {
     let s = &snaps[i];
     if !s.valid { return 0; }
@@ -301,6 +315,32 @@ mod tests {
         // Only Head/Branch prefix match -> returns None (anchors are never replaced as superseded Ends)
         let early_fork: Vec<i32> = (0..30).chain(777..785).collect();
         assert_eq!(find_superseded_end(&metas, &early_fork), None);
+    }
+
+    #[test]
+    fn pick_end_slot_keeps_the_previous_end_only_on_redundant_slots() {
+        const GAP: usize = 2048;
+        let doc: Vec<i32> = (0..4095).collect();
+        let next: Vec<i32> = (0..4200).collect();
+        let near: Vec<i32> = (0..5000).collect();
+        let next2: Vec<i32> = (0..5100).collect();
+        let other: Vec<i32> = (90_000..96_000).collect();
+        let none: Vec<i32> = vec![];
+        fn mk(toks: &[i32], valid: bool, used: u64, kind: SnapKind) -> SnapMeta<'_> {
+            SnapMeta { pos: toks.len(), valid, live: valid, toks, used, kind }
+        }
+        let free = mk(&none, false, 0, SnapKind::End);
+        // document D, then D + question: D is kept, the new End goes to the free slot
+        let one = [mk(&doc, true, 1, SnapKind::End), free];
+        assert_eq!(pick_end_slot(&one, &next, GAP, SMALL_END_MIN), (1, false, 0));
+        // the previous End is only 905 tokens after D: replaced in place
+        let two = [mk(&doc, true, 1, SnapKind::End), mk(&near, true, 2, SnapKind::End), free];
+        assert_eq!(pick_end_slot(&two, &next2, GAP, SMALL_END_MIN), (1, true, 0));
+        // no redundant slot: the other conversation keeps its snapshot
+        let full = [mk(&doc, true, 2, SnapKind::End), mk(&other, true, 1, SnapKind::End)];
+        assert_eq!(pick_end_slot(&full, &next, GAP, SMALL_END_MIN), (0, true, 0));
+        // another conversation: the plain victim choice
+        assert_eq!(pick_end_slot(&one, &other, GAP, SMALL_END_MIN), (1, false, 0));
     }
 
     #[test]
