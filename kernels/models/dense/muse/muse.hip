@@ -59,6 +59,31 @@ extern "C" __global__ void __launch_bounds__(256) dn_rmsnorm_heads(float * x, in
     for (int i = threadIdx.x; i < d; i += 256) xr[i] = (xr[i] * sc) * w[i];
 }
 
+// dn_rmsnorm (dense.hip) for a constant row length N: the same operations in the same order (bit-exact), but all the loads
+// of a thread start before the first use. The loop of dn_rmsnorm waits for the memory N / 256 times, one after the other.
+template <int N>
+static __device__ __forceinline__ void mrmsnorm(const float * x, const float * __restrict__ w, float * y, float eps) {
+    static_assert(N % 256 == 0, "mrmsnorm: N");
+    constexpr int C = N / 256;
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    const float * xr = x + (size_t) blockIdx.x * N + tid;
+    float * yr = y + (size_t) blockIdx.x * N + tid;
+    float xv[C], wv[C];
+#pragma unroll
+    for (int i = 0; i < C; ++i) xv[i] = xr[i * 256];
+#pragma unroll
+    for (int i = 0; i < C; ++i) wv[i] = w[tid + i * 256];
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < C; ++i) s = fmaf(xv[i], xv[i], s);   // explicit: a contracted `s += x * x` can fuse x0 * x0 into x1 * x1
+    s = block_sum<256>(s, red);
+    const float sc = 1.0f / sqrtf(s / (float) N + eps);
+#pragma unroll
+    for (int i = 0; i < C; ++i) yr[i * 256] = (xv[i] * sc) * wv[i];
+}
+extern "C" __global__ void __launch_bounds__(256) dn_mrmsnorm_6656(const float * x, const float * w, float * y, float eps) { mrmsnorm<6656>(x, w, y, eps); }
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Prefill attention of Muse-Glimmer (head dim 128, 16 query heads per KV head; docs/models/muse-glimmer.md 11.16): WMMA
 // flash attention over the linear f16 KV cache of the dense engine. The KV layout and the partials are those of

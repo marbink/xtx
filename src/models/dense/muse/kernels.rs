@@ -10,9 +10,11 @@ type P = *mut c_void;
 
 /// waves (= query tokens) of a workgroup of dn_mattn_pre_d128_g16
 const PRE_NW: usize = 8;
+/// row length of dn_mrmsnorm_6656 (the embedding length)
+pub const NORM_N: usize = 6656;
 
 pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel,
-                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel }
+                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel, rmsnorm: Kernel }
 
 impl MuseKernels {
     pub fn load(h: &Hip) -> Result<Self> {
@@ -20,7 +22,7 @@ impl MuseKernels {
         let k = |n: &str| h.kernel(&m, n);
         Ok(MuseKernels { embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?,
                          attn_pre: k("dn_mattn_pre_d128_g16")?, merge_pre: k("dn_mattn_merge_pre_d128_gate")?,
-                         attn_dec: k("dn_mattn_dec_d128_g16")?, merge_dec: k("dn_mattn_merge_d128_gate")?, _m: m })
+                         attn_dec: k("dn_mattn_dec_d128_g16")?, merge_dec: k("dn_mattn_merge_d128_gate")?, rmsnorm: k("dn_mrmsnorm_6656")?, _m: m })
     }
 
     /// rows tok[0..t) of the Q4_K table w ([n_vocab][n], n % 256 == 0) -> y [t][n] f32
@@ -59,5 +61,10 @@ impl MuseKernels {
         h.run(&self.attn_dec, (a.n_kv as u32, a.ns as u32, 1), 128, &mut Args::new().ptr(a.q).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32)
             .i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml))?;
         h.run(&self.merge_dec, ((a.n_kv * 16) as u32, 1, 1), 128, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
+    }
+    /// `rows` rows of NORM_N values: DnKernels::rmsnorm, bit-exact and faster (y may be x)
+    pub fn rmsnorm(&self, h: &Hip, x: P, w: P, y: P, n: usize, rows: usize, eps: f32) -> Result<()> {
+        if n != NORM_N { bail!("dn_mrmsnorm: n {n} (instantiated: {NORM_N})"); }
+        h.run(&self.rmsnorm, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y).i64(fbits(eps)))
     }
 }

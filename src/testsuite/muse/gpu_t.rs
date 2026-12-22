@@ -209,3 +209,29 @@ fn gpu_dense_muse_attn_decode() {
         for b in [dk, dv, dq, dpos, dg, op, ml, out] { g.free(b); }
     }
 }
+
+/// dn_mrmsnorm_6656 is bit-exact with dn_rmsnorm, also in place and for more than one row
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_rmsnorm() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let (k, dn) = (MuseKernels::load(&g.h).unwrap(), DnKernels::load(&g.h).unwrap());
+    let mut r = Rng::new(73);
+    let n = 6656usize;
+    // values of all sizes (a few very large ones, as in the residual stream), many rows
+    for (rows, eps, mag) in [(1usize, 1e-5f32, 1f32), (3, 1e-8, 1e-3), (2, 1e-5, 300.0), (512, 1e-5, 1.0), (512, 1e-8, 0.03)] {
+        let x: Vec<f32> = (0..rows * n).map(|i| { let v = r.f32(); mag * v * v * v * if i % 1009 == 7 { 3000.0 } else { 1.0 } }).collect();
+        let w: Vec<f32> = (0..n).map(|_| r.f32() * 2.0).collect();
+        let (dx, dw, y0, y1) = (g.up(&fb(&x)), g.up(&fb(&w)), g.buf(rows * n * 4), g.buf(rows * n * 4));
+        dn.rmsnorm(&g.h, dx.p(), dw.p(), y0.p(), n, rows, eps).unwrap();
+        k.rmsnorm(&g.h, dx.p(), dw.p(), y1.p(), n, rows, eps).unwrap();
+        k.rmsnorm(&g.h, dx.p(), dw.p(), dx.p(), n, rows, eps).unwrap();
+        let (a, b, c) = (g.f32s(&y0, "dn_rmsnorm"), g.f32s(&y1, "dn_mrmsnorm"), g.f32s(&dx, "dn_mrmsnorm in place"));
+        let bad: Vec<usize> = (0..rows * n).filter(|&i| a[i].to_bits() != b[i].to_bits() || a[i].to_bits() != c[i].to_bits()).collect();
+        assert!(bad.is_empty(), "rows {rows}: {} different elements, first {}: {} {} {}", bad.len(), bad[0], a[bad[0]], b[bad[0]], c[bad[0]]);
+        for z in [dx, dw, y0, y1] { g.free(z); }
+    }
+    eprintln!("dn_mrmsnorm_6656: bit-exact with dn_rmsnorm");
+    assert!(k.rmsnorm(&g.h, null(), null(), null(), 4096, 1, 1e-5).is_err(), "another row length must be refused");
+}

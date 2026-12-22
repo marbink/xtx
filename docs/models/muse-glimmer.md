@@ -80,6 +80,7 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 | `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | 1.7e-7, bit-exact |
 | `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding; denominator at least 2^-14, the smallest normal f16) | 5.8e-4 |
 | `gpu_dense_muse_attn_prefill` | dense (Muse): WMMA prefill attention `dn_mattn_pre_d128_g16` and its gated f16 merge, global and window layers, a ring that wraps, 1 to 100 tokens; slots without a stored key hold NaN | 4e-3 relative to the mean of p \|V\| (f16 queries and weights) | 2.2e-3 |
+| `gpu_dense_muse_rmsnorm` | dense (Muse): RMSNorm `dn_mrmsnorm_6656`, 1 to 512 rows, values of all sizes, in place | bit-exact against `dn_rmsnorm` | bit-exact |
 | `gpu_dense_muse_attn_decode` | dense (Muse): WMMA decode attention `dn_mattn_dec_d128_g16` and its gated merge, the same layer types, 1 to 64 splits | 4e-3 relative to the mean of p \|V\| | 1.1e-3 |
 
 ### Tool Profile
@@ -540,3 +541,19 @@ Quality: KL against llama.cpp 0.00038 (batched prefill) and 0.00043 (decode step
 match; graph = eager; ring = no ring. KL of the new batched prefill against the old one: 0.00001 at 4096 and 0.00012 at
 32768 (the NLL of the 64 positions changes from 0.166 to 0.174; the limit is 0.01). The identity hash changes from
 `09be1408` to `c24a978c`, because the f16 queries and weights change the rounding.
+
+#### 11.17 Decode: RMSNorm with all loads first (done)
+
+A new profile after 11.16 showed that the 210 RMSNorm launches of one step took 2.7 ms (13 us each; the other small
+kernels take about 3 us). One workgroup computes one row, and the loop of `dn_rmsnorm` waited for the memory 26 times, one
+after the other. `dn_mrmsnorm_6656` starts all loads of a thread before the first use. The arithmetic is the same: the
+logits and the identity hash (`c24a978c`) are bit-identical. The sum uses `fmaf`, because a contracted `s += x * x` let the
+compiler exchange the first two terms (1 ulp in about 1 % of the rows).
+
+| Depth | Before (ms/token) | After (ms/token) | Decode (tok/s, readback per token) |
+|---|---|---|---|
+| 128 | 21.3 | 19.5 | 46.9 -> 51.1 |
+| 4096 | 21.6 | 19.8 | 46.3 -> 50.4 |
+
+The GEMVs and the LM head take about 16.3 ms of the step (floor at 917 GB/s: 13.5 ms).
+
