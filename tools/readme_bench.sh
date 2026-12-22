@@ -4,7 +4,8 @@
 #
 # Protocol (both engines, through their HTTP servers): tools/llama_depth.py. Per depth D: one request fills the cache with
 # D tokens; then 1 warm-up + REPS requests, each = the cached D-token prefix + a new 2048-token chunk (prefill speed at
-# depth D from the server timings) + 128 greedy tokens (decode speed). Medians of the REPS requests. Token ids: real text
+# depth D from the server timings) + 128 greedy tokens (decode speed). Qwen4: the second GGUF shard (PLE table) leaves the page
+# cache before each server start, so these chunks read it from the disk (new text); then the same chunks again = warm prefill. Medians of the REPS requests. Token ids: real text
 # (the CORPUS files of tools/env.sh), tokenised once per model by `xtx tokenize --add-bos` (no GPU); BOTH engines get the
 # SAME id list (JSON file). VRAM: peak of the device counter during the run minus the idle value before the server start.
 #
@@ -91,6 +92,8 @@ up() {  # ENGINE -> server on its port; sets URL, T0, BASE
   local e=$1
   docker rm -f $NX $NL > /dev/null 2>&1
   for _ in $(seq 1 30); do [ "$(used_mib)" -le $(( U0 + 512 )) ] && break; sleep 1; done  # the previous server's VRAM is free
+  # both engines start with the same state: no page of the file $DROP in the page cache (then new text reads it from the disk)
+  [ -n "$DROP" ] && python3 -c 'import os,sys; f=os.open(sys.argv[1], os.O_RDONLY); os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)' "$DROP"
   BASE=$(used_mib); T0=$(date +%s)
   case $e in
     x*) local X="" XE=""
@@ -118,14 +121,17 @@ down() {  # ENGINE TAG: logs, stop, VRAM peak -> meta lines
 }
 depth() {  # ENGINE DEPTH REPS TAG
   timeout --kill-after=20 3600 python3 tools/llama_depth.py --url $URL --ids "$O/ids_$MODEL.json" --depths $2 --chunk $CH --gen $GEN \
-    --reps $3 --warmup 1 --label "$MODEL-$1" --json "$O/${MODEL}_$4.json" >> "$O/steps.log" 2>&1 || log "  llama_depth $4 FAILED (rc $?)"
+    --reps $3 --warmup 1 $WARM --label "$MODEL-$1" --json "$O/${MODEL}_$4.json" >> "$O/steps.log" 2>&1 || log "  llama_depth $4 FAILED (rc $?)"
   grep "RESULT $MODEL-$1 depth $2:" "$O/steps.log" | tail -1 | sed 's/^/  /'
+  if [ -n "$WARM" ]; then grep "WARM $MODEL-$1 depth $2:" "$O/steps.log" | tail -1 | sed 's/^/  /'; fi
 }
 
 for MODEL in $MODELS; do
+  WARM= DROP=
   case $MODEL in
     # @model qwen4 begin
     qwen4) M=$Q4M; NEED_MB=21504; DEPTHS="4096 32768 98304"; ENGINES="xp lp xm lm"; XUB=2048
+           WARM=--warm-pass; DROP=$XTX_MODELS${Q4M#/models}; DROP=${DROP/00001-of/00002-of}   # the PLE table (second shard)
            XFLAGS="-c 131072 -np 1 -ub 2048 -b 2048 -ctk f16 -ctv q8_0 --cache-ram 1024 --budget-mb 23500"
            LFLAGS="-c 131072 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0";;
     # @model qwen4 end

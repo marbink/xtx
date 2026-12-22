@@ -10,14 +10,23 @@ The host runtime is Rust. The GPU kernels are HIP C++.
 We measured both engines on the same RX 7900 XTX, with the same token ids and the same protocol.
 Each cell shows `xtx / llama.cpp (ratio)`.
 Prefill is the speed for a new 2048-token chunk after a cached prefix of the given depth. Decode is the speed for 128 greedy tokens after that chunk.
-MTP2 decode uses the MTP draft layer of the model with 2 draft tokens per round.
+Qwen4 reads a large table (PLE) from the disk. `New text` includes these reads. `Warm` is the same text a second time, with the table rows in RAM. <!-- @model qwen4 -->
+The Decode column has no speculative decoding in the two engines. The llama.cpp version is commit `63cce87` (2026-12-22).
+MTP2 decode uses the MTP draft layer of the model with 2 draft tokens per round. The result depends on the text: at 32k, the two engines accepted almost all draft tokens.
 VRAM is the memory of the server process at the context size of the test (Qwen4 131072, Muse-Glimmer 49152).
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) gives the protocol, the flags of both engines and more results.
 
 <!-- readme-table begin -->
-| Model | Depth | Prefill (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
+| Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B UD-IQ3_XXS | 4k | — | — | 174.1 / 68.7 (2.53x) | 291.6 / 107.6 (2.71x) | 19209 / 20244 (0.95x) | <!-- @model qwen4 -->
+|  | 32k | — | — | 180.3 / 61.2 (2.95x) | 381.5 / 127.4 (2.99x) |  | <!-- @model qwen4 -->
+|  | 96k | — | — | 168.9 / 45.0 (3.75x) | 269.7 / 90.8 (2.97x) |  | <!-- @model qwen4 -->
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4k | 1246 / 957 (1.30x) | — | 46.3 / 42.2 (1.10x) | — | 15798 / 13532 (1.17x) | <!-- @model muse -->
+|  | 32k | 874 / 842 (1.04x) | — | 45.0 / 41.1 (1.10x) | — |  | <!-- @model muse -->
 <!-- readme-table end -->
+
+We measure the prefill of Qwen4 again with the new protocol. The table will show the values after that. <!-- @model qwen4 -->
 
 ## Quick Start
 

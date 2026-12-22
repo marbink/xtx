@@ -6,7 +6,7 @@ usage: python3 tools/readme_table.py DIR [--update README.md]
             plain, xm = xtx MTP2, lp = llama.cpp plain, lm = llama.cpp MTP2) and meta.json (VRAM, -ub, revisions)
   --update  replace the lines between "<!-- readme-table begin -->" and "<!-- readme-table end -->" in the file
 Each cell: xtx / llama.cpp (ratio xtx / llama.cpp), medians of the measured requests. Prefill: a new 2048-token chunk after a
-cached prefix of D tokens; decode: 128 greedy tokens after it; VRAM: the peak of the server process in MiB (the device
+cached prefix of D tokens (warm: the same chunks a second time, only for a model with a table on the disk); decode: 128 greedy tokens after it; VRAM: the peak of the server process in MiB (the device
 counter during the run minus the value before the server start), the largest value of the plain runs of the model.
 """
 import json, os, statistics, sys
@@ -44,8 +44,8 @@ def depth_name(d):
 def rows(d):
     meta = json.load(open(os.path.join(d, "meta.json"))) if os.path.exists(os.path.join(d, "meta.json")) else {}
     vram = meta.get("vram", {})
-    out = ["| Model | Depth | Prefill (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |",
-           "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    out = ["| Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |",
+           "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for model, name, mark in MODELS:
         depths = sorted({int(f.rsplit("_", 1)[1][:-5]) for f in os.listdir(d)
                          if f.startswith(model + "_") and f.endswith(".json") and f.rsplit("_", 1)[1][:-5].isdigit()})
@@ -56,10 +56,11 @@ def rows(d):
         vl = max([v["server"] for t, v in mv.items() if t.startswith("lp_")], default=None)
         for i, dp in enumerate(depths):
             pp = cell(med(d, model, "xp", dp, "pp"), med(d, model, "lp", dp, "pp"), "{:.0f}")
+            pw = cell(med(d, model, "xp", dp, "pp_warm"), med(d, model, "lp", dp, "pp_warm"), "{:.0f}")
             tg = cell(med(d, model, "xp", dp, "tg"), med(d, model, "lp", dp, "tg"), "{:.1f}")
             mt = cell(med(d, model, "xm", dp, "tg"), med(d, model, "lm", dp, "tg"), "{:.1f}")
             vr = cell(vx, vl, "{:.0f}") if i == 0 else ""
-            out.append(f"| {name if i == 0 else ''} | {depth_name(dp)} | {pp} | {tg} | {mt} | {vr} | <!-- @model {mark} -->")
+            out.append(f"| {name if i == 0 else ''} | {depth_name(dp)} | {pp} | {pw} | {tg} | {mt} | {vr} | <!-- @model {mark} -->")
     return out
 
 

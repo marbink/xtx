@@ -18,6 +18,7 @@ ap.add_argument('--ids')
 ap.add_argument('--filler-text')
 ap.add_argument('--label', default='llama.cpp')
 ap.add_argument('--json')
+ap.add_argument('--warm-pass', action='store_true', help='after the reps, send the same chunks again (1 token): prefill speed with the data of the text in RAM (pp_warm)')
 ap.add_argument('--save-gen', help='JSON {"<depth>": [[generated ids of each rep, warmup first]]} for xtx depth-bench --forced-gen')
 a = ap.parse_args()
 depths = [int(x) for x in a.depths.split(',')]
@@ -116,6 +117,18 @@ for d in depths:
     print(f'RESULT {a.label} depth {d}: PP {med(pps):.0f} tok/s (min {min(pps):.0f} max {max(pps):.0f}), '
           f'TG {med(tgs):.1f} tok/s (min {min(tgs):.1f} max {max(tgs):.1f}){acc_s}', flush=True)
     out['depths'][d] = {'pp': pps, 'tg': tgs, 'acc': accs}
+    if a.warm_pass:
+        warm = []
+        for i in range(a.warmup + a.reps):
+            off = d + (i + 1) * a.chunk
+            t, pp, _, _, tl = run(prefix + toks[off:off + a.chunk], 1)
+            ok = t['prompt_n'] >= a.chunk // 2 and i >= a.warmup   # a prompt-cache hit on the chunk is not a prefill speed
+            print(f'  d={d} warm pass {i}: pp {pp or 0:.0f} tok/s (cache {t["cache_n"]}, new {t["prompt_n"]}{"" if ok else ", not used"}; {tl})', flush=True)
+            if ok:
+                warm.append(pp)
+        if warm:
+            print(f'WARM {a.label} depth {d}: PP {med(warm):.0f} tok/s (min {min(warm):.0f} max {max(warm):.0f})', flush=True)
+        out['depths'][d]['pp_warm'] = warm
 if a.json:
     json.dump(out, open(a.json, 'w'), indent=1)
 if a.save_gen:
