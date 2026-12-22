@@ -15,37 +15,45 @@ Muse-Glimmer adds window attention (window 2048 on 39 of 52 layers, with a KV ri
 - Model file: `XTX_MUSE_MODEL` (path inside the container; default in `tools/profiles/muse.sh`: the `UD-IQ3_XXS` file).
 - Code: `src/models/dense/muse/` (`ENTRY`, `hparams.rs` variant, `chat.rs`, `kernels.rs`: launchers of `dense_muse`,
   `forward.rs`: `record_muse`, `prefill_muse`) on the shared dense engine (`src/models/dense/`).
-- Kernels: `kernels/models/dense/muse/` (code object `dense_muse`: Q4_K embedding, soft cap, QK-norm of the prefill) and
+- Kernels: `kernels/models/dense/muse/` (code object `dense_muse`: Q4_K embedding, soft cap, QK-norm of the prefill,
+  WMMA attention) and
   the shared dense kernels (`kernels/models/dense/common/`).
 
 ## Performance
 
-The decode path is not optimised yet. The decode optimisation is in progress (section 11.15 below). We will measure the
-README table again after this work.
+Prefill and decode use WMMA attention kernels (section 11.16 below). The table compares `xtx serve` with llama.cpp
+(commit 63cce87) on the same RX 7900 XTX, with the same token ids and `tools/readme_bench.sh` (medians of 3 requests).
+Prefill is the speed of 2048 new tokens after a cached prefix of the given depth.
+
+| Depth | Prefill, xtx / llama.cpp (tok/s) | Decode, xtx / llama.cpp (tok/s) |
+| ---: | ---: | ---: |
+| 4k | 1246 / 957 (1.30x) | 46.3 / 42.2 (1.10x) |
+| 32k | 874 / 842 (1.04x) | 45.0 / 41.1 (1.10x) |
+
+The llama.cpp value at 32k is the better one of two runs (`-ub 512`: 819, `-ub 2048`: 842).
 
 ### README Table Flags
 
 | Item | `xtx serve` | `llama-server` |
 | --- | --- | --- |
-| Context and KV cache | `-c 49152 -ub 512` (f16 KV cache) | `-c 49152 -ctk f16 -ctv f16` |
+| Context and KV cache | `-c 49152 -ub 1024` (f16 KV cache) | `-c 49152 -ctk f16 -ctv f16` |
 | MTP2 decode | none (the model has no MTP layer) | none |
 
 ### Dense Model Values (from the README)
 
 We measured these values on one RX 7900 XTX with the batched prefill (`--ub 512`) and an f16 KV cache.
 `Decode` is the plain greedy decode speed after the prompt.
-The dense kernels are not tuned yet.
+These values are from `decode-bench`: the prefill speed is the mean of the full prompt.
 
 | Model | Depth | Warm PP (tok/s) | Decode (tok/s) | KL against llama.cpp |
 | --- | ---: | ---: | ---: | ---: |
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4096 | 729 | 35.6 | 0.00038 |
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 32768 | 321 | 22.9 | — |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4096 | 1317 | 46.3 | 0.00038 |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 32768 | 1029 | 45.1 | — |
 
 ## Limitations
 
 - The dense models do not support tool calls. The server refuses a request with `tools` (status 400).
 - For Muse-Glimmer, the server does not split the reasoning (`to=self`) from the answer (`to=user`). The `content` field contains the text of all messages.
-- The dense prefill attention reads the full history for each token. Thus the prefill speed decreases at long contexts (Muse-Glimmer: 102 s TTFT at 32k).
 - For Muse-Glimmer, the server keeps the full KV cache on all layers (no KV ring). This uses approximately 1.3 GB more VRAM at 32k.
 
 ## Chat Format and Tool Calls
@@ -71,15 +79,17 @@ The dense kernels are not tuned yet.
 | `gpu_dense_embed_q4_k` | dense (Muse): embedding of Q4_K rows, n = 256 and 6656 (an id out of range gives a row of zeros) | bit-exact against the CPU reference | bit-exact |
 | `gpu_dense_softcap` | dense (Muse): LM head scale and soft cap `c * tanh(x * s / c)` (order of llama.cpp), also in place; no cap: `x * s` | 2e-6 relative to max(\|y\|, 1e-3 c); bit-exact without cap | 1.7e-7, bit-exact |
 | `gpu_dense_attn_prefill_window_gate` | dense (Muse): prefill attention d128/g16 with window 2048 on a ring (kv_ctx = window + 64, positions up to 3 x kv_ctx), global layers, and the gated f16 merge `dn_attn_merge_pre_d128_gate` | 6e-4 relative (one f16 rounding; denominator at least 2^-14, the smallest normal f16) | 5.8e-4 |
+| `gpu_dense_muse_attn_prefill` | dense (Muse): WMMA prefill attention `dn_mattn_pre_d128_g16` and its gated f16 merge, global and window layers, a ring that wraps, 1 to 100 tokens; slots without a stored key hold NaN | 4e-3 relative to the mean of p \|V\| (f16 queries and weights) | 2.2e-3 |
+| `gpu_dense_muse_attn_decode` | dense (Muse): WMMA decode attention `dn_mattn_dec_d128_g16` and its gated merge, the same layer types, 1 to 64 splits | 4e-3 relative to the mean of p \|V\| | 1.1e-3 |
 
 ### Tool Profile
 
 The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS) has the same runs as `llama32`, with these differences: vocabulary
 202048, about 16 GiB of free VRAM, token ids `out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed
 date `2024-07-26`, the references in `tools/ref/muse/` and the local KL references in `out/kl_ref_muse/`.
-The reference values (build `99ef575`): identity hash `09be1408`; KL of the decode-step prefill against the batched
-prefill at 4096 is 0.00155 (top-1 100 %); prefill warm 729 tok/s at 4096 and 321 tok/s at 32768, decode 35.6 and
-22.9 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
+The reference values: identity hash `c24a978c`; KL of the decode-step prefill against the batched
+prefill at 4096 is 0.00167 (top-1 100 %); prefill warm 1317 tok/s at 4096 and 1029 tok/s at 32768, decode 46.3 and
+45.1 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
 baseline (3 rounds).
 
 ### Reference Files
@@ -507,3 +517,26 @@ made them look expensive). The launch count is not a lever. Code without a gain 
 reverted (local tag `muse-stage4-fused`). At depth 128 the gap to the 13.5 ms floor is the GEMV efficiency (the GEMVs run
 at about 78 % of the peak bandwidth, thus about 17.2 ms is the minimum with the current kernels) and the attention, which
 grows with the depth. Next: stage 1 (decode attention).
+
+#### 11.16 WMMA attention (prefill and decode, done)
+
+The two kernels replace `dn_attn_pre_d128_g16` and `dn_attn_dec_d128_g16` for Muse. The KV layout does not change.
+
+- `dn_mattn_pre_d128_g16`: one wave calculates one query token. The 16 heads of a KV head are the 16 WMMA columns. The 8
+  waves of a workgroup (8 tokens) share the K and V rows: LDS holds one block of 64 keys at a time. 2 splits.
+- `dn_mattn_dec_d128_g16`: split-K attention of one token, 4 waves in each workgroup, 16 keys for each step, 32 splits.
+  Between 16 and 64 splits, the time changes by less than 2 %.
+
+| Measurement (`decode-bench`) | Before | After |
+|---|---|---|
+| Prefill, 4096 / 32768 tokens (tok/s) | 729 / 321 | 1317 / 1029 |
+| TTFT, 32768 tokens (s) | 102.1 | 31.8 |
+| Decode at 4096 / 32768 (tok/s) | 35.6 / 22.9 | 46.3 / 45.1 |
+
+The prefill with `--ub 1024` is 4 to 5 % faster than with `--ub 512` and the logits are identical. The `muse` profile
+keeps `--ub 512`.
+
+Quality: KL against llama.cpp 0.00038 (batched prefill) and 0.00043 (decode steps), top-1 100 %; the 4 greedy prompts
+match; graph = eager; ring = no ring. KL of the new batched prefill against the old one: 0.00001 at 4096 and 0.00012 at
+32768 (the NLL of the 64 positions changes from 0.166 to 0.174; the limit is 0.01). The identity hash changes from
+`09be1408` to `c24a978c`, because the f16 queries and weights change the rounding.

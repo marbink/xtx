@@ -1,12 +1,12 @@
 //! Tier 1 (GPU, #[ignore]): the Muse-Glimmer kernels (kernels/models/dense/muse/muse.hip: Q4_K embedding, soft cap, QK-norm
-//! of the batched prefill) against CPU references, through the launch code of the forward pass (models::dense::muse::kernels),
+//! and attention of the batched prefill) against CPU references, through the launch code of the forward pass (models::dense::muse::kernels),
 //! with the guarded buffers of the dense kernel tests (src/testsuite/dense/gpu_t.rs).
 //! Run: `cargo test --release -- --ignored --test-threads=1 gpu_dense_` (part of tools/test_all.sh --gpu).
-use super::super::dense::gpu_t::{fb, ib, null, Dg, LOCK};
+use super::super::dense::gpu_t::{cpu_attn, fb, hb, ib, null, Dg, LOCK};
 use super::super::qref;
-use super::super::util::Rng;
+use super::super::util::{f16_to_f32, f32_to_f16, Rng};
 use crate::core::gguf::QType;
-use crate::models::dense::kernels::DnKernels;
+use crate::models::dense::kernels::{AttnArgs, DnKernels};
 use crate::models::dense::muse::kernels::MuseKernels;
 
 /// LM head soft cap vs f64 tanh of the same f32 argument, relative to max(|y|, 1e-3 cap): tanhf (a few ulp) and one
@@ -113,3 +113,99 @@ fn gpu_dense_rmsnorm_heads() {
     for b in [dx, dwq, dwk, dq, dk] { g.free(b); }
 }
 
+
+/// WMMA prefill attention vs f64, relative to sum p|V| / sum p: f16 rounding of q * scale and of the weights (2^-11 each,
+/// the first one times the score size) and of the output
+const TOL_PRE: f64 = 4e-3;
+
+/// dn_mattn_pre_d128_g16 and its gated merge: global and window layers, a ring that wraps, token counts that
+/// are not a multiple of the workgroup, positions around the 64-key blocks
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_attn_prefill() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = MuseKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(71);
+    let (nkv, d, gq) = (2usize, 128usize, 16usize);
+    let nh = nkv * gq;
+    // (KV slots, window, first position, tokens, splits); small first
+    for &(kv_ctx, win, pos0, t, ns) in &[(64usize, 0usize, 0usize, 1usize, 1usize), (64, 0, 0, 64, 2), (512, 0, 200, 33, 2), (512, 0, 63, 3, 1), (1000, 0, 900, 100, 2),
+                                         (256, 64, 100, 70, 2), (2048 + 256, 2048, 0, 64, 2), (2048 + 256, 2048, 2048 - 20, 65, 2),
+                                         (2048 + 256, 2048, 3 * 2304 - 30, 64, 2), (2048 + 256, 2048, 5000, 61, 1)] {
+        assert!(win == 0 && pos0 + t <= kv_ctx || win > 0 && win + t <= kv_ctx, "case error: the ring is too small for the batch");
+        let qs = nh * d + 2 * nkv * d;
+        // the slots that no position of the case has written hold NaN: they must have no effect
+        let hi = pos0 + t;
+        let filled = |p: usize| p < hi;
+        let mut c = |_: usize| -> Vec<u16> { (0..nkv * kv_ctx * d).map(|i| if filled(i / d % kv_ctx) { f32_to_f16(r.f32()) } else { 0x7e00 }).collect() };
+        let (kc, vc) = (c(0), c(1));
+        let q: Vec<f32> = (0..t * qs).map(|_| r.f32() * 8.0).collect();
+        let gate: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 4.0).collect();
+        let scale = 1.0 / (d as f32).sqrt();
+        let (dk, dv, dq, dpos, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos0 as i32])), g.up(&fb(&gate)));
+        let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 2));
+        let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p() };
+        k.attn_pre(&g.h, &a, qs, t).unwrap();
+        let got = g.get(&out, "muse prefill attention out");
+        g.get(&op, "muse prefill attention partials"); g.get(&ml, "muse prefill attention m / l");
+        let mut worst = 0f64;
+        for z in 0..t {
+            let pos = pos0 + z;
+            let p0 = if win > 0 { (pos + 1).saturating_sub(win) } else { 0 };
+            for hq in 0..nh {
+                let want = cpu_attn(&q[z * qs + hq * d..z * qs + (hq + 1) * d], scale, &kc, &vc, hq / gq, kv_ctx, d, p0, pos);
+                for i in 0..d {
+                    let o = (z * nh + hq) * d + i;
+                    let gv = f16_to_f32(u16::from_le_bytes([got[2 * o], got[2 * o + 1]])) as f64;
+                    let sg = 1.0 / (1.0 + (-(gate[o] as f64)).exp());
+                    let e = (gv - want[i].0 * sg).abs() / (want[i].1 * sg).max(1e-3);
+                    worst = worst.max(e);
+                    assert!(e <= TOL_PRE, "mattn_pre kv_ctx {kv_ctx} win {win} pos {pos} head {hq} dim {i}: gpu {gv} cpu {} rel {e:.2e}", want[i].0 * sg);
+                }
+            }
+        }
+        eprintln!("dn_mattn_pre kv_ctx {kv_ctx} win {win} pos {pos0}..{} splits {ns}: worst rel {worst:.1e}", hi - 1);
+        for b in [op, ml, out] { g.free(b); }
+        for b in [dk, dv, dq, dpos, dg] { g.free(b); }
+    }
+}
+
+/// dn_mattn_dec_d128_g16 and its gated merge (one token) vs f64, the tolerance of the prefill: global and window layers, a
+/// ring that wraps, more splits than blocks of keys; the slots that no position has written hold NaN
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_attn_decode() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = MuseKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(72);
+    let (nkv, d, gq) = (2usize, 128usize, 16usize);
+    let nh = nkv * gq;
+    for &(kv_ctx, win, pos, ns) in &[(64usize, 0usize, 0usize, 1usize), (64, 0, 63, 3), (4096, 0, 15, 64), (4096, 0, 16, 1), (4096, 0, 1000, 8), (4096, 0, 4095, 64),
+                                     (2304, 2048, 100, 64), (2304, 2048, 2047, 16), (2304, 2048, 2048, 64), (2304, 2048, 6911, 64), (2304, 2048, 6912, 5)] {
+        let mut c = || -> Vec<u16> { (0..nkv * kv_ctx * d).map(|i| if i / d % kv_ctx <= pos { f32_to_f16(r.f32()) } else { 0x7e00 }).collect() };
+        let (kc, vc) = (c(), c());
+        let q: Vec<f32> = (0..nh * d).map(|_| r.f32() * 8.0).collect();
+        let gate: Vec<f32> = (0..nh * d).map(|_| r.f32() * 4.0).collect();
+        let scale = 1.0 / (d as f32).sqrt();
+        let (dk, dv, dq, dpos, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos as i32])), g.up(&fb(&gate)));
+        let (op, ml, out) = (g.buf(nh * ns * d * 4), g.buf(nh * ns * 8), g.buf(nh * d * 4));
+        k.attn_dec(&g.h, &AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p() }).unwrap();
+        let got = g.f32s(&out, "muse decode attention out");
+        g.get(&op, "muse decode attention partials"); g.get(&ml, "muse decode attention m / l");
+        let p0 = if win > 0 { (pos + 1).saturating_sub(win) } else { 0 };
+        let mut worst = 0f64;
+        for hq in 0..nh {
+            let want = cpu_attn(&q[hq * d..(hq + 1) * d], scale, &kc, &vc, hq / gq, kv_ctx, d, p0, pos);
+            for i in 0..d {
+                let sg = 1.0 / (1.0 + (-(gate[hq * d + i] as f64)).exp());
+                let e = (got[hq * d + i] as f64 - want[i].0 * sg).abs() / (want[i].1 * sg).max(1e-3);
+                worst = worst.max(e);
+                assert!(e <= TOL_PRE, "mattn_dec kv_ctx {kv_ctx} win {win} pos {pos} splits {ns} head {hq} dim {i}: gpu {} cpu {} rel {e:.2e}", got[hq * d + i], want[i].0 * sg);
+            }
+        }
+        eprintln!("dn_mattn_dec kv_ctx {kv_ctx} win {win} pos {pos} splits {ns}: worst rel {worst:.1e}");
+        for b in [dk, dv, dq, dpos, dg, op, ml, out] { g.free(b); }
+    }
+}

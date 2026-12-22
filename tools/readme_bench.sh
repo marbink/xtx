@@ -11,8 +11,8 @@
 # Engines and flags (ctx: Qwen4 131072, Muse 49152 for both engines; -np 1):
 #   xtx serve      Qwen4: -ub 2048 -ctk f16 -ctv q8_0 --cache-ram 1024 (the defaults); plain: --spec-type none;
 #                  MTP2: --spec-type draft-mtp --spec-draft-n-max 2 --mtp-adaptive off, XTX_Q4_NGRAM=0 (MTP drafts only,
-#                  as llama.cpp draft-mtp: no prompt-lookup drafts). Muse: -ub 512 --cache-ram 1024 (f16 KV, plain only).
-#   llama-server   $LLAMA_BIN/llama-server (the local reference build), -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024
+#                  as llama.cpp draft-mtp: no prompt-lookup drafts). Muse: -ub 1024 --cache-ram 1024 (f16 KV, plain only).
+#   llama-server   /app/llama-server of the image LLAMA_BENCH_IMAGE (or $LLAMA_BIN/llama-server when it is not set), -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024
 #                  --jinja, KV = the xtx default of the model (Qwen4 -ctk f16 -ctv q8_0, Muse -ctk f16 -ctv f16),
 #                  -ub = the best of 512 / 1024 / 2048 from a short check at depth 4096 (prefill speed, 2 requests after
 #                  1 warm-up; decode does not depend on -ub), -b = max(ub, 2048). Qwen4 MTP2: --spec-type draft-mtp
@@ -20,7 +20,7 @@
 # Order: per depth the engines alternate (xtx plain, llama.cpp plain, xtx MTP2, llama.cpp MTP2); one server at a time;
 # Qwen4 first, then Muse (never together).
 #
-# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), CORPUS (tools/env.sh)
+# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
 # Pre-conditions: the live service is stopped by the wrapper (this script never stops or starts a service); free VRAM:
 # Qwen4 about 21 GB, Muse about 15 GB (checked before each model; exit 3 when the GPU is busy).
 # Output: out/readme_bench/<date>/ : ids_<model>.json, <model>_<engine>_<depth>.json (tools/llama_depth.py), ubcheck_*,
@@ -62,8 +62,14 @@ log "readme bench $O: HEAD $(git rev-parse --short HEAD)$(git diff --quiet HEAD 
 U0=$(used_mib)
 [ "$U0" -gt 3072 ] && { log "GPU busy: $U0 MiB of VRAM in use (stop the other GPU users first; this script never does)"; exit 3; }
 ./build.sh > "$O/build.txt" 2>&1 || { log "build FAILED (see $O/build.txt)"; exit 1; }
-LVER=$(docker run --rm -e LD_LIBRARY_PATH=/lb:/opt/rocm/lib -v "$LLAMA_BIN":/lb:ro "$LLAMA_IMAGE" /lb/llama-server --version 2>&1 | grep -iE 'version|built' | head -2 | tr '\n' ' ')
-log "llama.cpp reference: $LVER"
+# the reference llama.cpp: an image with /app/llama-server (LLAMA_BENCH_IMAGE), or $LLAMA_BIN in $LLAMA_IMAGE
+if [ -n "${LLAMA_BENCH_IMAGE:-}" ]; then
+  LRUN="--entrypoint /app/llama-server -e LD_LIBRARY_PATH=/app:/opt/rocm/lib $LLAMA_BENCH_IMAGE"
+else
+  LRUN="--entrypoint /lb/llama-server -e LD_LIBRARY_PATH=/lb:/opt/rocm/lib -v $LLAMA_BIN:/lb:ro $LLAMA_IMAGE"
+fi
+LVER=$(docker run --rm $LRUN --version 2>&1 | grep -iE 'version|built' | head -2 | tr '\n' ' ')
+log "llama.cpp reference: ${LLAMA_BENCH_IMAGE:-LLAMA_BIN} $LVER"
 
 # ids: real text of the CORPUS files, tokenised by xtx (no GPU device); JSON list for tools/llama_depth.py
 mk_ids() {  # NAME MODEL NEED
@@ -90,13 +96,13 @@ up() {  # ENGINE -> server on its port; sets URL, T0, BASE
     x*) local X="" XE=""
         [ "$MODEL" = qwen4 ] && { if [ $e = xm ]; then X="--spec-type draft-mtp --spec-draft-n-max 2 --mtp-adaptive off"; XE="-e XTX_Q4_NGRAM=0"; else X="--spec-type none"; fi; }
         log "start xtx serve ($e): $XFLAGS $X ${XE:+(env ${XE#-e })}"
-        docker run -d --name $NX --user "$(id -u):$(id -g)" $XTX_GPU $XE -p 127.0.0.1:$PX:$PX -v "$PWD:/w:ro" -v "$XTX_MODELS:/models:ro" -w /w \
+        docker run -d --name $NX --user "$(id -u):$(id -g)" $XTX_GPU -e LD_LIBRARY_PATH=/opt/rocm/lib -e HOME=/tmp $XE -p 127.0.0.1:$PX:$PX -v "$PWD:/w:ro" -v "$XTX_MODELS:/models:ro" -w /w \
           "$XTX_IMAGE" ./target/release/xtx serve -m "$M" --host 0.0.0.0 --port $PX $XFLAGS $X > /dev/null
         URL=http://127.0.0.1:$PX; NAME=$NX;;
     l*) local X="--spec-type none"; [ $e = lm ] && X="--spec-type draft-mtp --spec-draft-n-max 2"
         log "start llama-server ($e): $LFLAGS -ub $UB -b $(( UB > 2048 ? UB : 2048 )) $X"
-        docker run -d --name $NL --user "$(id -u):$(id -g)" $XTX_GPU -e HOME=/tmp -e LD_LIBRARY_PATH=/lb:/opt/rocm/lib -p 127.0.0.1:$PL:$PL \
-          -v "$LLAMA_BIN:/lb:ro" -v "$XTX_MODELS:/models:ro" "$LLAMA_IMAGE" /lb/llama-server -m "$M" --host 0.0.0.0 --port $PL $LFLAGS \
+        docker run -d --name $NL --user "$(id -u):$(id -g)" $XTX_GPU -e HOME=/tmp -p 127.0.0.1:$PL:$PL \
+          -v "$XTX_MODELS:/models:ro" $LRUN -m "$M" --host 0.0.0.0 --port $PL $LFLAGS \
           -ub $UB -b $(( UB > 2048 ? UB : 2048 )) $X > /dev/null
         URL=http://127.0.0.1:$PL; NAME=$NL;;
   esac
@@ -124,8 +130,8 @@ for MODEL in $MODELS; do
            LFLAGS="-c 131072 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0";;
     # @model qwen4 end
     # @model muse begin
-    muse)  M=$MUSEM; NEED_MB=15360; DEPTHS="4096 32768"; ENGINES="xp lp"; XUB=512
-           XFLAGS="-c 49152 -np 1 -ub 512 --cache-ram 1024"
+    muse)  M=$MUSEM; NEED_MB=15360; DEPTHS="4096 32768"; ENGINES="xp lp"; XUB=1024
+           XFLAGS="-c 49152 -np 1 -ub 1024 --cache-ram 1024"
            LFLAGS="-c 49152 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv f16";;
     # @model muse end
     *) log "unknown model $MODEL"; exit 2;;
@@ -138,7 +144,7 @@ for MODEL in $MODELS; do
   # llama.cpp -ub check (prefill at depth 4096, 2 requests after 1 warm-up)
   best=0; UBBEST=512
   for UB in 512 1024 2048; do
-    up lp || continue
+    up lp || { log "STOP: llama-server does not start for $MODEL (see ${MODEL}_lp_fail.log)"; exit 1; }
     timeout 1200 python3 tools/llama_depth.py --url $URL --ids "$O/ids_$MODEL.json" --depths 4096 --chunk $CH --gen 16 --reps 2 --warmup 1 \
       --label "$MODEL-ubcheck-$UB" --json "$O/ubcheck_${MODEL}_$UB.json" >> "$O/steps.log" 2>&1
     pp=$(python3 -c 'import json,sys,statistics as s; d=json.load(open(sys.argv[1]))["depths"]["4096"]; print(int(s.median(d["pp"])))' "$O/ubcheck_${MODEL}_$UB.json" 2>/dev/null || echo 0)
@@ -150,7 +156,8 @@ for MODEL in $MODELS; do
   echo "$MODEL xtx $XFLAGS" >> "$O/flags.txt"; echo "$MODEL llama $LFLAGS -ub $UB" >> "$O/flags.txt"
   for D in $DEPTHS; do
     for e in $ENGINES; do
-      if up $e; then depth $e $D $REPS ${e}_$D; down $e ${e}_$D; fi
+      up $e || { log "STOP: server $e does not start for $MODEL (see ${MODEL}_${e}_fail.log)"; exit 1; }
+      depth $e $D $REPS ${e}_$D; down $e ${e}_$D
     done
   done
 done

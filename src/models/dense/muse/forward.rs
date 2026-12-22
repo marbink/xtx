@@ -2,7 +2,7 @@
 //! run-time buffers and constants, the decode step (`record_muse`) and the batched prefill (`prefill_muse`). The shared
 //! engine calls them through the lines marked `@model muse`.
 use super::super::kernels::{AttnArgs, RopeArgs};
-use super::super::model::{mat_bytes, Arena, DenseModel, LayerW, Mat, Pre, ATT_SPLITS, PRE_SPLITS};
+use super::super::model::{mat_bytes, Arena, DenseModel, LayerW, Mat, Pre, PRE_SPLITS};
 use super::super::hparams::Hp;
 use super::kernels::MuseKernels;
 use crate::core::gguf::QType;
@@ -25,7 +25,12 @@ pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P
 /// and the kernels of the code object dense_muse; the outputs of the fused decode GEMVs: qkv [(n_head + 2 n_kv) * d] f32
 /// (Q, K, V of one token) and gu [2 * n_ff] f32 (gate, up)
 pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels,
-                    pub qkv: P, pub gu: P }
+                    pub qkv: P, pub gu: P,
+                    /// partials of the decode attention: [n_head][DEC_SPLITS][head dim] and [n_head][DEC_SPLITS][2] f32
+                    pub op: P, pub ml: P }
+
+/// splits (workgroups per KV head) of the decode attention
+const DEC_SPLITS: usize = 32;
 
 /// Q|K|V (and gate|up) of a layer as one matrix: the matrices follow each other in memory and have one type and one row
 /// length (the weight plan places them so); None: separate GEMVs
@@ -56,6 +61,8 @@ pub fn layout_copies(l: &LayerW, x: &MuseW) -> Vec<(&'static str, P)> {
 pub fn supported(hp: &Hp) -> Result<()> {
     // the gated merge is instantiated for head dim 128 only
     if hp.muse_hp().is_some() && hp.head_dim != 128 { bail!("muse-glimmer: head dim {} (the gated attention merge is instantiated for 128)", hp.head_dim); }
+    // the attention kernels (dn_mattn_*_d128_g16) have 16 query heads per KV head
+    if hp.muse_hp().is_some() && hp.n_head != 16 * hp.layers[0].n_head_kv { bail!("muse-glimmer: {} heads for {} KV heads (the attention needs 16 per KV head)", hp.n_head, hp.layers[0].n_head_kv); }
     Ok(())
 }
 
@@ -71,7 +78,8 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
             h.h2d_ptr(ones, &vec![1f32; e].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
             let (qkv, gu) = (ar.alloc(h, qkvn * 4, "muse_qkv")?, ar.alloc(h, 2 * hp.n_ff * 4, "muse_gate_up")?);
             h.memset_ptr(qkv, 0, qkvn * 4)?; h.memset_ptr(gu, 0, 2 * hp.n_ff * 4)?;
-            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu })
+            let (op, ml) = (ar.alloc(h, hp.n_head * DEC_SPLITS * hp.head_dim * 4, "muse_att_op")?, ar.alloc(h, hp.n_head * DEC_SPLITS * 8, "muse_att_ml")?);
+            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu, op, ml })
         }
     })
 }
@@ -97,7 +105,7 @@ impl DenseModel {
         let hp = &self.hp;
         let (e, d) = (hp.n_embd, hp.head_dim);
         let nkv = hp.layers[0].n_head_kv;
-        let (g, qd) = (hp.n_head / nkv, hp.n_head * hp.head_dim);
+        let qd = hp.n_head * hp.head_dim;
         // profiler tags (src/core/prof.rs; inert without --profile): role, layer kind, quant type and weight bytes
         let wop = |role: &'static str, m: &Mat| prof::Op::new(role).q(m.q.kname().unwrap_or("?")).bytes(mat_bytes(m) as u64).flops(2.0 * (m.rows * m.k) as f64);
         let eop = |role: &'static str, bytes: usize| prof::Op::new(role).bytes(bytes as u64);
@@ -142,8 +150,8 @@ impl DenseModel {
             {
                 // (the KV bytes depend on the depth and the window: the report computes them, tools/prof_dense.py)
                 let _o = prof::op(|| prof::Op::new(if lh.window.is_some() { "attn_local" } else { "attn_global" }));
-                self.k.attn_dec(h, d, g, &AttnArgs { q: qp, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: self.op,
-                    ml: self.ml, ns: ATT_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
+                mz.k.attn_dec(h, &AttnArgs { q: qp, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: mz.op,
+                    ml: mz.ml, ns: DEC_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
             }
             { let _o = prof::op(|| eop("quant", 4 * hp.n_head * d + hp.n_head * d * 9 / 8)); self.quant(h, self.att, &self.xq_a)?; }
             { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv(h, &lw.o, &self.xq_a, self.t)?; }
@@ -191,7 +199,7 @@ impl DenseModel {
         if let Some(t) = toks.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab) { bail!("token {t} out of range"); }
         let (e, d, ff, nv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab);
         let nkv = hp.layers[0].n_head_kv;
-        let (g, qd, kd) = (hp.n_head / nkv, hp.n_head * d, nkv * d);
+        let (qd, kd) = (hp.n_head * d, nkv * d);
         let from = from.min(toks.len() - 1);
         let mut p0 = 0;
         for ch in toks.chunks(pr.ub) {
@@ -216,8 +224,9 @@ impl DenseModel {
                 mz.k.rmsnorm_heads(h, pr.qkv, pr.qkvw, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
                 self.k.rope_kv(h, d, &RopeArgs { q: pr.qkv, q_stride: pr.qkvw, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), kv_stride: pr.qkvw,
                     kc, vc, kv_ctx, pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?;
-                self.k.attn_pre(h, d, g, &AttnArgs { q: pr.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: pr.op,
-                    ml: pr.ml, ns: PRE_SPLITS, n_kv: nkv, gate: pr.gq, out: pr.att16 }, pr.qkvw, t)?;
+                let aa = AttnArgs { q: pr.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: pr.op,
+                    ml: pr.ml, ns: PRE_SPLITS, n_kv: nkv, gate: pr.gq, out: pr.att16 };
+                mz.k.attn_pre(h, &aa, pr.qkvw, t)?;
                 gm.gemm(h, lw.o.q, lw.o.w, qd, e, pr.att16, qd, pr.tb, e, t)?;
                 self.k.rmsnorm(h, pr.tb, mw.post_attn, pr.tb, e, t, mz.post_eps)?;
                 self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;

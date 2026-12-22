@@ -74,7 +74,7 @@ impl Dg {
 }
 pub(crate) fn fb(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 pub(crate) fn ib(v: &[i32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
-fn hb(v: &[u16]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+pub(crate) fn hb(v: &[u16]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 pub(crate) fn null() -> *mut c_void { std::ptr::null_mut() }
 
 #[test]
@@ -290,7 +290,7 @@ fn gpu_dense_swiglu_add() {
 }
 
 /// f64 attention of one query head over the visible positions; returns per dimension (value, sum p|V| / sum p)
-fn cpu_attn(q: &[f32], scale: f32, kc: &[u16], vc: &[u16], hk: usize, kv_ctx: usize, d: usize, p0: usize, pos: usize) -> Vec<(f64, f64)> {
+pub(crate) fn cpu_attn(q: &[f32], scale: f32, kc: &[u16], vc: &[u16], hk: usize, kv_ctx: usize, d: usize, p0: usize, pos: usize) -> Vec<(f64, f64)> {
     let qs: Vec<f64> = q.iter().map(|&v| (v * scale) as f64).collect();
     let row = |c: &[u16], p: usize| -> Vec<f64> { let o = (hk * kv_ctx + p % kv_ctx) * d; c[o..o + d].iter().map(|&x| f16_to_f32(x) as f64).collect() };
     let s: Vec<f64> = (p0..=pos).map(|p| row(kc, p).iter().zip(&qs).map(|(a, b)| a * b).sum()).collect();

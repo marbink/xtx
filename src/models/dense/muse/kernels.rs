@@ -1,5 +1,6 @@
 //! The Muse-Glimmer kernels (code object `dense_muse`, kernels/models/dense/muse/muse.hip) and their launch code: the Q4_K
-//! embedding, the LM head scale and soft cap, the QK-norm of the batched prefill. Tier 1 tests: src/testsuite/muse/gpu_t.rs.
+//! embedding, the LM head scale and soft cap, the QK-norm of the batched prefill, the attention (decode and batched prefill). Tier 1 tests: src/testsuite/muse/gpu_t.rs.
+use super::super::kernels::AttnArgs;
 use crate::core::hip::{Args, Hip, Kernel, Module};
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
@@ -7,13 +8,19 @@ use std::ffi::c_void;
 fn fbits(v: f32) -> i64 { v.to_bits() as i64 }
 type P = *mut c_void;
 
-pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel }
+/// waves (= query tokens) of a workgroup of dn_mattn_pre_d128_g16
+const PRE_NW: usize = 8;
+
+pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel,
+                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel }
 
 impl MuseKernels {
     pub fn load(h: &Hip) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/dense_muse.hsaco").context("kernels/dense_muse.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
-        Ok(MuseKernels { embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?, _m: m })
+        Ok(MuseKernels { embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?,
+                         attn_pre: k("dn_mattn_pre_d128_g16")?, merge_pre: k("dn_mattn_merge_pre_d128_gate")?,
+                         attn_dec: k("dn_mattn_dec_d128_g16")?, merge_dec: k("dn_mattn_merge_d128_gate")?, _m: m })
     }
 
     /// rows tok[0..t) of the Q4_K table w ([n_vocab][n], n % 256 == 0) -> y [t][n] f32
@@ -34,5 +41,23 @@ impl MuseKernels {
     pub fn rmsnorm_heads(&self, h: &Hip, x: P, stride: usize, koff: usize, wq: P, wk: P, n_q: usize, n_k: usize, d: usize, t: usize, eps: f32) -> Result<()> {
         h.run(&self.rmsnorm_heads, ((n_q + n_k) as u32, t as u32, 1), 256, &mut Args::new().ptr(x).i32(stride as i32).i32(koff as i32).ptr(wq).ptr(wk)
             .i32(n_q as i32).i32(d as i32).i64(fbits(eps)))
+    }
+    /// prefill attention of t tokens, head dim 128 and 16 query heads per KV head (causal, from the device position), gated:
+    /// arguments, partials and output as DnKernels::attn_pre
+    pub fn attn_pre(&self, h: &Hip, a: &AttnArgs, q_stride: usize, t: usize) -> Result<()> {
+        if a.ns == 0 || t == 0 || a.gate.is_null() || a.kv_ctx < 64 || q_stride % 4 != 0 {
+            bail!("dn_mattn_pre: {} splits, {t} tokens, kv_ctx {}, q stride {q_stride}, gate {:?}", a.ns, a.kv_ctx, a.gate);
+        }
+        h.run(&self.attn_pre, (a.n_kv as u32, a.ns as u32, t.div_ceil(PRE_NW) as u32), PRE_NW as u32 * 32, &mut Args::new().ptr(a.q).i32(q_stride as i32)
+            .ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml).i32(t as i32))?;
+        h.run(&self.merge_pre, ((a.n_kv * 16) as u32, t as u32, 1), 128, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
+    }
+    /// decode attention of one token, head dim 128 and 16 query heads per KV head, gated: arguments, partials and output as
+    /// DnKernels::attn_dec
+    pub fn attn_dec(&self, h: &Hip, a: &AttnArgs) -> Result<()> {
+        if a.ns == 0 || a.gate.is_null() { bail!("dn_mattn_dec: {} splits, gate {:?}", a.ns, a.gate); }
+        h.run(&self.attn_dec, (a.n_kv as u32, a.ns as u32, 1), 128, &mut Args::new().ptr(a.q).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32)
+            .i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml))?;
+        h.run(&self.merge_dec, ((a.n_kv * 16) as u32, 1, 1), 128, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
     }
 }
