@@ -1,0 +1,1024 @@
+{
+"generator": "tools/muse/check_tools.py --write (llama.cpp upstream master)",
+"bodies": {
+"plain": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+}
+},
+"one": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"all": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "run",
+"parameters": {
+"type": "object",
+"properties": {
+"cmd": {
+"type": "string"
+},
+"timeout": {
+"type": "number"
+},
+"env": {
+"type": "object",
+"additionalProperties": {
+"type": "string"
+}
+},
+"args": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"dry": {
+"type": "boolean"
+},
+"u": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+}
+},
+"required": [
+"cmd",
+"dry"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "mixed",
+"parameters": {
+"type": "object",
+"properties": {
+"a": {
+"type": [
+"string",
+"number"
+]
+},
+"b": {
+"type": [
+"integer",
+"null"
+]
+},
+"c": {
+"anyOf": [
+{
+"type": "string"
+},
+{
+"type": "object"
+}
+]
+},
+"d": {
+"$ref": "#/$defs/P"
+},
+"e": true,
+"a\"b]": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7
+}
+},
+"$defs": {
+"P": {
+"type": "object",
+"properties": {
+"x": {
+"type": "integer"
+}
+},
+"required": [
+"x"
+]
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "only_int",
+"parameters": {
+"type": "object",
+"properties": {
+"n": {
+"type": "integer"
+}
+}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ap",
+"parameters": {
+"type": "object",
+"properties": {
+"s": {
+"type": "string"
+}
+},
+"additionalProperties": true
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "empty",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "p0",
+"parameters": {}
+}
+}
+]
+},
+"int": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "only_int",
+"parameters": {
+"type": "object",
+"properties": {
+"n": {
+"type": "integer"
+}
+}
+}
+}
+}
+]
+},
+"mixed": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "mixed",
+"parameters": {
+"type": "object",
+"properties": {
+"a": {
+"type": [
+"string",
+"number"
+]
+},
+"b": {
+"type": [
+"integer",
+"null"
+]
+},
+"c": {
+"anyOf": [
+{
+"type": "string"
+},
+{
+"type": "object"
+}
+]
+},
+"d": {
+"$ref": "#/$defs/P"
+},
+"e": true,
+"a\"b]": {
+"type": "integer",
+"minimum": 1,
+"maximum": 7
+}
+},
+"$defs": {
+"P": {
+"type": "object",
+"properties": {
+"x": {
+"type": "integer"
+}
+},
+"required": [
+"x"
+]
+}
+}
+}
+}
+}
+]
+},
+"none": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+],
+"tool_choice": "none"
+},
+"required": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now"
+}
+}
+],
+"tool_choice": "required"
+},
+"serial": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now"
+}
+}
+],
+"parallel_tool_calls": false
+},
+"named": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "now"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "run",
+"parameters": {
+"type": "object",
+"properties": {
+"cmd": {
+"type": "string"
+},
+"timeout": {
+"type": "number"
+},
+"env": {
+"type": "object",
+"additionalProperties": {
+"type": "string"
+}
+},
+"args": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"dry": {
+"type": "boolean"
+},
+"u": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+}
+},
+"required": [
+"cmd",
+"dry"
+]
+}
+}
+}
+],
+"tool_choice": {
+"type": "function",
+"function": {
+"name": "now"
+}
+}
+},
+"cont": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+},
+{
+"role": "assistant",
+"content": "Part",
+"reasoning_content": "Th"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+}
+},
+"cont self": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+},
+{
+"role": "assistant",
+"content": "",
+"reasoning_content": "Th"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+}
+},
+"cont tools": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+},
+{
+"role": "assistant",
+"content": "Part",
+"reasoning_content": "Th"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"cont self tools": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+},
+{
+"role": "assistant",
+"content": "",
+"reasoning_content": "Th"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather <|x|> \"now\" è",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string"
+},
+"days": {
+"type": "integer"
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+}
+},
+"grammars": {
+"one": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\naside ::= analysis | preamble\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0) (<[200007]> ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0))*\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\n",
+"all": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\narray ::= \"[\" space ( value (\",\" space value)* )? space \"]\"\naside ::= analysis | preamble\nboolean ::= (\"true\" | \"false\")\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nnull ::= \"null\"\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)?\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nref-defs-P ::= \"{\" space ref-defs-P-x-kv space \"}\"\nref-defs-P-x-kv ::= \"\\\"x\\\"\" space \":\" space integer\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\nstring ::= \"\\\"\" char* \"\\\"\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"run\\\">\" space space (((\"<atem:parameter name=\\\"\" \"cmd\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"timeout\" \"\\\">\") number \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"env\" \"\\\">\") tool-1-arg-2-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"args\" \"\\\">\") tool-1-arg-3-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"dry\" \"\\\">\") boolean \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"u\" \"\\\">\") until-41) space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1-arg-2-schema ::= \"{\" space  (tool-1-arg-2-schema-additional-kv ( \",\" space tool-1-arg-2-schema-additional-kv )* )? space \"}\"\ntool-1-arg-2-schema-additional-kv ::= string \":\" space string\ntool-1-arg-3-schema ::= \"[\" space (string (\",\" space string)*)? space \"]\"\ntool-2 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"mixed\\\">\" space space (((\"<atem:parameter name=\\\"\" \"a\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"b\" \"\\\">\") tool-2-arg-1-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"c\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"d\" \"\\\">\") tool-2-arg-3-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"e\" \"\\\">\") tool-2-arg-4-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"a\\\"b]\" \"\\\">\") tool-2-arg-5-schema \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-2-arg-1-schema ::= integer | null\ntool-2-arg-3-schema ::= ref-defs-P\ntool-2-arg-4-schema ::= value\ntool-2-arg-5-schema ::= ([1-7])\ntool-3 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"now\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-4 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"only_int\\\">\" space space (((\"<atem:parameter name=\\\"\" \"n\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-5 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"ap\\\">\" space space (((\"<atem:parameter name=\\\"\" \"s\" \"\\\">\") until-41) space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-6 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"empty\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-7 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"p0\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"run\" <[200023]>) tool-1 | (<[200022]> \"assistant to=\" \"mixed\" <[200023]>) tool-2 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-3 | (<[200022]> \"assistant to=\" \"only_int\" <[200023]>) tool-4 | (<[200022]> \"assistant to=\" \"ap\" <[200023]>) tool-5 | (<[200022]> \"assistant to=\" \"empty\" <[200023]>) tool-6 | (<[200022]> \"assistant to=\" \"p0\" <[200023]>) tool-7) (<[200007]> ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"run\" <[200023]>) tool-1 | (<[200022]> \"assistant to=\" \"mixed\" <[200023]>) tool-2 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-3 | (<[200022]> \"assistant to=\" \"only_int\" <[200023]>) tool-4 | (<[200022]> \"assistant to=\" \"ap\" <[200023]>) tool-5 | (<[200022]> \"assistant to=\" \"empty\" <[200023]>) tool-6 | (<[200022]> \"assistant to=\" \"p0\" <[200023]>) tool-7))*\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\nvalue ::= object | array | string | number | boolean | null\n",
+"serial": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\naside ::= analysis | preamble\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"now\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-1)\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\n"
+},
+"texts": [
+{
+"body": "plain",
+"text": " to=self<|message|>Think  <|eom|><|start|>assistant to=user<|message|> Hello\n",
+"final": {
+"reasoning_content": "Think  ",
+"content": " Hello\n",
+"tool_calls": []
+}
+},
+{
+"body": "plain",
+"text": " to=self<|message|>A<|eom|><|start|>assistant to=self<|message|>B<|eom|><|start|>assistant to=commentary<|message|>C<|eom|><|start|>assistant to=user<|message|>D",
+"final": {
+"reasoning_content": "AB",
+"content": "CD",
+"tool_calls": []
+}
+},
+{
+"body": "plain",
+"text": "<|message|>Hi",
+"final": {
+"reasoning_content": "",
+"content": "Hi",
+"tool_calls": []
+}
+},
+{
+"body": "plain",
+"text": " to=self<|message|>Cut off",
+"final": {
+"reasoning_content": "Cut off",
+"content": "",
+"tool_calls": []
+}
+},
+{
+"body": "plain",
+"text": " to=user<|message|>< |eom|> <atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "< |eom|> <atem:function_calls>",
+"tool_calls": []
+}
+},
+{
+"body": "cont",
+"text": "ial more",
+"final": {
+"reasoning_content": "Th",
+"content": "Partial more",
+"tool_calls": []
+}
+},
+{
+"body": "cont self",
+"text": "ought<|eom|><|start|>assistant to=user<|message|>Done",
+"final": {
+"reasoning_content": "Thought",
+"content": "Done",
+"tool_calls": []
+}
+},
+{
+"body": "cont tools",
+"text": "ial more",
+"final": {
+"reasoning_content": "Th",
+"content": "Partial more",
+"tool_calls": []
+}
+},
+{
+"body": "cont self tools",
+"text": "ought<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "Thought",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=self<|message|>T<|eom|><|start|>assistant to=commentary<|message|>Let me look.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "T",
+"content": "Let me look.",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=user<|message|>No tool is necessary.",
+"final": {
+"reasoning_content": "",
+"content": "No tool is necessary.",
+"tool_calls": []
+}
+},
+{
+"body": "one",
+"text": " to=user<|message|>Wait<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "Wait",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"days\">1</atem:parameter>\n<atem:parameter name=\"days\">-2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"days\":1,\"days\":-2}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">a &amp; b <x> </atem:par </atem:invoke></atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"a &amp; b <x> </atem:par </atem:invoke>\"}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\"></atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"\"}"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"da",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\""
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:funct",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{"
+}
+]
+}
+},
+{
+"body": "one",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+}
+]
+}
+},
+{
+"body": "none",
+"text": " to=self<|message|>T<|eom|><|start|>assistant to=user<|message|>Hi",
+"final": {
+"reasoning_content": "T",
+"content": "Hi",
+"tool_calls": []
+}
+},
+{
+"body": "all",
+"text": " to=run<|message|><atem:function_calls>\n<atem:invoke name=\"run\">\n<atem:parameter name=\"cmd\">ls -l | wc\n</atem:parameter>\n<atem:parameter name=\"timeout\">-1.5e3</atem:parameter>\n<atem:parameter name=\"env\">{\"A\": \"</atem:x\", \"B\": \"è\"}</atem:parameter>\n<atem:parameter name=\"args\">[\"a\", \"b\"]</atem:parameter>\n<atem:parameter name=\"dry\">true</atem:parameter>\n<atem:parameter name=\"u\">c</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=empty<|message|><atem:function_calls>\n<atem:invoke name=\"empty\">\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=p0<|message|><atem:function_calls>\n<atem:invoke name=\"p0\">\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "run",
+"arguments": "{\"cmd\":\"ls -l | wc\\n\",\"timeout\":-1.5e3,\"env\":{\"A\": \"</atem:x\", \"B\": \"è\"},\"args\":[\"a\", \"b\"],\"dry\":true,\"u\":\"c\"}"
+},
+{
+"name": "now",
+"arguments": "{}"
+},
+{
+"name": "empty",
+"arguments": "{}"
+},
+{
+"name": "p0",
+"arguments": "{}"
+}
+]
+}
+},
+{
+"body": "mixed",
+"text": " to=mixed<|message|><atem:function_calls>\n<atem:invoke name=\"mixed\">\n<atem:parameter name=\"a\">12</atem:parameter>\n<atem:parameter name=\"b\">null</atem:parameter>\n<atem:parameter name=\"c\">{\"k\": 1}</atem:parameter>\n<atem:parameter name=\"d\">{\"x\": 4}</atem:parameter>\n<atem:parameter name=\"a\"b]\">5</atem:parameter>\n<atem:parameter name=\"e\">\"free\"</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "mixed",
+"arguments": "{\"a\":\"12\",\"b\":null,\"c\":\"{\\\"k\\\": 1}\",\"d\":{\"x\": 4},\"a\\\"b]\":5,\"e\":\"free\"}"
+}
+]
+}
+},
+{
+"body": "required",
+"text": " to=self<|message|>T<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "T",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+},
+{
+"name": "now",
+"arguments": "{}"
+}
+]
+}
+},
+{
+"body": "serial",
+"text": " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris \"x\"\n\tè \\ 日本 😀</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\":\"Paris \\\"x\\\"\\n\\tè \\\\ 日本 😀\",\"days\":3}"
+}
+]
+}
+},
+{
+"body": "named",
+"text": " to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "now",
+"arguments": "{}"
+}
+]
+}
+},
+{
+"body": "int",
+"text": " to=only_int<|message|><atem:function_calls>\n<atem:invoke name=\"only_int\">\n<atem:parameter name=\"n\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+"final": {
+"reasoning_content": "",
+"content": "",
+"tool_calls": [
+{
+"name": "only_int",
+"arguments": "{\"n\":42}"
+}
+]
+}
+}
+]
+}

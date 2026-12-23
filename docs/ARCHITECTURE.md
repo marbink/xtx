@@ -37,7 +37,7 @@ Requirements: Linux with `amdgpu` and KFD, Docker, a ROCm dev image with `hipcc`
 
 - `xtx` targets `gfx1100` only. It supports only the three models in "Supported Models".
 - `xtx` does not support vision input.
-- The dense models support one slot. They do not support tool calls: the server refuses a request with `tools` (status 400).
+- The dense models support one slot. Tool calls depend on the chat format of the model: a format without tool calls refuses a request with `tools` (status 400).
 
 ## Repository Layout and Acknowledgements
 

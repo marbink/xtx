@@ -115,7 +115,7 @@ fn out(toks: usize, text: &str, finish: &'static str, probs: Vec<TokProb>) -> Ge
 }
 fn chat_resp(stream: bool, include_usage: bool, tools: bool, tx: Sender<Out>) -> SlotResponder {
     let info = if tools { ToolsInfo::from_request_q4(&json!({"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]})) } else { None };
-    let cs = ChatSetup { prompt: vec![], thinking: true, info, grammar: None, q4_prefix: Some(String::new()) };
+    let cs = ChatSetup { prompt: vec![], thinking: true, info, grammar: None, q4_prefix: Some(String::new()), out: None };
     SlotResponder { stream, tx, req: req(stream), grammar: None, id: "chatcmpl-test".into(), created: 1700000000, model: "m".into(),
                     mode: RespMode::Chat { cs, include_usage, prev: Msg::default(), ids: vec![], first: true } }
 }

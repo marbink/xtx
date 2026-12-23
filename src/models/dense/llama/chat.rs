@@ -154,9 +154,9 @@ impl ChatFormat for LlamaChat {
             return Err(bad("tools: tool calls are not supported for this model yet"));
         }
         let r = render(b, &today()).map_err(|e| bad(format!("{e:#}")))?;
-        Ok((ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar: None, q4_prefix: None }, false))
+        Ok((ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar: None, q4_prefix: None, out: None }, false))
     }
 }
 
 /// the dense chat format entry of llama (models/dense/chat.rs FORMATS)
-pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "llama", fmt: &LlamaChat, render, date: today };
+pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "llama", fmt: &LlamaChat, render, date: today, delimiter: |_, _| None };

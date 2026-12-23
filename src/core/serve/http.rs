@@ -361,14 +361,19 @@ impl std::fmt::Display for ReqError { fn fmt(&self, f: &mut std::fmt::Formatter)
 impl std::error::Error for ReqError {}
 pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { code: 400, ty: "invalid_request_error", msg: msg.into(), extra: json!({}) }) }
 
-/// q4text: the text keeps the Qwen4 special-token delimiters as the parser's notation (models/qwen4/chat.rs q4_push; chat only)
+/// q4text: the text keeps the special-token delimiters in the notation of the model's parser (ServePrep::push_text; chat only)
 pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
 
 /// what a chat request becomes before generation (model specific: Qwen3.6 = chat.rs + the lazy grammar, Qwen4 =
 /// chat4.rs + the non-lazy upstream grammar, already prefilled)
-pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String> }
+/// out: the model's own output parser (None: the parsers below)
+pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String>, pub(crate) out: Option<Box<dyn OutParser>> }
+/// The output parser of a chat format: the generated text (ServePrep::push_text with `special`) -> the message. `partial`:
+/// the text can continue (streaming).
+pub trait OutParser: Send { fn parse(&self, text: &str, partial: bool) -> Msg; }
 impl ChatSetup {
     fn parse(&self, text: &str, partial: bool) -> Msg {
+        if let Some(p) = &self.out { return p.parse(text, partial); }
         match &self.q4_prefix {
             None => parse_msg(text, self.thinking, self.info.as_ref(), partial),
             Some(pre) => crate::core::chat::toolparse::parse_fmt(&format!("{pre}{text}"), true, self.info.as_ref(), partial, &crate::core::chat::toolparse::QWEN4).untext(),
@@ -555,7 +560,7 @@ impl SlotResponder {
             let n_probs = n_probs_of(b, true)?;
             let req = GenReq {
                 prompt: std::mem::take(&mut cs.prompt), samp, max_new, stops, ignore_eos, n_probs, test_delay_ms, learn,
-                q4text: cs.q4_prefix.is_some(),
+                q4text: cs.q4_prefix.is_some() || cs.out.is_some(),
             };
             let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(SlotResponder {

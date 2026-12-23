@@ -19,9 +19,10 @@
 //!     with tool calls are errors.
 //! The generation prompt is `<|start|>assistant`: the model writes ` to=RECIPIENT<|message|>` itself. The prompt text never
 //! holds the BOS: the prompt tokens are BOS + the text tokens (Tokenizer::encode_prompt). Checked against llama.cpp upstream
-//! by tests/ref/muse/chat_cases.json (tools/muse/gen_fixtures.py). Not written yet: the tool definitions in the system
-//! message and the response-format line (a request with `tools` or a JSON-schema `response_format` is refused), the output
-//! parser of the recipients (docs/models/muse-glimmer.md 11).
+//! by tests/ref/muse/chat_cases.json (tools/muse/gen_fixtures.py). The tool definitions, the grammar and the output parser
+//! are in tools.rs. Not written yet: the response-format line (a JSON-schema `response_format` is refused).
+use super::tools;
+use crate::core::chat::grammar::ToolGrammar;
 use crate::core::chat::{tojson, ChatFormat};
 use crate::core::serve::http::{bad, ChatSetup};
 use crate::core::tok::tokenizer::Tokenizer;
@@ -100,9 +101,7 @@ fn effort(body: &Value) -> Result<u32> {
 /// Render a request body (OpenAI chat JSON: messages, add_generation_prompt, reasoning_effort, chat_template_kwargs).
 /// `today`: the current date (%Y-%m-%d) when the request gives no current_date.
 pub fn render(body: &Value, today: &str) -> Result<Rendered> {
-    if body.get("tools").and_then(|t| t.as_array()).map(|t| !t.is_empty()).unwrap_or(false) {
-        bail!("tools: the tool definitions of this chat format are not written yet");
-    }
+    let tools = tools::tools_of(body)?;
     if body.get("response_format").and_then(|r| r.get("type")).and_then(|t| t.as_str()) == Some("json_schema") {
         bail!("response_format: json_schema is not supported for this chat format yet");
     }
@@ -132,12 +131,18 @@ pub fn render(body: &Value, today: &str) -> Result<Rendered> {
         if !c.is_empty() { g += "<|eom|><|start|>assistant to=user<|message|>"; g += &c; }
         Some(g)
     } else { None };
-    let mut o = template(&msgs, &cutoff, &date, strength, add_gen && cont.is_none())?;
+    if let (true, Some(h)) = (add_gen && cont.is_none() && !tools.is_empty(), tools::hint(&tools::choice_of(body, &tools)?)) {
+        if let Some(m) = msgs.iter_mut().rev().find(|m| role(m) == "user") {
+            let c = content(m)?;
+            m["content"] = if c.is_empty() { h } else { format!("{c}\n\n{h}") }.into();
+        }
+    }
+    let mut o = template(&msgs, &tools, &cutoff, &date, strength, add_gen && cont.is_none())?;
     let gen_prompt = match cont { Some(g) => { o += &g; g } None => GEN_PROMPT.to_string() };
     Ok(Rendered { prompt: o, gen_prompt })
 }
 
-fn template(msgs: &[Value], cutoff: &str, date: &str, strength: u32, add_gen: bool) -> Result<String> {
+fn template(msgs: &[Value], tools: &[tools::Tool], cutoff: &str, date: &str, strength: u32, add_gen: bool) -> Result<String> {
     let all = msgs;
     let mut rest = msgs;
     let mut instructions = String::new();
@@ -149,8 +154,13 @@ fn template(msgs: &[Value], cutoff: &str, date: &str, strength: u32, add_gen: bo
     let mut parts = vec![INTRO.to_string(), format!("Knowledge cutoff: {cutoff}.")];
     if !date.is_empty() { parts.push(format!("Current date: {date}.")); }
     if !instructions.is_empty() { parts.push(instructions.clone()); }
+    if !tools.is_empty() { parts.push(tools::definitions(tools, esc)); }
     if !instructions.to_lowercase().contains("reasoning strength:") { parts.push(format!("Reasoning strength: {strength}.")); }
-    parts.push(RECIPIENTS.to_string());
+    parts.push(match tools.first() {
+        None => RECIPIENTS.to_string(),
+        Some(t) => RECIPIENTS.replace("- \"user\":", "- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\":")
+            .replace("\"commentary\", \"user\".", &format!("\"commentary\", \"[func_name] (e.g., {})\", \"user\".", esc_header(&t.name))),
+    });
     let mut o = format!("<|start|>system<|message|>{}<|eot|>", parts.join("\n\n"));
     for (i, m) in rest.iter().enumerate() {
         let r = role(m);
@@ -219,16 +229,27 @@ fn atem(name: &str, args: Option<&Value>) -> Result<String> {
 pub struct MuseChat;
 impl ChatFormat for MuseChat {
     fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
-        if b.get("tools").and_then(|t| t.as_array()).map(|t| !t.is_empty()).unwrap_or(false) {
-            return Err(bad("tools: tool calls are not supported for this model yet"));
-        }
-        let r = render(b, &today()).map_err(|e| bad(format!("{e:#}")))?;
-        Ok((ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar: None, q4_prefix: None }, false))
+        setup(tk, b).map(|cs| (cs, false)).map_err(|e| bad(format!("{e:#}")))
     }
+}
+
+fn setup(tk: &Tokenizer, b: &Value) -> Result<ChatSetup> {
+    let r = render(b, &today())?;
+    let tools = tools::tools_of(b)?;
+    let choice = tools::choice_of(b, &tools)?;
+    let grammar = if tools.is_empty() || choice.none { None } else {
+        let parallel = b.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true);
+        let mut g = ToolGrammar::new(&tools::gbnf(&tools, &choice, parallel, tools::Ids::of(tk)?)?, -1)?;
+        g.awaiting = false; // the grammar starts at the generation prompt
+        for t in tk.encode(&r.gen_prompt, true) { g.g.accept_piece(t, &tk.token_bytes(t))?; }
+        Some(g)
+    };
+    let out = tools::MuseOut::new(&r.gen_prompt, &tools, &choice)?;
+    Ok(ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar, q4_prefix: None, out: Some(Box::new(out)) })
 }
 
 /// today as "%Y-%m-%d" (the Muse template's strftime_now format; XTX_CHAT_DATE wins, see chat::today_fmt)
 pub fn today() -> String { super::super::chat::today_fmt("%Y-%m-%d") }
 
 /// the dense chat format entry of muse-glimmer (models/dense/chat.rs FORMATS)
-pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "muse-glimmer", fmt: &MuseChat, render, date: today };
+pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "muse-glimmer", fmt: &MuseChat, render, date: today, delimiter: tools::delimiter };

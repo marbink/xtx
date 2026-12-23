@@ -52,15 +52,29 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 
 ## Limitations
 
-- The dense models do not support tool calls. The server refuses a request with `tools` (status 400).
-- For Muse-Glimmer, the server does not split the reasoning (`to=self`) from the answer (`to=user`). The `content` field contains the text of all messages.
 - For Muse-Glimmer, the server keeps the full KV cache on all layers (no KV ring). This uses approximately 1.3 GB more VRAM at 32k.
 
 ## Chat Format and Tool Calls
 
 - `src/models/dense/muse/chat.rs` renders the Muse chat format (fixtures: `tests/ref/muse/chat_cases.json`, 33 bodies).
-- The server refuses a request with `tools` (status 400). The content field has the text of all messages (see
-  "Limitations").
+- `src/models/dense/muse/tools.rs` has the tool definitions, the grammar and the output parser. The reference is llama.cpp
+  63cce87 (`common/parsers/muse.cpp`).
+- The model writes a list of messages, each with a recipient. `to=self` goes to `reasoning_content`, `to=commentary` and
+  `to=user` go to `content`, `to=<tool>` goes to `tool_calls`. Streaming gives the same fields.
+- With `tools`, a grammar constrains the full output. Thus a tool call always has a correct name and format. A parameter
+  that can be a string is plain text. All other parameters are JSON that agrees with the schema.
+- `tool_choice` can be `auto`, `none`, `required`, a named function or `allowed_tools`. `parallel_tool_calls` is on by
+  default. As llama.cpp does, the server adds a sentence to the last user message for `none` and for a list of tools.
+- Differences from llama.cpp, on purpose:
+  1. `required`: the model can write a `to=commentary` message before the call. The model almost always does this. With
+     the llama.cpp grammar, a weather question gave a call of `create_event`, because `commentary` was not permitted and
+     the best permitted token was `create`.
+  2. A named function or `allowed_tools`: the grammar permits only these tools.
+  3. Without tools, text for an unknown recipient goes to `content`. llama.cpp gives an error.
+- A `response_format` with a JSON schema gets status 400.
+- Checks: `tools/muse/check_tools.py` (against llama.cpp, no GPU: prompt, grammar, permitted tokens, parser state after each
+  token) and `tools/muse/tool_server_check.py` (a running server: 12 greedy cases and sampled cases). Result of 2026-12-23:
+  all correct, 21 of 21 sampled requests correct, decode 51 tokens/s with and without tools.
 
 ## Tests and References
 
@@ -68,7 +82,7 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 
 | Area | File | Reference |
 |---|---|---|
-| Muse-Glimmer: tokenizer (`inkling2`, 59 texts), chat format (33 bodies; tools refused), prompt token ids, the content text of `xtx serve` (control tokens not rendered, as llama.cpp); model description, window pattern, KV slots and memory need, engine layout (hash `8edfff4c9406fbb6`) | `tok_t.rs` (`inkling2` rules), `muse/mod.rs`, `muse/chat_t.rs` | `tests/ref/muse/tokenizer_cases.json`, `tests/ref/muse/chat_cases.json`, `tests/ref/muse/model.json` |
+| Muse-Glimmer: tokenizer (`inkling2`, 59 texts), chat format (33 bodies), the output format (tool grammar and parser, 29 texts), prompt token ids, the content text of `xtx serve` (control tokens not rendered, as llama.cpp); model description, window pattern, KV slots and memory need, engine layout (hash `8edfff4c9406fbb6`) | `tok_t.rs` (`inkling2` rules), `muse/mod.rs`, `muse/chat_t.rs` | `tests/ref/muse/tokenizer_cases.json`, `tests/ref/muse/chat_cases.json`, `tests/ref/muse/model.json` |
 
 ### Tier 1
 
@@ -118,7 +132,7 @@ done and checked on the GPU: 2.1 and 2.2 (Q5_K kernels C10, the new dense kernel
 `DenseModel::record_muse`, the per-layer KV slots with a ring of `roundup(window + ub, 256)` slots for the window
 layers, the device memory check `need_bytes`, `dense-forward`), 2.4 (graph decode, `generate`, `decode-bench`), 2.5
 (batched prefill `prefill_muse`), 2.6 (tool profile `muse` and its references). `xtx serve` for `muse-glimmer` (single
-slot, tools refused, no KV ring) passes the serve smoke test. The references come from the reference llama.cpp build on
+slot, tools refused at that time, no KV ring) passes the serve smoke test. The references come from the reference llama.cpp build on
 the GPU (`tools/muse/gen_refs.py`). Qwen4 G1 (CLI and server) and Llama G1 pass on the final code. Results in 11.13, known
 limits and next tasks in 11.14. This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
 context, the core changes, the kernels and tests, and the stage 2 order.
@@ -351,7 +365,7 @@ Steps 2.5, 2.6 and the serve glue (GPU runs at `99ef575`):
   logits rows use the decode LM head row by row (the vocabulary 202048 is not a multiple of the GEMM tile of 128 rows).
   The prefill attention reads the whole history per query on the 13 global layers (no tiled flash attention yet).
 - 2.6 tool profile `tools/profiles/muse.sh` (ident, trace, KL, perf) and its references in `tools/ref/muse/`.
-- `xtx serve`: single slot, tools refused, the Muse chat format; the window layers get ctx KV slots (no ring), because
+- `xtx serve`: single slot, the Muse chat format (tools: see "Chat Format and Tool Calls"); the window layers get ctx KV slots (no ring), because
   the prompt cache keeps the KV in place and reuses a prefix after a longer sequence. The output is not split by
   recipient yet (11.12): the content is the raw text of all generated messages, with the control tokens removed as
   llama.cpp renders tokens without `special` (all Muse special tokens are control tokens, GGUF type 3), for example
@@ -402,10 +416,8 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
 2. Flash prefill attention. The prefill falls from 729 tok/s (4k) to 321 tok/s (32k), the TTFT at 32k is 102 s. The
    prefill attention reads the whole history per query with 2 splits. A tiled flash prefill (WMMA, K and V tiles in LDS,
    window-aware skip of tiles) is the next large step; it also helps Llama (788 tok/s at 32k, 10).
-3. Tool calls and the recipient parser. Requests with `tools` and a JSON-schema `response_format` get 400. Missing: the
-   tool definitions in the system message, the ATEM tool-call markup grammar, and the output parser of the recipients
-   (`to=self` -> `reasoning_content`, `to=user` and `to=commentary` -> `content`, `to=<tool>` -> `tool_calls`). The core
-   output parser is not pluggable yet (10.12 item 1); this is the first core change of the next stage.
+3. Tool calls and the recipient parser: done (see "Chat Format and Tool Calls"). A JSON-schema `response_format` still gets
+   status 400.
 4. Paged KV and more slots for the dense family. `xtx serve` runs one slot with contiguous KV. Multi-slot needs the
    paged attention for D 128 / G 16 with the window, the `PromptKv` page view and the batch decode of `DenseModel`.
 5. The KV ring in the server. The server loads Muse without a ring (ctx slots on all 52 layers: 1.3 GB more KV at 32k

@@ -1,7 +1,8 @@
 //! Tier 0: the Muse-Glimmer chat format (models/dense/muse/chat.rs) against llama.cpp upstream's rendering of the same
 //! request bodies (tests/ref/muse/chat_cases.json, tools/muse/gen_fixtures.py): prompt text, generation prompt and error
 //! cases need no model; prompt token ids (BOS + text) and the prefill tokens are checked with the real vocabulary
-//! (model-gated, $XTX_MUSE_MODEL). Bodies with `tools` are refused by xtx (tool definitions not written yet).
+//! (model-gated, $XTX_MUSE_MODEL). The output format (grammar text and parser, tools.rs) against tests/ref/muse/tool_cases.json
+//! (tools/muse/check_tools.py --write).
 use super::super::util::repo;
 use crate::models::dense::muse::chat::{render, MuseChat, GEN_PROMPT};
 use serde_json::{json, Value};
@@ -10,7 +11,6 @@ fn cases() -> Vec<Value> {
     let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse/chat_cases.json")).unwrap()).unwrap();
     f["cases"].as_array().unwrap().clone()
 }
-fn has_tools(b: &Value) -> bool { b.get("tools").and_then(|t| t.as_array()).map(|t| !t.is_empty()).unwrap_or(false) }
 
 #[test]
 fn muse_prompt_text_matches_llama_cpp() {
@@ -19,10 +19,6 @@ fn muse_prompt_text_matches_llama_cpp() {
     let mut compared = 0;
     for (i, c) in cs.iter().enumerate() {
         let r = render(&c["body"], "2000-01-01");
-        if has_tools(&c["body"]) {
-            if r.is_ok() { bad.push(format!("case {i}: a body with tools must be refused (not written yet)")); }
-            continue;
-        }
         match (r, c.get("error")) {
             (Ok(_), Some(e)) => bad.push(format!("case {i}: xtx accepted, llama.cpp: {e}")),
             (Err(e), None) => bad.push(format!("case {i}: xtx error {e:#}, llama.cpp accepted")),
@@ -35,7 +31,7 @@ fn muse_prompt_text_matches_llama_cpp() {
         }
     }
     assert!(bad.is_empty(), "{} of {} cases differ:\n{}", bad.len(), cs.len(), bad.join("\n"));
-    assert!(compared >= 28, "{compared} cases compared");
+    assert!(compared >= 30, "{compared} cases compared");
 }
 
 #[test]
@@ -60,11 +56,11 @@ fn muse_date_effort_and_errors() {
     // generation prompt, no BOS text in the prompt
     let r = render(&json!({"messages": [u]}), "d").unwrap();
     assert!(r.prompt.ends_with(GEN_PROMPT) && r.gen_prompt == GEN_PROMPT && !r.prompt.contains("<|begin_of_text|>"));
-    // refused: tools, a JSON-schema response format, image parts, 2 trailing assistant messages, a continued tool call,
+    // refused: a tool that is not a function, a JSON-schema response format, image parts, 2 trailing assistant messages, a continued tool call,
     // a tool message without a name, arguments that are not an object
     let a = json!({"role": "assistant", "content": "a"});
     let tc = json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": {}}});
-    for b in [json!({"messages": [u], "tools": [{"type": "function", "function": {"name": "f"}}]}),
+    for b in [json!({"messages": [u], "tools": [{"type": "namespace", "name": "f"}]}),
               json!({"messages": [u], "response_format": {"type": "json_schema", "json_schema": {"schema": {}}}}),
               json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
               json!({"messages": [u, a, a]}),
@@ -81,22 +77,64 @@ fn muse_prompt_tokens_match_llama_cpp() {
     use crate::core::chat::ChatFormat;
     let mut bad = vec![];
     for (i, c) in cases().iter().enumerate() {
-        if c.get("error").is_some() || has_tools(&c["body"]) { continue; }
+        if c.get("error").is_some() { continue; }
         let r = render(&c["body"], "2000-01-01").unwrap();
         let ids = |k: &str| -> Vec<i32> { c[k].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect() };
         if tk.encode_prompt(&r.prompt) != ids("prompt_tokens") { bad.push(format!("case {i}: prompt tokens")); }
         if tk.encode(&r.gen_prompt, true) != ids("prefill") { bad.push(format!("case {i}: prefill tokens")); }
         let (cs, forced) = MuseChat.chat_setup(tk, &c["body"]).unwrap();
-        if cs.prompt != ids("prompt_tokens") || forced || cs.grammar.is_some() || cs.q4_prefix.is_some() { bad.push(format!("case {i}: chat_setup")); }
+        if cs.prompt != ids("prompt_tokens") || forced || cs.grammar.is_some() != (c["grammar_sha256"] != "") || cs.out.is_none() { bad.push(format!("case {i}: chat_setup")); }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    let with_tools = cases().into_iter().find(|c| has_tools(&c["body"])).unwrap();
-    assert!(MuseChat.chat_setup(tk, &with_tools["body"]).is_err());
+}
+
+/// the output format against llama.cpp: grammar text, final message; streaming: the message grows only (each partial
+/// message is a prefix of the next one) and it never shows a delimiter
+#[test]
+fn muse_output_format_matches_llama_cpp() {
+    use crate::core::serve::http::OutParser;
+    use crate::models::dense::muse::tools::*;
+    let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse/tool_cases.json")).unwrap()).unwrap();
+    let setup = |n: &str| { let b = &f["bodies"][n]; let t = tools_of(b).unwrap(); let c = choice_of(b, &t).unwrap(); (b, t, c) };
+    for (n, g) in f["grammars"].as_object().unwrap() {
+        let (b, t, c) = setup(n);
+        let parallel = b.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true);
+        assert!(gbnf(&t, &c, parallel, Ids { start: 200022, message: 200023, eom: 200007 }).unwrap() == g.as_str().unwrap(), "grammar of {n}");
+    }
+    // required: a comment can come before the call, a final text cannot replace it; only the named tool
+    let (b, t, _) = setup("required");
+    let named = choice_of(&json!({"tool_choice": {"type": "function", "function": {"name": "now"}}}), &t).unwrap();
+    let g = gbnf(&t, &named, true, Ids { start: 200022, message: 200023, eom: 200007 }).unwrap();
+    assert!(g.contains("root ::= (start aside)* tool-calls\n") && g.contains("\"now\"") && !g.contains("get_weather") && b["tool_choice"] == "required");
+    for c in f["texts"].as_array().unwrap() {
+        let (b, t, ch) = setup(c["body"].as_str().unwrap());
+        let p = MuseOut::new(&render(b, "d").unwrap().gen_prompt, &t, &ch).unwrap();
+        let text = parse_prefix(c["text"].as_str().unwrap());
+        let m = p.parse(&text, false);
+        let calls: Vec<Value> = m.calls.iter().map(|(n, a)| json!({"name": n, "arguments": a})).collect();
+        assert_eq!(json!({"reasoning_content": m.reasoning, "content": m.content, "tool_calls": calls}), c["final"], "{text:?}");
+        let mut prev = p.parse("", true);
+        for end in (1..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            let m = p.parse(&text[..end], true);
+            assert!(!m.failed && m.reasoning.starts_with(&prev.reasoning) && m.content.starts_with(&prev.content) && m.calls.len() >= prev.calls.len(), "{:?}", &text[..end]);
+            for (a, b) in prev.calls.iter().zip(&m.calls) { assert!(a.0 == b.0 && b.1.starts_with(&a.1), "{a:?} {b:?}"); }
+            assert!(!m.content.contains([START, MESSAGE, EOM]) && !m.reasoning.contains([START, MESSAGE, EOM]));
+            prev = m;
+        }
+    }
+    // no tools and no grammar: an unknown recipient or a text without a header is content
+    let p = MuseOut::default();
+    assert_eq!(p.parse(&parse_prefix(" to=foo<|message|>x"), false).content, "x");
+    assert_eq!(p.parse("Hello", false).content, "Hello");
+    // a call whose value is not JSON is an error, not a call with a bad argument
+    let (_, t, c) = setup("one");
+    let m = MuseOut::new(GEN_PROMPT, &t, &c).unwrap().parse(&parse_prefix(" to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"days\">x</atem:parameter>"), false);
+    assert!(m.failed && m.calls.is_empty());
 }
 
 /// the content text of `xtx serve` (models/dense/serve.rs server_text, the reference of the serve smoke test): the
-/// Muse-Glimmer special tokens are control tokens (GGUF type 3), so llama.cpp renders them as nothing without `special`;
-/// the recipient text around them stays (no output parser yet)
+/// Muse-Glimmer special tokens are control tokens (GGUF type 3), so llama.cpp renders them as nothing without `special`
+/// (the /completion path; a chat request goes through the output parser)
 #[test]
 fn muse_server_text_hides_control_tokens() {
     let Some(tk) = super::real() else { return };

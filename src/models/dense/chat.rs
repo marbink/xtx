@@ -8,13 +8,14 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rendered { pub prompt: String, pub gen_prompt: String }
 
-/// the chat format of one dense architecture: the server format, the prompt renderer and the default date (in the format
-/// of the model's template)
+/// the chat format of one dense architecture: the server format, the prompt renderer, the default date (in the format of
+/// the model's template) and the delimiter tokens in the notation of the model's output parser (ChatSetup::out)
 pub struct DenseChat {
     pub arch: &'static str,
     pub fmt: &'static (dyn ChatFormat + Sync),
     pub render: fn(&Value, &str) -> Result<Rendered>,
     pub date: fn() -> String,
+    pub delimiter: fn(&crate::core::tok::tokenizer::Tokenizer, i32) -> Option<char>,
 }
 
 /// the chat formats of the dense models (one line per model)

@@ -200,7 +200,7 @@ fn muse_engine_layout_equals_plan() {
 fn muse_registry_entry() {
     let m = crate::core::engine::lookup(crate::models::REGISTRY, "muse-glimmer").unwrap();
     assert_eq!(m.family, "dense");
-    assert_eq!(m.commands.iter().map(|c| c.0).collect::<Vec<_>>(), ["dense-check", "dense-chat", "dense-forward", "generate", "decode-bench", "dense-gemv-sweep"]);
+    assert_eq!(m.commands.iter().map(|c| c.0).collect::<Vec<_>>(), ["dense-check", "dense-chat", "dense-forward", "generate", "decode-bench", "dense-gemv-sweep", "muse-parse"]);
 }
 
 /// the device memory estimate of the Muse model at ctx 4096 (model-gated): the plan plus a small rest, below 14 GiB

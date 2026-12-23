@@ -3,7 +3,7 @@
 //! through device snapshots that hold only the position (the KV stays in place) and through the host-RAM copies of the
 //! KV ranges. No speculative decoding (C6: `no_spec!`), the core device sampler (`core::sampler::DevSampler`), the
 //! chat format of the architecture (models/dense/chat.rs FORMATS), stop on the end-of-generation ids of the vocabulary.
-//! Requests with tools are refused (no tool grammar and no tool-call parser for these formats yet).
+//! Tools, the grammar and the output parser belong to the chat format of the model (models/dense/<model>/chat.rs).
 //! Window layers get ctx KV slots (no ring): the prompt cache keeps the KV in place and reuses a prefix
 //! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet: the
 //! content is the raw text of all generated messages with the control tokens removed (as llama-server renders tokens
@@ -104,18 +104,22 @@ impl DeviceSampling for DenseModel {
     fn sample_tok(&self, h: &Hip) -> Result<()> { self.smp()?.sample(h, self.logits, self.pos, self.tok, self.htok.ptr) }
 }
 
-/// The chat side: the chat format of the architecture (models/dense/chat.rs FORMATS), the grammar vocabulary (no grammar
-/// is built: tools are refused), the token text
-pub struct DensePrep { gv: GVocab, fmt: &'static (dyn ChatFormat + Sync) }
+/// The chat side: the chat format of the architecture (models/dense/chat.rs FORMATS), the grammar vocabulary, the token
+/// text
+pub struct DensePrep { gv: GVocab, chat: &'static super::chat::DenseChat }
 impl ChatFormat for DensePrep {
-    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> { self.fmt.chat_setup(tk, b) }
+    fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> { self.chat.fmt.chat_setup(tk, b) }
 }
 impl ServePrep for DensePrep {
     fn gv(&self) -> &GVocab { &self.gv }
     fn tool_token(&self) -> i32 { -1 }
-    /// llama-server renders control and unknown tokens as nothing unless the request asks for them
+    /// llama-server renders control and unknown tokens as nothing unless the request asks for them; for the output parser
+    /// of the model (special) a delimiter token has the parser's notation
     fn push_text(&self, tk: &Tokenizer, special: bool, t: i32, bytes: &mut Vec<u8>) {
-        if special || !hidden(tk, t) { bytes.extend(tk.token_bytes(t)); }
+        match if special { (self.chat.delimiter)(tk, t) } else { None } {
+            Some(c) => bytes.extend(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            None => if !hidden(tk, t) { bytes.extend(tk.token_bytes(t)); }
+        }
     }
 }
 
@@ -183,7 +187,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let ub = c.ub.clamp(64, 2048);
     // no KV ring (see the module comment); the need is checked before the load
-    let fmt = super::chat::format_of(&hp.arch)?.fmt;
+    let chat = super::chat::format_of(&hp.arch)?;
     let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, false);
     if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
     let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, false)?;
@@ -204,9 +208,9 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     *sh.info.lock().unwrap() = json!({"model": super::FAMILY, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": 0, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
-        "kv": "K f16 V f16", "tools": "not supported",
+        "kv": "K f16 V f16",
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
-    let prep = Arc::new(DensePrep { gv, fmt });
+    let prep = Arc::new(DensePrep { gv, chat });
     let _ = sh.chat.set(prep.clone());
     let mut e = Engine::new(&m, &h, &tk, prep, None, dec, ub, pc, eog, sh.clone(), c.log, total - free0, used_load, total, None, false);
     e.rss_base = rss_anon_mb();

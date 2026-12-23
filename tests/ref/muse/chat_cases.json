@@ -7268,11 +7268,9 @@
 140680
 ],
 "format": "peg-native",
-"grammar_sha256": "5599cd7bb378984d",
-"grammar_lazy": true,
-"triggers": [
-"<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)"
-]
+"grammar_sha256": "77f5e6fd2a67997b",
+"grammar_lazy": false,
+"triggers": []
 },
 {
 "body": {
@@ -8081,11 +8079,9 @@
 140680
 ],
 "format": "peg-native",
-"grammar_sha256": "5599cd7bb378984d",
-"grammar_lazy": true,
-"triggers": [
-"<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)"
-]
+"grammar_sha256": "77f5e6fd2a67997b",
+"grammar_lazy": false,
+"triggers": []
 }
 ]
 }

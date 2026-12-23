@@ -103,7 +103,7 @@ impl crate::core::chat::ChatFormat for Q4PrepCtx {
             }
             None => None,
         };
-        Ok((ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix) }, ftc))
+        Ok((ChatSetup { prompt, thinking: true, info, grammar, q4_prefix: Some(ap.parse_prefix), out: None }, ftc))
     }
 }
 
