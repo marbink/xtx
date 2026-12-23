@@ -19,11 +19,11 @@ VRAM is the memory of the server process at the context size of the test (Qwen4 
 <!-- readme-table begin -->
 | Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B UD-IQ3_XXS | 4k | 3589 / 2364 (1.52x) | 7399 / 3062 (2.42x) | 174.0 / 69.5 (2.50x) | 308.5 / 106.3 (2.90x) | 19209 / 20244 (0.95x) | <!-- @model qwen4 -->
-|  | 32k | 7170 / 2831 (2.53x) | 7172 / 2810 (2.55x) | 180.6 / 61.5 (2.94x) | 381.9 / 126.3 (3.02x) |  | <!-- @model qwen4 -->
-|  | 96k | 4031 / 2123 (1.90x) | 6835 / 2466 (2.77x) | 168.9 / 46.5 (3.63x) | 271.1 / 91.5 (2.96x) |  | <!-- @model qwen4 -->
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4k | 1246 / 957 (1.30x) | — | 46.3 / 42.2 (1.10x) | — | 15798 / 13532 (1.17x) | <!-- @model muse -->
-|  | 32k | 874 / 842 (1.04x) | — | 45.0 / 41.1 (1.10x) | — |  | <!-- @model muse -->
+| Qwen4-35B-A3B UD-IQ3_XXS | 4k | 4407 / 2364 (1.86x) | 7999 / 3062 (2.61x) | 172.8 / 69.5 (2.49x) | 296.3 / 106.3 (2.79x) | 19210 / 20244 (0.95x) | <!-- @model qwen4 -->
+|  | 32k | 7668 / 2831 (2.71x) | 7681 / 2810 (2.73x) | 180.4 / 61.5 (2.93x) | 381.6 / 126.3 (3.02x) |  | <!-- @model qwen4 -->
+|  | 96k | 4839 / 2123 (2.28x) | 7340 / 2466 (2.98x) | 170.4 / 46.5 (3.66x) | 275.2 / 91.5 (3.01x) |  | <!-- @model qwen4 -->
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4k | 1264 / 957 (1.32x) | — | 50.5 / 42.2 (1.20x) | — | 15798 / 13532 (1.17x) | <!-- @model muse -->
+|  | 32k | 879 / 842 (1.04x) | — | 48.9 / 41.1 (1.19x) | — |  | <!-- @model muse -->
 <!-- readme-table end -->
 
 The Qwen4 text at 32k repeats itself. Thus its table rows are already in RAM, and `New text` is equal to `Warm`. <!-- @model qwen4 -->
