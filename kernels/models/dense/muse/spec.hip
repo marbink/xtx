@@ -20,6 +20,9 @@ extern "C" __global__ void __launch_bounds__(128) dn_sp_merge_gate(const float *
 extern "C" __global__ void __launch_bounds__(128) dn_sp_merge(const float * op, const float * ml, const float * gate, float * out, int ns) {
     dn::attn_merge<128, false, true>(op, ml, gate, out, ns); }
 
+extern "C" __global__ void __launch_bounds__(128) dn_sp_merge_gate_h(const float * op, const float * ml, const float * gate, __half * out, int ns) {
+    dn::attn_merge<128, true, true, __half>(op, ml, gate, out, ns); }
+
 // y[t][i] = silu(gu[t][i]) * gu[t][ff + i], grid (ceil(ff / 256), T): the arithmetic of dn_swiglu
 extern "C" __global__ void __launch_bounds__(256) dn_sp_swiglu(const float * __restrict__ gu, float * __restrict__ y, int ff) {
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -27,12 +30,15 @@ extern "C" __global__ void __launch_bounds__(256) dn_sp_swiglu(const float * __r
     if (i < ff) y[(size_t) blockIdx.y * ff + i] = silu(g[i]) * g[ff + i];
 }
 
-// the target features of the drafter: x[t][n] -> y[t][k * n ..] of rows of nk * n values, grid (n / 256, T)
-extern "C" __global__ void __launch_bounds__(256) dn_sp_tap(const float * __restrict__ x, float * __restrict__ y, int n, int nk, int k) {
+// the same with an f16 result (the input of the 16-token products)
+extern "C" __global__ void __launch_bounds__(256) dn_sp_swiglu_h(const float * __restrict__ gu, __half * __restrict__ y, int ff) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) y[((size_t) blockIdx.y * nk + k) * n + i] = x[(size_t) blockIdx.y * n + i];
+    const float * g = gu + (size_t) blockIdx.y * 2 * ff;
+    if (i < ff) y[(size_t) blockIdx.y * ff + i] = __float2half(silu(g[i]) * g[ff + i]);
 }
-// the same with an f16 result, scaled by s (prefill: the input of the feature GEMM; the RMSNorm after it removes the scale)
+
+// the target features of the drafter: f16(x[t][n] * s) -> y[t][k * n ..] of rows of nk * n values, grid (n / 256, T); the RMSNorm
+// after `fc` removes the scale. nk = 1, k = 0, s = 1: only the conversion to f16
 extern "C" __global__ void __launch_bounds__(256) dn_sp_tap_h(const float * __restrict__ x, __half * __restrict__ y, int n, int nk, int k, float s) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) y[((size_t) blockIdx.y * nk + k) * n + i] = __float2half(x[(size_t) blockIdx.y * n + i] * s);

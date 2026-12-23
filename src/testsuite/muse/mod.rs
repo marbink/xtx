@@ -229,18 +229,19 @@ fn muse_memory_need() {
 #[test]
 fn muse_draft_policy() {
     use crate::models::dense::muse::spec::{choose, Lookup};
-    assert_eq!(choose(&[], 7.0).0, 0);
-    assert_eq!(choose(&[0.01; 7], 7.0).0, 0);
-    assert_eq!(choose(&[1.0; 7], 7.0).0, 7);
-    let l = choose(&[0.9, 0.7, 0.2, 0.9, 0.9, 0.9, 0.9], 7.0).0;
+    let ms = [19.7, 20.4, 22.0, 26.3, 31.2, 39.6, 41.7, 46.8];
+    assert_eq!(choose(&[], 7.0, &ms).0, 0);
+    assert_eq!(choose(&[0.01; 7], 7.0, &ms).0, 0);
+    assert_eq!(choose(&[1.0; 7], 7.0, &ms).0, 7);
+    let l = choose(&[0.9, 0.7, 0.2, 0.9, 0.9, 0.9, 0.9], 7.0, &ms).0;
     assert_eq!(l, 2);
     // a repeated text: the copy is proposed and its tokens follow; copies that fail are not used any more
     let mut k = Lookup::new(7);
     let text: Vec<i32> = (0..40).chain(0..12).collect();
-    let d = k.propose(&text, 12, 7).unwrap();
+    let d = k.propose(&text, 12, 7, &ms).unwrap();
     assert!(d.len() >= 3 && [13, 14, 15, 16, 17, 18, 19].starts_with(&d), "{d:?}");
     k.observe(&[13, 14, 99], 46.8);
-    assert_eq!(k.propose(&text, 12, 2).unwrap().len(), 2);
-    for _ in 0..60 { k.propose(&text, 12, 7); k.observe(&[99], 19.7); }
-    assert!(k.propose(&text, 12, 7).is_none());
+    assert_eq!(k.propose(&text, 12, 2, &ms).unwrap().len(), 2);
+    for _ in 0..60 { k.propose(&text, 12, 7, &ms); k.observe(&[99], 19.7); }
+    assert!(k.propose(&text, 12, 7, &ms).is_none());
 }

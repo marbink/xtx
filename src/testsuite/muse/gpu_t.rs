@@ -258,7 +258,7 @@ fn gpu_dense_muse_spec_kernels() {
         let (dk, dv, dq, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&fb(&gate)));
         let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 4));
         let dp = g.up(&ib(&[pos as i32]));
-        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: stride, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p(), t }, false).unwrap();
+        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: stride, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p(), t }, false, false).unwrap();
         let got = g.f32s(&out, "verify attention");
         for z in 0..t {
             let (q1, g1, p1) = (g.up(&fb(&q[z * stride..][..nh * d])), g.up(&fb(&gate[z * nh * d..][..nh * d])), g.up(&ib(&[(pos + z) as i32])));
@@ -279,7 +279,7 @@ fn gpu_dense_muse_spec_kernels() {
         let (dk, dv, dq, dp) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos as i32])));
         let t4 = t.div_ceil(4) * 4;
         let (op, ml, out) = (g.buf(t4 * nh * ns * d * 4), g.buf(t4 * nh * ns * 8), g.buf(t * nh * d * 4));
-        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: nh * d, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: null(), out: out.p(), t }, true).unwrap();
+        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: nh * d, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: null(), out: out.p(), t }, true, false).unwrap();
         let got = g.f32s(&out, "block attention");
         let mut worst = 0f64;
         for z in 0..t { for hq in (z % 4..nh).step_by(5) {
@@ -338,4 +338,38 @@ fn gpu_dense_muse_spec_kernels() {
         }
     }
     g.free(dx);
+}
+
+/// The products for 1 to 16 tokens (mm16.hip) against the CPU for each weight type, and the same bits for a token in each batch
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_mm16() {
+    use crate::models::dense::model::Mat;
+    use crate::models::dense::muse::spec::Mm16;
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let mm = Mm16::load(&g.h).unwrap();
+    let mut r = Rng::new(75);
+    let (rows, t) = (48usize, 16usize);
+    for q in [QType::Q4K, QType::IQ3S, QType::IQ3XXS, QType::IQ2S, QType::Q5K] {
+        for k in [256usize, 4096, 6656] {
+            let raw = qref::random_blocks(q, rows * k / 256, &mut r);
+            let w: Vec<f32> = qref::dequant(q, &raw).iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect();
+            let xh: Vec<u16> = (0..t * k).map(|_| f32_to_f16(r.f32())).collect();
+            let x: Vec<f32> = xh.iter().map(|&h| f16_to_f32(h)).collect();
+            let (dw, dx) = (g.up(&raw), g.up(&hb(&xh)));
+            let m = Mat { w: dw.p(), q, k, rows };
+            let run = |t: usize| { let y = g.buf(t * rows * 4); mm.run(&g.h, &m, dx.p(), k, y.p(), rows, t).unwrap(); let v = g.f32s(&y, "mm16"); g.free(y); v };
+            let y = run(t);
+            let mut worst = 0f64;
+            for z in 0..t { for n in 0..rows {
+                let (a, b) = (0..k).fold((0f64, 0f64), |(a, b), i| { let v = w[n * k + i] as f64 * x[z * k + i] as f64; (a + v, b + v.abs()) });
+                worst = worst.max((y[z * rows + n] as f64 - a).abs() / b.max(1e-30));
+            } }
+            assert!(worst < 2e-5, "mm16 {q:?} k {k}: relative error {worst:.1e}");
+            for u in [1usize, 5, 11] { assert!(run(u).iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()), "mm16 {q:?} k {k}: a batch of {u} gives other bits"); }
+            eprintln!("dn_mm16 {q:?} k {k}: worst rel {worst:.1e}");
+            g.free(dw); g.free(dx);
+        }
+    }
 }

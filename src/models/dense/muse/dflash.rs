@@ -14,8 +14,8 @@ use crate::core::hip::{DevBuf, Hip};
 use crate::core::rope::theta_scale;
 use anyhow::{bail, Context, Result};
 
-/// tokens of a draft pass (the pending token and the masks). The model is trained with 16; 8 = the most tokens of a verify batch
-pub const BLOCK: usize = 8;
+/// tokens of a draft pass (the pending token and the masks), as in the training
+pub const BLOCK: usize = 16;
 const TOP_K: usize = 16;
 const NS: usize = 16;
 const D: usize = 128;
@@ -31,10 +31,11 @@ pub struct Drafter {
     layers: Vec<Layer>,
     n_head: usize, n_kv: usize, ff: usize, eps: f32, ts: f32, mask: i32, win: usize, rank: usize,
     pub kv_ctx: usize,
-    /// features of a verify batch [BLOCK][taps * n_embd] f32; of a prefill chunk [ub][taps * n_embd] f16
+    /// features of a verify batch [BLOCK][taps * n_embd] and of a prefill chunk [ub][taps * n_embd], f16
     feat: P, feat16: P,
-    xqt: (P, P), xqe: (P, P), xqa: (P, P), xqf: (P, P),
-    x: P, xn: P, xc: P, dynamic: P, qkv: P, att: P, op: P, ml: P, t: P, gu: P, act: P, logits: P, gate: P,
+    /// f16 activations of a product [BLOCK][n_ff]
+    h16: P,
+    x: P, xn: P, xc: P, dynamic: P, qkv: P, att: P, op: P, ml: P, t: P, gu: P, logits: P, gate: P,
     tok: Feed, dpos: Feed,
     /// position of the first token of the next inject
     pub ipos: Feed,
@@ -116,9 +117,8 @@ impl Drafter {
         let mut f = |n: usize, name: &str| ar.alloc(h, b * n * 4, name);
         let (feat, x, xn, xc, dynamic) = (f(nt * e, "draft_feat")?, f(e, "draft_x")?, f(e, "draft_xn")?, f(e, "draft_xc")?, f(e / 4, "draft_dyn")?);
         let (qkv, att, op, ml, t) = (f(qd + 2 * kd, "draft_qkv")?, f(qd, "draft_att")?, f(n_head * NS * D, "draft_op")?, f(n_head * NS * 2, "draft_ml")?, f(e, "draft_t")?);
-        let (gu, act, logits, gate) = (f(2 * ff, "draft_gu")?, f(ff, "draft_act")?, f(nv, "draft_logits")?, f(rank, "draft_gate")?);
-        let mut xq = |n: usize, name: &str| -> Result<(P, P)> { Ok((ar.alloc(h, b * n, &format!("{name}_q"))?, ar.alloc(h, b * n / 8, &format!("{name}_d"))?)) };
-        let (xqt, xqe, xqa, xqf) = (xq(nt * e, "draft_xqt")?, xq(e, "draft_xqe")?, xq(qd, "draft_xqa")?, xq(ff, "draft_xqf")?);
+        let (gu, logits, gate) = (f(2 * ff, "draft_gu")?, f(nv, "draft_logits")?, f(rank, "draft_gate")?);
+        let h16 = ar.alloc(h, b * ff.max(e) * 2, "draft_h16")?;
         let feat16 = ar.alloc(h, (ub * nt * e * 2).max(4), "draft_feat16")?;
         let (tok, dpos, ipos) = (Feed::new(h, ar, b, "draft_tok")?, Feed::new(h, ar, 1, "draft_pos")?, Feed::new(h, ar, 1, "draft_ipos")?);
         h.sync()?;
@@ -131,8 +131,8 @@ impl Drafter {
         let mask = g.get_u("tokenizer.ggml.mask_token_id").context("mask token of the drafter")? as i32;
         println!("drafter: {file}: {nl} layers, target layers {taps:?}, block {BLOCK}, KV cache of {kv_ctx} slots");
         Ok(Drafter { taps, fc, enc_norm, out_norm, sel_hidden, layers, n_head, n_kv, ff, eps: keyf(&g, "attention.layer_norm_rms_epsilon")?,
-            ts: theta_scale(keyf(&g, "rope.freq_base")?, D), mask, win, rank, kv_ctx, feat, feat16, xqt, xqe, xqa, xqf, x, xn, xc, dynamic, qkv, att, op, ml, t,
-            gu, act, logits, gate, tok, dpos, ipos, top: h.host_alloc(topk_bytes(nv, TOP_K, b))?, hgate: h.host_alloc(b * rank * 4)?, pred, succ })
+            ts: theta_scale(keyf(&g, "rope.freq_base")?, D), mask, win, rank, kv_ctx, feat, feat16, h16, x, xn, xc, dynamic, qkv, att, op, ml, t,
+            gu, logits, gate, tok, dpos, ipos, top: h.host_alloc(topk_bytes(nv, TOP_K, b))?, hgate: h.host_alloc(b * rank * 4)?, pred, succ })
     }
     /// the KV cache regions: (address, bytes of one KV head and token = 256)
     pub fn kv(&self) -> Vec<P> { self.layers.iter().flat_map(|l| [l.kc, l.vc]).collect() }
@@ -140,7 +140,7 @@ impl Drafter {
 
     /// keep the input x [t][n_embd] of target layer l when the drafter reads it
     pub fn tap(&self, h: &Hip, k: &SpecKernels, l: usize, x: P, t: usize) -> Result<()> {
-        match self.taps.iter().position(|&i| i == l) { Some(i) => k.tap(h, x, self.feat, self.fc.k / self.taps.len(), self.taps.len(), i, t), None => Ok(()) }
+        match self.taps.iter().position(|&i| i == l) { Some(i) => k.tap_h(h, x, self.feat, self.fc.k / self.taps.len(), self.taps.len(), i, TAP_SCALE, t), None => Ok(()) }
     }
     pub fn tap_prefill(&self, h: &Hip, k: &SpecKernels, l: usize, x: P, t: usize) -> Result<()> {
         match self.taps.iter().position(|&i| i == l) { Some(i) => k.tap_h(h, x, self.feat16, self.fc.k / self.taps.len(), self.taps.len(), i, TAP_SCALE, t), None => Ok(()) }
@@ -154,14 +154,12 @@ impl Drafter {
     }
     /// the features of the last verify batch (t rows, first position in ipos) -> K and V of each layer
     pub fn record_inject(&self, m: &DenseModel, h: &Hip, t: usize) -> Result<()> {
-        let (s, mz) = (m.sp()?, m.mz.as_ref().context("muse")?);
+        let s = m.sp()?;
         let e = m.hp.n_embd;
-        m.quant_t(h, self.feat, self.xqt, t * self.fc.k)?;
-        m.mvb(h, &self.fc, self.xqt, self.xn, e, t)?;
-        mz.k.rmsnorm(h, self.xn, self.enc_norm, self.xn, e, t, self.eps)?;
-        m.quant_t(h, self.xn, self.xqe, t * e)?;
+        s.mm.run(h, &self.fc, self.feat, self.fc.k, self.xn, e, t)?;
+        m.k.rmsnorm_h(h, self.xn, self.enc_norm, self.h16, e, t, self.eps)?;
         for l in &self.layers {
-            m.mvb(h, &l.kv, self.xqe, self.qkv, l.kv.rows, t)?;
+            s.mm.run(h, &l.kv, self.h16, e, self.qkv, l.kv.rows, t)?;
             self.store(h, &s.k, m, l, self.qkv, l.kv.rows, self.ipos.dev, t)?;
         }
         Ok(())
@@ -191,39 +189,37 @@ impl Drafter {
         let k = &s.k;
         let (e, t, qd, kd) = (m.hp.n_embd, BLOCK, self.n_head * D, self.n_kv * D);
         let w = qd + 2 * kd;
+        // the f16 activations of a product, then the product
+        let mul = |a: &Mat, x: P, y: P, ldy: usize| -> Result<()> { k.to_f16(h, x, self.h16, a.k, t)?; s.mm.run(h, a, self.h16, a.k, y, ldy, t) };
         let fmat = |a: &Mat, x: P, y: P| m.qk.gemvfb_raw(h, a.q, a.w, a.k, a.rows, x, y, t, a.k, a.rows).map(|_| ());
         m.embed(h, mz, self.tok.dev, self.x, t)?;
         for l in &self.layers {
             mz.k.rmsnorm(h, self.x, l.attn_norm, self.xn, e, t, self.eps)?;
             fmat(&l.attn_proj, self.xn, self.dynamic)?;
             k.conv(h, self.xn, self.dynamic, l.attn_base, self.xc, e, 0, t)?;
-            m.quant_t(h, self.xc, self.xqe, t * e)?;
-            m.mvb(h, &l.qkv, self.xqe, self.qkv, w, t)?;
+            mul(&l.qkv, self.xc, self.qkv, w)?;
             mz.k.rmsnorm_heads(h, self.qkv, w, qd, l.q_norm, l.k_norm, self.n_head, self.n_kv, D, t, self.eps)?;
             k.rope(h, &RopeArgs { q: self.qkv, q_stride: w, k: off(self.qkv, qd * 4), v: off(self.qkv, (qd + kd) * 4), kv_stride: w, kc: l.kc, vc: l.vc,
                 kv_ctx: self.kv_ctx, pos: self.dpos.dev, ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: self.n_head, n_kv: self.n_kv, t })?;
             k.attn(h, &AttnT { q: self.qkv, q_stride: w, kc: l.kc, vc: l.vc, kv_ctx: self.kv_ctx, win: self.win, pos: self.dpos.dev, scale: 1.0 / (D as f32).sqrt(),
-                op: self.op, ml: self.ml, ns: NS, n_kv: self.n_kv, gate: std::ptr::null_mut(), out: self.att, t }, true)?;
-            m.quant_t(h, self.att, self.xqa, t * qd)?;
-            m.mvb(h, &l.o, self.xqa, self.t, e, t)?;
+                op: self.op, ml: self.ml, ns: NS, n_kv: self.n_kv, gate: std::ptr::null_mut(), out: self.att, t }, true, false)?;
+            mul(&l.o, self.att, self.t, e)?;
             k.conv(h, self.t, self.dynamic, l.attn_base, self.xc, e, 1, t)?;
             m.k.add(h, self.x, self.xc, self.x, t * e)?;
             mz.k.rmsnorm(h, self.x, l.ffn_norm, self.xn, e, t, self.eps)?;
             fmat(&l.ffn_proj, self.xn, self.dynamic)?;
             k.conv(h, self.xn, self.dynamic, l.ffn_base, self.xc, e, 0, t)?;
-            m.quant_t(h, self.xc, self.xqe, t * e)?;
-            m.mvb(h, &l.gu, self.xqe, self.gu, 2 * self.ff, t)?;
-            k.swiglu(h, self.gu, self.act, self.ff, t)?;
-            m.quant_t(h, self.act, self.xqf, t * self.ff)?;
-            m.mvb(h, &l.down, self.xqf, self.t, e, t)?;
+            mul(&l.gu, self.xc, self.gu, 2 * self.ff)?;
+            k.swiglu_h(h, self.gu, self.h16, self.ff, t)?;
+            s.mm.run(h, &l.down, self.h16, self.ff, self.t, e, t)?;
             k.conv(h, self.t, self.dynamic, l.ffn_base, self.xc, e, 1, t)?;
             m.k.add(h, self.x, self.xc, self.x, t * e)?;
         }
         mz.k.rmsnorm(h, self.x, self.out_norm, self.xn, e, t, self.eps)?;
         fmat(&self.sel_hidden, self.xn, self.gate)?;
         // the logits of the masks only (the row of the pending token has no draft); no scale and no cap, as in llama.cpp
-        m.quant_t(h, off(self.xn, e * 4), self.xqe, (t - 1) * e)?;
-        m.mvb(h, &m.w.lm_head, self.xqe, self.logits, m.hp.n_vocab, t - 1)?;
+        k.to_f16(h, off(self.xn, e * 4), self.h16, e, t - 1)?;
+        s.mm.run(h, &m.w.lm_head, self.h16, e, self.logits, m.hp.n_vocab, t - 1)?;
         k.topk(h, self.logits, self.top.ptr, m.hp.n_vocab, true, t - 1)
     }
     /// wait for the draft pass and walk: the drafts and the softmax of each selected score over its 16 candidates

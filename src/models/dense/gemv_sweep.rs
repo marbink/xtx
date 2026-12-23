@@ -193,6 +193,11 @@ pub fn sweep(a: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// f16 bits of a value in the normal range of f16 (rounded to zero; test data only)
+fn f16_trunc(v: f32) -> u16 {
+    let (b, e) = (v.to_bits(), (v.to_bits() >> 23 & 0xFF) as i32 - 112);
+    if e <= 0 { 0 } else { ((b >> 16 & 0x8000) | (e as u32) << 10 | (b >> 13 & 0x3FF)) as u16 }
+}
 /// --batch 1: the time of the default GEMV over 1 to 8 tokens (gemvb_raw: the verify batch of speculative decoding) and the
 /// check that each token's result is bit-exact equal to the one-token GEMV
 fn batch_cost(ks: &QKernels, h: &Hip, s: &Shape, wp: &dyn Fn(usize) -> *mut std::ffi::c_void, x: &[f32], (reps, rep_ms): (usize, f64),
@@ -226,6 +231,34 @@ fn batch_cost(ks: &QKernels, h: &Hip, s: &Shape, wp: &dyn Fn(usize) -> *mut std:
         if nb == 1 { one = med; }
         println!("  {nb} tokens: {med:9.2} us = {:.2}x one token, {launches} launches, {}", med / one, if same { "bit-exact" } else { "DIFFERENT" });
     }
+    // @model muse begin
+    // the 16-token products: against the prefill GEMM (the same f16 values, another order of the sum), and the same bits in each batch
+    let mm = super::muse::spec::Mm16::load(h)?;
+    let gm = crate::core::gemm::Gemm::load(h)?;
+    const NM: usize = 16;
+    let x16: Vec<u8> = (0..NM * s.k).flat_map(|i| f16_trunc(xs[i % xs.len()] * if i >= xs.len() { 0.7 } else { 1.0 }).to_le_bytes()).collect();
+    let (dx16, y0, y1) = (h.alloc(x16.len())?, h.alloc(NM * s.rows * 4)?, h.alloc(NM * s.rows * 4)?);
+    h.h2d(&dx16, &x16)?;
+    let rd = |b: &DevBuf| -> Result<Vec<f32>> { h.sync()?; let mut v = vec![0u8; NM * s.rows * 4]; h.d2h(&mut v, b)?; Ok(f32s(&v)) };
+    gm.gemm(h, s.q, wp(0), s.k, s.rows / 128 * 128, dx16.ptr, s.k, y0.ptr, s.rows, NM)?; // (the vocabulary is not a multiple of 128: the last rows are 0)
+    let m = |c: usize| super::model::Mat { w: wp(c), q: s.q, k: s.k, rows: s.rows };
+    mm.run(h, &m(0), dx16.ptr, s.k, y1.ptr, s.rows, NM)?;
+    let (a0, a1) = (rd(&y0)?, rd(&y1)?);
+    let top = a0.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let worst = a0.iter().zip(&a1).enumerate().filter(|(i, _)| i % s.rows < s.rows / 128 * 128).fold(0f32, |m, (_, (a, b))| m.max((a - b).abs())) / top;
+    for t in [1usize, 2, 4, 8, 16] {
+        h.memset(&y1, 0)?;
+        mm.run(h, &m(0), dx16.ptr, s.k, y1.ptr, s.rows, t)?;
+        let same = rd(&y1)?[..t * s.rows].iter().zip(&a1).all(|(a, b)| a.to_bits() == b.to_bits());
+        let time = |n: usize| -> Result<f64> { h.record(e0)?; for i in 0..n { mm.run(h, &m(i), dx16.ptr, s.k, y1.ptr, s.rows, t)?; } h.record(e1)?; Ok(h.elapsed(e0, e1)? as f64 * 1000.0 / n as f64) };
+        time(20)?;
+        let n = ((rep_ms * 1000.0 / time(20)?) as usize).clamp(20, 20000);
+        let mut us: Vec<f64> = (0..reps).map(|_| time(n)).collect::<Result<_>>()?;
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("  mm16 {t} tokens: {:9.2} us = {:.2}x one token, {}, {worst:.1e} from the GEMM", us[us.len() / 2], us[us.len() / 2] / one, if same { "same bits" } else { "DIFFERENT" });
+    }
+    for b in [dx16, y0, y1] { h.free(b)?; }
+    // @model muse end
     h.free(dx)?; h.free(xq.q)?; h.free(xq.d)?; h.free(y)?;
     Ok(())
 }

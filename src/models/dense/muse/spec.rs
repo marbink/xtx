@@ -1,9 +1,11 @@
-//! Speculative decoding of Muse-Glimmer: the verify batch (`record_verify`: the decode step for 2 to 8 tokens), the round
+//! Speculative decoding of Muse-Glimmer: the verify batch (`record_verify`: the decode step for 2 to 16 tokens), the round
 //! driver of the server and of `generate --draft`, and the speculative traits of core::engine for the dense model.
 //! The drafts come from the DFlash2 drafter (dflash.rs) or from the text (`Lookup`: the tokens that followed the same words
-//! before, core::spec::ngdraft), whichever gives more expected tokens per ms. The verify batch is bit-exact equal to the decode steps of the same
-//! tokens (the GEMVs over several tokens and the attention compute each token as the one-token kernels), so the drafts
-//! change the speed only, not the output. Sampled requests: the device sampler samples the verify rows one after the other
+//! before, core::spec::ngdraft), whichever gives more expected tokens per ms. A verify batch
+//! of 4 tokens or less is bit-exact equal to the decode steps of the same tokens (the GEMVs over several tokens and the
+//! attention compute each token as the one-token kernels). A larger batch uses the 16-token products (Mm16, f16 activations as
+//! in the prefill): at a near tie of two tokens the output can be different. XTX_DENSE_VERIFY=exact: batches of 8 tokens or less,
+//! all bit-exact. Sampled requests: the device sampler samples the verify rows one after the other
 //! (its random numbers depend on the position), up to the first token that is not the draft.
 //! The host drives a round: drafts -> verify graph -> accept -> the features of the verified tokens into the drafter's cache.
 use super::super::kernels::RopeArgs;
@@ -22,14 +24,18 @@ use std::time::Instant;
 
 pub(super) type P = *mut c_void;
 pub(super) fn off(p: P, b: usize) -> P { unsafe { (p as *mut u8).add(b) as P } }
-/// most tokens of a verify batch (the pending token and 7 drafts): the core GEMVs take up to 8 tokens
-pub const BMAX: usize = 8;
+/// most tokens of a verify batch: the pending token and 15 drafts
+pub const BMAX: usize = 16;
+/// most tokens of a verify batch with the core GEMVs (bit-exact equal to the decode steps); larger batches use Mm16
+const GEMV_MAX: usize = 4;
+/// the same limit in the exact mode (XTX_DENSE_VERIFY=exact): no Mm16
+const EXACT_MAX: usize = 8;
 /// splits of the verify attention: as the decode step (the partial sums must be the same)
 const NS: usize = super::forward::DEC_SPLITS;
 /// values per workgroup of the top-k kernels
 const TOPK_CHUNK: usize = 8192;
 
-pub struct SpecKernels { _m: Module, ver: Kernel, blk: Kernel, merge_gate: Kernel, merge: Kernel, swiglu: Kernel, tap: Kernel, tap_h: Kernel,
+pub struct SpecKernels { _m: Module, ver: Kernel, blk: Kernel, merge_gate: Kernel, merge: Kernel, merge_gate_h: Kernel, swiglu: Kernel, swiglu_h: Kernel, tap_h: Kernel,
                          top1: Kernel, top16: Kernel, conv: Kernel, rope: Kernel }
 /// arguments of the attention over t tokens (q rows of q_stride floats)
 pub struct AttnT { pub q: P, pub q_stride: usize, pub kc: P, pub vc: P, pub kv_ctx: usize, pub win: usize, pub pos: P, pub scale: f32, pub op: P, pub ml: P, pub ns: usize,
@@ -40,27 +46,30 @@ impl SpecKernels {
         let m = h.load_module(&std::fs::read("kernels/dense_muse_spec.hsaco").context("kernels/dense_muse_spec.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
         Ok(SpecKernels { ver: k("dn_mattn_ver_d128_g16")?, blk: k("dn_mattn_blk_d128_g4")?, merge_gate: k("dn_sp_merge_gate")?, merge: k("dn_sp_merge")?,
-            swiglu: k("dn_sp_swiglu")?, tap: k("dn_sp_tap")?, tap_h: k("dn_sp_tap_h")?, top1: k("dn_sp_top1")?, top16: k("dn_sp_top16")?,
+            merge_gate_h: k("dn_sp_merge_gate_h")?, swiglu: k("dn_sp_swiglu")?, swiglu_h: k("dn_sp_swiglu_h")?, tap_h: k("dn_sp_tap_h")?, top1: k("dn_sp_top1")?, top16: k("dn_sp_top16")?,
             conv: k("dn_df_conv")?, rope: k("dn_df_rope_kv_d128")?, _m: m })
     }
     /// attention of t tokens with the gated merge: `block` false = causal, 16 heads per KV head (the target); true = a block
-    /// without a causal limit, 4 heads per KV head (the drafter; op and ml have room for t rounded up to 4)
-    pub fn attn(&self, h: &Hip, a: &AttnT, block: bool) -> Result<()> {
-        if a.t == 0 || a.ns == 0 || a.gate.is_null() != block || (block && a.win == 0) { bail!("speculative attention: {} tokens, {} splits, window {}", a.t, a.ns, a.win); }
+    /// without a causal limit, 4 heads per KV head (the drafter; op and ml have room for t rounded up to 4). f16_out: `out` is f16
+    /// (the target only)
+    pub fn attn(&self, h: &Hip, a: &AttnT, block: bool, f16_out: bool) -> Result<()> {
+        if a.t == 0 || a.ns == 0 || a.gate.is_null() != block || (block && (a.win == 0 || f16_out)) { bail!("speculative attention: {} tokens, {} splits, window {}", a.t, a.ns, a.win); }
         let (k, z, nh) = if block { (&self.blk, a.t.div_ceil(4), a.n_kv * 4) } else { (&self.ver, a.t, a.n_kv * 16) };
         h.run(k, (a.n_kv as u32, a.ns as u32, z as u32), 128, &mut Args::new().ptr(a.q).i32(a.q_stride as i32).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32)
             .i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml).i32(a.t as i32))?;
-        h.run(if block { &self.merge } else { &self.merge_gate }, (nh as u32, a.t as u32, 1), 128,
+        h.run(if block { &self.merge } else if f16_out { &self.merge_gate_h } else { &self.merge_gate }, (nh as u32, a.t as u32, 1), 128,
               &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
     }
     /// gu [t][2 ff] (gate, up) -> y [t][ff]
     pub fn swiglu(&self, h: &Hip, gu: P, y: P, ff: usize, t: usize) -> Result<()> {
         h.run(&self.swiglu, (ff.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(gu).ptr(y).i32(ff as i32))
     }
-    /// x [t][n] -> place k of the feature rows y [t][nk * n] (f32)
-    pub fn tap(&self, h: &Hip, x: P, y: P, n: usize, nk: usize, k: usize, t: usize) -> Result<()> {
-        h.run(&self.tap, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(x).ptr(y).i32(n as i32).i32(nk as i32).i32(k as i32))
+    pub fn swiglu_h(&self, h: &Hip, gu: P, y16: P, ff: usize, t: usize) -> Result<()> {
+        h.run(&self.swiglu_h, (ff.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(gu).ptr(y16).i32(ff as i32))
     }
+    /// t rows of n values to f16
+    pub fn to_f16(&self, h: &Hip, x: P, y16: P, n: usize, t: usize) -> Result<()> { self.tap_h(h, x, y16, n, 1, 0, 1.0, t) }
+    /// x [t][n] * s -> place k of the feature rows y [t][nk * n] (f16)
     #[allow(clippy::too_many_arguments)]
     pub fn tap_h(&self, h: &Hip, x: P, y16: P, n: usize, nk: usize, k: usize, s: f32, t: usize) -> Result<()> {
         h.run(&self.tap_h, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(x).ptr(y16).i32(n as i32).i32(nk as i32).i32(k as i32).i64(fbits(s)))
@@ -78,6 +87,23 @@ impl SpecKernels {
         if a.n_rot != 128 || !a.ff.is_null() { bail!("dn_df_rope_kv: n_rot {}", a.n_rot); }
         h.run(&self.rope, ((a.n_head + a.n_kv) as u32, a.t as u32, 1), 64, &mut Args::new().ptr(a.q).i32(a.q_stride as i32).ptr(a.k).ptr(a.v)
             .i32(a.kv_stride as i32).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).ptr(a.pos).i64(fbits(a.theta_scale)).i32(a.n_head as i32))
+    }
+}
+/// matrix products for 1 to 16 tokens (kernels/models/dense/muse/mm16.hip): f16 activations, the same bits per token in each batch
+pub struct Mm16 { _m: Module, k: Vec<(crate::core::gguf::QType, Kernel)> }
+impl Mm16 {
+    pub fn load(h: &Hip) -> Result<Self> {
+        use crate::core::gguf::QType::*;
+        let m = h.load_module(&std::fs::read("kernels/dense_muse_mm.hsaco").context("kernels/dense_muse_mm.hsaco (run ./build.sh)")?)?;
+        let k = [Q4K, IQ3S, IQ3XXS, IQ2S, Q5K].into_iter().map(|q| Ok((q, h.kernel(&m, &format!("dn_mm16_{}", q.kname().unwrap()))?))).collect::<Result<_>>()?;
+        Ok(Mm16 { _m: m, k })
+    }
+    /// y [t][ldy] f32 = the products of the f16 rows x [t][ldx] with the rows of m
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&self, h: &Hip, m: &Mat, x: P, ldx: usize, y: P, ldy: usize, t: usize) -> Result<()> {
+        if !(1..=16).contains(&t) || m.rows % 16 != 0 || m.k % 256 != 0 { bail!("mm16: {t} tokens, matrix {} x {}", m.rows, m.k); }
+        let k = &self.k.iter().find(|x| x.0 == m.q).with_context(|| format!("mm16: no kernel for {:?}", m.q))?.1;
+        h.run(k, ((m.rows / 16) as u32, 1, 1), 256, &mut Args::new().ptr(m.w).i32(m.k as i32).ptr(x).i32(ldx as i32).ptr(y).i32(ldy as i32).i32(t as i32))
     }
 }
 /// bytes of the partials of `topk` for t rows of n values
@@ -106,7 +132,9 @@ impl Feed {
 
 /// the buffers of the verify batch (rows of BMAX tokens) and the drafter
 pub struct SpecRt {
-    pub k: SpecKernels,
+    pub k: SpecKernels, pub mm: Mm16,
+    /// XTX_DENSE_VERIFY=exact: only batches that are bit-exact equal to the decode steps
+    pub exact: bool,
     pub tok: Feed, pub pos: Feed,
     /// positions pos + 1 .. pos + BMAX (the RNG positions of the sampler)
     pub next: Feed,
@@ -121,6 +149,7 @@ pub struct SpecRt {
     drafted: Cell<u64>, accepted: Cell<u64>,
 }
 
+impl SpecRt { fn ms(&self) -> &'static [f64] { if self.exact { &EXACT_MS } else { &VERIFY_MS } } }
 pub fn xq(b: (P, P), n: usize) -> Xq { Xq { q: DevBuf { ptr: b.0, bytes: n }, d: DevBuf { ptr: b.1, bytes: n / 8 }, n } }
 
 /// the buffers of speculative decoding (before the decode graph is captured: with a drafter the decode step keeps the features)
@@ -129,7 +158,8 @@ pub fn setup(m: &mut DenseModel, h: &Hip, draft: Option<&str>) -> Result<()> {
     if m.mz.is_none() { bail!("speculative decoding: architecture {} has no verify batch", hp.arch); }
     let (e, ff, nv, qd) = (hp.n_embd, hp.n_ff, hp.n_vocab, hp.n_head * hp.head_dim);
     let qkvn = qd + 2 * hp.layers[0].n_head_kv * hp.head_dim;
-    let k = SpecKernels::load(h)?;
+    let (k, mm) = (SpecKernels::load(h)?, Mm16::load(h)?);
+    let exact = std::env::var("XTX_DENSE_VERIFY").as_deref() == Ok("exact");
     let drafter = match draft { Some(f) => Some(Drafter::load(m, h, f)?), None => None };
     let ar = &mut m.arena;
     let (tok, pos, next) = (Feed::new(h, ar, BMAX, "ver_tok")?, Feed::new(h, ar, 1, "ver_pos")?, Feed::new(h, ar, BMAX, "ver_next")?);
@@ -140,7 +170,7 @@ pub fn setup(m: &mut DenseModel, h: &Hip, draft: Option<&str>) -> Result<()> {
     let mut xq2 = |n: usize, name: &str| -> Result<(P, P)> { Ok((ar.alloc(h, BMAX * n, &format!("{name}_q"))?, ar.alloc(h, BMAX * n / 8, &format!("{name}_d"))?)) };
     let (xqe, xqa, xqf) = (xq2(e, "ver_xqe")?, xq2(qd, "ver_xqa")?, xq2(ff, "ver_xqf")?);
     let stok = ar.alloc(h, 4, "ver_stok")?;
-    m.sp = Some(SpecRt { k, tok, pos, next, x, xn, qkv, g, op, ml, att, t, gu, act, logits, xqe, xqa, xqf, top: h.host_alloc(topk_bytes(nv, 1, BMAX))?,
+    m.sp = Some(SpecRt { k, mm, exact, tok, pos, next, x, xn, qkv, g, op, ml, att, t, gu, act, logits, xqe, xqa, xqf, top: h.host_alloc(topk_bytes(nv, 1, BMAX))?,
         stok, hstok: h.host_alloc(64)?, drafter, samp: Cell::new(false), hist_dirty: Cell::new(false), drafted: Cell::new(0), accepted: Cell::new(0) });
     Ok(())
 }
@@ -154,13 +184,23 @@ impl DenseModel {
     pub(super) fn quant_t(&self, h: &Hip, x: P, b: (P, P), n: usize) -> Result<()> { self.qk.quantize(h, &DevBuf { ptr: x, bytes: 4 * n }, &xq(b, n)) }
 
     /// The decode step (record_muse) for the t tokens of sp.tok at the positions sp.pos ..: the same operations per token.
-    /// Results: the capped logits of each row, the largest one of each row (host), the features for the drafter
+    /// Results: the capped logits of each row, the largest one of each row (host), the features for the drafter.
+    /// Up to GEMV_MAX tokens the matrices use the core GEMVs with q8 activations: bit-exact equal to the decode steps. Larger
+    /// batches use Mm16 with f16 activations (as the prefill): the rounding is different, so a near tie can give another token
     pub fn record_verify(&self, h: &Hip, t: usize) -> Result<()> {
         let (s, mz): (&SpecRt, &MuseRt) = (self.sp()?, self.mz.as_ref().context("muse")?);
+        let mm = t > if s.exact { EXACT_MAX } else { GEMV_MAX };
         let hp = &self.hp;
         let (e, d, ff, nv, nkv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab, hp.layers[0].n_head_kv);
         let (qd, kd) = (hp.n_head * d, nkv * d);
         let w = qd + 2 * kd;
+        // the norm before a group of products and its activations; the products of these activations
+        let norm = |x: P, wt: P| -> Result<()> {
+            if mm { return self.k.rmsnorm_h(h, x, wt, s.xn, e, t, hp.eps); }
+            mz.k.rmsnorm(h, x, wt, s.xn, e, t, hp.eps)?;
+            self.quant_t(h, s.xn, s.xqe, t * e)
+        };
+        let mul = |m: &Mat, x: P, q: (P, P), y: P, ldy: usize| if mm { s.mm.run(h, m, x, m.k, y, ldy, t) } else { self.mvb(h, m, q, y, ldy, t) };
         self.embed(h, mz, s.tok.dev, s.x, t)?;
         mz.k.rmsnorm(h, s.x, mz.ones, s.x, e, t, hp.eps)?;
         for (l, lw) in self.w.layers.iter().enumerate() {
@@ -168,38 +208,34 @@ impl DenseModel {
             let lh = &hp.layers[l];
             let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
             if let Some(df) = &s.drafter { df.tap(h, &s.k, l, s.x, t)?; }
-            mz.k.rmsnorm(h, s.x, lw.attn_norm, s.xn, e, t, hp.eps)?;
-            self.quant_t(h, s.xn, s.xqe, t * e)?;
+            norm(s.x, lw.attn_norm)?;
             let (kp, vp) = (off(s.qkv, qd * 4), off(s.qkv, (qd + kd) * 4));
             match fused(&[&lw.q, &lw.k, &lw.v]) {
-                Some(m) => self.mvb(h, &m, s.xqe, s.qkv, w, t)?,
-                None => for (m, y) in [(&lw.q, s.qkv), (&lw.k, kp), (&lw.v, vp)] { self.mvb(h, m, s.xqe, y, w, t)?; },
+                Some(m) => mul(&m, s.xn, s.xqe, s.qkv, w)?,
+                None => for (m, y) in [(&lw.q, s.qkv), (&lw.k, kp), (&lw.v, vp)] { mul(m, s.xn, s.xqe, y, w)?; },
             }
-            self.mvb(h, &mw.gate, s.xqe, s.g, qd, t)?;
+            mul(&mw.gate, s.xn, s.xqe, s.g, qd)?;
             mz.k.rmsnorm_heads(h, s.qkv, w, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
             self.k.rope_kv(h, d, &RopeArgs { q: s.qkv, q_stride: w, k: kp, v: vp, kv_stride: w, kc, vc, kv_ctx, pos: s.pos.dev, ff: std::ptr::null_mut(),
                 theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?;
             s.k.attn(h, &AttnT { q: s.qkv, q_stride: w, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, scale: self.scale, op: s.op, ml: s.ml,
-                ns: NS, n_kv: nkv, gate: s.g, out: s.att, t }, false)?;
-            self.quant_t(h, s.att, s.xqa, t * qd)?;
-            self.mvb(h, &lw.o, s.xqa, s.t, e, t)?;
+                ns: NS, n_kv: nkv, gate: s.g, out: s.att, t }, false, mm)?;
+            if !mm { self.quant_t(h, s.att, s.xqa, t * qd)?; }
+            mul(&lw.o, s.att, s.xqa, s.t, e)?;
             mz.k.rmsnorm(h, s.t, mw.post_attn, s.t, e, t, mz.post_eps)?;
             self.k.add(h, s.x, s.t, s.x, t * e)?;
-            mz.k.rmsnorm(h, s.x, lw.ffn_norm, s.xn, e, t, hp.eps)?;
-            self.quant_t(h, s.xn, s.xqe, t * e)?;
+            norm(s.x, lw.ffn_norm)?;
             match fused(&[&lw.gate, &lw.up]) {
-                Some(m) => self.mvb(h, &m, s.xqe, s.gu, 2 * ff, t)?,
-                None => for (m, o) in [(&lw.gate, 0), (&lw.up, ff)] { self.mvb(h, m, s.xqe, off(s.gu, o * 4), 2 * ff, t)?; },
+                Some(m) => mul(&m, s.xn, s.xqe, s.gu, 2 * ff)?,
+                None => for (m, o) in [(&lw.gate, 0), (&lw.up, ff)] { mul(m, s.xn, s.xqe, off(s.gu, o * 4), 2 * ff)?; },
             }
-            s.k.swiglu(h, s.gu, s.act, ff, t)?;
-            self.quant_t(h, s.act, s.xqf, t * ff)?;
-            self.mvb(h, &lw.down, s.xqf, s.t, e, t)?;
+            if mm { s.k.swiglu_h(h, s.gu, s.act, ff, t)?; } else { s.k.swiglu(h, s.gu, s.act, ff, t)?; self.quant_t(h, s.act, s.xqf, t * ff)?; }
+            mul(&lw.down, s.act, s.xqf, s.t, e)?;
             mz.k.rmsnorm(h, s.t, mw.post_ffn, s.t, e, t, mz.post_eps)?;
             self.k.add(h, s.x, s.t, s.x, t * e)?;
         }
-        mz.k.rmsnorm(h, s.x, self.w.out_norm, s.xn, e, t, hp.eps)?;
-        self.quant_t(h, s.xn, s.xqe, t * e)?;
-        self.mvb(h, &self.w.lm_head, s.xqe, s.logits, nv, t)?;
+        norm(s.x, self.w.out_norm)?;
+        mul(&self.w.lm_head, s.xn, s.xqe, s.logits, nv)?;
         mz.k.softcap(h, s.logits, s.logits, t * nv, mz.logit_scale, mz.softcap)?;
         s.k.topk(h, s.logits, s.top.ptr, nv, false, t)
     }
@@ -225,16 +261,17 @@ impl DenseModel {
 
 /// time of a verify batch of 1 to BMAX tokens and of the drafter (ms, graph replay at depth 4k): only the choice of the number
 /// of drafts uses it, so a wrong value costs speed and never changes the output
-const VERIFY_MS: [f64; BMAX] = [19.7, 20.4, 22.0, 26.3, 31.2, 39.6, 41.7, 46.8];
-const DRAFT_MS: f64 = 7.4;
+const VERIFY_MS: [f64; BMAX] = [19.7, 20.8, 22.5, 27.0, 30.7, 31.0, 31.3, 31.6, 31.9, 32.3, 32.6, 32.9, 33.3, 33.7, 34.0, 34.3];
+const EXACT_MS: [f64; EXACT_MAX] = [19.7, 20.8, 22.5, 27.0, 32.1, 40.0, 42.3, 47.4];
+const DRAFT_MS: f64 = 5.9;
 /// how many of the drafts with these probabilities to verify, and the expected tokens per ms of this choice (the largest)
-pub fn choose(p: &[f64], fixed_ms: f64) -> (usize, f64) {
-    let (mut best, mut rate) = (0, 1.0 / (fixed_ms + VERIFY_MS[0]));
+pub fn choose(p: &[f64], fixed_ms: f64, ms: &[f64]) -> (usize, f64) {
+    let (mut best, mut rate) = (0, 1.0 / (fixed_ms + ms[0]));
     let (mut run, mut exp) = (1.0, 1.0);
-    for (i, x) in p.iter().enumerate().take(BMAX - 1) {
+    for (i, x) in p.iter().enumerate().take(ms.len() - 1) {
         run *= x;
         exp += run;
-        let r = exp / (fixed_ms + VERIFY_MS[i + 1]);
+        let r = exp / (fixed_ms + ms[i + 1]);
         if r > rate { (best, rate) = (i + 1, r); }
     }
     (best, rate)
@@ -254,10 +291,10 @@ impl Lookup {
     fn begin(&mut self) { self.ng.reset(); self.p = P0; self.other = 0.0; }
     fn class(&self) -> usize { (self.prop.len() > 4) as usize }
     /// the copied drafts for this round, when they are expected to be better than the other drafts
-    pub fn propose(&mut self, hist: &[i32], pending: i32, room: usize) -> Option<Vec<i32>> {
+    pub fn propose(&mut self, hist: &[i32], pending: i32, room: usize, ms: &[f64]) -> Option<Vec<i32>> {
         self.prop = self.ng.lookup(hist, pending);
         self.prop.truncate(room);
-        let (l, rate) = choose(&vec![self.p[self.class()]; self.prop.len()], 0.0);
+        let (l, rate) = choose(&vec![self.p[self.class()]; self.prop.len()], 0.0, ms);
         self.used = l > 0 && rate > self.other;
         self.used.then(|| self.prop[..l].to_vec())
     }
@@ -279,8 +316,29 @@ impl Lookup {
     }
 }
 
+/// The drafter is too sure of itself: per range of its probability, how frequently the target accepts a draft (after accepted
+/// ones). Moving averages that start from CAL0 (12 prompts, 2026-12-23) at each request
+pub struct Calib { pub acc: [f64; BINS], pub n: [(u32, u32); BINS] }
+const BINS: usize = 10;
+const EDGE: [f64; BINS - 1] = [0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 0.96, 0.99, 0.998];
+const CAL0: [f64; BINS] = [0.09, 0.21, 0.41, 0.52, 0.65, 0.71, 0.80, 0.89, 0.972, 0.995];
+impl Calib {
+    fn new() -> Self { Calib { acc: CAL0, n: [(0, 0); BINS] } }
+    fn bin(p: f64) -> usize { EDGE.iter().filter(|&&e| p >= e).count() }
+    fn map(&self, p: &[f64]) -> Vec<f64> { p.iter().map(|&x| self.acc[Self::bin(x)]).collect() }
+    /// the first n of the verified drafts with the probabilities p were accepted
+    fn observe(&mut self, p: &[f64], n: usize) {
+        for (i, &x) in p.iter().enumerate().take(n + 1) {
+            let (b, ok) = (Self::bin(x), i < n);
+            self.acc[b] += 0.02 * (ok as u8 as f64 - self.acc[b]);
+            self.n[b].0 += 1; self.n[b].1 += ok as u32;
+        }
+    }
+}
+
 /// the round driver
 pub struct MuseSpec {
+    pub calib: Calib, exact: bool,
     nd: usize, graphs: bool,
     ver: Vec<Option<Graph>>, inj: Vec<Option<Graph>>, dra: Option<Graph>,
     last_nd: usize, last_ng: bool,
@@ -324,32 +382,34 @@ impl SpecRound<DenseModel> for MuseSpec {
     fn new(m: &DenseModel, _h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
         m.sp()?;
         let none = || (0..=BMAX).map(|_| None).collect::<Vec<Option<Graph>>>();
-        Ok(MuseSpec { nd: nd.min(BMAX - 1), graphs, ver: none(), inj: none(), dra: None, last_nd: 0, last_ng: false,
-            lookup: (nd > 0 && std::env::var("XTX_DENSE_LOOKUP").as_deref() != Ok("off")).then(|| Lookup::new(nd.min(BMAX - 1))), t_ver: [(0, 0.0); BMAX + 1], t_dra: (0, 0.0) })
+        Ok(MuseSpec { calib: Calib::new(), exact: m.sp()?.exact, nd: nd.min(BMAX - 1), graphs, ver: none(), inj: none(), dra: None, last_nd: 0, last_ng: false,
+            lookup: (nd > 0 && std::env::var("XTX_DENSE_LOOKUP").as_deref() != Ok("off")).then(|| Lookup::new(nd.min(7))), t_ver: [(0, 0.0); BMAX + 1], t_dra: (0, 0.0) })
     }
     fn warmup(&mut self, m: &DenseModel, h: &Hip) -> Result<usize> {
         if !self.graphs { return Ok(0); }
         let d = m.sp()?.drafter.as_ref();
-        for t in 1..=self.nd + 1 {
+        for t in 1..=(self.nd + 1).min(m.sp()?.ms().len()) {
             self.ver[t] = Some(Self::capture(h, || m.record_verify(h, t))?);
             if let Some(d) = d { self.inj[t] = Some(Self::capture(h, || d.record_inject(m, h, t))?); }
         }
         if let Some(d) = d { self.dra = Some(Self::capture(h, || d.record_draft(m, h))?); }
-        Ok((self.nd + 1) * (1 + d.is_some() as usize) + d.is_some() as usize)
+        Ok((self.nd + 1).min(m.sp()?.ms().len()) * (1 + d.is_some() as usize) + d.is_some() as usize)
     }
     fn round(&mut self, m: &DenseModel, h: &Hip, hist: &[i32], pending: i32, forced: Option<&[i32]>) -> Result<(Vec<i32>, i32)> {
         let s = m.sp()?;
         let pos = hist.len();
         if pos >= m.ctx { bail!("speculative round at position {pos} (ctx {})", m.ctx); }
-        let room = (m.ctx - pos - 1).min(self.nd);
-        let copy = if forced.is_none() { self.lookup.as_mut().and_then(|l| l.propose(hist, pending, room)) } else { None };
+        let room = (m.ctx - pos - 1).min(self.nd).min(s.ms().len() - 1);
+        let copy = if forced.is_none() { self.lookup.as_mut().and_then(|l| l.propose(hist, pending, room, s.ms())) } else { None };
         self.last_ng = copy.is_some();
         let mut model_ms = 0.0;
+        let mut probs = vec![];
         let drafts: Vec<i32> = match (copy.as_deref().or(forced), &s.drafter) {
             (Some(f), _) => f[..f.len().min(room)].to_vec(),
             (None, Some(d)) if room > 0 && pos + super::dflash::BLOCK <= m.ctx => {
                 let (mut ids, p) = self.draft(m, h, d, pending, pos)?;
-                ids.truncate(choose(&p[..p.len().min(room)], DRAFT_MS).0);
+                ids.truncate(choose(&self.calib.map(&p[..p.len().min(room)]), DRAFT_MS, s.ms()).0);
+                probs = p[..ids.len()].to_vec();
                 model_ms = DRAFT_MS;
                 ids
             }
@@ -376,11 +436,12 @@ impl SpecRound<DenseModel> for MuseSpec {
         s.drafted.set(s.drafted.get() + drafts.len() as u64);
         s.accepted.set(s.accepted.get() + n as u64);
         self.last_nd = drafts.len();
+        self.calib.observe(&probs, n);
         row.truncate(n + 1);
         if let (Some(l), None) = (self.lookup.as_mut(), forced) {
             let mut after = row[1..].to_vec();
             after.push(next);
-            l.observe(&after, model_ms + VERIFY_MS[t - 1]);
+            l.observe(&after, model_ms + s.ms()[t - 1]);
         }
         Ok((row, next))
     }
@@ -432,8 +493,10 @@ impl crate::core::spec::dvocab::DraftVocab for DenseModel {
 impl ServeSpec<DenseModel> for MuseSpec {
     fn last_nd(&self) -> usize { self.last_nd }
     fn last_ng(&self) -> bool { self.last_ng }
-    fn begin_request(&mut self) { if let Some(l) = self.lookup.as_mut() { l.begin(); } }
-    fn record_response(&mut self, out: &[i32]) { if let Some(l) = self.lookup.as_mut() { l.ng.record_response(out); } }
+    /// The size of a verify batch can change the text at a near tie (not in the exact mode). So the rounds of a request depend on
+    /// this request only: the averages start again, and earlier answers are a source of drafts in the exact mode only
+    fn begin_request(&mut self) { self.calib.acc = CAL0; if let Some(l) = self.lookup.as_mut() { l.begin(); } }
+    fn record_response(&mut self, out: &[i32]) { if let (Some(l), true) = (self.lookup.as_mut(), self.exact) { l.ng.record_response(out); } }
     fn ngram_stats(&self) -> Option<String> { self.lookup.as_ref().map(|l| l.ng.stats()) }
     fn ngram_tot(&self) -> Option<[u64; 4]> { self.lookup.as_ref().map(|l| l.ng.tot) }
     fn draft_mut(&mut self) -> Option<&mut ()> { None }
@@ -470,7 +533,19 @@ pub fn generate(a: &[String], h: &Hip, m: &mut DenseModel, tk: &crate::core::tok
         };
         let (mut seq, mut plain) = (toks.clone(), vec![start(&mut dec)?]);
         let t0 = Instant::now();
-        while plain.len() < n { seq.push(*plain.last().unwrap()); dec.step(m, h, &seq)?; h.stream_sync()?; plain.push(m.host_tok()); }
+        // --gaps 1: also the difference of the two largest logits of each decode step
+        let (want_gaps, mut gaps) = (crate::opt(a, "--gaps") == Some("1"), vec![f32::NAN]);
+        while plain.len() < n {
+            seq.push(*plain.last().unwrap());
+            dec.step(m, h, &seq)?;
+            h.stream_sync()?;
+            plain.push(m.host_tok());
+            if want_gaps {
+                let (mut x, mut y) = (f32::MIN, f32::MIN);
+                for v in m.logits(h)? { if v > x { (x, y) = (v, x); } else if v > y { y = v; } }
+                gaps.push(x - y);
+            }
+        }
         let ms0 = t0.elapsed().as_secs_f64() * 1e3;
         let (mut hist, mut pending) = (toks.clone(), start(&mut dec)?);
         let mut out = vec![pending];
@@ -501,18 +576,20 @@ pub fn generate(a: &[String], h: &Hip, m: &mut DenseModel, tk: &crate::core::tok
         out.truncate(n);
         let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
         if same != n { bad += 1; }
-        println!("{name}: {} | plain {:.1} tok/s, speculative {:.1} tok/s, {:.2} tokens per round, {ac} of {dr} drafts accepted", if same == n { "IDENTICAL".into() } else { format!("DIFFERENT at token {same}") },
+        println!("{name}: {} | plain {:.1} tok/s, speculative {:.1} tok/s, {:.2} tokens per round, {ac} of {dr} drafts accepted", if same == n { "IDENTICAL".into() } else { format!("DIFFERENT at token {same}{}", gaps.get(same).map(|g| format!(" (gap {g:.3}; smaller gaps before it: {})", gaps[1..same].iter().filter(|x| *x < g).count())).unwrap_or_default()) },
                  (n - 1) as f64 / ms0 * 1e3, (got - 1) as f64 / ms1 * 1e3, (got - 1) as f64 / rounds as f64);
         for (t, x) in tot.iter_mut().zip([(n - 1) as f64, ms0, (got - 1) as f64, ms1, rounds as f64]) { *t += x; }
         js.push(serde_json::json!({"name": name, "prompt_ids": toks, "ids": out, "text": tk.decode(&out)}));
         m.arena.check(h)?;
     }
     for (t, (c, ms)) in sp.t_ver.iter().enumerate().filter(|x| x.1.0 > 0) { println!("verify {t} tokens: {c} rounds, {:.2} ms", ms / *c as f64); }
+    if sp.t_dra.0 > 0 { println!("acceptance by probability of the drafter {EDGE:?}: {}", sp.calib.n.iter().zip(&sp.calib.acc).map(|(n, a)| format!("{}/{} = {:.3} ({a:.3})", n.1, n.0, n.1 as f64 / n.0.max(1) as f64)).collect::<Vec<_>>().join(", ")); }
     if sp.t_dra.0 > 0 { println!("draft: {} passes, {:.2} ms", sp.t_dra.0, sp.t_dra.1 / sp.t_dra.0 as f64); }
     println!("TOTAL: plain {:.1} tok/s, speculative {:.1} tok/s, {:.2} tokens per round", tot[0] / tot[1] * 1e3, tot[2] / tot[3] * 1e3, tot[2] / tot[4]);
     if let Some(f) = crate::opt(a, "--out-json") { std::fs::write(f, serde_json::to_string_pretty(&js)?)?; }
     sp.destroy(h)?;
     dec.destroy(h)?;
+    if bad > 0 && !m.sp()?.exact { println!("SPECULATIVE: {bad} of {} prompts differ from the decode steps (XTX_DENSE_VERIFY=exact: no difference)", prompts.len()); return Ok(()); }
     if bad > 0 { bail!("speculative decoding: {bad} of {} prompts differ from the decode steps", prompts.len()); }
     println!("SPECULATIVE = PLAIN: {} prompts", prompts.len());
     Ok(())

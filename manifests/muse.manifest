@@ -18,7 +18,7 @@ marker   muse
 path     docs/models/muse-glimmer.md
 docfile  docs/models/muse-glimmer.md
 # the code object of the Muse kernels in kernels/build.list
-lines    kernels/build.list ^dense_muse(_spec)?\|
+lines    kernels/build.list ^dense_muse(_spec|_mm)?\|
 # the registry entry
 registry src/models/mod.rs &dense::muse::ENTRY
 # documentation to update by hand

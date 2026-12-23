@@ -95,37 +95,44 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
 
 - `xtx serve MODEL -md DRAFTER.gguf` uses the DFlash2 drafter of Muse-Glimmer (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
   The environment variable `LLAMA_ARG_SPEC_DRAFT_MODEL` gives the same result.
-- A round has two steps. The drafter proposes 7 tokens in one pass. Then the target verifies the pending token and 1 to 7
+- A round has two steps. The drafter proposes 15 tokens in one pass. Then the target verifies the pending token and 1 to 15
   drafts in one batch (`src/models/dense/muse/spec.rs`). The number of drafts to verify comes from the probabilities of the
-  drafter and the measured time of each batch size (`VERIFY_MS`).
-- The output is the same as without drafts. The verify batch is bit-exact equal to the decode steps, also for sampled requests,
-  penalties, tool calls and JSON schemas.
+  drafter (corrected with the measured acceptance) and the measured time of each batch size (`VERIFY_MS`).
+- A batch of 4 tokens or less is bit-exact equal to the decode steps. A larger batch uses `kernels/models/dense/muse/mm16.hip`: one
+  wave multiplies 16 weight rows with the f16 activations of 16 tokens, in registers. All matrices together take 27.8 ms for 16
+  tokens (15.9 ms for one token with the GEMVs). A token has the same bits in each batch size of this kernel.
+- Two modes:
+  - Default (fast): batches of up to 16 tokens. The f16 activations are the same method as in the prefill. The rounding is
+    different from the decode steps, so the text can change at a near tie. In 12 greedy answers of 384 tokens, 10 changed at one
+    point. The two best logits had a difference of 0.003 to 0.195 there. The same request gives the same text again.
+  - `XTX_DENSE_VERIFY=exact`: batches of up to 8 tokens. The output is the same as without drafts, also for sampled requests,
+    penalties, tool calls and JSON schemas.
 - The drafter (`dflash.rs`) reads the inputs of 5 target layers (2, 14, 26, 38, 50). It uses the embedding table and the LM head
   of the target. Its selector tables (207 MB) are in host RAM. The KV cache of the drafter is a part of the prompt cache
   (60 MB more for each snapshot at `-ub 1024`).
-- `--mtp N` (or `--spec-draft-n-max N`): most drafts of a round, 1 to 7 (default 7). `--spec-type none`: no speculative decoding.
+- `--mtp N` (or `--spec-draft-n-max N`): most drafts of a round, 1 to 15 (default 15; 7 in the exact mode). `--spec-type none`: no speculative decoding.
 - Drafts from the text: the server also looks for an earlier place in the prompt, the answer or earlier answers with the same last
   tokens, and proposes the tokens that followed there. It uses them when they are expected to give more tokens per ms than the
   drafter. This is on by default, also without a drafter. `XTX_DENSE_LOOKUP=off` stops it.
 - `xtx generate GGUF .. --draft DRAFTER|none` decodes each prompt with and without drafts and compares the tokens.
 
-Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of 512 tokens, tokens per second):
+Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of up to 512 tokens, tokens per second):
 
-| Prompt | xtx plain | xtx DFlash2 | llama.cpp plain | llama.cpp DFlash2, n-max 3 / 7 / 15 |
-| --- | ---: | ---: | ---: | ---: |
-| code | 51 | 85.8 | 43.4 | 74.2 / 77.3 / 82.3 |
-| edit | 51 | 134.4 | 43.2 | 98.1 / 132.4 / 195.5 |
-| prose | 51 | 67.0 | 43.4 | 61.2 / 45.3 / 46.1 |
-| chat (Italian) | 51 | 63.4 | 43.4 | 52.3 / 43.8 / 40.7 |
-| math | 51 | 116.5 | 43.3 | 93.3 / 124.0 / 146.3 |
-| json | 51 | 111.0 | 43.3 | 92.3 / 108.8 / 126.1 |
-| all | 51 | 88.8 | 43.3 | 74.2 / 72.4 / 76.3 |
+| Prompt | xtx plain | xtx, text drafts only | xtx DFlash2, exact | xtx DFlash2, fast | llama.cpp plain | llama.cpp DFlash2, n-max 3 / 7 / 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| code | 51 | 69.4 | 93.2 | 125.6 | 43.4 | 74.2 / 77.3 / 82.3 |
+| edit | 51 | 100.5 | 135.9 | 303.4 | 43.2 | 98.1 / 132.4 / 195.5 |
+| prose | 51 | 55.0 | 73.3 | 72.0 | 43.4 | 61.2 / 45.3 / 46.1 |
+| chat (Italian) | 51 | 57.9 | 69.2 | 72.5 | 43.4 | 52.3 / 43.8 / 40.7 |
+| math | 51 | 63.8 | 119.9 | 212.2 | 43.3 | 93.3 / 124.0 / 146.3 |
+| json | 51 | 69.8 | 115.6 | 181.8 | 43.3 | 92.3 / 108.8 / 126.1 |
+| all | 51 | 66.6 | 94.8 | 121.4 | 43.3 | 74.2 / 72.4 / 76.3 |
 
-- Drafts from the text (the same prompts; code / edit / prose / chat / math / json / all): with the drafter 89.6 / 132.2 / 66.6 /
-  65.2 / 116.2 / 109.8 / 89.6, without the drafter 69.4 / 100.5 / 55.0 / 57.9 / 63.8 / 69.8 / 66.6.
-- VRAM of the server: 13926 MB without the drafter, 15960 MB with it.
-- The xtx verify batch has a maximum of 8 tokens. For text that is easy to predict, llama.cpp with 15 drafts is faster.
-- Checks: `tools/muse/draft_server_check.py` (a server with drafts against a server without drafts) and the Tier 1 test
+The texts of the fast mode are not the same as the texts of the exact mode, so the speed of one prompt also contains the difference
+of the text.
+
+- VRAM of the server: 13926 MB without the drafter, 15988 MB with it.
+- Checks: `tools/muse/draft_server_check.py` (a server in the exact mode against a server without drafts; the fast mode against itself) and the Tier 1 test
   `gpu_dense_muse_spec_kernels`.
 
 ## Chat Format and Tool Calls
@@ -174,6 +181,7 @@ Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of 512 tokens, to
 | `gpu_dense_muse_rmsnorm` | dense (Muse): RMSNorm `dn_mrmsnorm_6656`, 1 to 512 rows, values of all sizes, in place | bit-exact against `dn_rmsnorm` | bit-exact |
 | `gpu_dense_muse_attn_decode` | dense (Muse): WMMA decode attention `dn_mattn_dec_d128_g16` and its gated merge, the same layer types, 1 to 64 splits | 4e-3 relative to the mean of p \|V\| | 1.1e-3 |
 | `gpu_dense_muse_spec_kernels` | dense (Muse): the kernels of speculative decoding: verify attention against the decode attention, block attention of the drafter, convolution, RoPE "neox", top-1 and top-16 | verify attention and top-k bit-exact; block attention 4e-3; convolution 1e-5; RoPE 2e-3 (f16) | pass |
+| `gpu_dense_muse_mm16` | dense (Muse): the products for 1 to 16 tokens, each weight type of the model, K 256 to 6656 | 2e-5 relative to the sum of \|w x\|; same bits for a token in each batch size | pass |
 
 ### Tool Profile
 
