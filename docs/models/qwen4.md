@@ -179,6 +179,10 @@ tokens/s, MTP2 267 / 368 / 268 tokens/s, cold prefill 4559 / 6746 / 7397 tokens/
 different, examine the GPU clock and other GPU load before you trust them.
 - If a warm prefill is as slow as new text and the GPU clock is low (1200 to 1500 MHz), examine the free RAM of the host. Linux
   can remove the PLE rows from the page cache when the RAM is short. Then the engine reads them from the disk again.
+- After the load, `xtx serve` releases the page cache of the weight file (the weights are on the GPU). This keeps RAM free
+  for the PLE rows. Test (2026-12-23, 16 GB host, `--cache-ram 5120`, 96k context): a different program used 5 GB of RAM
+  for a short time. The subsequent prefill was 1,860 tokens/s before this change and 7,405 tokens/s after it. The first
+  96k prompt after a start is approximately 5 % slower (7,202 against 7,566 tokens/s). The cause is not known.
 - Known value: the f16 epilogue (`XTX_Q4_F16EPI=7`, the default) costs a KL of 0.004 to 0.008 against the exact path
   (0.0104 at 100k tokens).
 

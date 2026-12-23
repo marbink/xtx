@@ -4,9 +4,10 @@
 //! shards (llama.cpp `--shard` / `--ple`: a GGUF holding only `per_layer_token_embd.weight`) can be appended and replace
 //! a tensor of the same name, as llama.cpp's loader does.
 use anyhow::{bail, Context, Result};
-use memmap2::Mmap;
+use memmap2::{Mmap, UncheckedAdvice};
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::fd::AsRawFd;
 
 /// the per-layer (n-gram hash) embedding table of qwen4exp, usually alone in the last split
 pub const PLE_TABLE: &str = "per_layer_token_embd.weight";
@@ -234,6 +235,25 @@ impl Gguf {
         let (m, ds) = if t.file == 0 { (&self.mmap, self.data_start) } else { let e = &self.extra[t.file - 1]; (&e.1, e.2) };
         let s = ds + t.offset as usize;
         &m[s..s + t.n_bytes() as usize]
+    }
+    /// Give the page-cache copy of the weights back to the OS after the upload to the device: every file except the one
+    /// with the PLE table (its rows are read at run time). The mappings stay valid: a later access reads the file again.
+    /// `first`: the path of file 0. Returns the number of released files.
+    pub fn release_weights(&self, first: &str) -> Result<usize> {
+        extern "C" { fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32; }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        let ple = self.tensors.iter().find(|t| t.name == PLE_TABLE).map(|t| t.file);
+        let files = std::iter::once((first, &self.mmap)).chain(self.extra.iter().map(|e| (e.0.as_str(), &e.1)));
+        let mut n = 0;
+        for (_, (path, map)) in files.enumerate().filter(|(i, _)| Some(*i) != ple) {
+            // SAFETY: a shared read-only file mapping; DONTNEED only drops the page-table entries, the data stays in the file
+            unsafe { map.unchecked_advise(UncheckedAdvice::DontNeed) }.with_context(|| format!("madvise {path}"))?;
+            let f = File::open(path).with_context(|| format!("open {path}"))?;
+            let r = unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+            if r != 0 { bail!("posix_fadvise {path}: error {r}"); }
+            n += 1;
+        }
+        Ok(n)
     }
     /// path of the file holding tensor t
     pub fn file_path<'a>(&'a self, t: &TensorInfo, first: &'a str) -> &'a str { if t.file == 0 { first } else { &self.extra[t.file - 1].0 } }

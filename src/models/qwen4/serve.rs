@@ -217,6 +217,8 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
     let mut e = Engine::new(&m, &h, &tk, prep, spec, dec, ub, pc, eog, sh.clone(), log, total - free0, used_load, total, dv, dv_prompt);
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
+    // the weights are on the device: free their page cache for the PLE rows (a failure costs only RAM)
+    if !m.stream { if let Err(e) = g.release_weights(path) { println!("weights: page cache not released: {e:#}"); } }
     unsafe { signal(15, on_signal); signal(2, on_signal); }
     *sh.stats.cfg.lock().unwrap() = json!({"arch": ENTRY.arch, "ctx": ctx, "np": np, "kv_pool": kv_pool, "prefill_chunk": prefill_chunk,
         "ub": ub, "mtp": nd, "mtp_policy": e.spec.as_ref().map(|s| s.pol.describe()),
