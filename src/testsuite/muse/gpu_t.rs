@@ -235,3 +235,107 @@ fn gpu_dense_muse_rmsnorm() {
     eprintln!("dn_mrmsnorm_6656: bit-exact with dn_rmsnorm");
     assert!(k.rmsnorm(&g.h, null(), null(), null(), 4096, 1, 1e-5).is_err(), "another row length must be refused");
 }
+
+/// The kernels of speculative decoding: the verify attention is bit-exact with the decode attention of each token; the block
+/// attention of the drafter against the CPU; convolution, RoPE "neox" and top-k against the CPU
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_spec_kernels() {
+    use crate::models::dense::kernels::RopeArgs;
+    use crate::models::dense::muse::spec::{topk_bytes, topk_row, AttnT, SpecKernels};
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let (k, sk) = (MuseKernels::load(&g.h).unwrap(), SpecKernels::load(&g.h).unwrap());
+    let mut r = Rng::new(74);
+    let (d, scale) = (128usize, 1.0 / 128f32.sqrt());
+    // verify: 2 KV heads x 16, row stride larger than the heads
+    let (nkv, nh, stride, ns) = (2usize, 32usize, 4608usize, 32usize);
+    for &(kv_ctx, win, pos, t) in &[(4096usize, 0usize, 0usize, 8usize), (4096, 0, 3000, 5), (2304, 2048, 2045, 8), (2304, 2048, 6909, 3)] {
+        let mut c = || -> Vec<u16> { (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect() };
+        let (kc, vc) = (c(), c());
+        let q: Vec<f32> = (0..t * stride).map(|_| r.f32() * 8.0).collect();
+        let gate: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 4.0).collect();
+        let (dk, dv, dq, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&fb(&gate)));
+        let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 4));
+        let dp = g.up(&ib(&[pos as i32]));
+        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: stride, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p(), t }, false).unwrap();
+        let got = g.f32s(&out, "verify attention");
+        for z in 0..t {
+            let (q1, g1, p1) = (g.up(&fb(&q[z * stride..][..nh * d])), g.up(&fb(&gate[z * nh * d..][..nh * d])), g.up(&ib(&[(pos + z) as i32])));
+            let (o1, m1, y1) = (g.buf(nh * ns * d * 4), g.buf(nh * ns * 8), g.buf(nh * d * 4));
+            k.attn_dec(&g.h, &AttnArgs { q: q1.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: p1.p(), scale, op: o1.p(), ml: m1.p(), ns, n_kv: nkv, gate: g1.p(), out: y1.p() }).unwrap();
+            let want = g.f32s(&y1, "decode attention");
+            assert!(want.iter().zip(&got[z * nh * d..]).all(|(a, b)| a.to_bits() == b.to_bits()), "verify attention, token {z} of {t} at {pos}, kv_ctx {kv_ctx}: not bit-exact");
+            for b in [q1, g1, p1, o1, m1, y1] { g.free(b); }
+        }
+        for b in [dk, dv, dq, dg, op, ml, out, dp] { g.free(b); }
+    }
+    // block attention: 8 KV heads x 4, all keys up to the end of the block, a window per token
+    let (nkv, nh, win, ns) = (8usize, 32usize, 2048usize, 16usize);
+    for &(kv_ctx, pos, t) in &[(2304usize, 0usize, 8usize), (2304, 700, 8), (2304, 2044, 7), (2304, 6908, 8)] {
+        let mut c = || -> Vec<u16> { (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect() };
+        let (kc, vc) = (c(), c());
+        let q: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 8.0).collect();
+        let (dk, dv, dq, dp) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos as i32])));
+        let t4 = t.div_ceil(4) * 4;
+        let (op, ml, out) = (g.buf(t4 * nh * ns * d * 4), g.buf(t4 * nh * ns * 8), g.buf(t * nh * d * 4));
+        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: nh * d, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: null(), out: out.p(), t }, true).unwrap();
+        let got = g.f32s(&out, "block attention");
+        let mut worst = 0f64;
+        for z in 0..t { for hq in (z % 4..nh).step_by(5) {
+            let o = (z * nh + hq) * d;
+            let want = cpu_attn(&q[o..o + d], scale, &kc, &vc, hq / 4, kv_ctx, d, (pos + z + 1).saturating_sub(win), pos + t - 1);
+            for i in 0..d { worst = worst.max((got[o + i] as f64 - want[i].0).abs() / want[i].1.max(1e-3)); }
+        } }
+        assert!(worst <= TOL_PRE, "block attention pos {pos} t {t}: rel {worst:.2e}");
+        eprintln!("dn_mattn_blk pos {pos} t {t}: worst rel {worst:.1e}");
+        for b in [dk, dv, dq, dp, op, ml, out] { g.free(b); }
+    }
+    // convolution along the block
+    let (n, t) = (6656usize, 8usize);
+    let mut v = |n: usize| -> Vec<f32> { (0..n).map(|_| r.f32()).collect() };
+    let (x, dy, base) = (v(t * n), v(t * n / 4), v(4 * n));
+    let (dx, dd, db, out) = (g.up(&fb(&x)), g.up(&fb(&dy)), g.up(&fb(&base)), g.buf(t * n * 4));
+    for side in 0..2usize {
+        sk.conv(&g.h, dx.p(), dd.p(), db.p(), out.p(), n, side as i32, t).unwrap();
+        for (j, &y) in g.f32s(&out, "conv").iter().enumerate() {
+            let (z, i) = (j / n, j % n);
+            let want: f64 = (0..2).filter(|&p| p <= z).map(|p| (dy[(z * 4 + side * 2 + p) * (n / 16) + i / 16] as f64 + base[(side * 2 + p) * n + i] as f64) * x[(z - p) * n + i] as f64).sum();
+            assert!((y as f64 - want).abs() < 1e-5, "conv side {side} token {z} channel {i}: {y} {want}");
+        }
+    }
+    for b in [dx, dd, db, out] { g.free(b); }
+    // RoPE neox: K at the slots of a ring that wraps, V unchanged
+    let (nkv, kv_ctx, pos, t) = (8usize, 256usize, 1020usize, 8usize);
+    let kv: Vec<f32> = (0..t * 2 * nkv * d).map(|_| r.f32()).collect();
+    let (dkv, dp, dk, dv) = (g.up(&fb(&kv)), g.up(&ib(&[pos as i32])), g.buf(nkv * kv_ctx * d * 2), g.buf(nkv * kv_ctx * d * 2));
+    let ts = crate::core::rope::theta_scale(500000.0, d);
+    sk.rope(&g.h, &RopeArgs { q: null(), q_stride: 0, k: dkv.p(), v: unsafe { (dkv.p() as *mut u8).add(nkv * d * 4) as _ }, kv_stride: 2 * nkv * d, kc: dk.p(), vc: dv.p(), kv_ctx,
+        pos: dp.p(), ff: null(), theta_scale: ts, n_rot: d, n_head: 0, n_kv: nkv, t }).unwrap();
+    let h16 = |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
+    let (gk, gv) = (h16(g.get(&dk, "rope k")), h16(g.get(&dv, "rope v")));
+    for z in 0..t { for hk in 0..nkv { for i in 0..64 {
+        let th = (pos + z) as f64 * 500000f64.powf(-(i as f64) / 64.0);
+        let (a, b) = (kv[(z * 2 * nkv + hk) * d + i] as f64, kv[(z * 2 * nkv + hk) * d + i + 64] as f64);
+        let o = (hk * kv_ctx + (pos + z) % kv_ctx) * d + i;
+        let e = (gk[o] as f64 - (a * th.cos() - b * th.sin())).abs().max((gk[o + 64] as f64 - (a * th.sin() + b * th.cos())).abs());
+        assert!(e < 2e-3, "rope token {z} head {hk} pair {i}: error {e:.1e}");
+        assert!((gv[o] - kv[(z * 2 * nkv + nkv + hk) * d + i]).abs() < 1e-3);
+    } } }
+    for b in [dkv, dp, dk, dv] { g.free(b); }
+    // top-k: ties take the lower index
+    let (n, t) = (202048usize, 3usize);
+    let x: Vec<f32> = (0..t * n).map(|_| (r.f32() * 2000.0).round() / 100.0).collect();
+    let dx = g.up(&fb(&x));
+    for (k16, kk) in [(false, 1usize), (true, 16)] {
+        let host = g.h.host_alloc(topk_bytes(n, kk, t)).unwrap();
+        sk.topk(&g.h, dx.p(), host.ptr, n, k16, t).unwrap();
+        g.h.sync().unwrap();
+        for z in 0..t {
+            let mut want: Vec<(i32, f32)> = x[z * n..(z + 1) * n].iter().enumerate().map(|(i, &v)| (i as i32, v)).collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            assert_eq!(topk_row(host.ptr, n, kk, z), want[..kk], "top {kk} row {z}");
+        }
+    }
+    g.free(dx);
+}

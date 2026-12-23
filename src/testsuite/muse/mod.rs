@@ -224,3 +224,14 @@ fn muse_memory_need() {
     assert!(n < 14 << 30, "{} MiB", n >> 20);
     eprintln!("muse need at ctx 4096: {} MiB (plan {} MiB), without the ring {} MiB", n >> 20, pb >> 20, nr >> 20);
 }
+
+/// the choice of the number of drafts
+#[test]
+fn muse_draft_policy() {
+    use crate::models::dense::muse::spec::choose;
+    assert_eq!(choose(&[], 7.0).0, 0);
+    assert_eq!(choose(&[0.01; 7], 7.0).0, 0);
+    assert_eq!(choose(&[1.0; 7], 7.0).0, 7);
+    let l = choose(&[0.9, 0.7, 0.2, 0.9, 0.9, 0.9, 0.9], 7.0).0;
+    assert_eq!(l, 2);
+}

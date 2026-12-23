@@ -19,3 +19,4 @@ dequant|kernels/core/dequant.hip|
 prof|kernels/core/prof.hip|
 dense|kernels/models/dense/common/dense.hip|
 dense_muse|kernels/models/dense/muse/muse.hip|
+dense_muse_spec|kernels/models/dense/muse/spec.hip|

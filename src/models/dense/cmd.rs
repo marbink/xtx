@@ -286,8 +286,9 @@ pub fn generate(a: &[String], path: &str) -> Result<()> {
     }
     let nmax = prompts.iter().map(|p| p.2.as_ref().map(|r| r.0.len()).unwrap_or(n)).max().unwrap();
     let need = prompts.iter().map(|p| p.1.len()).max().unwrap() + nmax + 1;
-    let (h, m) = load_for(a, &g, &hp, need)?;
+    let (h, mut m) = load_for(a, &g, &hp, need)?;
     let graphs = !flag(a, "--no-graph");
+    if opt(a, "--draft").is_some() { return super::muse::spec::generate(a, &h, &mut m, &tk, &prompts.iter().map(|p| (p.0.clone(), p.1.clone())).collect::<Vec<_>>(), n, graphs); } // @model muse
     let mut dec = Decoder::new(&m, &h, graphs)?;
     println!("decoder: {} graph(s) captured at warm-up ({})", dec.warmup(&m, &h)?, if graphs { "hipGraph replay" } else { "eager launches" });
     // --check-eager: every prompt also with eager launches (tokens and logits must be bit-identical); always with --greedy-ref

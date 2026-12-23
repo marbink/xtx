@@ -1,7 +1,7 @@
 //! The dense model behind `xtx serve` (stage 3, docs/REFACTOR_PLAN.md 10.3): the server traits of core::serve for
 //! `DenseModel` and the load sequence. Single slot (-np 1), contiguous KV (no pages): the prompt cache reuses a prefix
 //! through device snapshots that hold only the position (the KV stays in place) and through the host-RAM copies of the
-//! KV ranges. No speculative decoding (C6: `no_spec!`), the core device sampler (`core::sampler::DevSampler`), the
+//! KV ranges. Speculative decoding: muse/spec.rs, the core device sampler (`core::sampler::DevSampler`), the
 //! chat format of the architecture (models/dense/chat.rs FORMATS), stop on the end-of-generation ids of the vocabulary.
 //! Tools, the grammar and the output parser belong to the chat format of the model (models/dense/<model>/chat.rs).
 //! Window layers (`ring_pays`): a ring keeps only the last positions, so its content is per-sequence state, as the recurrent
@@ -17,7 +17,8 @@ use crate::core::serve::cache::{PromptKv, HPAGE};
 use crate::core::serve::engine::{rss_anon_mb, Engine, ServeModel, ServeOpts, ServePrep};
 use crate::core::serve::http::*;
 use crate::core::serve::stats;
-use crate::core::spec::nospec::NoSpec;
+use super::muse::spec::{self, MuseSpec}; // @model muse
+use crate::core::engine::SpecRound;
 use crate::core::tok::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -38,7 +39,9 @@ impl SlotState for DenseModel {
     fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         if slot != 0 { return vec![]; }
         self.kv.iter().zip(&self.kvc).filter(|(_, &n)| n != self.ctx)
-            .flat_map(|(&(kc, vc), &n)| { let b = self.hp.layers[0].n_head_kv * n * self.hp.head_dim * 2; [(kc, b), (vc, b)] }).collect()
+            .flat_map(|(&(kc, vc), &n)| { let b = self.hp.layers[0].n_head_kv * n * self.hp.head_dim * 2; [(kc, b), (vc, b)] })
+            .chain(self.draft_kv(true, 0)) // @model muse
+            .collect()
     }
     fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
         if slot != 0 { return vec![]; }
@@ -49,6 +52,7 @@ impl SlotState for DenseModel {
                 for kh in 0..nkv { r.push((off(c, kh * n * d * 2), pos.min(n) * d * 2)); }
             }
         }
+        r.extend(self.draft_kv(false, pos)); // @model muse
         r
     }
     fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()> {
@@ -88,11 +92,14 @@ impl PromptKv for DenseModel {
 impl DeviceSampling for DenseModel {
     fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
         if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
-        self.smp()?.set(h, s)
+        let on = self.smp()?.set(h, s)?;
+        self.set_samp(on); // @model muse
+        Ok(on)
     }
     fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
-        if slot != 0 || row.is_some() { bail!("dense model: slot {slot} / verify row {row:?} (single slot, no verify rows)"); }
-        self.smp()?.masked(h, self.logits, bits, pos)
+        if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
+        let logits = match row { None => self.logits, Some(r) => self.verify_row(r)? }; // @model muse
+        self.smp()?.masked(h, logits, bits, pos)
     }
     fn set_hist_slot(&self, h: &Hip, slot: usize, toks: &[i32]) -> Result<()> {
         if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
@@ -137,7 +144,7 @@ pub fn server_text(tk: &Tokenizer, ids: &[i32]) -> String {
 impl ServeModel for DenseModel {
     const NAME: &'static str = "dense";
     type Prep = DensePrep;
-    type Spec = NoSpec;
+    type Spec = MuseSpec; // @model muse (without it: core::spec::nospec::NoSpec)
     fn serve_opts() -> ServeOpts {
         // the last prompt token through the captured decode graph (its logits row is the decode row the sampler reads)
         let test_max_new = std::env::var("XTX_TEST_MAX_NEW").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
@@ -152,7 +159,7 @@ impl ServeModel for DenseModel {
         h.d2h_ptr(&mut v, self.tok)?;
         Ok(i32::from_le_bytes(v))
     }
-    fn ingest_last_tok(&self, _h: &Hip, _tok: i32, _pos: usize) -> Result<()> { Ok(()) }
+    fn ingest_last_tok(&self, h: &Hip, _tok: i32, pos: usize) -> Result<()> { self.ingest_last(h, pos) }
     fn prefill_slot(&self, _h: &Hip, _slot: usize, _pos0: usize, _hist: &[i32], _toks: &[i32], _want_last: bool) -> Result<()> {
         bail!("dense model: single slot only (-np 1)")
     }
@@ -193,7 +200,11 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let (jtx, jrx): (Sender<Job>, Receiver<Job>) = channel();
     spawn_listener(&c.host, c.port, &sh, jtx)?;
     println!("xtx serve ({}): listening on {}:{}, loading {path}", <DenseModel as ServeModel>::NAME, c.host, c.port);
-    if c.nd > 0 { println!("xtx serve ({}): no draft head: speculative decoding is off (the --mtp value is not used)", <DenseModel as ServeModel>::NAME); }
+    // --model-draft: a drafter GGUF (speculative decoding); --mtp / --spec-draft-n-max: most drafts of a round; --spec-type none: off
+    let draft = argv(a, &["-md", "--model-draft"]).or_else(|| std::env::var("LLAMA_ARG_SPEC_DRAFT_MODEL").ok().filter(|s| !s.is_empty())).filter(|_| c.nd > 0);
+    let nd = if argv(a, &["--spec-draft-n-max", "--mtp", "--draft-max", "--draft"]).is_some() { c.nd } else { spec::BMAX - 1 };
+    let use_spec = draft.is_some() && nd > 0;
+    if !use_spec { println!("xtx serve ({}): no --model-draft: speculative decoding is off", <DenseModel as ServeModel>::NAME); }
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
@@ -203,13 +214,20 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     // the need is checked before the load
     let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, ring)
         + if ring { c.nsnap * window_kv(&hp, ctx, ub, true) } else { 0 };
+    let need = need + match &draft { Some(f) => super::muse::dflash::need_bytes(f, ctx, ub, ring)?, None => 0 }; // @model muse
     if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
     let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, ring)?;
     m.smp = Some(crate::core::sampler::DevSampler::new(&h, hp.n_vocab, ctx)?);
     let graphs = !crate::flag(a, "--no-graph");
+    if use_spec { spec::setup(&mut m, &h, draft.as_deref())?; } // @model muse
     let mut dec = crate::core::engine::Decoder::new(&m, &h, graphs)?;
     let ndg = dec.warmup(&m, &h)?;
     println!("decode: pre-captured {ndg} hipGraph(s)");
+    let spec = if use_spec {
+        let mut s = MuseSpec::new(&m, &h, nd, graphs)?;
+        println!("speculative decoding: up to {} drafts, {} graph(s) captured", nd.min(spec::BMAX - 1), s.warmup(&m, &h)?);
+        Some(s)
+    } else { None };
     let plan_mb = m.arena.bytes() >> 20;
     // with rings a prompt resumes only at a snapshot: also take one at the end of the first message (the system prompt)
     let head = if ring { (chat.msg_start)(&tk) } else { None };
@@ -222,13 +240,13 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
     *sh.info.lock().unwrap() = json!({"model": super::FAMILY, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
-        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": 0, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
+        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": if use_spec { nd } else { 0 }, "draft": draft, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "kv": "K f16 V f16", "kv_ring": ring,
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let prep = Arc::new(DensePrep { gv, chat });
     let _ = sh.chat.set(prep.clone());
-    let mut e = Engine::new(&m, &h, &tk, prep, None, dec, ub, pc, eog, sh.clone(), c.log, total - free0, used_load, total, None, false);
+    let mut e = Engine::new(&m, &h, &tk, prep, spec, dec, ub, pc, eog, sh.clone(), c.log, total - free0, used_load, total, None, false);
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }

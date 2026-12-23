@@ -3,9 +3,11 @@
 //! (forward: decode step and batched prefill). Everything of this
 //! model is listed in manifests/muse.manifest.
 pub mod chat;
+pub mod dflash;
 pub mod forward;
 pub mod hparams;
 pub mod kernels;
+pub mod spec;
 pub mod tools;
 
 use super::{cmd, serve};

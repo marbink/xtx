@@ -44,7 +44,9 @@ def check(r, want):
     if sorted(c[0] for c in calls) != sorted(want): e.append(f"calls {[c[0] for c in calls]}, expected {want}")
     if fin != ("tool_calls" if want else "stop"): e.append(f"finish {fin}")
     if not want and not ct.strip(): e.append("no text")
-    if re.search(r"<\||<atem:| to=(self|user|commentary)|[\ufdd0-\ufdef]", rs + ct): e.append("a header or markup in the text")
+    for t, bad_text in (rs, r"<\|| to=(self|user|commentary)|[\ufdd0-\ufdef]"), (ct, r"<\||<atem:| to=(self|user|commentary)|[\ufdd0-\ufdef]"):   # the reasoning can quote the markup
+        x = re.search(bad_text, t)
+        if x: e.append(f"a header or markup in the text: {t[max(0, x.start() - 80):x.end() + 40]!r}")
     for n, s in calls:
         try: v = json.loads(s)
         except ValueError: e.append(f"{n}: arguments are not JSON: {s[:120]}"); continue

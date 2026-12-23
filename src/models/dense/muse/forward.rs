@@ -30,11 +30,11 @@ pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Op
                     pub op: P, pub ml: P }
 
 /// splits (workgroups per KV head) of the decode attention
-const DEC_SPLITS: usize = 32;
+pub(super) const DEC_SPLITS: usize = 32;
 
 /// Q|K|V (and gate|up) of a layer as one matrix: the matrices follow each other in memory and have one type and one row
 /// length (the weight plan places them so); None: separate GEMVs
-fn fused(ms: &[&Mat]) -> Option<Mat> {
+pub(super) fn fused(ms: &[&Mat]) -> Option<Mat> {
     let m0 = ms[0];
     let mut end = m0.w as usize + mat_bytes(m0);
     for m in &ms[1..] {
@@ -87,13 +87,15 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
 
 impl DenseModel {
     /// the embedding rows of `t` token ids at tok -> y [t][n_embd] f32 (the kernel of the table type)
-    fn embed(&self, h: &Hip, mz: &MuseRt, tok: P, y: P, t: usize) -> Result<()> {
+    pub(super) fn embed(&self, h: &Hip, mz: &MuseRt, tok: P, y: P, t: usize) -> Result<()> {
         let (e, nv) = (self.hp.n_embd, self.hp.n_vocab);
         match self.w.embd.q {
             QType::Q4K => mz.k.embed_q4_k(h, self.w.embd.w, tok, y, e, nv, t),
             _ => self.k.embed_q8_0(h, self.w.embd.w, tok, y, e, nv, t),
         }
     }
+
+    fn drafter(&self) -> Option<(&super::spec::SpecRt, &super::dflash::Drafter)> { self.sp.as_ref().and_then(|s| s.drafter.as_ref().map(|d| (s, d))) }
 
     /// One Muse-Glimmer decode step (docs/models/muse-glimmer.md 11.3, the order of llama.cpp src/models/muse-glimmer.cpp):
     /// embedding and its RMSNorm (no weight); per layer: attn_norm, Q / K / V (one GEMV when the three matrices are one in
@@ -124,6 +126,7 @@ impl DenseModel {
             let lh = &hp.layers[l];
             let _ly = prof::layer(l as i32, if lh.window.is_some() { "local" } else { "global" });
             let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
+            if let Some((s, d)) = self.drafter() { d.tap(h, &s.k, l, self.x, 1)?; }
             { let _o = prof::op(|| eop("norm", 12 * e)); mz.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?; }
             { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
             // Q, K, V: one GEMV over the three matrices (one matrix in memory) into mz.qkv, else three GEMVs into the same
@@ -215,6 +218,7 @@ impl DenseModel {
                 let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
                 let lh = &hp.layers[l];
                 let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
+                if let Some((s, d)) = self.drafter() { d.tap_prefill(h, &s.k, l, pr.xb, t)?; }
                 self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?;
                 if pr.qkv_fused {
                     gm.gemm(h, lw.q.q, lw.q.w, e, pr.qkvw, pr.xh, e, pr.qkv, pr.qkvw, t)?;
@@ -237,6 +241,7 @@ impl DenseModel {
                 mz.k.rmsnorm(h, pr.tb, mw.post_ffn, pr.tb, e, t, mz.post_eps)?;
                 self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
             }
+            if let Some((s, d)) = self.drafter() { d.inject_prefill(self, h, pr, gm, &s.k, self.pos, t)?; }
             // logits of the chunk's positions >= from: the decode LM head per row
             for r in from.saturating_sub(p0).min(t)..t {
                 mz.k.rmsnorm(h, off(pr.xb, r * e * 4), self.w.out_norm, self.xn, e, 1, hp.eps)?;

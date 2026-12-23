@@ -198,6 +198,8 @@ pub struct DenseModel {
     pub kvc: Vec<usize>,
     /// Muse-Glimmer only: the device buffers and constants of its forward pass
     pub(in crate::models::dense) mz: Option<super::muse::forward::MuseRt>, // @model muse
+    /// speculative decoding (verify batch, drafter): muse::spec::setup
+    pub(in crate::models::dense) sp: Option<super::muse::spec::SpecRt>, // @model muse
     pub(in crate::models::dense) scale: f32, pub(in crate::models::dense) ts: f32,
     /// the device sampler of the server (None outside `xtx serve`: the other commands use the argmax only)
     pub smp: Option<crate::core::sampler::DevSampler>,
@@ -358,6 +360,7 @@ impl DenseModel {
             k: DnKernels::load(h)?, qk: QKernels::load(h)?, _sm: sm, argmax,
             x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv, kvc,
             mz, // @model muse
+            sp: None, // @model muse
             scale: 1.0 / (hp.head_dim as f32).sqrt(), ts: theta_scale(hp.rope_base, hp.n_rot),
             hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm, smp: None,
         })
@@ -512,8 +515,9 @@ impl DenseModel {
 impl crate::core::engine::Model for DenseModel {
     fn graphs_ok(&self) -> bool { true }
 }
-// no draft head: the speculative part of the server traits is the core stub (C6)
-crate::no_spec!(DenseModel);
+// the speculative part of the server traits: muse/spec.rs (without that model: the core stub, crate::no_spec!(DenseModel))
+#[allow(dead_code)]
+const STUB: crate::core::spec::nospec::NoSpec = crate::core::spec::nospec::NoSpec; // keeps the core stub in use @model muse
 
 impl crate::core::engine::Decode for DenseModel {
     const VARIANTS: usize = 1;

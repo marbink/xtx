@@ -83,6 +83,38 @@ Check: `tools/muse/ring_server_check.py`. Result: after a restore from host RAM,
 those after a restore from a device snapshot. Against the server without rings, 9 of 12 texts are equal. The other 3 change at
 a near tie (difference of 0.005 to 0.068 in log probability), because the prefill chunks are different.
 
+## Speculative Decoding (DFlash2)
+
+- `xtx serve MODEL -md DRAFTER.gguf` uses the DFlash2 drafter of Muse-Glimmer (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
+  The environment variable `LLAMA_ARG_SPEC_DRAFT_MODEL` gives the same result.
+- A round has two steps. The drafter proposes 7 tokens in one pass. Then the target verifies the pending token and 1 to 7
+  drafts in one batch (`src/models/dense/muse/spec.rs`). The number of drafts to verify comes from the probabilities of the
+  drafter and the measured time of each batch size (`VERIFY_MS`).
+- The output is the same as without drafts. The verify batch is bit-exact equal to the decode steps, also for sampled requests,
+  penalties, tool calls and JSON schemas.
+- The drafter (`dflash.rs`) reads the inputs of 5 target layers (2, 14, 26, 38, 50). It uses the embedding table and the LM head
+  of the target. Its selector tables (207 MB) are in host RAM. The KV cache of the drafter is a part of the prompt cache
+  (60 MB more for each snapshot at `-ub 1024`).
+- `--mtp N` (or `--spec-draft-n-max N`): most drafts of a round, 1 to 7 (default 7). `--spec-type none`: no speculative decoding.
+- `xtx generate GGUF .. --draft DRAFTER|none` decodes each prompt with and without drafts and compares the tokens.
+
+Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of 512 tokens, tokens per second):
+
+| Prompt | xtx plain | xtx DFlash2 | llama.cpp plain | llama.cpp DFlash2, n-max 3 / 7 / 15 |
+| --- | ---: | ---: | ---: | ---: |
+| code | 51 | 85.8 | 43.4 | 74.2 / 77.3 / 82.3 |
+| edit | 51 | 134.4 | 43.2 | 98.1 / 132.4 / 195.5 |
+| prose | 51 | 67.0 | 43.4 | 61.2 / 45.3 / 46.1 |
+| chat (Italian) | 51 | 63.4 | 43.4 | 52.3 / 43.8 / 40.7 |
+| math | 51 | 116.5 | 43.3 | 93.3 / 124.0 / 146.3 |
+| json | 51 | 111.0 | 43.3 | 92.3 / 108.8 / 126.1 |
+| all | 51 | 88.8 | 43.3 | 74.2 / 72.4 / 76.3 |
+
+- VRAM of the server: 13926 MB without the drafter, 15960 MB with it.
+- The xtx verify batch has a maximum of 8 tokens. For text that is easy to predict, llama.cpp with 15 drafts is faster.
+- Checks: `tools/muse/draft_server_check.py` (a server with drafts against a server without drafts) and the Tier 1 test
+  `gpu_dense_muse_spec_kernels`.
+
 ## Chat Format and Tool Calls
 
 - `src/models/dense/muse/chat.rs` renders the Muse chat format (fixtures: `tests/ref/muse/chat_cases.json`, 33 bodies).
@@ -128,6 +160,7 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
 | `gpu_dense_muse_attn_prefill` | dense (Muse): WMMA prefill attention `dn_mattn_pre_d128_g16` and its gated f16 merge, global and window layers, a ring that wraps, 1 to 100 tokens; slots without a stored key hold NaN | 4e-3 relative to the mean of p \|V\| (f16 queries and weights) | 2.2e-3 |
 | `gpu_dense_muse_rmsnorm` | dense (Muse): RMSNorm `dn_mrmsnorm_6656`, 1 to 512 rows, values of all sizes, in place | bit-exact against `dn_rmsnorm` | bit-exact |
 | `gpu_dense_muse_attn_decode` | dense (Muse): WMMA decode attention `dn_mattn_dec_d128_g16` and its gated merge, the same layer types, 1 to 64 splits | 4e-3 relative to the mean of p \|V\| | 1.1e-3 |
+| `gpu_dense_muse_spec_kernels` | dense (Muse): the kernels of speculative decoding: verify attention against the decode attention, block attention of the drafter, convolution, RoPE "neox", top-1 and top-16 | verify attention and top-k bit-exact; block attention 4e-3; convolution 1e-5; RoPE 2e-3 (f16) | pass |
 
 ### Tool Profile
 
@@ -448,15 +481,14 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
 2. Flash prefill attention. The prefill falls from 729 tok/s (4k) to 321 tok/s (32k), the TTFT at 32k is 102 s. The
    prefill attention reads the whole history per query with 2 splits. A tiled flash prefill (WMMA, K and V tiles in LDS,
    window-aware skip of tiles) is the next large step; it also helps Llama (788 tok/s at 32k, 10).
-3. Tool calls and the recipient parser: done (see "Chat Format and Tool Calls"). A JSON-schema `response_format` still gets
-   status 400.
+3. Tool calls and the recipient parser: done (see "Chat Format and Tool Calls"). A `response_format` with a JSON
+   schema: done on 2026-12-23.
 4. Paged KV and more slots for the dense family. `xtx serve` runs one slot with contiguous KV. Multi-slot needs the
    paged attention for D 128 / G 16 with the window, the `PromptKv` page view and the batch decode of `DenseModel`.
 5. The KV ring in the server: done on 2026-12-23 (see "KV Rings in the Server").
 6. The reuse of a shared system prompt: done with 5 (a snapshot at the end of the system prompt; without rings the server
    resumes at each position).
-7. DFlash drafter (speculative decoding for Muse). There is no draft head in the GGUF. A small drafter model or a
-   DFlash-style block drafter needs the verify rows of `DenseModel` (C6 is `no_spec!` now) and a draft vocabulary map.
+7. DFlash drafter: done on 2026-12-23 (see "Speculative Decoding (DFlash2)").
 8. Vision. The GGUF has image and video tokens, but the vision tower is not in the file. Vision is out of scope.
 9. A KV format other than f16 (q8_0 KV) and the C11 "keep the embedding on the host" placement are optional.
 
