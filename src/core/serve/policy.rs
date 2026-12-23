@@ -319,7 +319,6 @@ mod tests {
 
     #[test]
     fn pick_end_slot_keeps_the_previous_end_only_on_redundant_slots() {
-        const GAP: usize = 2048;
         let doc: Vec<i32> = (0..4095).collect();
         let next: Vec<i32> = (0..4200).collect();
         let near: Vec<i32> = (0..5000).collect();
@@ -332,15 +331,15 @@ mod tests {
         let free = mk(&none, false, 0, SnapKind::End);
         // document D, then D + question: D is kept, the new End goes to the free slot
         let one = [mk(&doc, true, 1, SnapKind::End), free];
-        assert_eq!(pick_end_slot(&one, &next, GAP, SMALL_END_MIN), (1, false, 0));
+        assert_eq!(pick_end_slot(&one, &next, SMALL_END_MIN, SMALL_END_MIN), (1, false, 0));
         // the previous End is only 905 tokens after D: replaced in place
         let two = [mk(&doc, true, 1, SnapKind::End), mk(&near, true, 2, SnapKind::End), free];
-        assert_eq!(pick_end_slot(&two, &next2, GAP, SMALL_END_MIN), (1, true, 0));
+        assert_eq!(pick_end_slot(&two, &next2, SMALL_END_MIN, SMALL_END_MIN), (1, true, 0));
         // no redundant slot: the other conversation keeps its snapshot
         let full = [mk(&doc, true, 2, SnapKind::End), mk(&other, true, 1, SnapKind::End)];
-        assert_eq!(pick_end_slot(&full, &next, GAP, SMALL_END_MIN), (0, true, 0));
+        assert_eq!(pick_end_slot(&full, &next, SMALL_END_MIN, SMALL_END_MIN), (0, true, 0));
         // another conversation: the plain victim choice
-        assert_eq!(pick_end_slot(&one, &other, GAP, SMALL_END_MIN), (1, false, 0));
+        assert_eq!(pick_end_slot(&one, &other, SMALL_END_MIN, SMALL_END_MIN), (1, false, 0));
     }
 
     #[test]
