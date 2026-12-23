@@ -207,7 +207,8 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
-    let ub = c.ub.clamp(64, 2048);
+    // default 1024: the fastest prefill of the dense models at 4k and 32k, and smaller KV rings than 2048
+    let ub = if argv(a, &["-ub", "--ubatch-size", "--ub"]).is_some() { c.ub.clamp(64, 2048) } else { 1024 };
     let chat = super::chat::format_of(&hp.arch)?;
     let ring = std::env::var("XTX_DENSE_KV_RING").as_deref() != Ok("off") && ring_pays(&hp, ctx, ub, c.nsnap);
     // the need is checked before the load

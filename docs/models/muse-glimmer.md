@@ -32,6 +32,14 @@ Prefill is the speed of 2048 new tokens after a cached prefix of the given depth
 
 The llama.cpp value at 32k is the better one of two runs (`-ub 512`: 819, `-ub 2048`: 842).
 
+Prefill speed by chunk size (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
+default of the server for the dense models is `-ub 1024`.
+
+| Depth | `-ub 512` | `-ub 1024` | `-ub 2048` |
+| ---: | ---: | ---: | ---: |
+| 4096 | 1329 / 1323 | 1373 / 1379 | 1369 / 1366 |
+| 32768 | 1044 / 1043 | 1089 / 1089 | 1084 / 1085 |
+
 ### README Table Flags
 
 | Item | `xtx serve` | `llama-server` |
