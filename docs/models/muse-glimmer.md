@@ -96,6 +96,9 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
   of the target. Its selector tables (207 MB) are in host RAM. The KV cache of the drafter is a part of the prompt cache
   (60 MB more for each snapshot at `-ub 1024`).
 - `--mtp N` (or `--spec-draft-n-max N`): most drafts of a round, 1 to 7 (default 7). `--spec-type none`: no speculative decoding.
+- Drafts from the text: the server also looks for an earlier place in the prompt, the answer or earlier answers with the same last
+  tokens, and proposes the tokens that followed there. It uses them when they are expected to give more tokens per ms than the
+  drafter. This is on by default, also without a drafter. `XTX_DENSE_LOOKUP=off` stops it.
 - `xtx generate GGUF .. --draft DRAFTER|none` decodes each prompt with and without drafts and compares the tokens.
 
 Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of 512 tokens, tokens per second):
@@ -110,6 +113,8 @@ Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of 512 tokens, to
 | json | 51 | 111.0 | 43.3 | 92.3 / 108.8 / 126.1 |
 | all | 51 | 88.8 | 43.3 | 74.2 / 72.4 / 76.3 |
 
+- Drafts from the text (the same prompts; code / edit / prose / chat / math / json / all): with the drafter 89.6 / 132.2 / 66.6 /
+  65.2 / 116.2 / 109.8 / 89.6, without the drafter 69.4 / 100.5 / 55.0 / 57.9 / 63.8 / 69.8 / 66.6.
 - VRAM of the server: 13926 MB without the drafter, 15960 MB with it.
 - The xtx verify batch has a maximum of 8 tokens. For text that is easy to predict, llama.cpp with 15 drafts is faster.
 - Checks: `tools/muse/draft_server_check.py` (a server with drafts against a server without drafts) and the Tier 1 test

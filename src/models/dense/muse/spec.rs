@@ -1,6 +1,7 @@
 //! Speculative decoding of Muse-Glimmer: the verify batch (`record_verify`: the decode step for 2 to 8 tokens), the round
 //! driver of the server and of `generate --draft`, and the speculative traits of core::engine for the dense model.
-//! The drafts come from the DFlash2 drafter (dflash.rs). The verify batch is bit-exact equal to the decode steps of the same
+//! The drafts come from the DFlash2 drafter (dflash.rs) or from the text (`Lookup`: the tokens that followed the same words
+//! before, core::spec::ngdraft), whichever gives more expected tokens per ms. The verify batch is bit-exact equal to the decode steps of the same
 //! tokens (the GEMVs over several tokens and the attention compute each token as the one-token kernels), so the drafts
 //! change the speed only, not the output. Sampled requests: the device sampler samples the verify rows one after the other
 //! (its random numbers depend on the position), up to the first token that is not the draft.
@@ -13,6 +14,7 @@ use crate::core::engine::{SpecDecode, SpecRound};
 use crate::core::hip::{Args, DevBuf, Graph, Hip, Kernel, Module};
 use crate::core::quant::gemv::Xq;
 use crate::core::serve::engine::ServeSpec;
+use crate::core::spec::ngdraft::{NgCost, NgDraft};
 use anyhow::{bail, Context, Result};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -238,11 +240,52 @@ pub fn choose(p: &[f64], fixed_ms: f64) -> (usize, f64) {
     (best, rate)
 }
 
+/// Drafts copied from the text (prompt, generated text, earlier answers). `p`: the probability that a copied token is
+/// accepted after an accepted one, for short and for long matches (moving averages, also of the proposals that were not used).
+/// `other`: the tokens per ms of the rounds without a copy (moving average). The choice depends on the tokens only, not on
+/// measured times, so a request gives the same rounds each time.
+pub struct Lookup { ng: NgDraft, p: [f64; 2], other: f64, prop: Vec<i32>, used: bool }
+const P0: [f64; 2] = [0.6, 0.9];
+impl Lookup {
+    pub fn new(nd: usize) -> Self {
+        let ng = NgDraft::with_kmin(nd, 4, 2, NgCost::default()).with_suffix(true);
+        Lookup { ng, p: P0, other: 0.0, prop: vec![], used: false }
+    }
+    fn begin(&mut self) { self.ng.reset(); self.p = P0; self.other = 0.0; }
+    fn class(&self) -> usize { (self.prop.len() > 4) as usize }
+    /// the copied drafts for this round, when they are expected to be better than the other drafts
+    pub fn propose(&mut self, hist: &[i32], pending: i32, room: usize) -> Option<Vec<i32>> {
+        self.prop = self.ng.lookup(hist, pending);
+        self.prop.truncate(room);
+        let (l, rate) = choose(&vec![self.p[self.class()]; self.prop.len()], 0.0);
+        self.used = l > 0 && rate > self.other;
+        self.used.then(|| self.prop[..l].to_vec())
+    }
+    /// after the round: the tokens after the pending one (accepted drafts, next pending token); ms: the modelled time
+    pub fn observe(&mut self, after: &[i32], ms: f64) {
+        let c = self.class();
+        for (a, b) in self.prop.iter().zip(after) {
+            self.p[c] += 0.1 * ((a == b) as u8 as f64 - self.p[c]);
+            if a != b { break; }
+        }
+        let n = &mut self.ng;
+        let k = after.len() as u64;
+        if self.used { n.ng_rounds += 1; n.ng_tokens += k; n.tot[0] += 1; n.tot[2] += k; n.hist[(after.len() - 1).min(7)] += 1; }
+        else {
+            n.mtp_rounds += 1; n.mtp_tokens += k; n.tot[1] += 1; n.tot[3] += k;
+            let r = after.len() as f64 / ms;
+            self.other = if self.other == 0.0 { r } else { self.other + 0.1 * (r - self.other) };
+        }
+    }
+}
+
 /// the round driver
 pub struct MuseSpec {
     nd: usize, graphs: bool,
     ver: Vec<Option<Graph>>, inj: Vec<Option<Graph>>, dra: Option<Graph>,
-    last_nd: usize,
+    last_nd: usize, last_ng: bool,
+    /// drafts from the text (None: XTX_DENSE_LOOKUP=off)
+    pub lookup: Option<Lookup>,
     /// rounds and time (ms) per verify batch size, and of the drafts (tools: `generate --draft`)
     pub t_ver: [(u64, f64); BMAX + 1], pub t_dra: (u64, f64),
 }
@@ -281,7 +324,8 @@ impl SpecRound<DenseModel> for MuseSpec {
     fn new(m: &DenseModel, _h: &Hip, nd: usize, graphs: bool) -> Result<Self> {
         m.sp()?;
         let none = || (0..=BMAX).map(|_| None).collect::<Vec<Option<Graph>>>();
-        Ok(MuseSpec { nd: nd.min(BMAX - 1), graphs, ver: none(), inj: none(), dra: None, last_nd: 0, t_ver: [(0, 0.0); BMAX + 1], t_dra: (0, 0.0) })
+        Ok(MuseSpec { nd: nd.min(BMAX - 1), graphs, ver: none(), inj: none(), dra: None, last_nd: 0, last_ng: false,
+            lookup: (nd > 0 && std::env::var("XTX_DENSE_LOOKUP").as_deref() != Ok("off")).then(|| Lookup::new(nd.min(BMAX - 1))), t_ver: [(0, 0.0); BMAX + 1], t_dra: (0, 0.0) })
     }
     fn warmup(&mut self, m: &DenseModel, h: &Hip) -> Result<usize> {
         if !self.graphs { return Ok(0); }
@@ -298,11 +342,15 @@ impl SpecRound<DenseModel> for MuseSpec {
         let pos = hist.len();
         if pos >= m.ctx { bail!("speculative round at position {pos} (ctx {})", m.ctx); }
         let room = (m.ctx - pos - 1).min(self.nd);
-        let drafts: Vec<i32> = match (forced, &s.drafter) {
+        let copy = if forced.is_none() { self.lookup.as_mut().and_then(|l| l.propose(hist, pending, room)) } else { None };
+        self.last_ng = copy.is_some();
+        let mut model_ms = 0.0;
+        let drafts: Vec<i32> = match (copy.as_deref().or(forced), &s.drafter) {
             (Some(f), _) => f[..f.len().min(room)].to_vec(),
             (None, Some(d)) if room > 0 && pos + super::dflash::BLOCK <= m.ctx => {
                 let (mut ids, p) = self.draft(m, h, d, pending, pos)?;
                 ids.truncate(choose(&p[..p.len().min(room)], DRAFT_MS).0);
+                model_ms = DRAFT_MS;
                 ids
             }
             _ => vec![],
@@ -329,6 +377,11 @@ impl SpecRound<DenseModel> for MuseSpec {
         s.accepted.set(s.accepted.get() + n as u64);
         self.last_nd = drafts.len();
         row.truncate(n + 1);
+        if let (Some(l), None) = (self.lookup.as_mut(), forced) {
+            let mut after = row[1..].to_vec();
+            after.push(next);
+            l.observe(&after, model_ms + VERIFY_MS[t - 1]);
+        }
         Ok((row, next))
     }
     fn destroy(self, h: &Hip) -> Result<()> {
@@ -378,11 +431,11 @@ impl crate::core::spec::dvocab::DraftVocab for DenseModel {
 }
 impl ServeSpec<DenseModel> for MuseSpec {
     fn last_nd(&self) -> usize { self.last_nd }
-    fn last_ng(&self) -> bool { false }
-    fn begin_request(&mut self) {}
-    fn record_response(&mut self, _out: &[i32]) {}
-    fn ngram_stats(&self) -> Option<String> { None }
-    fn ngram_tot(&self) -> Option<[u64; 4]> { None }
+    fn last_ng(&self) -> bool { self.last_ng }
+    fn begin_request(&mut self) { if let Some(l) = self.lookup.as_mut() { l.begin(); } }
+    fn record_response(&mut self, out: &[i32]) { if let Some(l) = self.lookup.as_mut() { l.ng.record_response(out); } }
+    fn ngram_stats(&self) -> Option<String> { self.lookup.as_ref().map(|l| l.ng.stats()) }
+    fn ngram_tot(&self) -> Option<[u64; 4]> { self.lookup.as_ref().map(|l| l.ng.tot) }
     fn draft_mut(&mut self) -> Option<&mut ()> { None }
     fn draft(&self) -> Option<&()> { None }
     const BMAX: usize = BMAX;
@@ -390,7 +443,8 @@ impl ServeSpec<DenseModel> for MuseSpec {
 }
 
 /// `xtx generate .. --draft GGUF|none [--draft-n N]`: each prompt with the decode steps and then with speculative rounds; the
-/// tokens must be equal. `none`: random drafts from the plain text (a test of the verify batch)
+/// tokens must be equal. `none`: no drafter; with XTX_DENSE_LOOKUP=off
+/// then random drafts from the plain text (a test of the verify batch)
 pub fn generate(a: &[String], h: &Hip, m: &mut DenseModel, tk: &crate::core::tok::tokenizer::Tokenizer, prompts: &[(String, Vec<i32>)], n: usize, graphs: bool) -> Result<()> {
     use crate::core::engine::{Decode, Decoder};
     let file = crate::opt(a, "--draft").context("--draft")?;
@@ -426,7 +480,7 @@ pub fn generate(a: &[String], h: &Hip, m: &mut DenseModel, tk: &crate::core::tok
         let t1 = Instant::now();
         while out.len() < n {
             // without a drafter: 0 to nd drafts, of which some at the end are wrong
-            let forced = m.sp()?.drafter.is_none().then(|| {
+            let forced = (m.sp()?.drafter.is_none() && sp.lookup.is_none()).then(|| {
                 r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let (l, wrong) = ((r >> 40) as usize % (nd + 1), (r >> 50) as usize % 3);
                 let mut v: Vec<i32> = plain.iter().skip(out.len()).take(l).copied().collect();

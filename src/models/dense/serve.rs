@@ -203,8 +203,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     // --model-draft: a drafter GGUF (speculative decoding); --mtp / --spec-draft-n-max: most drafts of a round; --spec-type none: off
     let draft = argv(a, &["-md", "--model-draft"]).or_else(|| std::env::var("LLAMA_ARG_SPEC_DRAFT_MODEL").ok().filter(|s| !s.is_empty())).filter(|_| c.nd > 0);
     let nd = if argv(a, &["--spec-draft-n-max", "--mtp", "--draft-max", "--draft"]).is_some() { c.nd } else { spec::BMAX - 1 };
-    let use_spec = draft.is_some() && nd > 0;
-    if !use_spec { println!("xtx serve ({}): no --model-draft: speculative decoding is off", <DenseModel as ServeModel>::NAME); }
+    let use_spec = nd > 0 && c.nd > 0 && hp.muse_hp().is_some(); // @model muse (without a drafter: drafts from the text only)
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
