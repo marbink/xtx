@@ -301,6 +301,7 @@ GEMVB8(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
 GEMVB8(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
 GEMVB8(iq4_nl, T_IQ4_NL, 16, 4, 2)
 GEMVB8(iq4_nl, T_IQ4_NL, 32, 4, 2)
+GEMVB8(q5_k, T_Q5_K, 32, 4, 2)
 
 // ---------------------------------------------------------------- MoE slots + dense GEMV in one launch (Opt 1)
 // The routed-expert GEMV (type TA, nslots expert slots = blockIdx.y < nslots) and the shared-expert dense GEMV over NB

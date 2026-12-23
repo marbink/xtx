@@ -258,7 +258,7 @@ logits = 20 * tanh(logit_scale * (Wout (rmsnorm(x, eps) * output_norm)) / 20)
 | IQ3_S | 120 | yes (+ `x2`, `x4`) | yes | yes | yes |
 | IQ3_XXS | 52 | yes (+ `x2`, `x4`) | yes | yes | yes |
 | IQ2_S | 16 | yes (+ `x2`, `x4`) | yes | **no** (plain only: slower prefill of layers 0 to 3 and 12 to 15) | yes |
-| Q5_K | 16 | yes (C10; `t8` to `t32`, no wide unit) | yes (C10) | **no** (plain only, as IQ2_S) | yes (C10) |
+| Q5_K | 16 | yes (C10; `t8` to `t32`, no wide unit; batch of 2 to 8 tokens) | yes (C10) | **no** (plain only, as IQ2_S) | yes (C10) |
 
 Gap: Q5_K (q, k, v of layers 32 to 35; o of layers 36 to 39). Plan: a `T_Q5_K` trait in `kernels/lib/qtypes.h` (Q4_K
 plus the high bit plane `qh[32]`) added to `XTX_FOR_TYPES` and to `QUANT_TYPES` (core addition C10). The new kernels add
@@ -597,4 +597,17 @@ compiler exchange the first two terms (1 ulp in about 1 % of the rows).
 | 4096 | 21.6 | 19.8 | 46.3 -> 50.4 |
 
 The GEMVs and the LM head take about 16.3 ms of the step (floor at 917 GB/s: 13.5 ms).
+
+#### 11.18 Cost of a verify batch (measured 2026-12-23, for speculative decoding)
+
+`xtx dense-gemv-sweep GGUF TENSOR.. --batch 1` measures the core GEMV over 1 to 8 tokens (`gemvb`). The sum over all matrices
+of one step (each result is bit-exact equal to the one-token GEMV):
+
+| Tokens | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| All GEMVs (ms) | 15.9 | 16.3 | 18.2 | 23.1 | 27.8 | 35.6 | 37.5 | 42.2 |
+
+The prefill path (GEMM) takes 44 to 47 ms for each chunk of 1 to 16 tokens. Thus a verify batch of 5 tokens or less must use
+the GEMVs, and a batch of 9 tokens or more must use the GEMMs. Q5_K has batch kernels since this measurement
+(`GEMVB8(q5_k ...)`, 1.5x the time of one token for 4 tokens).
 

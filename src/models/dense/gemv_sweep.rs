@@ -11,6 +11,7 @@
 //!     rows bit-equal to the default) or OK-NUM (max relative difference given);
 //!   - times the accepted configs cold (rotating copies of the weights, more than --cold-mb, default 512 MB, so the 96 MB
 //!     Infinity Cache does not hold them), median of --reps (7) batches of about --ms (30) ms; GB/s of the weight bytes.
+//! --batch 1: only the default config, over 1 to 8 tokens (see batch_cost).
 //! --out F.json: per shape the configs, the default and the best OK-BITS and OK-NUM configs.
 use crate::core::gguf::{Gguf, QType};
 use crate::core::hip::{DevBuf, Hip};
@@ -56,7 +57,7 @@ fn run(ks: &QKernels, h: &Hip, s: &Shape, cfg: (u32, u32, u32), w: *mut std::ffi
 /// xtx dense-gemv-sweep <gguf> SHAPE [SHAPE ...] [--out F.json] [--reps 7] [--ms 30] [--cold-mb 512]
 pub fn sweep(a: &[String]) -> Result<()> {
     let pos = positional(a);
-    if pos.len() < 4 { bail!("usage: xtx dense-gemv-sweep <gguf> TENSOR[+TENSOR..] [...] [--out F.json] [--reps 7] [--ms 30] [--cold-mb 512]"); }
+    if pos.len() < 4 { bail!("usage: xtx dense-gemv-sweep <gguf> TENSOR[+TENSOR..] [...] [--out F.json] [--reps 7] [--ms 30] [--cold-mb 512] [--batch 1]"); }
     let g = Gguf::open(pos[2])?;
     let reps: usize = opt(a, "--reps").map(|v| v.parse()).transpose()?.unwrap_or(7);
     let rep_ms: f64 = opt(a, "--ms").map(|v| v.parse()).transpose()?.unwrap_or(30.0);
@@ -117,6 +118,12 @@ pub fn sweep(a: &[String]) -> Result<()> {
             report.push(json!({"shape": arg, "quant": format!("{:?}", s.q), "k": s.k, "rows": s.rows, "status": "FAIL default vs CPU", "cpu_rel": worst_cpu}));
             for b in ws { h.free(b)?; }
             h.free(w0)?; h.free(dx)?; h.free(y)?;
+            continue;
+        }
+        if crate::flag(a, "--batch") {
+            batch_cost(&ks, &h, &s, &|c| wp(c % copies), &x, (reps, rep_ms), (&e0, &e1))?;
+            for b in ws { h.free(b)?; }
+            h.free(w0)?; h.free(dx)?; h.free(y)?; h.free(xq.q)?; h.free(xq.d)?;
             continue;
         }
         let mut rows_out = vec![];
@@ -183,5 +190,42 @@ pub fn sweep(a: &[String]) -> Result<()> {
         println!("wrote {f}");
     }
     if failed > 0 { bail!("{failed} shape(s): the default config does not match the CPU reference"); }
+    Ok(())
+}
+
+/// --batch 1: the time of the default GEMV over 1 to 8 tokens (gemvb_raw: the verify batch of speculative decoding) and the
+/// check that each token's result is bit-exact equal to the one-token GEMV
+fn batch_cost(ks: &QKernels, h: &Hip, s: &Shape, wp: &dyn Fn(usize) -> *mut std::ffi::c_void, x: &[f32], (reps, rep_ms): (usize, f64),
+              (e0, e1): (&crate::core::hip::Event, &crate::core::hip::Event)) -> Result<()> {
+    const NB: usize = 8;
+    let xs: Vec<f32> = (0..NB).flat_map(|b| x.iter().enumerate().map(move |(i, v)| v * (1.0 + ((i + 3 * b) % 7) as f32 * 0.1))).collect();
+    let dx = h.alloc(xs.len() * 4)?;
+    h.h2d(&dx, &bytes_of(&xs))?;
+    let xq = ks.alloc_xq(h, xs.len())?;
+    ks.quantize(h, &dx, &xq)?;
+    let y = h.alloc(NB * s.rows * 4)?;
+    let o = |p: *mut std::ffi::c_void, n: usize| unsafe { (p as *mut u8).add(n) as *mut std::ffi::c_void };
+    let call = |c: usize, nb: usize| ks.gemvb_raw(h, s.q, wp(c), s.k, s.rows, xq.q.ptr, xq.d.ptr, y.ptr, nb, s.k, s.rows);
+    let read = || -> Result<Vec<u8>> { h.sync()?; let mut b = vec![0u8; NB * s.rows * 4]; h.d2h(&mut b, &y)?; Ok(b) };
+    let mut want = vec![];
+    for b in 0..NB {
+        ks.gemvb_raw(h, s.q, wp(0), s.k, s.rows, o(xq.q.ptr, b * s.k), o(xq.d.ptr, b * s.k / 8), y.ptr, 1, s.k, s.rows)?;
+        want.extend_from_slice(&read()?[..s.rows * 4]);
+    }
+    let mut one = 0.0;
+    for nb in 1..=NB {
+        h.h2d(&y, &vec![0xFFu8; NB * s.rows * 4])?;
+        let launches = call(0, nb)?;
+        let same = read()?[..nb * s.rows * 4] == want[..nb * s.rows * 4];
+        let time = |n: usize| -> Result<f64> { h.record(e0)?; for i in 0..n { call(i, nb)?; } h.record(e1)?; Ok(h.elapsed(e0, e1)? as f64 * 1000.0 / n as f64) };
+        time(20)?;
+        let n = ((rep_ms * 1000.0 / time(20)?) as usize).clamp(20, 20000);
+        let mut us: Vec<f64> = (0..reps).map(|_| time(n)).collect::<Result<_>>()?;
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = us[us.len() / 2];
+        if nb == 1 { one = med; }
+        println!("  {nb} tokens: {med:9.2} us = {:.2}x one token, {launches} launches, {}", med / one, if same { "bit-exact" } else { "DIFFERENT" });
+    }
+    h.free(dx)?; h.free(xq.q)?; h.free(xq.d)?; h.free(y)?;
     Ok(())
 }
