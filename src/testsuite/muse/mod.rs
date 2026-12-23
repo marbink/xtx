@@ -212,6 +212,10 @@ fn muse_memory_need() {
     let hp = Hp::from_gguf(&g).unwrap();
     crate::models::dense::model::DenseModel::supported(&g, &hp).unwrap();
     let pb = plan(&g, &hp).unwrap().total_bytes();
+    // the server: rings only when they and their snapshots need less memory than ctx slots
+    let pays = crate::models::dense::serve::ring_pays;
+    assert!(pays(&hp, 32768, 1024, 4) && pays(&hp, 131072, 2048, 4));
+    assert!(!pays(&hp, 8192, 1024, 4) && !pays(&hp, 15360, 1024, 4) && !pays(&hp, 32768, 1024, 0));
     let (n, nr) = (need_bytes(&hp, pb, 4096, 0, true), need_bytes(&hp, pb, 4096, 0, false));
     // KV at ctx 4096: 13 global layers x 4096 + 39 window layers x 2048 slots, 1 KiB per slot (2 KV heads x 128 x f16, K and V)
     let kv = (13 * 4096 + 39 * 2048) << 10;

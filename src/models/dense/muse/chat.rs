@@ -252,4 +252,5 @@ fn setup(tk: &Tokenizer, b: &Value) -> Result<ChatSetup> {
 pub fn today() -> String { super::super::chat::today_fmt("%Y-%m-%d") }
 
 /// the dense chat format entry of muse-glimmer (models/dense/chat.rs FORMATS)
-pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "muse-glimmer", fmt: &MuseChat, render, date: today, delimiter: tools::delimiter };
+pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "muse-glimmer", fmt: &MuseChat, render, date: today, delimiter: tools::delimiter,
+    msg_start: |tk| tk.id("<|start|>") };

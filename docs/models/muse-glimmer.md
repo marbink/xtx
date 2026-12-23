@@ -52,7 +52,36 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 
 ## Limitations
 
-- For Muse-Glimmer, the server keeps the full KV cache on all layers (no KV ring). This uses approximately 1.3 GB more VRAM at 32k.
+- With KV rings (see "KV Rings in the Server"), a prompt can resume only at a snapshot. An edit of an old message, or a new
+  answer for an old turn after a change of conversation, can compute the full prompt again.
+
+## KV Rings in the Server
+
+- The 39 window layers read only the last 2048 positions. `xtx serve` keeps for them a ring of `2048 + ub` slots (rounded
+  up to 256) and not `ctx` slots. The 13 global layers always have `ctx` slots.
+- A ring is valid at one position only. Thus the prompt cache handles the rings as a recurrent state: each device snapshot
+  and each host RAM entry has a copy (117 MB at `-ub 1024`, 156 MB at `-ub 2048`).
+- The server uses rings only when the rings and the snapshots (`--snapshots`, default 4) need less VRAM than `ctx` slots.
+  At `-ub 1024` this is above 15360 tokens of context. `/health` shows `kv_ring`.
+- `XTX_DENSE_KV_RING=off` gives `ctx` slots to all layers. Then a prompt resumes at each position of the common prefix. Use
+  it when there is sufficient VRAM and you frequently edit old messages.
+- With rings, the server also takes a snapshot at the end of the system prompt (512 tokens or more).
+
+Measured on 2026-12-23 with `-c 32768 -ub 1024`:
+
+| Item | No rings | Rings |
+| --- | ---: | ---: |
+| VRAM of the server | 14704 MB | 13926 MB |
+| Cold prompt, 11381 tokens | 8868 ms | 8908 ms |
+| Same prompt again | 27 ms | 27 ms |
+| Next turn (about 30 new tokens) | 103 ms | 104 ms |
+| Return to a conversation from host RAM (11438 tokens) | 190 ms | 145 ms |
+| Edit in the middle of the prompt (11385 tokens) | 4130 ms | 9132 ms |
+| Go back one turn after a change of conversation | 26 ms | 9110 ms |
+
+Check: `tools/muse/ring_server_check.py`. Result: after a restore from host RAM, the log probabilities are bit-exact equal to
+those after a restore from a device snapshot. Against the server without rings, 9 of 12 texts are equal. The other 3 change at
+a near tie (difference of 0.005 to 0.068 in log probability), because the prefill chunks are different.
 
 ## Chat Format and Tool Calls
 
@@ -132,7 +161,7 @@ done and checked on the GPU: 2.1 and 2.2 (Q5_K kernels C10, the new dense kernel
 `DenseModel::record_muse`, the per-layer KV slots with a ring of `roundup(window + ub, 256)` slots for the window
 layers, the device memory check `need_bytes`, `dense-forward`), 2.4 (graph decode, `generate`, `decode-bench`), 2.5
 (batched prefill `prefill_muse`), 2.6 (tool profile `muse` and its references). `xtx serve` for `muse-glimmer` (single
-slot, tools refused at that time, no KV ring) passes the serve smoke test. The references come from the reference llama.cpp build on
+slot, tools refused at that time, no KV ring at that time) passes the serve smoke test. The references come from the reference llama.cpp build on
 the GPU (`tools/muse/gen_refs.py`). Qwen4 G1 (CLI and server) and Llama G1 pass on the final code. Results in 11.13, known
 limits and next tasks in 11.14. This section says what the GGUF contains, what is new against the Llama dense model, the budget of VRAM and
 context, the core changes, the kernels and tests, and the stage 2 order.
@@ -420,12 +449,9 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
    status 400.
 4. Paged KV and more slots for the dense family. `xtx serve` runs one slot with contiguous KV. Multi-slot needs the
    paged attention for D 128 / G 16 with the window, the `PromptKv` page view and the batch decode of `DenseModel`.
-5. The KV ring in the server. The server loads Muse without a ring (ctx slots on all 52 layers: 1.3 GB more KV at 32k
-   than with the ring). A ring needs a prompt cache that knows that a window layer keeps only the last `kv_ctx`
-   positions: a prefix is reusable only when the ring did not overwrite the window before its end, or the snapshot holds
-   a copy of the ring.
-6. The prompt cache reuse. The smoke test showed no prefix reuse for a shared system prompt (`cache_n` 0). Find out if
-   this is the position-only snapshot policy of the dense model or a miss in the lookup.
+5. The KV ring in the server: done on 2026-12-23 (see "KV Rings in the Server").
+6. The reuse of a shared system prompt: done with 5 (a snapshot at the end of the system prompt; without rings the server
+   resumes at each position).
 7. DFlash drafter (speculative decoding for Muse). There is no draft head in the GGUF. A small drafter model or a
    DFlash-style block drafter needs the verify rows of `DenseModel` (C6 is `no_spec!` now) and a draft vocabulary map.
 8. Vision. The GGUF has image and video tokens, but the vision tower is not in the file. Vision is out of scope.

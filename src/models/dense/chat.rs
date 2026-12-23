@@ -16,6 +16,8 @@ pub struct DenseChat {
     pub render: fn(&Value, &str) -> Result<Rendered>,
     pub date: fn() -> String,
     pub delimiter: fn(&crate::core::tok::tokenizer::Tokenizer, i32) -> Option<char>,
+    /// the token that starts each message (the head anchor of the prompt cache); None: no such token
+    pub msg_start: fn(&crate::core::tok::tokenizer::Tokenizer) -> Option<i32>,
 }
 
 /// the chat formats of the dense models (one line per model)

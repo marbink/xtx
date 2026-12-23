@@ -4,11 +4,9 @@
 //! KV ranges. No speculative decoding (C6: `no_spec!`), the core device sampler (`core::sampler::DevSampler`), the
 //! chat format of the architecture (models/dense/chat.rs FORMATS), stop on the end-of-generation ids of the vocabulary.
 //! Tools, the grammar and the output parser belong to the chat format of the model (models/dense/<model>/chat.rs).
-//! Window layers get ctx KV slots (no ring): the prompt cache keeps the KV in place and reuses a prefix
-//! after a longer sequence, which a ring would have overwritten. The output text is not split by recipient yet: the
-//! content is the raw text of all generated messages with the control tokens removed (as llama-server renders tokens
-//! without a chat parser), e.g. ` to=selfREASONING assistant to=userANSWER`; reasoning_content stays empty
-//! (the Muse-Glimmer model file, section 11.12).
+//! Window layers (`ring_pays`): a ring keeps only the last positions, so its content is per-sequence state, as the recurrent
+//! state of a hybrid model: a device snapshot and a host-RAM entry hold the rings, and a prompt resumes at a snapshot.
+//! Without a ring (a small context) every layer has ctx slots and a prompt resumes at any position of the common prefix.
 use super::model::DenseModel;
 use crate::core::chat::grammar::GVocab;
 use crate::core::chat::ChatFormat;
@@ -34,15 +32,19 @@ impl DenseModel {
     fn smp(&self) -> Result<&crate::core::sampler::DevSampler> { self.smp.as_ref().context("the device sampler is not set up (xtx serve only)") }
 }
 
-/// Per-sequence state: no recurrent state; the KV of the first `pos` tokens (per layer, per KV head: K then V)
+/// Per-sequence state: the full KV rings of the window layers (they are valid at one position only); position-indexed: the KV
+/// of the first `pos` tokens of the layers with ctx slots (per layer, per KV head: K then V)
 impl SlotState for DenseModel {
-    fn state_regions_slot(&self, _slot: usize) -> Vec<(*mut c_void, usize)> { vec![] }
+    fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        if slot != 0 { return vec![]; }
+        self.kv.iter().zip(&self.kvc).filter(|(_, &n)| n != self.ctx)
+            .flat_map(|(&(kc, vc), &n)| { let b = self.hp.layers[0].n_head_kv * n * self.hp.head_dim * 2; [(kc, b), (vc, b)] }).collect()
+    }
     fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
         if slot != 0 { return vec![]; }
         let (d, nkv) = (self.hp.head_dim, self.hp.layers[0].n_head_kv);
         let mut r = vec![];
-        // (per layer its slot count: ctx; serve_entry loads without a ring, so every layer has ctx slots)
-        for (&(kc, vc), &n) in self.kv.iter().zip(&self.kvc) {
+        for (&(kc, vc), &n) in self.kv.iter().zip(&self.kvc).filter(|(_, &n)| n == self.ctx) {
             for c in [kc, vc] {
                 for kh in 0..nkv { r.push((off(c, kh * n * d * 2), pos.min(n) * d * 2)); }
             }
@@ -157,6 +159,16 @@ impl ServeModel for DenseModel {
     fn batch_mtp_nd() -> Option<usize> { None }
 }
 
+/// bytes of the KV caches of the window layers with `ring` or with ctx slots
+fn window_kv(hp: &super::hparams::Hp, ctx: usize, ub: usize, ring: bool) -> usize {
+    hp.layers.iter().filter(|l| l.window.is_some()).map(|l| 4 * l.n_head_kv * hp.head_dim * super::model::kv_slots(l.window, ctx, ub, ring)).sum()
+}
+/// the server uses KV rings when the rings and their `nsnap` snapshots need less memory than ctx slots per window layer (and
+/// there is a snapshot: without one, no prompt could resume)
+pub fn ring_pays(hp: &super::hparams::Hp, ctx: usize, ub: usize, nsnap: usize) -> bool {
+    nsnap > 0 && window_kv(hp, ctx, ub, true) * (1 + nsnap) < window_kv(hp, ctx, ub, false)
+}
+
 fn no_flags() -> Vec<(&'static str, String, &'static str)> { vec![] }
 
 /// `xtx serve` of the registry entry (core::engine::ModelEntry::serve)
@@ -186,20 +198,24 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
     let ub = c.ub.clamp(64, 2048);
-    // no KV ring (see the module comment); the need is checked before the load
     let chat = super::chat::format_of(&hp.arch)?;
-    let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, false);
+    let ring = std::env::var("XTX_DENSE_KV_RING").as_deref() != Ok("off") && ring_pays(&hp, ctx, ub, c.nsnap);
+    // the need is checked before the load
+    let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, ring)
+        + if ring { c.nsnap * window_kv(&hp, ctx, ub, true) } else { 0 };
     if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
-    let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, false)?;
-    if m.kvc.iter().any(|&n| n != ctx) { bail!("dense model: a KV ring in xtx serve (the prompt cache needs ctx slots per layer)"); }
+    let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, ring)?;
     m.smp = Some(crate::core::sampler::DevSampler::new(&h, hp.n_vocab, ctx)?);
     let graphs = !crate::flag(a, "--no-graph");
     let mut dec = crate::core::engine::Decoder::new(&m, &h, graphs)?;
     let ndg = dec.warmup(&m, &h)?;
     println!("decode: pre-captured {ndg} hipGraph(s)");
     let plan_mb = m.arena.bytes() >> 20;
-    let (pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, c.nsnap, c.cache_ram, c.ac, None, c.log,
-        "position only", "KV")?;
+    // with rings a prompt resumes only at a snapshot: also take one at the end of the first message (the system prompt)
+    let head = if ring { (chat.msg_start)(&tk) } else { None };
+    let (pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, c.nsnap, c.cache_ram, c.ac, head, c.log,
+        if ring { "KV rings of the window layers" } else { "position only" }, "KV")?;
+    if ring && nsnap == 0 { bail!("no room for a snapshot of the KV rings in --budget-mb {}", c.budget); }
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB", used_load >> 20, (used_load - (total - free0)) >> 20);
     if c.vram_limit > 0 && (used_load >> 20) > c.vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {}", used_load >> 20, c.vram_limit); }
@@ -208,7 +224,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     *sh.info.lock().unwrap() = json!({"model": super::FAMILY, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": 0, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
-        "kv": "K f16 V f16",
+        "kv": "K f16 V f16", "kv_ring": ring,
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let prep = Arc::new(DensePrep { gv, chat });
     let _ = sh.chat.set(prep.clone());

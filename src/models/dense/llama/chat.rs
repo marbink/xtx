@@ -159,4 +159,4 @@ impl ChatFormat for LlamaChat {
 }
 
 /// the dense chat format entry of llama (models/dense/chat.rs FORMATS)
-pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "llama", fmt: &LlamaChat, render, date: today, delimiter: |_, _| None };
+pub static CHAT: super::super::chat::DenseChat = super::super::chat::DenseChat { arch: "llama", fmt: &LlamaChat, render, date: today, delimiter: |_, _| None, msg_start: |_| None };
