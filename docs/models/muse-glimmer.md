@@ -27,8 +27,8 @@ Prefill is the speed of 2048 new tokens after a cached prefix of the given depth
 
 | Depth | Prefill, xtx / llama.cpp (tok/s) | Decode, xtx / llama.cpp (tok/s) |
 | ---: | ---: | ---: |
-| 4k | 1246 / 957 (1.30x) | 46.3 / 42.2 (1.10x) |
-| 32k | 874 / 842 (1.04x) | 45.0 / 41.1 (1.10x) |
+| 4k | 1264 / 957 (1.32x) | 50.5 / 42.2 (1.20x) |
+| 32k | 879 / 842 (1.04x) | 48.9 / 41.1 (1.19x) |
 
 The llama.cpp value at 32k is the better one of two runs (`-ub 512`: 819, `-ub 2048`: 842).
 
@@ -47,8 +47,8 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 
 | Model | Depth | Warm PP (tok/s) | Decode (tok/s) | KL against llama.cpp |
 | --- | ---: | ---: | ---: | ---: |
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4096 | 1317 | 46.3 | 0.00038 |
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 32768 | 1029 | 45.1 | — |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4096 | 1318 | 50.4 | 0.00038 |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 32768 | 1030 | 49.2 | — |
 
 ## Limitations
 
@@ -89,8 +89,8 @@ The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS) has the same runs as `llama
 202048, about 16 GiB of free VRAM, token ids `out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed
 date `2024-07-26`, the references in `tools/ref/muse/` and the local KL references in `out/kl_ref_muse/`.
 The reference values: identity hash `c24a978c`; KL of the decode-step prefill against the batched
-prefill at 4096 is 0.00167 (top-1 100 %); prefill warm 1317 tok/s at 4096 and 1029 tok/s at 32768, decode 46.3 and
-45.1 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
+prefill at 4096 is 0.00167 (top-1 100 %); prefill warm 1318 tok/s at 4096 and 1030 tok/s at 32768, decode 50.4 and
+49.2 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
 baseline (3 rounds).
 
 ### Reference Files
