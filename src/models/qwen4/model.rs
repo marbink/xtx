@@ -18,7 +18,7 @@ use crate::core::engine::{Decode, SlotState, SpecDecode};
 use crate::core::quant::gemv::{GemvArgs, QKernels};
 use crate::models::qwen4::hparams::Hp;
 use anyhow::{bail, Context, Result};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 pub use crate::models::qwen4::consts::*;
@@ -189,6 +189,15 @@ struct PBufs {
     r: DevBuf, tok: DevBuf, pos: DevBuf, rows: DevBuf,
     hrows: Option<[DevBuf; 2]>, rows_ev: [crate::core::hip::Event; 2],
     n: usize, x: Option<PX>,
+    /// PLE look-ahead across prefill calls: the tokens after the next prefill call (`prefill_ahead`), and the rows gathered for them
+    hint: RefCell<Vec<i32>>, ahead: RefCell<Option<PleAhead>>, ahead_hits: Cell<usize>,
+}
+
+/// PLE rows gathered for a later prefill call: they are in hrows[slot], for `toks` after the history `tail` (its last tokens)
+struct PleAhead { slot: usize, tail: Vec<i32>, toks: Vec<i32> }
+impl PleAhead {
+    /// the rows of a token depend on the token and its n-gram history only: usable when `chunk` starts the gathered tokens
+    fn fits(&self, tail: &[i32], chunk: &[i32]) -> bool { self.tail == tail && self.toks.starts_with(chunk) }
 }
 
 
@@ -207,6 +216,8 @@ struct PX {
     cursor: *mut c_void, tiles: *mut c_void, ntiles: *mut c_void, sorted: *mut c_void, gu: *mut c_void, gsh: *mut c_void, a16: *mut c_void,
     ash16: *mut c_void, e: *mut c_void, pkv: *mut c_void, xs: *mut c_void, iproj: *mut c_void, qidx: *mut c_void, scores: *mut c_void,
     mask: *mut c_void, mtp_x16: *mut c_void, mtp_rr: *mut c_void,
+    /// bytes of the MoE / PLE / MTP scratch that starts at mtp_x16
+    moe_b: usize,
     /// XTX_Q4_Q8I8: int8 activation [u][<= 8192] + f32 scales [u][<= 256] of the current Q8_0 GEMM input (null when off)
     xq: *mut c_void, xd: *mut c_void,
 }
@@ -270,7 +281,7 @@ impl PX {
         } else { (null(), null()) };
         Ok(PX { _bufs: bufs, xq, xd, sb: PX_SB.min(u), y, yd, pos_of, wts, ysh, scs, xn16, li_a, li_f, lo16, gate, mf, m16, proj, ab, qn, kn, kq,
                 v, eg, beta, o, o16, q16, po, pml, rl, ids, counts, cursor, tiles, ntiles, sorted, gu, gsh, a16, ash16, e, pkv, xs, iproj, qidx,
-                scores, mask, mtp_x16, mtp_rr })
+                scores, mask, mtp_x16, mtp_rr, moe_b: sm })
     }
 }
 
@@ -560,6 +571,7 @@ impl<'g> Q4<'g> {
             rows_ev: [h.event()?, h.event()?],
             n: ub,
             x: Some(PX::new(h, ub, ctx, px_cfg)?),
+            hint: RefCell::new(vec![]), ahead: RefCell::new(None), ahead_hits: Cell::new(0),
         }) } else { None };
         let gather = if ple_on { Some(crate::models::qwen4::ple::Gather::new(g, path, &hp)?) } else { None };
         let vb = if mtp || max_slots > 1 {
@@ -1301,6 +1313,17 @@ impl<'g> Q4<'g> {
         self.prefill_b(h, hist, toks, dump, on_logits)
     }
 
+    /// PLE look-ahead across prefill calls: toks[at..end] follow after the next prefill call; its last ubatch gathers the PLE rows of
+    /// the first ubatch of them while the GPU works
+    pub fn prefill_ahead(&self, toks: &[i32], at: usize, end: usize) {
+        let Some(pb) = &self.pb else { return };
+        let end = end.min(at + pb.n).min(toks.len());
+        *pb.hint.borrow_mut() = if at < end { toks[at..end].to_vec() } else { vec![] };
+    }
+
+    /// prefill calls that started with rows gathered by the call before
+    pub fn ahead_hits(&self) -> usize { self.pb.as_ref().map(|p| p.ahead_hits.get()).unwrap_or(0) }
+
     /// Batched (GEMM) prefill of `toks` at the current position, chunked by the ubatch size (docs/QWEN4.md Q5): per
     /// layer the hyper-connection mixers (down(+inject) GEMM with the 260 rows run as 384, silu, up GEMM, sigmoid mix),
     /// the PLE block, GDN (GEMM projections + the shared conv / scan kernels, sigmoid gate) or attention (GEMM
@@ -1350,13 +1373,23 @@ impl<'g> Q4<'g> {
         let mut next_rows: Option<Vec<u8>> = None;
         let mut next_pinned = false;
         let mut pinned_used = [false; 2];
+        // PLE look-ahead: rows that the previous call gathered for the first chunk (first_slot: the pinned buffer they are in)
+        let hint = std::mem::take(&mut *pb.hint.borrow_mut());
+        let mut first_slot = 0;
+        if let Some(a) = pb.ahead.borrow_mut().take() {
+            if ple_pf && pb.hrows.is_some() && a.fits(&seq[seq.len().saturating_sub(np_ple)..], chunks[0]) {
+                first_slot = a.slot;
+                next_pinned = true;
+                pb.ahead_hits.set(pb.ahead_hits.get() + 1);
+            }
+        }
         for (ci, chunk) in chunks.iter().enumerate() {
             let u = chunk.len();
             if prof::seg_on() { prof::seg(h, &format!("prefill ub {} d{}", u, prof::depth_bucket(pos0))); }
             self.ensure_pages(h, slot, pos0 + u)?;
             let start = seq.len();
             seq.extend_from_slice(chunk);
-            let ple_slot = ci & 1;
+            let ple_slot = (ci + first_slot) & 1;
             let use_pinned_ple = ple_pf && pb.hrows.is_some();
             if !use_pinned_ple {
                 let rows = match next_rows.take() { Some(r) => r, None => gather(&seq, start, u)? };
@@ -1571,6 +1604,21 @@ impl<'g> Q4<'g> {
                             let lds = self.ctx / 4;
                             let cap = (u * self.ctx / 32) / (QSA_SEL_ROW * 4);          // the sel rows live in the (unused) mask buffer
                             let sbx = x.sb.min(cap).max(1);
+                            // fused attention (XTX_Q4_FDXFUSE): one launch per ubatch, two tokens per workgroup. The lists of all the tokens, then
+                            // the unions of the pairs, go to the MoE scratch, which is dead between the hc_pre of this layer and its MoE (as for
+                            // the GDN scan)
+                            let pair_k = match (self.kv.kq8, self.kv.vq8) {
+                                _ if !crate::models::qwen4::big4::fdxfuse_on() || self.kv.vq4 => None,
+                                (false, false) => Some(&self.b4.b_fdxs_sel2_fused[0]),
+                                (false, true) => Some(&self.b4.b_fdxs_sel2_fused[1]),
+                                (true, true) => Some(&self.b4.b_fdxs_sel2_fused[2]),
+                                _ => None,
+                            };
+                            let row_b = QSA_SEL_ROW * 4;
+                            let sbx = if pair_k.is_some() { x.sb } else { sbx };
+                            if pair_k.is_some() && u * row_b + u.div_ceil(2) * QSA_UNION_ROW * 4 > x.moe_b {
+                                bail!("QSA prefill: the selection rows of {u} tokens do not fit in the MoE scratch ({} bytes)", x.moe_b);
+                            }
                             let mut t0 = 0;
                             while t0 < u {
                                 let nt = (u - t0).min(sbx);
@@ -1578,34 +1626,19 @@ impl<'g> Q4<'g> {
                                 if pos0 + t0 + nt - 1 > QSA_SHORT_MAX {
                                     self.b_idx_score_run_slot(h, slot, pool, x.qidx, t0, nt, npool, lds, x.scores)?;
                                 }
+                                let selrows = if pair_k.is_some() { p(x.mtp_x16, t0 * row_b) } else { x.mask };
                                 {
                                     let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nt));
                                     if let Some(pg) = &self.paged {
                                         self.run(h, &pg.k.q4b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
-                                            .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(QSA_SEL_ROW as i32).ptr(pg.bt_slot_ptr(slot)))?;
+                                            .i32(t0 as i32).i32(topk as i32).ptr(selrows).i32(QSA_SEL_ROW as i32).ptr(pg.bt_slot_ptr(slot)))?;
                                     } else {
                                         self.run(h, &self.k.b_idx_sel_list, (nt as u32, 1, 1), 1024, &mut Args::new().ptr(x.scores).i32(lds as i32).ptr(posp)
-                                            .i32(t0 as i32).i32(topk as i32).ptr(x.mask).i32(QSA_SEL_ROW as i32))?;
+                                            .i32(t0 as i32).i32(topk as i32).ptr(selrows).i32(QSA_SEL_ROW as i32))?;
                                     }
                                 }
                                 let selp = p(x.mask, 4);
-                                let fused_k = if crate::models::qwen4::big4::fdxfuse_on() && !self.kv.vq4 {
-                                    match (self.kv.kq8, self.kv.vq8) {
-                                        (false, false) => Some(&self.b4.b_fdxs_sel1_fused_hh),
-                                        (false, true) => Some(&self.b4.b_fdxs_sel1_fused_hq),
-                                        (true, true) => Some(&self.b4.b_fdxs_sel1_fused_qq),
-                                        _ => None,
-                                    }
-                                } else { None };
-                                if let Some(fk) = fused_k {
-                                    let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::core::shared::ATT_FPK, selp));
-                                    self.run(h, fk, (nt as u32, 2, 1), 128, &mut Args::new()
-                                        .ptr(p(x.q16, t0 * 16 * 256 * 2)).ptr(kcl).ptr(vcl)
-                                        .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
-                                        .i32(self.kv_ctx as i32).i32(nt as i32).ptr(x.mask).i32(QSA_SEL_ROW as i32)
-                                        .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32)
-                                        .i32(self.kv.vrot as i32).ptr(p(x.o16, t0 * OUT_DIM * 2)))?;
-                                } else {
+                                if pair_k.is_none() {
                                     let nsp = (u / nt).clamp(1, 8);
                                     {
                                         let _o = prof::op(|| Op::new("attn").kv_sep(256 * 2 * (self.kv.hsk(1) + self.kv.hsv(1)) as u64, nt, crate::core::shared::ATT_FPK, selp));
@@ -1618,6 +1651,19 @@ impl<'g> Q4<'g> {
                                         .ptr(p(x.proj, t0 * ly.qkv.nrows * 4)).i32(ly.qkv.nrows as i32).ptr(null()).ptr(p(x.o16, t0 * OUT_DIM * 2)).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
                                 }
                                 t0 += nt;
+                            }
+                            if let Some(k2) = pair_k {
+                                let (np, un) = (u.div_ceil(2) as u32, p(x.mtp_x16, u * row_b));
+                                {
+                                    let _o = prof::op(|| Op::new("sel_union").lt("qsa").tok(u));
+                                    self.run(h, &self.b4.b_sel_union2, (np, 1, 1), 256, &mut Args::new().ptr(x.mtp_x16).i32(QSA_SEL_ROW as i32)
+                                        .i32(u as i32).i32((self.kv_ctx / 4) as i32).ptr(un).i32(QSA_UNION_ROW as i32))?;
+                                }
+                                let _o = prof::op(|| Op::new("attn").tok(u));
+                                self.run(h, k2, (np, 2, 1), 128, &mut Args::new().ptr(x.q16).ptr(kcl).ptr(vcl)
+                                    .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
+                                    .i32(self.kv_ctx as i32).i32(u as i32).ptr(un).i32(QSA_UNION_ROW as i32)
+                                    .ptr(x.proj).i32(ly.qkv.nrows as i32).i32(self.kv.vrot as i32).ptr(x.o16))?;
                             }
                         } else if pos0 + u - 1 > QSA_SHORT_MAX || no_short() {
                             masked = true;
@@ -1819,19 +1865,21 @@ impl<'g> Q4<'g> {
             if pend { hc_pre(9, x.li_f, p(hb, self.head_mix.norm), false)?; }
             if let Some(&last) = self.run_layers.last() { d(&format!("l_last-{last}"), r_buf.ptr, HD)?; }
             // overlap: gather the next chunk's PLE rows while the GPU works on this one
-            if ci + 1 < chunks.len() && self.ple.is_some() {
-                let nxt = chunks[ci + 1];
+            let later = ci + 1 == chunks.len() && !hint.is_empty() && use_pinned_ple;       // look-ahead for the next call
+            if (ci + 1 < chunks.len() || later) && self.ple.is_some() {
+                let nxt = if later { &hint[..] } else { chunks[ci + 1] };
                 let tail = &seq[seq.len().saturating_sub(np_ple)..];
                 let mut s2 = Vec::with_capacity(tail.len() + nxt.len());
                 s2.extend_from_slice(tail);
                 s2.extend_from_slice(nxt);
                 if use_pinned_ple {
-                    let nslot = (ci + 1) & 1;
+                    let nslot = ple_slot ^ 1;
                     if pinned_used[nslot] { h.event_sync(&pb.rows_ev[nslot])?; }
                     let hr = &pb.hrows.as_ref().unwrap()[nslot];
                     let dst = unsafe { std::slice::from_raw_parts_mut(hr.ptr as *mut u8, nxt.len() * 16 * PLE_ROW) };
                     gather_into(&s2, tail.len(), nxt.len(), dst)?;
                     next_pinned = true;
+                    if later { *pb.ahead.borrow_mut() = Some(PleAhead { slot: nslot, tail: tail.to_vec(), toks: hint.clone() }); }
                 } else {
                     next_rows = Some(gather(&s2, tail.len(), nxt.len())?);
                 }
@@ -1949,7 +1997,7 @@ impl<'g> Q4<'g> {
 }
 
 /// XTX_Q4_PFSEL=P (default 2048; "off" = the exact mask path everywhere): a prefill batch whose first position is >= P attends through per-token selection lists (single-pass fused
-/// q4b_fdxs_sel1_fused_hh with XTX_Q4_FDXFUSE=1, or fdxs_sel + attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
+/// q4b_fdxs_sel2_fused_* with XTX_Q4_FDXFUSE=1, or fdxs_sel + attn_merge_bs), no mask and no pair union; not bit-identical to the mask path
 pub fn pfsel_min() -> usize { opts().pfsel }
 /// XTX_Q4_SHORT=0 disables the QSA short-context fast path (A/B and identity checks)
 pub fn no_short() -> bool { opts().no_short }
@@ -2086,3 +2134,18 @@ impl SlotState for Q4<'_> {
     }
 }
 
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::PleAhead;
+    /// the rows gathered ahead are used only for the same tokens after the same history (a shorter ubatch is a prefix)
+    #[test]
+    fn ple_ahead_fits() {
+        let a = PleAhead { slot: 1, tail: vec![7, 8], toks: vec![1, 2, 3, 4] };
+        assert!(a.fits(&[7, 8], &[1, 2, 3, 4]) && a.fits(&[7, 8], &[1, 2]));
+        assert!(!a.fits(&[7, 9], &[1, 2]), "another history");
+        assert!(!a.fits(&[8], &[1, 2]), "a shorter history");
+        assert!(!a.fits(&[7, 8], &[1, 3]), "other tokens");
+        assert!(!a.fits(&[7, 8], &[1, 2, 3, 4, 5]), "more tokens than gathered");
+    }
+}

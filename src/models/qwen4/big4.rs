@@ -34,7 +34,7 @@ pub fn idx_wmma_mode() -> u32 {
     opts().idx_wmma
 }
 
-/// Fused sparse prefill attention (`XTX_Q4_FDXFUSE`, default 1 = on): single-pass 1-token/WG (no po/pml, no attn_merge_bs; `0` = legacy).
+/// Fused sparse prefill attention (`XTX_Q4_FDXFUSE`, default 1 = on): single-pass, two tokens per workgroup (no po/pml, no attn_merge_bs; `0` = legacy).
 pub fn fdxfuse_on() -> bool {
     opts().fdxfuse
 }
@@ -88,10 +88,9 @@ pub struct Big4K {
     // WMMA FP16 Split-Score Prefill Indexer (1-pass & 2-pass)
     pub b_idx_score_wmma1: Kernel,
     pub b_idx_score_wmma2: Kernel,
-    // Fused 1-token sparse prefill attention (no po/pml, no attn_merge_bs) for hh / hq / qq
-    pub b_fdxs_sel1_fused_hh: Kernel,
-    pub b_fdxs_sel1_fused_hq: Kernel,
-    pub b_fdxs_sel1_fused_qq: Kernel,
+    // Fused sparse prefill attention (XTX_Q4_FDXFUSE): union of two selection lists, and the attention of two tokens (hh / hq / qq)
+    pub b_sel_union2: Kernel,
+    pub b_fdxs_sel2_fused: [Kernel; 3],
     // Balanced 8-token/WG FP16 GDN pre-conv + L2-norm
     pub b_gdn_pre8_rh: Kernel,
     // LPT descending-size persistent MoE scan
@@ -131,9 +130,8 @@ impl Big4K {
             moe_persist,
             b_idx_score_wmma1: kk("q4b_idx_score_wmma1")?,
             b_idx_score_wmma2: kk("q4b_idx_score_wmma2")?,
-            b_fdxs_sel1_fused_hh: kk("q4b_fdxs_sel1_fused_hh")?,
-            b_fdxs_sel1_fused_hq: kk("q4b_fdxs_sel1_fused_hq")?,
-            b_fdxs_sel1_fused_qq: kk("q4b_fdxs_sel1_fused_qq")?,
+            b_sel_union2: kk("q4b_sel_union2")?,
+            b_fdxs_sel2_fused: [kk("q4b_fdxs_sel2_fused_hh")?, kk("q4b_fdxs_sel2_fused_hq")?, kk("q4b_fdxs_sel2_fused_qq")?],
             b_gdn_pre8_rh: kk("q4b_gdn_pre8_rh")?,
             moe_scan_lpt: kk("moe_scan_lpt")?,
             gdn_wy_prep: kk("gdn_wy_prep")?,

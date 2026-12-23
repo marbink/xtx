@@ -144,7 +144,7 @@ pub struct Opts {
     // ---- PLE gather (ple.rs)
     /// XTX_Q4_PLE_PF (default on): parallel prefill PLE gather
     pub ple_pf: bool,
-    /// XTX_PLE_THREADS (default 16, at least 1): PLE gather threads
+    /// XTX_PLE_THREADS (default 64, at least 1): PLE gather threads
     pub ple_threads: usize,
     // ---- server engine (serve.rs)
     /// XTX_Q4_LAST_DEC (default on): a single trailing prompt token runs through the decode graph
@@ -237,7 +237,7 @@ impl Opts {
             batch_mtp: on("XTX_Q4_BATCH_MTP", true),
             batch_mtp_nd: num::<usize>("XTX_Q4_BATCH_MTP_ND").filter(|&v| (1..=2).contains(&v)),
             ple_pf: on("XTX_Q4_PLE_PF", true),
-            ple_threads: num::<usize>("XTX_PLE_THREADS").unwrap_or(16).max(1),
+            ple_threads: num::<usize>("XTX_PLE_THREADS").unwrap_or(64).max(1),
             last_dec: on("XTX_Q4_LAST_DEC", true),
             admit_guard: on("XTX_Q4_ADMIT_GUARD", true),
             dec_per_chunk: num::<usize>("XTX_Q4_DEC_PER_CHUNK").unwrap_or(4).clamp(1, 32),
@@ -314,7 +314,7 @@ mod tests {
         "idx_wmma: 1, moe_split: 64, margin: Off, argmax_mb: true, vatt: true, vgather16: true, mtp_nt: true, ",
         "ingest_token: false, host_fast: true, abfuse: true, vscore: true, vscore_g: 384, vscore_split: true, ",
         "ingest_trim: true, ingest_idxb: true, selatt: true, ple_pipe: true, ple_batch: true, tcdepth: None, ",
-        "draft_ids: false, batch_mtp: true, batch_mtp_nd: None, ple_pf: true, ple_threads: 16, last_dec: true, ",
+        "draft_ids: false, batch_mtp: true, batch_mtp_nd: None, ple_pf: true, ple_threads: 64, last_dec: true, ",
         "admit_guard: true, dec_per_chunk: 4, test_max_new: 18446744073709551615 }",
     );
     #[test]

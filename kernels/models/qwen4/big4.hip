@@ -963,57 +963,124 @@ static __device__ __forceinline__ uint4 b4_deq8s(uint2 q, _Float16 s) {
     const uint32_t s2 = __builtin_bit_cast(uint32_t, h2v{s, s});
     return b4_deq8(q, make_uint4(s2, s2, s2, s2));
 }
-static __device__ __forceinline__ h16x16 b4_vmask(h16x16 a, int r) {
-    struct U8 { uint4 x, y; } u = __builtin_bit_cast(U8, a);
-    uint32_t * d = (uint32_t *) &u;
+
+// ============================================================================
+// Single-pass fused sparse prefill attention, a PAIR of tokens per workgroup, K/V in (f16/f16, f16/q8_0, q8_0/q8_0).
+// WMMA columns 0..7 are the 8 query heads (of one KV head) of token 2p, columns 8..15 those of token 2p + 1, over the UNION
+// of the two selection lists (q4b_sel_union2). A key that only one of the two tokens selected has the weight 0 in the columns
+// of the other one. The order of the keys depends on the pair: the result is not bit-identical to one token alone.
+// vrot != 0: exact orthonormal H_64 Walsh-Hadamard inverse rotation of V in registers.
+// ============================================================================
+#define B4_UPOOL 0x1FFFF        // bits 0..16 of a union entry: the pool; 20..23 / 24..27: its cells that token A / B sees
+#define B4_UMAX  131072         // most pools (host: ctx <= 262144, 65536 pools)
+
+// Union of the lists of tokens 2p and 2p + 1. un row: [entries, entries of A, entry ..] = the list of A in its order, then the
+// pools that only B has. List lengths <= 513 (QSA top-k + tail; 768 at most here). grid (ceil(nt / 2)) x 256
+extern "C" __global__ void __launch_bounds__(256) q4b_sel_union2(const int * __restrict__ sel, int sels, int nt, int npool,
+        int * __restrict__ un, int uns) {
+    __shared__ unsigned bm[B4_UMAX / 16];                              // 2 bits per pool: A, B
+    __shared__ int wt[8];
+    const int p = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (2 * p >= nt) return;
+    const int * sa = sel + (long long) (2 * p) * sels;
+    const bool two = 2 * p + 1 < nt;
+    const int * sb = two ? sa + sels : sa;
+    const int na = min(sa[0], 768), nb = two ? min(sb[0], 768) : 0;
+    const int np = min(npool, B4_UMAX), nw = (np + 15) >> 4;
+    const unsigned fa = (1u << (sa[1] + 1 - 4 * (na - 1))) - 1u;       // cells of the last entry (1..4 of them)
+    const unsigned fb = nb > 0 ? (1u << (sb[1] + 1 - 4 * (nb - 1))) - 1u : 0u;
+    const int lastb = nb > 0 ? sb[1 + nb] : -1;
+    int a[3], b[3];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) d[i] = 2 * i > r ? 0u : (2 * i + 1 > r ? d[i] & 0xFFFFu : d[i]);
-    return __builtin_bit_cast(h16x16, u);
+    for (int k = 0; k < 3; ++k) {
+        const int i = 3 * tid + k;
+        a[k] = i < na ? sa[2 + i] : -1;
+        b[k] = i < nb ? sb[2 + i] : -1;
+    }
+    for (int i = tid; i < nw; i += 256) bm[i] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        if ((unsigned) a[k] < (unsigned) np) atomicOr(&bm[a[k] >> 4], 1u << (2 * (a[k] & 15)));
+        if ((unsigned) b[k] < (unsigned) np) atomicOr(&bm[b[k] >> 4], 2u << (2 * (b[k] & 15)));
+    }
+    __syncthreads();
+    int * row = un + (long long) p * uns;
+    unsigned only[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = 3 * tid + k;
+        if (i < na) {
+            const unsigned inb = (unsigned) a[k] < (unsigned) np ? (bm[a[k] >> 4] >> (2 * (a[k] & 15) + 1)) & 1u : 0u;
+            const unsigned ma = i == na - 1 ? fa : 15u, mb = inb ? (a[k] == lastb ? fb : 15u) : 0u;
+            row[2 + i] = (int) ((unsigned) a[k] | (ma << 20) | (mb << 24));
+        }
+        only[k] = i < nb && !((unsigned) b[k] < (unsigned) np && ((bm[b[k] >> 4] >> (2 * (b[k] & 15))) & 1u)) ? 1u : 0u;
+    }
+    int before = 0, all = 0;                                           // the B-only entries keep the order of the list of B
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const unsigned m = __builtin_amdgcn_ballot_w32(only[k] != 0u);
+        before += __popc(m & ((1u << lane) - 1u));
+        all += __popc(m);
+    }
+    if (lane == 0) wt[w] = all;
+    __syncthreads();
+    int o = na + before, tot = na;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { if (i < w) o += wt[i]; tot += wt[i]; }
+#pragma unroll
+    for (int k = 0; k < 3; ++k)
+        if (only[k]) row[2 + o++] = (int) ((unsigned) b[k] | ((3 * tid + k == nb - 1 ? fb : 15u) << 24));
+    if (tid == 0) { row[0] = tot; row[1] = na; }
 }
 
-// Single-pass 1-token/WG fused sparse prefill attention supporting K/V in (f16/f16, f16/q8_0, q8_0/q8_0).
-// When vrot != 0, applies exact orthonormal H_64 Walsh-Hadamard inverse rotation 100% in-register (zero LDS!).
-// Grid: (nt, 2, 1) x 128 threads.
+// grid (ceil(nt / 2), 2, 1) x 128. sel lists: see un; un: the rows of q4b_sel_union2
 template <bool KQ, bool VQ>
-static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
+static __device__ __forceinline__ void q4b_fdxs_sel2_fused_impl(
         const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
-        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ un, int uns,
         const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
     __shared__ uint4 psh[2][4][16][2];
     __shared__ float msh[2][4][32];
     __shared__ float lsh[2][4][32];
-    __shared__ uint4 qsh[8][16][2];
+    __shared__ uint4 qsh[16][16][2];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int tok = blockIdx.x, kv = blockIdx.y;
-    if (tok >= nt) return;
-    const int * selt = sel + (long long) tok * sels;
-    const int ng = selt[0], pos = selt[1];
+    const int t2 = 2 * blockIdx.x, kv = blockIdx.y;
+    if (t2 >= nt) return;
+    const bool two = t2 + 1 < nt;
+    const int * ur = un + (long long) blockIdx.x * uns;
+    const int nu = ur[0];
     kc += kv * hsk; vc += kv * hsv;
     const int col = lane & 15, hi = lane >> 4;
-    const int hcol = kv * 8 + (col & 7);
-    const bool real = col < 8;
-
+    const int tok = t2 + (col >> 3), hcol = kv * 8 + (col & 7);
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const int u = threadIdx.x * 2 + k, hd = u >> 5, c = (u >> 1) & 15, h = u & 1;
-        qsh[hd][c][h] = *(const uint4 *)(q + ((long long) tok * 16 + kv * 8 + hd) * 256 + c * 16 + h * 8);
+    for (int k = 0; k < 4; ++k) {
+        const int u = threadIdx.x * 4 + k, hd = u >> 5, c = (u >> 1) & 15, h = u & 1;
+        const int tq = t2 + (two ? hd >> 3 : 0);
+        qsh[hd][c][h] = *(const uint4 *)(q + ((long long) tq * 16 + kv * 8 + (hd & 7)) * 256 + c * 16 + h * 8);
     }
-
     f32x8 o[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = f32x8{};
     float m = -INFINITY, l = 0.f;
     bool qready = false;
+    const int msft = 20 + 4 * (col >> 3) + hi;                         // cell bit of key 2 v + hi of a tile for this column's token
 
-    for (int jb = 0; jb <= pos; jb += 64) {
-        const int kt0 = jb >> 4;
+    for (int g0 = 0; g0 < nu; g0 += 16) {                              // 16 pools = 64 keys
+        uint32_t en[4][4];                                             // wave-uniform
+#pragma unroll
+        for (int pt = 0; pt < 4; ++pt)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { const int g = g0 + 4 * pt + i; en[pt][i] = g < nu ? (uint32_t) ur[2 + g] : 0u; }
+        uint32_t ew[4];                                                // the entries of this wave's tile (own loads: en[w] would be an array in scratch)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const int g = g0 + 4 * w + i; ew[i] = g < nu ? (uint32_t) ur[2 + g] : 0u; }
         uint4 vr[4][4]; uint2 vq[4][4]; uint4 vs[4][2];
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
-            if (jb + pt * 16 > pos) continue;
-            const int gA = 4 * (kt0 + pt) + 2 * hi;
-            const int pA = gA < ng ? selt[2 + gA] : 0;
-            const int pB = gA + 1 < ng ? selt[3 + gA] : 0;
+            if (g0 + 4 * pt >= nu) continue;
+            const int pA = (hi ? en[pt][2] : en[pt][0]) & B4_UPOOL, pB = (hi ? en[pt][3] : en[pt][1]) & B4_UPOOL;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int dt = 4 * w + e;
@@ -1040,27 +1107,22 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         }
         if (!qready) { __syncthreads(); qready = true; }
         f32x8 s = f32x8{};
-        const int jt = jb + w * 16;
-        if (jt <= pos) {
+        if (g0 + 4 * w < nu) {
             uint4 kr[16]; uint2 kq[16]; uint4 ks;
-            const int gk = 4 * (kt0 + w) + (col >> 2);
-            const int pk = gk < ng ? selt[2 + gk] : 0;
-            const int ki = col & 3;
-            const int cellk = 4 * pk + ki;
+            const uint32_t ek = (col & 8) ? ((col & 4) ? ew[3] : ew[2]) : ((col & 4) ? ew[1] : ew[0]);
+            const int pk = ek & B4_UPOOL, ki = col & 3;
             if constexpr (KQ) {
-                ks = b4_kld4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) cellk * 8);
+                ks = b4_kld4((const _Float16 *)(kc + (long long) ctx * 256) + (long long) (4 * pk + ki) * 8);
 #pragma unroll
-                for (int c = 0; c < 16; ++c)
-                    kq[c] = b4_kld2(kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
+                for (int c = 0; c < 16; ++c) kq[c] = b4_kld2(kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
             } else {
 #pragma unroll
-                for (int c = 0; c < 16; ++c)
-                    kr[c] = b4_kld4((const _Float16 *) kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
+                for (int c = 0; c < 16; ++c) kr[c] = b4_kld4((const _Float16 *) kc + ((long long) pk << 10) + (c << 6) + (ki << 4) + hi * 8);
             }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
-                const h16x16 b = b4_frag_mine(qsh[col & 7][c][hi], hi);
+                const h16x16 b = b4_frag_mine(qsh[col][c][hi], hi);
                 h16x16 a;
                 if constexpr (KQ) {
                     const uint32_t kw = (&ks.x)[c >> 2];
@@ -1071,12 +1133,11 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
                 s = wmma(a, b, s);
             }
         }
-        const int bi = (jb >> 6) & 1;
+        const int bi = (g0 >> 4) & 1;
         float mxw = -INFINITY;
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            const int j = jt + 2 * v + hi;
-            if (j > pos || !real) s[v] = -INFINITY;
+            if (!((ew[v >> 1] >> (msft + 2 * (v & 1))) & 1u)) s[v] = -INFINITY;
             mxw = fmaxf(mxw, s[v]);
         }
         mxw = fmaxf(mxw, xshf<16>(mxw));
@@ -1086,17 +1147,20 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         const float mn = fmaxf(m, mx);
         const float corr = mn == -INFINITY ? 1.f : expf(m - mn);
         float lsw = 0.f;
-        h16x16 bw;
+        // each lane stores its half of the 16 weights of the column (f16 pairs of the keys 2 v, 2 v + 1). The halves are selected as
+        // scalars: an index or a select on a 32-byte vector goes through scratch memory in every block
+        uint32_t hw[2][4];
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const float pv = mn == -INFINITY ? 0.f : expf(s[v] - mn);
             lsw += pv;
             const float oth = xshf<16>(pv);
-            bw[2 * v] = (_Float16)(hi ? oth : pv);
-            bw[2 * v + 1] = (_Float16)(hi ? pv : oth);
+            hw[v >> 2][v & 3] = hu(h2v{(_Float16)(hi ? oth : pv), (_Float16)(hi ? pv : oth)});
         }
         lsh[bi][w][lane] = lsw;
-        psh[bi][w][col][hi] = ((const uint4 *) &bw)[hi];
+        uint4 hs;
+        hs.x = hi ? hw[1][0] : hw[0][0]; hs.y = hi ? hw[1][1] : hw[0][1]; hs.z = hi ? hw[1][2] : hw[0][2]; hs.w = hi ? hw[1][3] : hw[0][3];
+        psh[bi][w][col][hi] = hs;
         __syncthreads();
         const float ls = ((lsh[bi][0][lane] + lsh[bi][1][lane]) + lsh[bi][2][lane]) + lsh[bi][3][lane];
         l = l * corr + ls;
@@ -1105,21 +1169,31 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         for (int i = 0; i < 4; ++i) o[i] *= corr;
 #pragma unroll
         for (int pt = 0; pt < 4; ++pt) {
-            const int r = min(pos - (jb + pt * 16), 15);
-            if (r < 0) continue;
+            if (g0 + 4 * pt >= nu) continue;
             struct U8 { uint4 a, b; } bu{psh[bi][pt][col][0], psh[bi][pt][col][1]};
             const h16x16 b = __builtin_bit_cast(h16x16, bu);
+            // cells that no token of the pair sees can hold anything (inf too): their V must be 0, not only their weight
+            const uint32_t v0 = (en[pt][0] >> 20 | en[pt][0] >> 24) & 15u, v1 = (en[pt][1] >> 20 | en[pt][1] >> 24) & 15u;
+            const uint32_t v2 = (en[pt][2] >> 20 | en[pt][2] >> 24) & 15u, v3 = (en[pt][3] >> 20 | en[pt][3] >> 24) & 15u;
+            const uint32_t vis = v0 | v1 << 4 | v2 << 8 | v3 << 12;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 h16x16 a;
                 if constexpr (VQ) a = b4_frag_mine(b4_deq8(vq[pt][e], vs[pt][e >> 1]), hi);
                 else a = b4_frag_mine(vr[pt][e], hi);
-                o[e] = wmma(b4_vmask(a, r), b, o[e]);
+                if (vis != 0xFFFFu) {                                  // wave-uniform, only the last tiles of a list
+                    struct D8 { uint32_t d[8]; } u = __builtin_bit_cast(D8, a);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        u.d[i] &= ((vis >> (2 * i)) & 1u ? 0x0000FFFFu : 0u) | ((vis >> (2 * i + 1)) & 1u ? 0xFFFF0000u : 0u);
+                    a = __builtin_bit_cast(h16x16, u);
+                }
+                o[e] = wmma(a, b, o[e]);
             }
         }
     }
     l += xshf<16>(l);
-    if (!real) return;
+    if (tok >= nt) return;
     const float inv_l = l > 0.f ? 1.f / l : 0.f;
     float a[32];
 #pragma unroll
@@ -1127,9 +1201,7 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
 #pragma unroll
         for (int v = 0; v < 8; ++v) a[e * 8 + v] = o[e][v] * inv_l;
     if constexpr (VQ) {
-        if (vrot) {
-            // Exact orthonormal H_64 Walsh-Hadamard transform over the wave's 64 dims [64*w .. 64*w+64):
-            // bit 0 is `hi` (exchanged across lane^16), bits 1..5 are bits 0..4 of index k = 0..31 in registers.
+        if (vrot) {                                                    // H_64 inverse rotation: bit 0 is `hi` (exchanged across lane^16)
 #pragma unroll
             for (int k = 0; k < 32; ++k) {
                 const float oth = xshf<16>(a[k]);
@@ -1162,24 +1234,23 @@ static __device__ __forceinline__ void q4b_fdxs_sel1_fused_impl(
         }
     }
 }
-
-extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hh(
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel2_fused_hh(
         const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
-        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ un, int uns,
         const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
-    q4b_fdxs_sel1_fused_impl<false, false>(q, kc, vc, hsk, hsv, ctx, nt, sel, sels, gate, ldg, vrot, o16);
+    q4b_fdxs_sel2_fused_impl<false, false>(q, kc, vc, hsk, hsv, ctx, nt, un, uns, gate, ldg, vrot, o16);
 }
-extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_hq(
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel2_fused_hq(
         const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
-        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ un, int uns,
         const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
-    q4b_fdxs_sel1_fused_impl<false, true>(q, kc, vc, hsk, hsv, ctx, nt, sel, sels, gate, ldg, vrot, o16);
+    q4b_fdxs_sel2_fused_impl<false, true>(q, kc, vc, hsk, hsv, ctx, nt, un, uns, gate, ldg, vrot, o16);
 }
-extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel1_fused_qq(
+extern "C" __global__ void __launch_bounds__(128) q4b_fdxs_sel2_fused_qq(
         const _Float16 * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
-        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ sel, int sels,
+        long long hsk, long long hsv, int ctx, int nt, const int * __restrict__ un, int uns,
         const float * __restrict__ gate, int ldg, int vrot, _Float16 * __restrict__ o16) {
-    q4b_fdxs_sel1_fused_impl<true, true>(q, kc, vc, hsk, hsv, ctx, nt, sel, sels, gate, ldg, vrot, o16);
+    q4b_fdxs_sel2_fused_impl<true, true>(q, kc, vc, hsk, hsv, ctx, nt, un, uns, gate, ldg, vrot, o16);
 }
 
 // ============================================================================

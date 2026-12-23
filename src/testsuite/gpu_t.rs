@@ -30,6 +30,10 @@ const TOL_GEMM_H_ULP: i32 = 1;
 const TOL_GDN_SEQ: f64 = 2e-6;
 const TOL_GDN_CHUNK: f64 = 5e-3;
 
+/// fused list attention of two tokens per workgroup (f16 weights, f32 sums) vs f64, relative to the largest value of the head row
+/// [7.2e-4]
+const TOL_SEL_ATT: f64 = 2e-3;
+
 const GUARD: usize = 64 << 10;
 const SENT: u8 = 0xA5;
 static GPU_LOCK: Mutex<()> = Mutex::new(());
@@ -546,5 +550,143 @@ fn gpu_gdn_scan_matches_recurrence() {
         let es = sg.iter().zip(&s).fold(0f64, |a, (&x, &y)| a.max((x as f64 - y).abs())) / smax;
         eprintln!("{name}: T={t}, max |o - ref| / max|o| {eo:.1e}, final state {es:.1e} (tolerance {tol:.0e})");
         assert!(eo <= tol && es <= tol, "{name}: output error {eo:.2e}, state error {es:.2e} > {tol:.0e}");
+    }
+}
+
+// ---------------------------------------------------------------- sparse prefill attention (big4.hip, q4b_fdxs_sel*_fused_*)
+
+/// a value with a heavy tail (about Student-t with 2 degrees of freedom, clipped): sums over such data show a changed order or fusion
+fn heavy(r: &mut Rng) -> f32 { let (a, b) = (r.f32(), r.f32().abs().max(1e-3)); (a / b.sqrt()).clamp(-24.0, 24.0) }
+
+/// synthetic inputs of the fused list attention: K / V of `ctx` cells in the device layout, scaled queries, gates and one selection list
+/// per token over scrambled pools (as the paged cache). Cells that no list selects are NaN (a read that counts is visible)
+struct SelAtt { ctx: usize, nt: usize, hsk: usize, hsv: usize, k: Vec<f64>, v: Vec<f64>, q: Vec<u16>, gate: Vec<f32>, sel: Vec<i32>, kb: Vec<u8>, vb: Vec<u8> }
+const SA_D: usize = 256;
+const SA_LDG: usize = 9216;
+const SA_ROW: usize = 520;
+impl SelAtt {
+    /// `len`: selected full pools per token (at most 512), `share`: how many of 10 pools of a token also go to the next one
+    fn new(r: &mut Rng, vq8: bool, nt: usize, len: usize, share: usize, tail0: usize) -> SelAtt {
+        let npool = (3 * len + nt + 8).next_multiple_of(16);
+        let ctx = npool * 4;
+        let (hsk, hsv) = (ctx * 512, if vq8 { ctx * 272 } else { ctx * 512 });
+        let mut perm: Vec<usize> = (0..npool).collect();
+        for i in (1..npool).rev() { perm.swap(i, r.below(i + 1)); }
+        // lists: logical pools < 3 * len, the tail pool behind them (cells grow with the token, as consecutive positions)
+        let mut sel = vec![0i32; nt * SA_ROW];
+        let mut cells = vec![false; ctx];
+        let mut cur: Vec<usize> = (0..len).map(|i| 3 * i + r.below(3)).collect();
+        for t in 0..nt {
+            if t > 0 { for (i, c) in cur.iter_mut().enumerate() { if r.below(10) >= share { *c = 3 * i + r.below(3); } } }
+            let (tp, tc) = (3 * len + (tail0 + t) / 4, (tail0 + t) % 4);          // tc = cells of the tail pool, 0: no tail
+            let row = &mut sel[t * SA_ROW..(t + 1) * SA_ROW];
+            row[0] = (len + (tc > 0) as usize) as i32;
+            row[1] = (4 * len + tc) as i32 - 1;
+            for (i, &c) in cur.iter().enumerate() { row[2 + i] = perm[c] as i32; for j in 0..4 { cells[4 * perm[c] + j] = true; } }
+            if tc > 0 { row[2 + len] = perm[tp] as i32; for j in 0..tc { cells[4 * perm[tp] + j] = true; } }
+        }
+        let (mut k, mut v) = (vec![f64::NAN; 2 * ctx * SA_D], vec![f64::NAN; 2 * ctx * SA_D]);
+        let (mut kb, mut vb) = (vec![0u8; 2 * hsk], vec![0u8; 2 * hsv]);
+        let put = |b: &mut [u8], i: usize, h: u16| b[2 * i..2 * i + 2].copy_from_slice(&h.to_le_bytes());
+        for kv in 0..2 {
+            for j in 0..ctx {
+                for d in 0..SA_D {
+                    let h = if cells[j] { f32_to_f16(heavy(r) * 0.25) } else { 0x7e00 };
+                    put(&mut kb[kv * hsk..], ((j >> 2) << 10) + ((d >> 4) << 6) + ((j & 3) << 4) + (d & 15), h);
+                    k[(kv * ctx + j) * SA_D + d] = f16_to_f32(h) as f64;
+                }
+                for g in 0..SA_D / 32 {
+                    let sc = if cells[j] { f32_to_f16(heavy(r).abs() * 0.01 + 1e-3) } else { 0x7e00 };
+                    if vq8 { put(&mut vb[kv * hsv + ctx * 256..], ((j >> 2) << 5) + (g << 2) + (j & 3), sc); }
+                    for d in 32 * g..32 * g + 32 {
+                        let o = ((j >> 2) << 10) + ((d >> 4) << 6) + ((d & 15) << 2) + (j & 3);
+                        v[(kv * ctx + j) * SA_D + d] = if vq8 {
+                            let q = r.below(255) as i32 - 127;
+                            vb[kv * hsv + o] = q as i8 as u8;
+                            f16_to_f32(f32_to_f16(q as f32 * f16_to_f32(sc))) as f64            // the kernel rounds q * scale to f16
+                        } else {
+                            let h = if cells[j] { f32_to_f16(heavy(r)) } else { 0x7e00 };
+                            put(&mut vb[kv * hsv..], o, h);
+                            f16_to_f32(h) as f64
+                        };
+                    }
+                }
+            }
+        }
+        let q = (0..nt * 16 * SA_D).map(|_| f32_to_f16(heavy(r) * 0.06)).collect();
+        let gate = (0..nt * SA_LDG).map(|_| r.f32() * 4.0).collect();
+        SelAtt { ctx, nt, hsk, hsv, k, v, q, gate, sel, kb, vb }
+    }
+    /// f64 reference: o[t][head][d] = sigmoid(gate) * sum_j softmax_j(q.k_j) v_j, with the H_64 rotation of V when `vrot`
+    fn reference(&self, vrot: bool) -> Vec<f64> {
+        let mut out = vec![0f64; self.nt * 16 * SA_D];
+        for t in 0..self.nt {
+            let row = &self.sel[t * SA_ROW..];
+            let keys: Vec<usize> = (0..=row[1] as usize).map(|i| 4 * row[2 + i / 4] as usize + i % 4).collect();
+            for h in 0..16 {
+                let base = h / 8 * self.ctx;
+                let q: Vec<f64> = (0..SA_D).map(|d| f16_to_f32(self.q[(t * 16 + h) * SA_D + d]) as f64).collect();
+                let s: Vec<f64> = keys.iter().map(|&j| { let k = &self.k[(base + j) * SA_D..(base + j + 1) * SA_D]; q.iter().zip(k).map(|(a, b)| a * b).sum() }).collect();
+                let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let l: f64 = s.iter().map(|x| (x - m).exp()).sum();
+                let mut o = vec![0f64; SA_D];
+                for (&j, x) in keys.iter().zip(&s) { let p = (x - m).exp() / l; for (o, v) in o.iter_mut().zip(&self.v[(base + j) * SA_D..]) { *o += p * v; } }
+                if vrot { for b in o.chunks_mut(64) { let mut n = 1; while n < 64 { for i in 0..64 { if i & n == 0 { let (x, y) = (b[i], b[i + n]); b[i] = x + y; b[i + n] = x - y; } } n *= 2; } for x in b.iter_mut() { *x *= 0.125; } } }
+                for d in 0..SA_D { out[(t * 16 + h) * SA_D + d] = o[d] / (1.0 + (-self.gate[t * SA_LDG + h * 512 + 256 + d] as f64).exp()); }
+            }
+        }
+        out
+    }
+}
+/// worst error of f16 outputs against the reference, relative to the largest |value| of the head row
+fn row_err(got: &[u16], want: &[f64]) -> f64 {
+    got.chunks_exact(SA_D).zip(want.chunks_exact(SA_D)).map(|(g, w)| {
+        let m = w.iter().fold(1e-9f64, |a, b| a.max(b.abs()));
+        g.iter().zip(w).fold(0f64, |a, (&g, w)| { let e = (f16_to_f32(g) as f64 - w).abs() / m; if e.is_nan() { f64::INFINITY } else { a.max(e) } })
+    }).fold(0.0, f64::max)
+}
+/// the union lists against sets on the CPU, then the two-token attention against the f64 reference
+#[test]
+#[ignore = "GPU"]
+fn gpu_sel_attention_two_tokens() {
+    let _l = GPU_LOCK.lock().unwrap();
+    let g = G::new();
+    let m = g.h.load_module(&std::fs::read("kernels/big4.hsaco").unwrap()).unwrap();
+    let ku = g.h.kernel(&m, "q4b_sel_union2").unwrap();
+    const UROW: usize = 2 * SA_ROW;
+    let mut r = Rng::new(78);
+    for (vq8, vrot) in [(false, false), (true, false), (true, true)] {
+        let k = g.h.kernel(&m, if vq8 { "q4b_fdxs_sel2_fused_hq" } else { "q4b_fdxs_sel2_fused_hh" }).unwrap();
+        // an odd count (the last workgroup has one token), no / every tail length, no / full overlap, full-size lists
+        for (nt, len, share, tail) in [(1usize, 3usize, 5usize, 1usize), (3, 5, 0, 0), (8, 33, 7, 1), (8, 40, 10, 2), (37, 130, 8, 3), (24, 512, 0, 0), (25, 512, 7, 3)] {
+            let s = SelAtt::new(&mut r, vq8, nt, len, share, tail);
+            let (kc, vc, q, gt, sel) = (g.up(&s.kb), g.up(&s.vb), g.up(&hb(&s.q)), g.up(&fb(&s.gate)), g.up(&ib(&s.sel)));
+            let np = nt.div_ceil(2);
+            let un = g.out(np * UROW * 4);
+            g.h.run(&ku, (np as u32, 1, 1), 256, &mut Args::new().buf(&sel).i32(SA_ROW as i32).i32(nt as i32).i32((s.ctx / 4) as i32).buf(&un).i32(UROW as i32)).unwrap();
+            let ur = g.i32s(&un, np * UROW, "union");
+            // the visible cells per pool of a token
+            let vis = |t: usize| -> std::collections::BTreeMap<u32, u32> {
+                if t >= nt { return Default::default(); }
+                let row = &s.sel[t * SA_ROW..(t + 1) * SA_ROW];
+                (0..row[0] as usize).map(|i| (row[2 + i] as u32, (1u32 << (row[1] as usize + 1 - 4 * i).min(4)) - 1)).collect()
+            };
+            for pr in 0..np {
+                let row = &ur[pr * UROW..(pr + 1) * UROW];
+                let (a, b) = (vis(2 * pr), vis(2 * pr + 1));
+                let mut got = std::collections::BTreeMap::new();
+                for &e in &row[2..2 + row[0] as usize] { assert!(got.insert(e as u32 & 0x1ffff, ((e as u32 >> 20) & 15, (e as u32 >> 24) & 15)).is_none(), "pair {pr}: a pool two times"); }
+                let mut want = std::collections::BTreeMap::new();
+                for &p in a.keys().chain(b.keys()) { want.insert(p, (a.get(&p).copied().unwrap_or(0), b.get(&p).copied().unwrap_or(0))); }
+                assert!(got == want && row[1] as usize == a.len(), "union nt {nt} len {len} share {share} pair {pr}: {} entries, want {}", got.len(), want.len());
+            }
+            let o = g.out(nt * 16 * SA_D * 2);
+            g.h.run(&k, (np as u32, 2, 1), 128, &mut Args::new().buf(&q).buf(&kc).buf(&vc).i64(s.hsk as i64).i64(s.hsv as i64).i32(s.ctx as i32).i32(nt as i32)
+                .buf(&un).i32(UROW as i32).buf(&gt).i32(SA_LDG as i32).i32(vrot as i32).buf(&o)).unwrap();
+            let got: Vec<u16> = g.down(&o, nt * 16 * SA_D * 2, "sel attention").chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let e = row_err(&got, &s.reference(vrot));
+            eprintln!("sel2 vq8 {vq8} vrot {vrot} nt {nt} pools {len} share {share}: worst rel {e:.1e}");
+            assert!(e <= TOL_SEL_ATT, "sel2 vq8 {vq8} nt {nt} len {len}: rel {e:.2e}");
+        }
     }
 }

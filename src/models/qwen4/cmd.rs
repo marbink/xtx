@@ -76,9 +76,25 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
                 if i >= from { logits.push(m.logits(&h)?); }   // --last N: the last N positions only (as the prefill)
             }
         } else {
-            let mut onl = |_i: usize, l: &[f32]| -> Result<()> { logits.push(l.to_vec()); Ok(()) };
             let dumping = dir.is_some();
-            m.prefill(&h, &[], &toks, if dumping { Some(&mut dumpf) } else { None }, Some(&mut onl))?;
+            // --pieces N: one prefill call per N tokens with the hint for the next one, as the server does for a long prompt
+            // (only the logits are dumped)
+            let piece: usize = opt(a, "--pieces").map(|v| v.parse()).transpose()?.unwrap_or(0);
+            if piece > 0 {
+                let mut at = 0;
+                while at < toks.len() {
+                    let end = (at + piece).min(toks.len());
+                    m.logits_from.set(from.saturating_sub(at));
+                    let mut onl = |i: usize, l: &[f32]| -> Result<()> { if at + i >= from { logits.push(l.to_vec()); } Ok(()) };
+                    m.prefill_ahead(&toks, end, toks.len());
+                    m.prefill(&h, &toks[..at], &toks[at..end], None, Some(&mut onl))?;
+                    at = end;
+                }
+                println!("pieces of {piece} tokens: {} started with PLE rows gathered ahead", m.ahead_hits());
+            } else {
+                let mut onl = |_i: usize, l: &[f32]| -> Result<()> { logits.push(l.to_vec()); Ok(()) };
+                m.prefill(&h, &[], &toks, if dumping { Some(&mut dumpf) } else { None }, Some(&mut onl))?;
+            }
         }
     }
     h.sync()?;

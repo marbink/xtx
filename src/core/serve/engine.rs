@@ -78,6 +78,9 @@ pub trait ServeModel: PromptKv + Decode + SpecDecode + DeviceSampling + DraftVoc
     fn serve_opts() -> ServeOpts;
     /// batched prefill of `toks` after `hist` at the current position of slot 0
     fn prefill_chunk(&self, h: &Hip, hist: &[i32], toks: &[i32]) -> Result<()>;
+    /// hint before a prefill call: `toks[at..end]` are the tokens that a later call continues with. A model that reads data from the
+    /// disk for its prompt tokens can start on them while the GPU works; the results must not depend on it. Default: nothing
+    fn prefill_ahead(&self, _toks: &[i32], _at: usize, _end: usize) {}
     /// the token of the last step or sample (device read)
     fn read_tok(&self, h: &Hip) -> Result<i32>;
     /// feed the draft block with the last prompt token evaluated by the decode graph
@@ -171,6 +174,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                         return Ok(GenOut { toks: vec![], text: String::new(), finish: "cancelled", stop_word: String::new(), probs: vec![], t });
                     }
                     let end = (at + 4 * self.ub.max(1)).min(c);
+                    m.prefill_ahead(&r.prompt, end, p - 1);
                     m.prefill_chunk(h, &r.prompt[..at], &r.prompt[at..end])?;
                     self.pc.cur.extend_from_slice(&r.prompt[at..end]);
                     at = end;

@@ -77,6 +77,8 @@ impl<'g> ServeModel for Q4<'g> {
     #[inline]
     fn prefill_chunk(&self, h: &Hip, hist: &[i32], toks: &[i32]) -> Result<()> { self.prefill(h, hist, toks, None, None) }
     #[inline]
+    fn prefill_ahead(&self, toks: &[i32], at: usize, end: usize) { Q4::prefill_ahead(self, toks, at, end) }
+    #[inline]
     fn read_tok(&self, h: &Hip) -> Result<i32> { self.read_i32(h, "tok") }
     #[inline]
     fn ingest_last_tok(&self, h: &Hip, tok: i32, pos: usize) -> Result<()> { Q4::ingest_last_tok(self, h, tok, pos) }

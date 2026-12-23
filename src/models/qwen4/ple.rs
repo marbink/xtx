@@ -1,7 +1,7 @@
 //! Qwen4 PLE host gather (docs/QWEN4.md section 5): the 16 table rows of a token (72-byte IQ4_NL rows of a 10.7 GiB
 //! table in the second split) are read with buffered pread, so the page cache keeps the hot rows. Every row is first
 //! tried with preadv2(RWF_NOWAIT) (served only if the page is cached: ~1 us, no blocking); the misses go to a pool of
-//! reader threads that issue blocking preads in parallel (queue depth = the number of misses, <= 16). No mmap faults
+//! reader threads that issue blocking preads in parallel (queue depth = the number of misses, at most the number of threads). No mmap faults
 //! (kernel readahead made a cold fault cost ~9.5 ms per token in ple-bench).
 use crate::core::gguf::{Gguf, PLE_TABLE};
 use crate::models::qwen4::hparams::Hp;

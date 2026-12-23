@@ -764,6 +764,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                             let p = prompt.len();
                             let (target, kind_opt) = if cut_idx < cuts.len() { (cuts[cut_idx].0, Some(cuts[cut_idx].1)) } else { (p - 1, None) };
                             let end = (at + 4 * self.ub.max(1)).min(target);
+                            self.m.prefill_ahead(&prompt, end, p - 1);
                             self.m.prefill_slot(self.h, 0, at, &prompt[..at], &prompt[at..end], false)?;
                             {
                                 let sl = slots[0].as_mut().unwrap();
@@ -1125,6 +1126,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                                                 let p = prompt.len();
                                                 let (target, kind_opt) = if cut_idx < cuts.len() { (cuts[cut_idx].0, Some(cuts[cut_idx].1)) } else { (p - 1, None) };
                                                 if end > at {
+                                                    self.m.prefill_ahead(&prompt, end, p - 1);
                                                     self.m.prefill_slot(self.h, ps, at, &prompt[..at], &prompt[at..end], false)?;
                                                     ran_pf_gpu = true;
                                                 }

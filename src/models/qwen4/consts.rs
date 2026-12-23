@@ -60,6 +60,8 @@ pub const IDX_PROJ_ROWS: usize = IDX_DIM + IDX_Q_ROWS;
 /// QSA selection row stride (ints) of the prefill and the batched verify: [n, pos, up to topk + 1 groups] with
 /// topk = IDX_TOP_K / KPOOL = 512, so 512 + 8
 pub const QSA_SEL_ROW: usize = IDX_TOP_K / KPOOL + 8;
+/// row stride (ints) of the union lists of two tokens (q4b_sel_union2)
+pub const QSA_UNION_ROW: usize = 2 * QSA_SEL_ROW;
 /// raw indexer key ring: 16 slots per attention layer (3 prior tail cells + up to BMAX=8 verify tokens are disjoint mod 16)
 pub const IDXR_RING: usize = 16;
 /// last position at which every complete pool is selected (n_vis = (pos + 1) / 4 <= 512)

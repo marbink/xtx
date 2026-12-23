@@ -89,7 +89,7 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 - A fast decode path handles single trailing prompt tokens (`XTX_Q4_LAST_DEC=1`), reducing multi-turn TTFT by 15–34%.
 - Fused `attn_idx_prep` kernels (`XTX_Q4_QSAFUSE`) run on `f16/f16`, hybrid `f16/q8_0`, and `q8_0/q8_0` caches with a pool-contiguous 4-key layout.
 - Exact speculative decoding combines calibrated adaptive `MTPa3`, SuffixDecoding (`XTX_Q4_NGRAM`, `XTX_Q4_SUFFIX`, up to 7 draft tokens on matches >= 8 tokens), and an adaptive prompt-mixed draft vocabulary (`src/core/spec/adapt.rs`).
-- A 16-thread `preadv2` pool reads the 10.7 GiB SSD PLE table and overlaps row gathers with per-draft GPU steps (`XTX_Q4_PLE_PIPE=1`).
+- A 64-thread `preadv2` pool reads the 10.7 GiB SSD PLE table and overlaps row gathers with per-draft GPU steps (`XTX_Q4_PLE_PIPE=1`).
 
 ### Prefill (`kernels/core/gemm.hip`, `kernels/models/qwen4/attn_q4.hip`, `prefill_q4.hip`, `big4.hip`, `q4.hip`)
 
@@ -97,8 +97,8 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 - Persistent work-stealing MoE WMMA uses 2 tile buckets (`BM=128` and `BM=64`) in LPT order (`XTX_Q4_MOE_PERSIST`, `XTX_Q4_MOE_LPT`).
 - The hyper-connection residual stream uses FP16 storage with 16-byte loads and stores (`XTX_Q4_HC_F16`).
 - Prefill uses balanced 8-token FP16 GDN pre-conv (`XTX_Q4_GDN_PRE8H`), a two-stage parallel WY WMMA GDN scan (`XTX_Q4_GDN_WY=1`), and BF16 WMMA for router, `ple_kv`, and `idx_proj` (`XTX_Q4_WMMAF=2`).
-- Prefill PLE gather deduplicates repeated rows within each chunk, sorts reads by file offset across 16 work-stealing threads, and overlaps chunk 0 with layer 0 using pinned async H2D (`XTX_Q4_PLE_PF=1`).
-- Sparse prefill attention uses a single-pass fused selection-list kernel with wave-local `expf`, double-buffered LDS, and pool-contiguous KV tiles (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
+- Prefill PLE gather deduplicates repeated rows within each chunk, sorts reads by file offset across 64 work-stealing threads, and overlaps chunk 0 with layer 0 using pinned async H2D (`XTX_Q4_PLE_PF=1`). The last ubatch of a server prefill call also gathers the rows of the first ubatch of the next call.
+- Sparse prefill attention uses one launch per ubatch of a single-pass fused kernel. A workgroup computes two tokens over the union of their selection lists. The key order depends on the token pair, so the result depends slightly on the position where a prefill call starts (10 texts: mean KL 0.0047 against one token per workgroup; the f16 epilogues cost 0.0074 in the same test). The kernel uses wave-local `expf`, double-buffered LDS, and pool-contiguous KV tiles (`XTX_Q4_PFSEL=2048`, `XTX_Q4_FDXFUSE=1`), 3-pass radix top-k (`XTX_Q4_SEL3`), and FP16 WMMA indexer scoring (`XTX_Q4_IDX_WMMA=1`).
 - A 16-slot per-layer raw indexer ring (`44 KB` total) and default-aware FP16 prefill scratch (`453 MB` at `ub 2048`) keep memory use low.
 
 ### Continuous Batching and Paged KV (`kernels/models/qwen4/paged.hip`, `src/core/kvpool.rs`, `src/models/qwen4/model/batch.rs`)
@@ -174,9 +174,11 @@ references.
 ### Tier 2 and Tier 3 Reference Values
 
 - Identity gate: The reference hash is `8567fea1` (build e6f3dfb, default KV cache f16 K and q8_0 V).
-- Reference values (2026-12-15, same command): warm prefill 7112 / 6685 / 6234 tokens/s, plain decode 170 / 176 / 164.5
-tokens/s, MTP2 268 / 367 / 259 tokens/s, cold prefill 4339 / 6272 / 6155 tokens/s. If your values are more than 5 %
+- Reference values (2026-12-23, same command): warm prefill 8130 / 7853 / 7521 tokens/s, plain decode 169 / 174 / 164
+tokens/s, MTP2 267 / 368 / 268 tokens/s, cold prefill 4559 / 6746 / 7397 tokens/s. If your values are more than 5 %
 different, examine the GPU clock and other GPU load before you trust them.
+- If a warm prefill is as slow as new text and the GPU clock is low (1200 to 1500 MHz), examine the free RAM of the host. Linux
+  can remove the PLE rows from the page cache when the RAM is short. Then the engine reads them from the disk again.
 - Known value: the f16 epilogue (`XTX_Q4_F16EPI=7`, the default) costs a KL of 0.004 to 0.008 against the exact path
   (0.0104 at 100k tokens).
 
@@ -457,7 +459,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_PLE_BATCH` | on | the verify `ple_kv` projection in one batched launch |
 | `XTX_Q4_TCDEPTH` | 3 when nd >= 3 | drafts inside a tool call |
 | `XTX_Q4_DRAFT_IDS` | unset | print the draft ids of every round (test aid) |
-| `XTX_PLE_THREADS` | `16` (at least 1) | PLE gather threads |
+| `XTX_PLE_THREADS` | `64` (at least 1) | PLE gather threads |
 | `XTX_Q4_ADMIT_GUARD` | on | KV pool room check before a concurrent slot is admitted |
 | `XTX_Q4_DEC_PER_CHUNK` | `4` (1 to 32) | decode steps between concurrent prefill chunks |
 | `XTX_LAYOUT_DUMP` | unset | `FILE`: the loader writes the weight plan to FILE (`docs/TESTING.md`, "Weight layout") |
