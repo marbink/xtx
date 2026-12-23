@@ -52,6 +52,18 @@ static common_chat_templates_inputs inputs_of(const common_json & body, const co
     in.tools       = common_chat_tools_parse_oaicompat(tools);
     in.tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice, in.tools);
     in.use_jinja   = true;
+    // response_format as in server-common.cpp (oaicompat_chat_params_parse)
+    if (body.contains("response_format")) {
+        const auto rf = body.at("response_format");
+        const std::string ty = rf.contains("type") ? rf.at("type").get<std::string>() : "";
+        common_json sc = common_json::object();
+        if (ty == "json_schema" && rf.contains("json_schema")) { if (rf.at("json_schema").contains("schema")) sc = rf.at("json_schema").at("schema"); }
+        else if (rf.contains("schema")) sc = rf.at("schema");
+        if (ty == "json_object" || ty == "json_schema") {
+            if (sc.is_object() && sc.empty()) sc["type"] = "object";
+            in.json_schema = sc.dump();
+        } else if (!ty.empty() && ty != "text") throw std::invalid_argument("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + ty);
+    }
     in.parallel_tool_calls = body.contains("parallel_tool_calls") ? body.at("parallel_tool_calls").get<bool>()
                                                                    : caps.at("supports_parallel_tool_calls").get<bool>();
     in.add_generation_prompt = body.contains("add_generation_prompt") ? body.at("add_generation_prompt").get<bool>() : true;

@@ -8,7 +8,7 @@
 //!     (<atem:parameter name="P">VALUE</atem:parameter>\n)*</atem:invoke>\n</atem:function_calls>[<|eom|>, the next call]
 //!   <|start|>assistant to=user<|message|>CONTENT
 //! A value of a parameter that can be a string is a string (as written, no unescape); all other values are JSON text.
-//! With tools the grammar constrains the whole output (not lazy), so a call always has the format above. Checked against
+//! With tools or a response_format schema the grammar constrains the whole output (not lazy), so a call always has the format above. Checked against
 //! llama.cpp by tools/muse/check_tools.py (grammar text, allowed tokens, parser state after each token).
 use crate::core::chat::grammar::*;
 use crate::core::chat::toolparse::Msg;
@@ -192,14 +192,37 @@ fn schema_of(t: &Tool) -> Result<Doc> {
     schema_doc(&if t.params.as_object().map(|o| o.is_empty()).unwrap_or(false) { serde_json::json!({"type": "object", "properties": {}}) } else { t.params.clone() })
 }
 
+/// the JSON schema of `response_format` (llama-server's reading; None: text). An absent or empty schema means any object
+pub fn response_schema(body: &Value) -> Result<Option<Value>> {
+    let Some(rf) = body.get("response_format").filter(|r| !r.is_null()) else { return Ok(None) };
+    let schema = match rf.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+        "" | "text" => return Ok(None),
+        "json_object" => rf.get("schema"),
+        "json_schema" => match rf.get("json_schema") { Some(w) => w.get("schema"), None => rf.get("schema") },
+        t => bail!("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: {t}"),
+    };
+    let empty = |v: &Value| v.is_null() || v.as_object().map(|o| o.is_empty()).unwrap_or(false);
+    Ok(Some(schema.filter(|v| !empty(v)).cloned().unwrap_or_else(|| serde_json::json!({"type": "object"}))))
+}
+
+/// the grammar of a request (None: free text)
+pub fn grammar_of(body: &Value, tools: &[Tool], ch: &Choice, k: Ids) -> Result<Option<String>> {
+    let schema = response_schema(body)?;
+    let tools = if ch.none { &[] } else { tools };
+    if tools.is_empty() && schema.is_none() { return Ok(None); }
+    let parallel = body.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true);
+    with_upstream(|| build(tools, ch, parallel, schema.as_ref().filter(|_| !ch.required), k)).map(Some)
+}
+
 /// The GBNF that llama-server builds for a request with tools (tool_choice not none). The `until-N` names carry the
 /// parser ids of llama.cpp, so the text is the same. Two
 /// differences: with a tool list in tool_choice only these tools can be called (llama.cpp gives the list in the prompt
 /// only); a required call can come after `to=commentary` messages. llama.cpp permits one `to=self` message only, but the
 /// model almost always writes a comment first: without `commentary` the best permitted token was the start of a wrong tool
 /// name (`create_event` for a weather question).
-pub fn gbnf(tools: &[Tool], ch: &Choice, parallel: bool, k: Ids) -> Result<String> { with_upstream(|| build(tools, ch, parallel, k)) }
-fn build(tools: &[Tool], ch: &Choice, parallel: bool, k: Ids) -> Result<String> {
+/// `schema` (response_format): the final message is JSON of this schema, and no comment comes before it (a comment is content
+/// too). With tools and a schema the output is tool calls or the JSON message; llama-server refuses such a request.
+fn build(tools: &[Tool], ch: &Choice, parallel: bool, schema: Option<&Value>, k: Ids) -> Result<String> {
     let mut c = Conv::new();
     let (start, message, eom) = (format!("<[{}]>", k.start), format!("<[{}]>", k.message), format!("<[{}]>", k.eom));
     let mut ids = [k.start, k.message, k.eom];
@@ -231,20 +254,32 @@ fn build(tools: &[Tool], ch: &Choice, parallel: bool, k: Ids) -> Result<String> 
             format_literal(&format!("<atem:invoke name=\"{}\">", t.name)), format_literal(INVOKE_END), format_literal(CALLS_END)));
         calls.push(format!("({start} \"assistant to=\" {} {message}) {body}", format_literal(&t.name)));
     }
-    if calls.is_empty() { bail!("no tool matches tool_choice"); }
-    let call = format!("({})", calls.join(" | "));
-    let more = if parallel { format!(" ({eom} {call})*") } else { String::new() };
-    c.add_rule("tool-calls", &format!("{call}{more}"));
+    if !calls.is_empty() {
+        let call = format!("({})", calls.join(" | "));
+        let more = if parallel { format!(" ({eom} {call})*") } else { String::new() };
+        c.add_rule("tool-calls", &format!("{call}{more}"));
+    } else if !tools.is_empty() { bail!("no tool matches tool_choice"); }
+    if let Some(v) = schema {
+        let doc = schema_doc(v)?;
+        let json = c.visit(&doc, &doc.root, "response-format-schema")?;
+        json_value = true;
+        c.add_rule("response-format", &format!("\" to=user\"? {message} (\"```json\" space {json} space \"```\" | {json})"));
+    }
     if text_value { until_text(&mut c, "until-41", PARAM_END, &format!("<[{set}]>")); }
     if json_value { for (n, r) in JSON_RULES { c.add_rule(n, r); } }
     let until = |c: &mut Conv, n: u32| { c.add_rule(&format!("until-{n}"), &format!("| !{eom} until-{n}")); };
     c.add_rule("start", &format!("{start} \"assistant\""));
     until(&mut c, 7);
     c.add_rule("analysis", &format!("\" to=self\" {message} until-7 {eom}"));
-    until(&mut c, 16);
-    c.add_rule("preamble", &format!("\" to=commentary\" {message} until-16 {eom}"));
-    c.add_rule("aside", "analysis | preamble");
-    if ch.required { c.add_rule("root", "(start aside)* tool-calls"); } else {
+    if !tools.is_empty() {
+        until(&mut c, 16);
+        c.add_rule("preamble", &format!("\" to=commentary\" {message} until-16 {eom}"));
+        c.add_rule("aside", "analysis | preamble");
+    }
+    if ch.required { c.add_rule("root", "(start aside)* tool-calls"); }
+    else if schema.is_some() && tools.is_empty() { c.add_rule("root", "(start analysis)* start response-format"); }
+    else if schema.is_some() { c.add_rule("root", "(start analysis)* start response-format | (start aside)* tool-calls"); }
+    else {
         until(&mut c, 29);
         c.add_rule("final", &format!("\" to=user\"? {message} until-29"));
         c.add_rule("root", &format!("(start aside)* (tool-calls | start final ({eom} tool-calls)?)"));
@@ -254,18 +289,19 @@ fn build(tools: &[Tool], ch: &Choice, parallel: bool, k: Ids) -> Result<String> 
 }
 
 // ------------------------------------------------------------------------------------------------ output parser
-/// The output parser of one request. `tools`: per callable tool the parameters (name, value is a string).
+/// The output parser of one request. `json`: the final message is JSON (response_format), its ```json fence is not content.
+/// `tools`: per callable tool the parameters (name, value is a string).
 #[derive(Default)]
-pub struct MuseOut { prefix: String, tools: Vec<(String, Vec<(String, bool)>)> }
+pub struct MuseOut { prefix: String, json: bool, tools: Vec<(String, Vec<(String, bool)>)> }
 impl MuseOut {
-    pub fn new(gen_prompt: &str, tools: &[Tool], ch: &Choice) -> Result<Self> {
+    pub fn new(gen_prompt: &str, tools: &[Tool], ch: &Choice, json: bool) -> Result<Self> {
         let mut v = vec![];
         for t in tools.iter().filter(|t| !ch.none && (ch.allowed.is_empty() || ch.allowed.contains(&t.name))) {
             let doc = with_upstream(|| schema_of(t))?;
             let S::Object { props, .. } = &doc.root else { v.push((t.name.clone(), vec![])); continue };
             v.push((t.name.clone(), props.iter().map(|(n, s, _)| (n.clone(), is_text(s, &doc))).collect()));
         }
-        Ok(MuseOut { prefix: parse_prefix(gen_prompt), tools: v })
+        Ok(MuseOut { prefix: parse_prefix(gen_prompt), json, tools: v })
     }
 }
 impl OutParser for MuseOut {
@@ -291,6 +327,7 @@ impl OutParser for MuseOut {
                     }
                 }
                 ("self", _) => m.reasoning += body,
+                ("user", _) if self.json => m.content += unfence(body),
                 // "user", "commentary"; without a grammar (no tools) the model can also name another recipient
                 _ => m.content += body,
             }
@@ -299,6 +336,13 @@ impl OutParser for MuseOut {
     }
 }
 
+/// the JSON text of a message that can have a ```json fence
+fn unfence(s: &str) -> &str {
+    const F: &str = "```json";
+    if s.starts_with('`') && F.starts_with(s) { return ""; }
+    let Some(r) = s.strip_prefix(F).map(skip_ws) else { return s };
+    if r.starts_with(['{', '[', '"']) { &r[..json_end(r)] } else { r.trim_end_matches('`').trim_end() }
+}
 /// the rest after literal `l`: Ok(None) = `s` ends inside `l`; Err = no match
 fn lit<'a>(s: &'a str, l: &str) -> Result<Option<&'a str>, ()> {
     if let Some(r) = s.strip_prefix(l) { Ok(Some(r)) } else if l.starts_with(s) { Ok(None) } else { Err(()) }
@@ -380,9 +424,8 @@ pub fn parse_cmd(a: &[String]) -> Result<()> {
             let r = super::chat::render(b, "2000-01-01")?;
             let tools = tools_of(b)?;
             let ch = choice_of(b, &tools)?;
-            let parallel = b.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true);
-            let gram = if tools.is_empty() || ch.none { String::new() } else { gbnf(&tools, &ch, parallel, Ids::of(&tk)?)? };
-            let out = MuseOut::new(&r.gen_prompt, &tools, &ch)?;
+            let gram = grammar_of(b, &tools, &ch, Ids::of(&tk)?)?.unwrap_or_default();
+            let out = MuseOut::new(&r.gen_prompt, &tools, &ch, response_schema(b)?.is_some())?;
             let (mut bytes, mut steps) = (vec![], vec![]);
             for t in tk.encode(c["text"].as_str().unwrap_or(""), true) {
                 match delimiter(&tk, t) { Some(c) => bytes.extend(c.encode_utf8(&mut [0; 4]).as_bytes()), None => bytes.extend(tk.token_bytes(t)) }

@@ -56,12 +56,11 @@ fn muse_date_effort_and_errors() {
     // generation prompt, no BOS text in the prompt
     let r = render(&json!({"messages": [u]}), "d").unwrap();
     assert!(r.prompt.ends_with(GEN_PROMPT) && r.gen_prompt == GEN_PROMPT && !r.prompt.contains("<|begin_of_text|>"));
-    // refused: a tool that is not a function, a JSON-schema response format, image parts, 2 trailing assistant messages, a continued tool call,
+    // refused: a tool that is not a function, image parts, 2 trailing assistant messages, a continued tool call,
     // a tool message without a name, arguments that are not an object
     let a = json!({"role": "assistant", "content": "a"});
     let tc = json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": {}}});
     for b in [json!({"messages": [u], "tools": [{"type": "namespace", "name": "f"}]}),
-              json!({"messages": [u], "response_format": {"type": "json_schema", "json_schema": {"schema": {}}}}),
               json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
               json!({"messages": [u, a, a]}),
               json!({"messages": [u, {"role": "assistant", "tool_calls": [tc]}]}),
@@ -96,19 +95,27 @@ fn muse_output_format_matches_llama_cpp() {
     use crate::models::dense::muse::tools::*;
     let f: Value = serde_json::from_str(&std::fs::read_to_string(repo("tests/ref/muse/tool_cases.json")).unwrap()).unwrap();
     let setup = |n: &str| { let b = &f["bodies"][n]; let t = tools_of(b).unwrap(); let c = choice_of(b, &t).unwrap(); (b, t, c) };
+    let k = Ids { start: 200022, message: 200023, eom: 200007 };
     for (n, g) in f["grammars"].as_object().unwrap() {
         let (b, t, c) = setup(n);
-        let parallel = b.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true);
-        assert!(gbnf(&t, &c, parallel, Ids { start: 200022, message: 200023, eom: 200007 }).unwrap() == g.as_str().unwrap(), "grammar of {n}");
+        assert!(grammar_of(b, &t, &c, k).unwrap().unwrap() == g.as_str().unwrap(), "grammar of {n}");
     }
     // required: a comment can come before the call, a final text cannot replace it; only the named tool
     let (b, t, _) = setup("required");
     let named = choice_of(&json!({"tool_choice": {"type": "function", "function": {"name": "now"}}}), &t).unwrap();
-    let g = gbnf(&t, &named, true, Ids { start: 200022, message: 200023, eom: 200007 }).unwrap();
+    let g = grammar_of(b, &t, &named, k).unwrap().unwrap();
     assert!(g.contains("root ::= (start aside)* tool-calls\n") && g.contains("\"now\"") && !g.contains("get_weather") && b["tool_choice"] == "required");
+    // response_format with tools: a call or the JSON message; with a required call the schema has no effect
+    let mut b = f["bodies"]["one"].clone();
+    b["response_format"] = json!({"type": "json_object"});
+    let g = |c: &Choice| grammar_of(&b, &t, c, k).unwrap().unwrap();
+    assert!(g(&Choice::default()).contains("root ::= (start analysis)* start response-format | (start aside)* tool-calls\n"));
+    assert!(!g(&Choice { required: true, ..Default::default() }).contains("response-format"));
+    assert!(!g(&Choice { none: true, ..Default::default() }).contains("tool-calls"));
+    assert!(response_schema(&json!({"response_format": {"type": "xml"}})).is_err() && response_schema(&json!({"response_format": {"type": "text"}})).unwrap().is_none());
     for c in f["texts"].as_array().unwrap() {
         let (b, t, ch) = setup(c["body"].as_str().unwrap());
-        let p = MuseOut::new(&render(b, "d").unwrap().gen_prompt, &t, &ch).unwrap();
+        let p = MuseOut::new(&render(b, "d").unwrap().gen_prompt, &t, &ch, response_schema(b).unwrap().is_some()).unwrap();
         let text = parse_prefix(c["text"].as_str().unwrap());
         let m = p.parse(&text, false);
         let calls: Vec<Value> = m.calls.iter().map(|(n, a)| json!({"name": n, "arguments": a})).collect();
@@ -128,7 +135,7 @@ fn muse_output_format_matches_llama_cpp() {
     assert_eq!(p.parse("Hello", false).content, "Hello");
     // a call whose value is not JSON is an error, not a call with a bad argument
     let (_, t, c) = setup("one");
-    let m = MuseOut::new(GEN_PROMPT, &t, &c).unwrap().parse(&parse_prefix(" to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"days\">x</atem:parameter>"), false);
+    let m = MuseOut::new(GEN_PROMPT, &t, &c, false).unwrap().parse(&parse_prefix(" to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"days\">x</atem:parameter>"), false);
     assert!(m.failed && m.calls.is_empty());
 }
 

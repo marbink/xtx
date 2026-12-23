@@ -640,12 +640,187 @@
 }
 }
 ]
+},
+"schema": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"response_format": {
+"type": "json_schema",
+"json_schema": {
+"name": "x",
+"strict": true,
+"schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+},
+"tags": {
+"type": "array",
+"items": {
+"enum": [
+"a",
+"b"
+]
+}
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+}
+}
+},
+"schema array": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"response_format": {
+"type": "json_schema",
+"json_schema": {
+"name": "x",
+"strict": true,
+"schema": {
+"type": "array",
+"items": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+},
+"tags": {
+"type": "array",
+"items": {
+"enum": [
+"a",
+"b"
+]
+}
+}
+},
+"required": [
+"name",
+"age"
+]
+},
+"maxItems": 3
+}
+}
+}
+},
+"json_object": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"response_format": {
+"type": "json_object"
+}
+},
+"schema enum": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"response_format": {
+"type": "json_schema",
+"json_schema": {
+"name": "x",
+"strict": true,
+"schema": {
+"enum": [
+"yes",
+"no"
+]
+}
+}
+}
+},
+"schema cont": {
+"messages": [
+{
+"role": "user",
+"content": "What is the weather in Paris?"
+},
+{
+"role": "assistant",
+"content": "{\"name\": \"A",
+"reasoning_content": "Th"
+}
+],
+"chat_template_kwargs": {
+"current_date": "2026-12-21"
+},
+"response_format": {
+"type": "json_schema",
+"json_schema": {
+"name": "x",
+"strict": true,
+"schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+},
+"tags": {
+"type": "array",
+"items": {
+"enum": [
+"a",
+"b"
+]
+}
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+}
+}
 }
 },
 "grammars": {
 "one": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\naside ::= analysis | preamble\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0) (<[200007]> ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0))*\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\n",
 "all": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\narray ::= \"[\" space ( value (\",\" space value)* )? space \"]\"\naside ::= analysis | preamble\nboolean ::= (\"true\" | \"false\")\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nnull ::= \"null\"\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)?\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nref-defs-P ::= \"{\" space ref-defs-P-x-kv space \"}\"\nref-defs-P-x-kv ::= \"\\\"x\\\"\" space \":\" space integer\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\nstring ::= \"\\\"\" char* \"\\\"\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"run\\\">\" space space (((\"<atem:parameter name=\\\"\" \"cmd\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"timeout\" \"\\\">\") number \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"env\" \"\\\">\") tool-1-arg-2-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"args\" \"\\\">\") tool-1-arg-3-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"dry\" \"\\\">\") boolean \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"u\" \"\\\">\") until-41) space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1-arg-2-schema ::= \"{\" space  (tool-1-arg-2-schema-additional-kv ( \",\" space tool-1-arg-2-schema-additional-kv )* )? space \"}\"\ntool-1-arg-2-schema-additional-kv ::= string \":\" space string\ntool-1-arg-3-schema ::= \"[\" space (string (\",\" space string)*)? space \"]\"\ntool-2 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"mixed\\\">\" space space (((\"<atem:parameter name=\\\"\" \"a\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"b\" \"\\\">\") tool-2-arg-1-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"c\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"d\" \"\\\">\") tool-2-arg-3-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"e\" \"\\\">\") tool-2-arg-4-schema \"</atem:parameter>\" | (\"<atem:parameter name=\\\"\" \"a\\\"b]\" \"\\\">\") tool-2-arg-5-schema \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-2-arg-1-schema ::= integer | null\ntool-2-arg-3-schema ::= ref-defs-P\ntool-2-arg-4-schema ::= value\ntool-2-arg-5-schema ::= ([1-7])\ntool-3 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"now\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-4 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"only_int\\\">\" space space (((\"<atem:parameter name=\\\"\" \"n\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-5 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"ap\\\">\" space space (((\"<atem:parameter name=\\\"\" \"s\" \"\\\">\") until-41) space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-6 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"empty\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-7 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"p0\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"run\" <[200023]>) tool-1 | (<[200022]> \"assistant to=\" \"mixed\" <[200023]>) tool-2 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-3 | (<[200022]> \"assistant to=\" \"only_int\" <[200023]>) tool-4 | (<[200022]> \"assistant to=\" \"ap\" <[200023]>) tool-5 | (<[200022]> \"assistant to=\" \"empty\" <[200023]>) tool-6 | (<[200022]> \"assistant to=\" \"p0\" <[200023]>) tool-7) (<[200007]> ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"run\" <[200023]>) tool-1 | (<[200022]> \"assistant to=\" \"mixed\" <[200023]>) tool-2 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-3 | (<[200022]> \"assistant to=\" \"only_int\" <[200023]>) tool-4 | (<[200022]> \"assistant to=\" \"ap\" <[200023]>) tool-5 | (<[200022]> \"assistant to=\" \"empty\" <[200023]>) tool-6 | (<[200022]> \"assistant to=\" \"p0\" <[200023]>) tool-7))*\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\nvalue ::= object | array | string | number | boolean | null\n",
-"serial": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\naside ::= analysis | preamble\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"now\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-1)\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\n"
+"serial": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\naside ::= analysis | preamble\nfinal ::= \" to=user\"? <[200023]> until-29\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\npreamble ::= \" to=commentary\" <[200023]> until-16 <[200007]>\nroot ::= (start aside)* (tool-calls | start final (<[200007]> tool-calls)?)\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\ntool-0 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"get_weather\\\">\" space space (((\"<atem:parameter name=\\\"\" \"city\" \"\\\">\") until-41 | (\"<atem:parameter name=\\\"\" \"days\" \"\\\">\") integer \"</atem:parameter>\") space)* space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-1 ::= \"<atem:function_calls>\" space \"<atem:invoke name=\\\"now\\\">\" space space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-calls ::= ((<[200022]> \"assistant to=\" \"get_weather\" <[200023]>) tool-0 | (<[200022]> \"assistant to=\" \"now\" <[200023]>) tool-1)\nuntil-16 ::= | !<[200007]> until-16\nuntil-29 ::= | !<[200007]> until-29\nuntil-41 ::= [<] until-41-01 | ([^<] | <[200007,200022-200023]>) until-41\nuntil-41-01 ::= [<] until-41-01 | [/] until-41-02 | ([^/<] | <[200007,200022-200023]>) until-41\nuntil-41-02 ::= [<] until-41-01 | [a] until-41-03 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-03 ::= [<] until-41-01 | [t] until-41-04 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-04 ::= [<] until-41-01 | [e] until-41-05 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-05 ::= [<] until-41-01 | [m] until-41-06 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-06 ::= [<] until-41-01 | [:] until-41-07 | ([^:<] | <[200007,200022-200023]>) until-41\nuntil-41-07 ::= [<] until-41-01 | [p] until-41-08 | ([^<p] | <[200007,200022-200023]>) until-41\nuntil-41-08 ::= [<] until-41-01 | [a] until-41-09 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-09 ::= [<] until-41-01 | [r] until-41-10 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-10 ::= [<] until-41-01 | [a] until-41-11 | ([^<a] | <[200007,200022-200023]>) until-41\nuntil-41-11 ::= [<] until-41-01 | [m] until-41-12 | ([^<m] | <[200007,200022-200023]>) until-41\nuntil-41-12 ::= [<] until-41-01 | [e] until-41-13 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-13 ::= [<] until-41-01 | [t] until-41-14 | ([^<t] | <[200007,200022-200023]>) until-41\nuntil-41-14 ::= [<] until-41-01 | [e] until-41-15 | ([^<e] | <[200007,200022-200023]>) until-41\nuntil-41-15 ::= [<] until-41-01 | [r] until-41-16 | ([^<r] | <[200007,200022-200023]>) until-41\nuntil-41-16 ::= [>] | [<] until-41-01 | ([^<>] | <[200007,200022-200023]>) until-41\nuntil-7 ::= | !<[200007]> until-7\n",
+"schema": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ninteger ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nresponse-format ::= \" to=user\"? <[200023]> (\"```json\" space response-format-schema space \"```\" | response-format-schema)\nresponse-format-schema ::= \"{\" space response-format-schema-name-kv \",\" space response-format-schema-age-kv ( \",\" space ( response-format-schema-tags-kv ) )? space \"}\"\nresponse-format-schema-age-kv ::= \"\\\"age\\\"\" space \":\" space integer\nresponse-format-schema-name-kv ::= \"\\\"name\\\"\" space \":\" space string\nresponse-format-schema-tags ::= \"[\" space (response-format-schema-tags-item (\",\" space response-format-schema-tags-item)*)? space \"]\"\nresponse-format-schema-tags-item ::= (\"\\\"a\\\"\" | \"\\\"b\\\"\")\nresponse-format-schema-tags-kv ::= \"\\\"tags\\\"\" space \":\" space response-format-schema-tags\nroot ::= (start analysis)* start response-format\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\nstring ::= \"\\\"\" char* \"\\\"\"\nuntil-7 ::= | !<[200007]> until-7\n",
+"json_object": "analysis ::= \" to=self\" <[200023]> until-7 <[200007]>\narray ::= \"[\" space ( value (\",\" space value)* )? space \"]\"\nboolean ::= (\"true\" | \"false\")\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\ndecimal-part ::= [0-9]{1,16}\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nnull ::= \"null\"\nnumber ::= (\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)?\nobject ::= \"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"\nresponse-format ::= \" to=user\"? <[200023]> (\"```json\" space response-format-schema space \"```\" | response-format-schema)\nresponse-format-schema ::= object\nroot ::= (start analysis)* start response-format\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= <[200022]> \"assistant\"\nstring ::= \"\\\"\" char* \"\\\"\"\nuntil-7 ::= | !<[200007]> until-7\nvalue ::= object | array | string | number | boolean | null\n"
 },
 "texts": [
 {
@@ -1018,6 +1193,69 @@
 "arguments": "{\"n\":42}"
 }
 ]
+}
+},
+{
+"body": "schema",
+"text": " to=self<|message|>T<|eom|><|start|>assistant to=user<|message|>{\"name\": \"Zoë \\\"x\", \"age\": 3}",
+"final": {
+"reasoning_content": "T",
+"content": "{\"name\": \"Zoë \\\"x\", \"age\": 3}",
+"tool_calls": []
+}
+},
+{
+"body": "schema",
+"text": "<|message|>```json\n{\"name\": \"`a` \", \"age\": 3, \"tags\": [\"a\", \"b\"]}\n```",
+"final": {
+"reasoning_content": "",
+"content": "{\"name\": \"`a` \", \"age\": 3, \"tags\": [\"a\", \"b\"]}",
+"tool_calls": []
+}
+},
+{
+"body": "schema",
+"text": " to=user<|message|>{\"name\": \"cut",
+"final": {
+"reasoning_content": "",
+"content": "{\"name\": \"cut",
+"tool_calls": []
+}
+},
+{
+"body": "schema array",
+"text": " to=user<|message|>[{\"name\": \"A\", \"age\": 1}]",
+"final": {
+"reasoning_content": "",
+"content": "[{\"name\": \"A\", \"age\": 1}]",
+"tool_calls": []
+}
+},
+{
+"body": "json_object",
+"text": " to=user<|message|>{\"a\": [1, 2.5, null, {}]}",
+"final": {
+"reasoning_content": "",
+"content": "{\"a\": [1, 2.5, null, {}]}",
+"tool_calls": []
+}
+},
+{
+"body": "schema enum",
+"text": " to=user<|message|>\"yes\"",
+"final": {
+"reasoning_content": "",
+"content": "\"yes\"",
+"tool_calls": []
+}
+},
+{
+"body": "schema cont",
+"text": "nn\", \"age\": 7}",
+"final": {
+"reasoning_content": "Th",
+"content": "{\"name\": \"Ann\", \"age\": 7}",
+"tool_calls": []
 }
 }
 ]

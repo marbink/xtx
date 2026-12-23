@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tool calls and separate reasoning of a running `xtx serve` with Muse-Glimmer (HTTP only):
+"""Tool calls, response_format and separate reasoning of a running `xtx serve` with Muse-Glimmer (HTTP only):
   python3 tools/muse/tool_server_check.py --url http://127.0.0.1:8094 [--samples 8]
 Each case: the expected tools are called, the arguments are JSON with the required names and types, no message header in the
 text. Greedy cases: the stream gives the same message. Then sampled requests (temperature 1). Exit status 0: all correct."""
@@ -87,6 +87,28 @@ for name, b, want in CASES:
         if not ("7" in r[1] and "15" in r[1]): e.append(f"the answer does not use the results: {r[1]!r}")
         report("answer after the results", e, r)
         print(f"       prompt {r[4]['prompt_n']} new, {r[4]['cache_n']} from the cache")
+PERSON = {"type": "object", "properties": {"name": {"type": "string"}, "born": {"type": "integer"}, "fields": {"type": "array", "items": {"enum": ["physics", "chemistry", "music"]}}}, "required": ["name", "born", "fields"], "additionalProperties": False}
+def rf(schema): return {"response_format": {"type": "json_schema", "json_schema": {"name": "r", "strict": True, "schema": schema}}}
+def person(v): return "Curie" in v.get("name", "") and v.get("born") == 1867 and set(v["fields"]) == {"physics", "chemistry"}
+Q = [U("Who was Marie Curie? Give the name, the year of birth and the fields of her Nobel prizes.")]
+FORMATS = [("schema", {"messages": Q, **rf(PERSON)}, person), ("schema enum", {"messages": [U("Is 91 a prime number?")], **rf({"enum": ["yes", "no"]})}, lambda v: v == "no"),
+           ("json_object", {"messages": [U("Give the capitals of Italy and France as a JSON object, country to capital.")], "response_format": {"type": "json_object"}}, lambda v: isinstance(v, dict) and "Rome" in str(v) and "Paris" in str(v)),
+           ("schema, tools", {"messages": Q, "tools": T, **rf(PERSON)}, person)]
+def json_case(name, b, ok, stream):
+    r = req(b)
+    e = check(r, [])
+    try:
+        if not ok(json.loads(r[1])): e.append(f"wrong value {r[1]!r}")
+    except (ValueError, AttributeError, KeyError) as x: e.append(f"{type(x).__name__}: {x}")
+    if stream and req(b, True) != r[:4]: e.append("the stream gives a different message")
+    report(name, e, r)
+for c in FORMATS: json_case(*c, True)
+name, b, want = "schema, tools, a call", {"messages": [U(W)], "tools": T, **rf(PERSON)}, ["get_weather"]
+r = req(b)
+report(name, check(r, want), r)
+for i in range(N // 3):
+    name, b, ok = FORMATS[i % 3]
+    json_case(f"sampled {i} {name}", {**b, "temperature": 1.0, "seed": 300 + i}, ok, False)
 for i in range(N):
     name, b, want = [c for c in CASES if c[2]][i % 7]
     r = req({**b, "temperature": 1.0, "seed": 100 + i, "reasoning_effort": "low"})

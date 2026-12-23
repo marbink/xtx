@@ -59,7 +59,13 @@ BODIES = {
     "none hist": body([W, R], HIST, tool_choice="none"), "none cont": body([W], CONT, tool_choice="none"), "none no gen": body([W], tool_choice="none", add_generation_prompt=False),
     "null tools": body(tools=None, tool_choice="auto"),
 }
-OWN = ("named", "allowed", "required", "required serial")  # the grammar of xtx is different on purpose (tools.rs gbnf)
+PS = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}, "tags": {"type": "array", "items": {"enum": ["a", "b"]}}}, "required": ["name", "age"]}
+def js(schema=None, ty="json_schema"): return {"response_format": {"type": ty, **({"json_schema": {"name": "x", "strict": True, "schema": schema}} if ty == "json_schema" else {"schema": schema} if schema else {})}}
+BODIES |= {"schema": body(**js(PS)), "schema array": body(**js({"type": "array", "items": PS, "maxItems": 3})), "schema {}": body(**js({})), "json_object": body(**js(ty="json_object")),
+           "json_object schema": body(**js(PS, "json_object")), "schema text": body(response_format={"type": "text"}), "schema bad": body(response_format={"type": "xml"}),
+           "schema enum": body(**js({"enum": ["yes", "no"]})), "schema cont": body(msgs=[U, {"role": "assistant", "content": "{\"name\": \"A", "reasoning_content": "Th"}], **js(PS)),
+           "schema none": body([W], tool_choice="none", **js(PS)), "schema tools": body([W], **js(PS)), "schema required": body([W], tool_choice="required", **js(PS))}
+OWN = ("schema tools", "schema required", "named", "allowed", "required", "required serial")  # the grammar of xtx is different on purpose (tools.rs gbnf)
 M, E, S = "<|message|>", "<|eom|>", "<|start|>assistant"
 def call(name, *args): return f"{S} to={name}{M}<atem:function_calls>\n<atem:invoke name=\"{name}\">\n" + "".join(f"<atem:parameter name=\"{k}\">{v}</atem:parameter>\n" for k, v in args) + "</atem:invoke>\n</atem:function_calls>"
 def first(s): return s[len(S):]
@@ -76,8 +82,11 @@ TEXTS = [
     ("all", first(call("run", ("cmd", "ls -l | wc\n"), ("timeout", "-1.5e3"), ("env", "{\"A\": \"</atem:x\", \"B\": \"è\"}"), ("args", "[\"a\", \"b\"]"), ("dry", "true"), ("u", "c"))) + E + call("now") + E + call("empty") + E + call("p0")),
     ("mixed", first(call("mixed", ("a", "12"), ("b", "null"), ("c", "{\"k\": 1}"), ("d", "{\"x\": 4}"), ("a\"b]", "5"), ("e", "\"free\"")))),
     ("required", f" to=self{M}T{E}{w}{E}{call('now')}"), ("serial", first(w)), ("named", first(call("now"))), ("int", first(call("only_int", ("n", "42")))),
+    ("schema", f" to=self{M}T{E}{S} to=user{M}{{\"name\": \"Zoë \\\"x\", \"age\": 3}}"), ("schema", f"{M}```json\n{{\"name\": \"`a` \", \"age\": 3, \"tags\": [\"a\", \"b\"]}}\n```"),
+    ("schema", f" to=user{M}{{\"name\": \"cut"), ("schema array", f" to=user{M}[{{\"name\": \"A\", \"age\": 1}}]"), ("json_object", f" to=user{M}{{\"a\": [1, 2.5, null, {{}}]}}"),
+    ("schema enum", f" to=user{M}\"yes\""), ("schema cont", "nn\", \"age\": 7}"),
 ]
-LENIENT = [("plain", f" to=foo{M}x"), ("plain", "Hello"), ("none", first(w)), ("required", f" to=self{M}T{E}{S} to=commentary{M}C{E}{w}")]
+LENIENT = [("schema tools", first(w)), ("schema tools", f" to=user{M}{{\"name\": \"A\", \"age\": 1}}"), ("plain", f" to=foo{M}x"), ("plain", "Hello"), ("none", first(w)), ("required", f" to=self{M}T{E}{S} to=commentary{M}C{E}{w}")]
 
 bad = []
 def eq(what, a, b):
@@ -121,7 +130,7 @@ for n in {n for n, _ in TEXTS if by[n].get("grammar")}:
     for x in a:
         if "rejected" in x or "threw" in x: print(f"  {n}: {x}")
 if "--write" in sys.argv and not bad:
-    keep = ("one", "all", "serial")
+    keep = ("one", "all", "serial", "schema", "json_object")
     used = {c["body"] for c in fixture} | set(keep)
     with open("tests/ref/muse/tool_cases.json", "w") as f:
         json.dump({"generator": "tools/muse/check_tools.py --write (llama.cpp upstream master)", "bodies": {n: BODIES[n] for n in names if n in used},

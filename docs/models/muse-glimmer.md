@@ -100,10 +100,13 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
      the best permitted token was `create`.
   2. A named function or `allowed_tools`: the grammar permits only these tools.
   3. Without tools, text for an unknown recipient goes to `content`. llama.cpp gives an error.
-- A `response_format` with a JSON schema gets status 400.
+- `response_format`: with `json_schema` or `json_object`, a grammar constrains the final message to JSON of the schema.
+  The model can think first, but it cannot write a comment first (a comment is also `content`). If the model writes a
+  ```` ```json ```` fence, the server removes it. With `tools`, the output is tool calls or the JSON message. (llama-server refuses
+  `response_format` together with `tools`.) With `tool_choice: required` the schema has no effect.
 - Checks: `tools/muse/check_tools.py` (against llama.cpp, no GPU: prompt, grammar, permitted tokens, parser state after each
-  token) and `tools/muse/tool_server_check.py` (a running server: 12 greedy cases and sampled cases). Result of 2026-12-23:
-  all correct, 21 of 21 sampled requests correct, decode 51 tokens/s with and without tools.
+  token) and `tools/muse/tool_server_check.py` (a running server: 17 greedy cases and sampled cases). Result of 2026-12-23:
+  all correct, 28 of 28 sampled requests correct (21 tool calls, 7 JSON formats), decode 51 tokens/s with and without tools.
 
 ## Tests and References
 

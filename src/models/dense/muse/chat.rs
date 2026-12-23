@@ -102,9 +102,6 @@ fn effort(body: &Value) -> Result<u32> {
 /// `today`: the current date (%Y-%m-%d) when the request gives no current_date.
 pub fn render(body: &Value, today: &str) -> Result<Rendered> {
     let tools = tools::tools_of(body)?;
-    if body.get("response_format").and_then(|r| r.get("type")).and_then(|t| t.as_str()) == Some("json_schema") {
-        bail!("response_format: json_schema is not supported for this chat format yet");
-    }
     let mut msgs: Vec<Value> = match body.get("messages") { Some(Value::Array(a)) => a.clone(), _ => bail!("'messages' is required") };
     for m in msgs.iter_mut() {
         if role(m) == "developer" { m["role"] = "system".into(); }
@@ -237,14 +234,16 @@ fn setup(tk: &Tokenizer, b: &Value) -> Result<ChatSetup> {
     let r = render(b, &today())?;
     let tools = tools::tools_of(b)?;
     let choice = tools::choice_of(b, &tools)?;
-    let grammar = if tools.is_empty() || choice.none { None } else {
-        let parallel = b.get("parallel_tool_calls").and_then(|v| v.as_bool()).unwrap_or(true);
-        let mut g = ToolGrammar::new(&tools::gbnf(&tools, &choice, parallel, tools::Ids::of(tk)?)?, -1)?;
-        g.awaiting = false; // the grammar starts at the generation prompt
-        for t in tk.encode(&r.gen_prompt, true) { g.g.accept_piece(t, &tk.token_bytes(t))?; }
-        Some(g)
+    let grammar = match tools::grammar_of(b, &tools, &choice, tools::Ids::of(tk)?)? {
+        None => None,
+        Some(gbnf) => {
+            let mut g = ToolGrammar::new(&gbnf, -1)?;
+            g.awaiting = false; // the grammar starts at the generation prompt
+            for t in tk.encode(&r.gen_prompt, true) { g.g.accept_piece(t, &tk.token_bytes(t))?; }
+            Some(g)
+        }
     };
-    let out = tools::MuseOut::new(&r.gen_prompt, &tools, &choice)?;
+    let out = tools::MuseOut::new(&r.gen_prompt, &tools, &choice, tools::response_schema(b)?.is_some())?;
     Ok(ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar, q4_prefix: None, out: Some(Box::new(out)) })
 }
 
