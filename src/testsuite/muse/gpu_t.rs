@@ -257,8 +257,8 @@ fn gpu_dense_muse_spec_kernels() {
         let gate: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 4.0).collect();
         let (dk, dv, dq, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&fb(&gate)));
         let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 4));
-        let dp = g.up(&ib(&[pos as i32]));
-        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: stride, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p(), t }, false, false).unwrap();
+        let (dp, ds) = (g.up(&ib(&(0..t).map(|i| (pos + i) as i32).collect::<Vec<_>>())), g.up(&ib(&vec![0; t])));
+        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: stride, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), slot: ds.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p(), t }, 0, false).unwrap();
         let got = g.f32s(&out, "verify attention");
         for z in 0..t {
             let (q1, g1, p1) = (g.up(&fb(&q[z * stride..][..nh * d])), g.up(&fb(&gate[z * nh * d..][..nh * d])), g.up(&ib(&[(pos + z) as i32])));
@@ -268,18 +268,18 @@ fn gpu_dense_muse_spec_kernels() {
             assert!(want.iter().zip(&got[z * nh * d..]).all(|(a, b)| a.to_bits() == b.to_bits()), "verify attention, token {z} of {t} at {pos}, kv_ctx {kv_ctx}: not bit-exact");
             for b in [q1, g1, p1, o1, m1, y1] { g.free(b); }
         }
-        for b in [dk, dv, dq, dg, op, ml, out, dp] { g.free(b); }
+        for b in [dk, dv, dq, dg, op, ml, out, dp, ds] { g.free(b); }
     }
     // block attention: 8 KV heads x 4, all keys up to the end of the block, a window per token
     let (nkv, nh, win, ns) = (8usize, 32usize, 2048usize, 16usize);
-    for &(kv_ctx, pos, t) in &[(2304usize, 0usize, 8usize), (2304, 700, 8), (2304, 2044, 7), (2304, 6908, 8)] {
+    for &(kv_ctx, pos, t) in &[(2304usize, 0usize, 8usize), (2304, 700, 8), (2304, 2044, 4), (2304, 6908, 8)] {
         let mut c = || -> Vec<u16> { (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect() };
         let (kc, vc) = (c(), c());
         let q: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 8.0).collect();
-        let (dk, dv, dq, dp) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos as i32])));
-        let t4 = t.div_ceil(4) * 4;
+        let (dk, dv, dq, dp) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&(0..t).map(|i| (pos + i) as i32).collect::<Vec<_>>())));
+        let (t4, ds) = (t, g.up(&ib(&vec![0; t])));
         let (op, ml, out) = (g.buf(t4 * nh * ns * d * 4), g.buf(t4 * nh * ns * 8), g.buf(t * nh * d * 4));
-        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: nh * d, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: null(), out: out.p(), t }, true, false).unwrap();
+        sk.attn(&g.h, &AttnT { q: dq.p(), q_stride: nh * d, kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dp.p(), slot: ds.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: null(), out: out.p(), t }, t, false).unwrap();
         let got = g.f32s(&out, "block attention");
         let mut worst = 0f64;
         for z in 0..t { for hq in (z % 4..nh).step_by(5) {
@@ -289,7 +289,7 @@ fn gpu_dense_muse_spec_kernels() {
         } }
         assert!(worst <= TOL_PRE, "block attention pos {pos} t {t}: rel {worst:.2e}");
         eprintln!("dn_mattn_blk pos {pos} t {t}: worst rel {worst:.1e}");
-        for b in [dk, dv, dq, dp, op, ml, out] { g.free(b); }
+        for b in [dk, dv, dq, dp, op, ml, out, ds] { g.free(b); }
     }
     // convolution along the block
     let (n, t) = (6656usize, 8usize);
@@ -297,7 +297,7 @@ fn gpu_dense_muse_spec_kernels() {
     let (x, dy, base) = (v(t * n), v(t * n / 4), v(4 * n));
     let (dx, dd, db, out) = (g.up(&fb(&x)), g.up(&fb(&dy)), g.up(&fb(&base)), g.buf(t * n * 4));
     for side in 0..2usize {
-        sk.conv(&g.h, dx.p(), dd.p(), db.p(), out.p(), n, side as i32, t).unwrap();
+        sk.conv(&g.h, dx.p(), dd.p(), db.p(), out.p(), n, side as i32, t, t).unwrap();
         for (j, &y) in g.f32s(&out, "conv").iter().enumerate() {
             let (z, i) = (j / n, j % n);
             let want: f64 = (0..2).filter(|&p| p <= z).map(|p| (dy[(z * 4 + side * 2 + p) * (n / 16) + i / 16] as f64 + base[(side * 2 + p) * n + i] as f64) * x[(z - p) * n + i] as f64).sum();
@@ -311,7 +311,7 @@ fn gpu_dense_muse_spec_kernels() {
     let (dkv, dp, dk, dv) = (g.up(&fb(&kv)), g.up(&ib(&[pos as i32])), g.buf(nkv * kv_ctx * d * 2), g.buf(nkv * kv_ctx * d * 2));
     let ts = crate::core::rope::theta_scale(500000.0, d);
     sk.rope(&g.h, &RopeArgs { q: null(), q_stride: 0, k: dkv.p(), v: unsafe { (dkv.p() as *mut u8).add(nkv * d * 4) as _ }, kv_stride: 2 * nkv * d, kc: dk.p(), vc: dv.p(), kv_ctx,
-        pos: dp.p(), ff: null(), theta_scale: ts, n_rot: d, n_head: 0, n_kv: nkv, t }).unwrap();
+        pos: dp.p(), ff: null(), theta_scale: ts, n_rot: d, n_head: 0, n_kv: nkv, t }, true, null()).unwrap();
     let h16 = |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
     let (gk, gv) = (h16(g.get(&dk, "rope k")), h16(g.get(&dv, "rope v")));
     for z in 0..t { for hk in 0..nkv { for i in 0..64 {

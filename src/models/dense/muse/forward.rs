@@ -217,7 +217,7 @@ impl DenseModel {
             for (l, lw) in self.w.layers.iter().enumerate() {
                 let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
                 let lh = &hp.layers[l];
-                let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
+                let ((kc, vc), kv_ctx) = (self.kv_at(l, self.pslot.get()), self.kvc[l]);
                 if let Some((s, d)) = self.drafter() { d.tap_prefill(h, &s.k, l, pr.xb, t)?; }
                 self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?;
                 if pr.qkv_fused {
@@ -241,7 +241,7 @@ impl DenseModel {
                 mz.k.rmsnorm(h, pr.tb, mw.post_ffn, pr.tb, e, t, mz.post_eps)?;
                 self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
             }
-            if let Some((s, d)) = self.drafter() { d.inject_prefill(self, h, pr, gm, &s.k, self.pos, t)?; }
+            if let Some((s, d)) = self.drafter() { d.inject_prefill(self, h, pr, gm, &s.k, self.pos, self.pslot.get(), t)?; }
             // logits of the chunk's positions >= from: the decode LM head per row
             for r in from.saturating_sub(p0).min(t)..t {
                 mz.k.rmsnorm(h, off(pr.xb, r * e * 4), self.w.out_norm, self.xn, e, 1, hp.eps)?;

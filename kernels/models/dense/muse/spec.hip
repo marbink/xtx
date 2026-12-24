@@ -6,14 +6,13 @@
 #include "lib/wave.h"
 #include "models/dense/muse/mattn_dec.h"
 
-// verify attention: grid (n_kv, NS, T); block attention of the drafter: grid (n_kv, NS, ceil(T / 4)), op and ml with room for
-// T rounded up to 4 tokens
+// verify attention: grid (n_kv, NS, T); block attention of the drafter: grid (n_kv, NS, T / 4). Position and sequence per row
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_ver_d128_g16(const float * q, int q_stride, const _Float16 * kc, const _Float16 * vc,
-        int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, int T) {
-    mattn_dec<1>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, T); }
+        int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, const int * slot_p, int B) {
+    mattn_dec<1>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, slot_p, B); }
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_blk_d128_g4(const float * q, int q_stride, const _Float16 * kc, const _Float16 * vc,
-        int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, int T) {
-    mattn_dec<2>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, T); }
+        int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, const int * slot_p, int B) {
+    mattn_dec<2>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, slot_p, B); }
 // merge of the splits: grid (query heads, T); T rows of all heads
 extern "C" __global__ void __launch_bounds__(128) dn_sp_merge_gate(const float * op, const float * ml, const float * gate, float * out, int ns) {
     dn::attn_merge<128, true, true>(op, ml, gate, out, ns); }
@@ -81,40 +80,55 @@ static __device__ __forceinline__ void topk(const float * __restrict__ x, float2
 extern "C" __global__ void __launch_bounds__(256) dn_sp_top1(const float * x, float2 * out, int n) { topk<1>(x, out, n); }
 extern "C" __global__ void __launch_bounds__(256) dn_sp_top16(const float * x, float2 * out, int n) { topk<16>(x, out, n); }
 
-// DFlash2 convolution along the block (kernel 2, groups of 16 channels), grid (n / 256, T):
+// DFlash2 convolution along each block of B tokens (kernel 2, groups of 16 channels), grid (n / 256, T):
 //   y[t][i] = sum over tap of (dyn[t][side][tap][i / 16] + base[side][tap][i]) * x[t - tap][i]   (x before the block: 0)
 extern "C" __global__ void __launch_bounds__(256) dn_df_conv(const float * __restrict__ x, const float * __restrict__ dyn, const float * __restrict__ base,
-        float * __restrict__ y, int n, int side) {
+        float * __restrict__ y, int n, int side, int B) {
     const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y, ng = n / 16, g = i / 16;
     if (i >= n) return;
     const float * d = dyn + ((size_t) t * 4 + side * 2) * ng;
     const float * b = base + (size_t) side * 2 * n;
     float r = (d[g] + b[i]) * x[(size_t) t * n + i];
-    if (t > 0) r += (d[ng + g] + b[n + i]) * x[(size_t)(t - 1) * n + i];
+    if (t % B > 0) r += (d[ng + g] + b[n + i]) * x[(size_t)(t - 1) * n + i];
     y[(size_t) t * n + i] = r;
 }
 
-// RoPE "neox" (pairs i, i + D / 2) on Q (in place) and K, and the store of K and V (f16) at slot pos % kv_ctx: grid
-// (n_head + n_kv, T), block 64; the arguments of dn_rope_kv (kernels/models/dense/common/dense.hip). n_head 0: K and V only.
-extern "C" __global__ void __launch_bounds__(64) dn_df_rope_kv_d128(float * __restrict__ q, int q_stride, const float * __restrict__ k,
-        const float * __restrict__ v, int kv_stride, __half * __restrict__ kc, __half * __restrict__ vc, int kv_ctx, const int * __restrict__ pos_p,
-        float theta_scale, int n_head) {
-    constexpr int D = 128, H = 64;
-    const int t = blockIdx.y, i = threadIdx.x, hb = blockIdx.x, pos = pos_p[0] + t;
-    const float th = (float) pos * powf(theta_scale, (float) i), c = cosf(th), s = sinf(th);
+// RoPE on Q (in place) and K, and the store of K and V (f16) at slot pos % kv_ctx: grid (n_head + n_kv, T), block 64; the
+// arguments and the arithmetic of dn_rope_kv (kernels/models/dense/common/dense.hip). NEOX: pairs (i, i + D / 2), else (2 i, 2 i + 1).
+// slot_p: row t is the token at position pos_p[t] of sequence slot_p[t] (caches as in mattn_dec.h); null: position pos_p[0] + t,
+// one sequence. n_head 0: K and V only. n_rot 0: no rotation.
+template <bool NEOX>
+static __device__ __forceinline__ void rope_rows(float * __restrict__ q, int q_stride, const float * __restrict__ k, const float * __restrict__ v,
+        int kv_stride, __half * __restrict__ kc, __half * __restrict__ vc, int kv_ctx, const int * __restrict__ pos_p, float theta_scale, int n_rot,
+        int n_head, const int * __restrict__ slot_p) {
+    constexpr int D = 128;
+    const int t = blockIdx.y, i = threadIdx.x, hb = blockIdx.x, pos = slot_p ? pos_p[t] : pos_p[0] + t;
+    const int a = NEOX ? i : 2 * i, b = NEOX ? i + D / 2 : 2 * i + 1;
+    float c = 1.f, s = 0.f;
+    if (2 * i < n_rot) {
+        const float th = (float) pos * powf(theta_scale, (float) i);
+        c = cosf(th); s = sinf(th);
+    }
     if (hb < n_head) {
         float * x = q + (size_t) t * q_stride + (size_t) hb * D;
-        const float x0 = x[i], x1 = x[i + H];
-        x[i] = x0 * c - x1 * s;
-        x[i + H] = x0 * s + x1 * c;
+        const float x0 = x[a], x1 = x[b];
+        x[a] = x0 * c - x1 * s;
+        x[b] = x0 * s + x1 * c;
         return;
     }
-    const int hk = hb - n_head;
+    const int hk = hb - n_head, nkv = gridDim.x - n_head;
     const float * xk = k + (size_t) t * kv_stride + (size_t) hk * D;
     const float * xv = v + (size_t) t * kv_stride + (size_t) hk * D;
-    const size_t o = ((size_t) hk * kv_ctx + (size_t)(pos % kv_ctx)) * D;
-    kc[o + i] = __float2half(xk[i] * c - xk[i + H] * s);
-    kc[o + i + H] = __float2half(xk[i] * s + xk[i + H] * c);
-    vc[o + i] = __float2half(xv[i]);
-    vc[o + i + H] = __float2half(xv[i + H]);
+    const float x0 = xk[a], x1 = xk[b];
+    const size_t o = (((size_t)(slot_p ? slot_p[t] : 0) * nkv + hk) * kv_ctx + (size_t)(pos % kv_ctx)) * D;
+    kc[o + a] = __float2half(x0 * c - x1 * s);
+    kc[o + b] = __float2half(x0 * s + x1 * c);
+    vc[o + a] = __float2half(xv[a]);
+    vc[o + b] = __float2half(xv[b]);
 }
+#define ROPE_ROWS(name, NEOX) \
+extern "C" __global__ void __launch_bounds__(64) name(float * q, int q_stride, const float * k, const float * v, int kv_stride, __half * kc, \
+        __half * vc, int kv_ctx, const int * pos_p, float theta_scale, int n_rot, int n_head, const int * slot_p) { \
+    rope_rows<NEOX>(q, q_stride, k, v, kv_stride, kc, vc, kv_ctx, pos_p, theta_scale, n_rot, n_head, slot_p); }
+ROPE_ROWS(dn_sp_rope_kv, false)
+ROPE_ROWS(dn_df_rope_kv, true)

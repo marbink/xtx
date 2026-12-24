@@ -76,12 +76,18 @@ pub(crate) struct PromptCache {
     pub(crate) cs: CacheStats,
     pub(crate) snap_mb: f64,
     pub(crate) log: bool,
+    /// several slots without a paged pool: each slot has its own caches, and held[s] = the tokens whose caches are in slot s (a
+    /// finished request leaves them there). None: one slot (`cur`) or a paged pool
+    pub(crate) held: Option<Vec<Vec<i32>>>,
+    /// with `held`: the slot whose caches belong to snapshot i (else 0)
+    owner: Vec<usize>,
 }
 
 impl PromptCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(snaps: Vec<Snap>, hpages: Vec<DevBuf>, host_pages_max: usize, host_budget: usize, ac: AnchorCfg, im_start: Option<i32>, snap_mb: f64, log: bool) -> Self {
-        PromptCache { cur: vec![], snaps, clock: 0, host: vec![], host_budget, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, ac, im_start,
+        let owner = vec![0; snaps.len()];
+        PromptCache { held: None, owner, cur: vec![], snaps, clock: 0, host: vec![], host_budget, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, ac, im_start,
                       cs: CacheStats::default(), snap_mb, log }
     }
     pub(crate) fn live<M: PromptKv>(&self, m: &M, i: usize) -> bool {
@@ -89,6 +95,9 @@ impl PromptCache {
         if !s.valid { return false; }
         if m.paged() {
             s.pos > 0 && m.has_prefix(&s.toks[..(s.pos / PAGE_TOKENS) * PAGE_TOKENS])
+        } else if let Some(held) = &self.held {
+            let t = &held[self.owner[i]];
+            s.pos > 0 && s.pos <= t.len() && s.toks[..] == t[..s.pos]
         } else {
             s.pos <= self.cur.len() && s.toks[..] == self.cur[..s.pos]
         }
@@ -117,6 +126,7 @@ impl PromptCache {
     }
     /// snapshot the recurrent state of `slot` after `toks` (`pos = toks.len()` tokens, all prefilled)
     pub(crate) fn take_snapshot_slot<M: PromptKv>(&mut self, m: &M, h: &Hip, slot: usize, toks_src: &[i32], kind: SnapKind) -> Result<()> {
+        if let Some(held) = self.held.as_mut() { held[slot] = toks_src.to_vec(); }
         if self.snaps.is_empty() { return Ok(()); }
         let pos = toks_src.len();
         self.clock += 1;
@@ -159,6 +169,7 @@ impl PromptCache {
             }
         }
         self.snap_copy_slot(m, h, i, slot, true)?;
+        if self.held.is_some() { self.owner[i] = slot; }
         let toks = toks_src.to_vec();
         let s = &mut self.snaps[i];
         s.pos = pos; s.valid = true; s.toks = toks; s.used = self.clock; s.kind = kind;
@@ -242,7 +253,7 @@ impl PromptCache {
             let tail = if !pos.is_multiple_of(PAGE_TOKENS) { self.snaps[si].tail_kv.as_ref().map(|b| b.ptr) } else { None };
             m.kv_regions_with_tail(&fp, tail)
         } else {
-            m.kv_regions(pos)
+            m.kv_regions_slot(self.owner[si], pos)
         };
         let kv: usize = regions.iter().map(|r| r.1).sum();
         let (sb_ptr, sb_bytes) = (self.snaps[si].buf.ptr, self.snaps[si].buf.bytes);
@@ -294,6 +305,7 @@ impl PromptCache {
     /// Paged multi-slot prepare for `slot` with `prompt`: restores longest live `Snap` or `HostE` prefix.
     /// Caller sets `l0` (longest common prefix with known sequences) and ensures `slot` is freshly reset.
     pub(crate) fn prepare_slot<M: PromptKv>(&mut self, m: &M, h: &Hip, slot: usize, prompt: &[i32], l0: usize) -> Result<usize> {
+        if self.held.is_some() { return self.prepare_fixed(m, h, slot, prompt); }
         let p = prompt.len();
         self.clock += 1;
         for i in 0..self.snaps.len() {
@@ -416,6 +428,78 @@ impl PromptCache {
         }
         self.cs.miss += 1;
         Ok(0)
+    }
+    /// `prepare_slot` for slots with their own caches (`held`): the longest prefix of `prompt` that a slot or the host RAM has. From
+    /// another slot, the caches are copied on the device (that slot can be active: it only appends). A model with a state resumes at
+    /// a snapshot, a model without one at each position. The sequence that `slot` had goes to the host RAM first when it is long
+    fn prepare_fixed<M: PromptKv>(&mut self, m: &M, h: &Hip, slot: usize, prompt: &[i32]) -> Result<usize> {
+        let p = prompt.len();
+        self.clock += 1;
+        let rewind = m.state_regions_slot(slot).is_empty();
+        let held = self.held.as_ref().context("prompt cache: no slot list")?;
+        // (length, snapshot, slot that has the caches); on a tie the slot itself
+        let dev: Option<(usize, Option<usize>, usize)> = if rewind {
+            (0..held.len()).map(|j| (lcp(prompt, &held[j]).min(p - 1), None, j)).filter(|x| x.0 > 0).max_by_key(|x| (x.0, x.2 == slot))
+        } else {
+            (0..self.snaps.len()).filter(|&i| self.snaps[i].pos < p && self.live(m, i) && prompt[..self.snaps[i].pos] == self.snaps[i].toks[..])
+                .map(|i| (self.snaps[i].pos, Some(i), self.owner[i])).max_by_key(|x| (x.0, x.2 == slot))
+        };
+        if let Some((_, Some(i), _)) = dev { self.snaps[i].used = self.clock; }
+        let dpos = dev.map(|d| d.0).unwrap_or(0);
+        let hpos = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max()
+            .filter(|&x| x > dpos + 256 && !self.snaps.is_empty());
+        if self.ac.on && self.host_pages_max > 0 {
+            let old = (0..self.snaps.len()).filter(|&i| self.owner[i] == slot && self.live(m, i)).max_by_key(|&i| self.snaps[i].pos);
+            if let Some(i) = old.filter(|&i| self.snaps[i].pos >= lcp(prompt, &self.snaps[i].toks) + self.ac.save_min) {
+                self.save_snap_to_host(m, h, i, hpos.map(|x| &prompt[..x]), true)?;
+            }
+        }
+        if let Some(hi) = hpos.and_then(|x| self.host.iter().position(|e| e.toks.len() == x && prompt[..x] == e.toks[..])) {
+            let t0 = Instant::now();
+            let pos = self.host[hi].toks.len();
+            m.reset_slot(h, slot)?;
+            m.ensure_pages(h, slot, pos)?;
+            self.held.as_mut().unwrap()[slot].clear();
+            let si = self.snap_slot_for(m, SnapKind::End);
+            if self.live(m, si) { self.cs.evicted_live += 1; }
+            let e = &self.host[hi];
+            let mut regions = m.kv_regions_slot(slot, pos);
+            let kvb: usize = regions.iter().map(|r| r.1).sum();
+            if kvb != e.kv || e.state != self.snaps[si].buf.bytes { bail!("host entry {} + {} bytes != {kvb} + {}", e.kv, e.state, self.snaps[si].buf.bytes); }
+            regions.push((self.snaps[si].buf.ptr, e.state));
+            for (dp, hp, n) in self.entry_pieces(e, &regions)? { h.h2d_async(dp, hp, n)?; }
+            h.stream_sync()?;
+            self.snap_copy_slot(m, h, si, slot, false)?;
+            self.host[hi].used = self.clock;
+            let toks = prompt[..pos].to_vec();
+            self.owner[si] = slot;
+            self.held.as_mut().unwrap()[slot] = toks.clone();
+            let s = &mut self.snaps[si];
+            s.pos = pos; s.used = self.clock; s.valid = true; s.toks = toks; s.kind = SnapKind::End;
+            self.cs.hit_host += 1; self.cs.host_restores += 1; self.cs.restore_ms += t0.elapsed().as_secs_f64() * 1e3;
+            if self.log { println!("prompt cache: restored {pos} tokens to slot {slot} from host RAM in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3); }
+            return Ok(pos);
+        }
+        m.reset_slot(h, slot)?;
+        let Some((pos, snap, from)) = dev else {
+            self.held.as_mut().unwrap()[slot].clear();
+            self.cs.miss += 1;
+            return Ok(0);
+        };
+        if from != slot {
+            // slot loses its old sequence before the copy (an error must not leave a wrong list)
+            self.held.as_mut().unwrap()[slot].clear();
+            for ((d, n), (s, _)) in m.kv_regions_slot(slot, pos).into_iter().zip(m.kv_regions_slot(from, pos)) { h.d2d_async(d, s, n)?; }
+        }
+        if let Some(i) = snap { self.snap_copy_slot(m, h, i, slot, false)?; }
+        h.sync()?;
+        self.held.as_mut().unwrap()[slot] = prompt[..pos].to_vec();
+        match snap.map(|i| self.snaps[i].kind) {
+            Some(k) if k != SnapKind::End => { self.cs.hit_anchor += 1; self.cs.anchor_tokens += pos as u64; }
+            _ => self.cs.hit_end += 1,
+        }
+        if self.log && from != slot { println!("prompt cache: slot {slot} got {pos} tokens from slot {from}"); }
+        Ok(pos)
     }
     pub(crate) fn cache_info<M: PromptKv>(&self, m: &M) -> Value {
         let c = &self.cs;

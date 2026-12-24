@@ -220,7 +220,7 @@ extern "C" __global__ void __launch_bounds__(128) dn_mattn_merge_pre_d128_gate(c
 
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_dec_d128_g16(const float * q, const _Float16 * kc, const _Float16 * vc, int kv_ctx,
         int win, const int * pos_p, float scale, float * op, float * ml) {
-    mattn_dec<0>(q, 0, kc, vc, kv_ctx, win, pos_p, scale, op, ml, 1); }
+    mattn_dec<0>(q, 0, kc, vc, kv_ctx, win, pos_p, scale, op, ml, nullptr, 1); }
 
 // the gated merge of the dn_mattn_dec splits (dn::attn_merge, the same code as dn_attn_merge_d128_gate of dense.hip)
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_merge_d128_gate(const float * op, const float * ml, const float * gate, float * out, int ns) {

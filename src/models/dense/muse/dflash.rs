@@ -14,8 +14,10 @@ use crate::core::hip::{DevBuf, Hip};
 use crate::core::rope::theta_scale;
 use anyhow::{bail, Context, Result};
 
-/// tokens of a draft pass (the pending token and the masks), as in the training
+/// tokens of a draft pass (blocks of a pending token and masks). One sequence: one block of 16, as in the training
 pub const BLOCK: usize = 16;
+/// tokens of the block of each sequence when n sequences share a draft pass (a multiple of 4: the kernel dn_mattn_blk)
+pub fn block_of(n: usize) -> usize { match n { 1 => 16, 2 => 8, _ => 4 } }
 const TOP_K: usize = 16;
 const NS: usize = 16;
 const D: usize = 128;
@@ -36,9 +38,10 @@ pub struct Drafter {
     /// f16 activations of a product [BLOCK][n_ff]
     h16: P,
     x: P, xn: P, xc: P, dynamic: P, qkv: P, att: P, op: P, ml: P, t: P, gu: P, logits: P, gate: P,
-    tok: Feed, dpos: Feed,
-    /// position of the first token of the next inject
-    pub ipos: Feed,
+    /// rows of a draft pass: token, position, sequence
+    tok: Feed, dpos: Feed, dslot: Feed,
+    /// rows of an inject: position, sequence
+    pub ipos: Feed, pub islot: Feed,
     top: DevBuf, hgate: DevBuf,
     /// selector tables (BF16, rows of `rank` values)
     pred: Vec<u8>, succ: Vec<u8>,
@@ -60,6 +63,10 @@ pub fn need_bytes(file: &str, ctx: usize, ub: usize, ring: bool) -> Result<usize
     Ok(w as usize + kv + ub * 5 * e * 2 + (64 << 20))
 }
 
+/// the sequences of t rows: a device list, or one sequence for all (and consecutive positions)
+#[derive(Clone, Copy)]
+enum Rows { Of(P), One(usize) }
+
 impl Drafter {
     pub fn load(m: &mut DenseModel, h: &Hip, file: &str) -> Result<Self> {
         let g = Gguf::open(file)?;
@@ -78,6 +85,7 @@ impl Drafter {
         let (ctx, nt) = (m.ctx, taps.len());
         // the drafter's cache has the ring size of the target's window layers (ctx slots without rings)
         let kv_ctx = m.kvc.iter().zip(&hp.layers).find(|(_, l)| l.window.is_some()).map(|x| *x.0).unwrap_or(ctx);
+        let np = m.np;
         let ub = m.pre.as_ref().map(|p| p.ub).unwrap_or(0);
         let ar = &mut m.arena;
         // tensors that follow each other in memory: one matrix
@@ -109,7 +117,7 @@ impl Drafter {
         let (fc, sel_hidden) = (mat(fc, "fc.weight")?, mat(sh, "selector_hidden.weight")?);
         if fc.k != nt * e || layers.iter().any(|l| l.attn_proj.q != QType::BF16 || l.ffn_proj.q != QType::BF16) || sel_hidden.q != QType::BF16 { bail!("{file}: unexpected shape of fc or type of a projection"); }
         for l in layers.iter_mut() {
-            let b = n_kv * kv_ctx * D * 2;
+            let b = np * n_kv * kv_ctx * D * 2;
             (l.kc, l.vc) = (ar.alloc(h, b, "draft_k_cache")?, ar.alloc(h, b, "draft_v_cache")?);
             h.memset_ptr(l.kc, 0, b)?; h.memset_ptr(l.vc, 0, b)?;
         }
@@ -120,7 +128,8 @@ impl Drafter {
         let (gu, logits, gate) = (f(2 * ff, "draft_gu")?, f(nv, "draft_logits")?, f(rank, "draft_gate")?);
         let h16 = ar.alloc(h, b * ff.max(e) * 2, "draft_h16")?;
         let feat16 = ar.alloc(h, (ub * nt * e * 2).max(4), "draft_feat16")?;
-        let (tok, dpos, ipos) = (Feed::new(h, ar, b, "draft_tok")?, Feed::new(h, ar, 1, "draft_pos")?, Feed::new(h, ar, 1, "draft_ipos")?);
+        let (tok, dpos, dslot) = (Feed::new(h, ar, b, "draft_tok")?, Feed::new(h, ar, b, "draft_pos")?, Feed::new(h, ar, b, "draft_slot")?);
+        let (ipos, islot) = (Feed::new(h, ar, b, "draft_ipos")?, Feed::new(h, ar, b, "draft_islot")?);
         h.sync()?;
         let table = |n: &str| -> Result<Vec<u8>> {
             let t = g.tensor(n)?;
@@ -132,7 +141,7 @@ impl Drafter {
         println!("drafter: {file}: {nl} layers, target layers {taps:?}, block {BLOCK}, KV cache of {kv_ctx} slots");
         Ok(Drafter { taps, fc, enc_norm, out_norm, sel_hidden, layers, n_head, n_kv, ff, eps: keyf(&g, "attention.layer_norm_rms_epsilon")?,
             ts: theta_scale(keyf(&g, "rope.freq_base")?, D), mask, win, rank, kv_ctx, feat, feat16, h16, x, xn, xc, dynamic, qkv, att, op, ml, t,
-            gu, logits, gate, tok, dpos, ipos, top: h.host_alloc(topk_bytes(nv, TOP_K, b))?, hgate: h.host_alloc(b * rank * 4)?, pred, succ })
+            gu, logits, gate, tok, dpos, dslot, ipos, islot, top: h.host_alloc(topk_bytes(nv, TOP_K, b))?, hgate: h.host_alloc(b * rank * 4)?, pred, succ })
     }
     /// the KV cache regions: (address, bytes of one KV head and token = 256)
     pub fn kv(&self) -> Vec<P> { self.layers.iter().flat_map(|l| [l.kc, l.vc]).collect() }
@@ -145,14 +154,15 @@ impl Drafter {
     pub fn tap_prefill(&self, h: &Hip, k: &SpecKernels, l: usize, x: P, t: usize) -> Result<()> {
         match self.taps.iter().position(|&i| i == l) { Some(i) => k.tap_h(h, x, self.feat16, self.fc.k / self.taps.len(), self.taps.len(), i, TAP_SCALE, t), None => Ok(()) }
     }
-    fn store(&self, h: &Hip, k: &SpecKernels, m: &DenseModel, l: &Layer, kv: P, stride: usize, pos: P, t: usize) -> Result<()> {
+    fn store(&self, h: &Hip, k: &SpecKernels, m: &DenseModel, l: &Layer, kv: P, stride: usize, pos: P, rows: Rows, t: usize) -> Result<()> {
         let mz = m.mz.as_ref().context("muse")?;
         let kd = self.n_kv * D;
+        let (o, slots) = match rows { Rows::Of(p) => (0, p), Rows::One(s) => (s * self.n_kv * self.kv_ctx * D * 2, std::ptr::null_mut()) };
         mz.k.rmsnorm_heads(h, kv, stride, 0, l.q_norm, l.k_norm, 0, self.n_kv, D, t, self.eps)?;
-        k.rope(h, &RopeArgs { q: std::ptr::null_mut(), q_stride: 0, k: kv, v: off(kv, kd * 4), kv_stride: stride, kc: l.kc, vc: l.vc, kv_ctx: self.kv_ctx, pos,
-            ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: 0, n_kv: self.n_kv, t })
+        k.rope(h, &RopeArgs { q: std::ptr::null_mut(), q_stride: 0, k: kv, v: off(kv, kd * 4), kv_stride: stride, kc: off(l.kc, o), vc: off(l.vc, o), kv_ctx: self.kv_ctx, pos,
+            ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: 0, n_kv: self.n_kv, t }, true, slots)
     }
-    /// the features of the last verify batch (t rows, first position in ipos) -> K and V of each layer
+    /// the features of the last verify batch (t rows, positions in ipos, sequences in islot) -> K and V of each layer
     pub fn record_inject(&self, m: &DenseModel, h: &Hip, t: usize) -> Result<()> {
         let s = m.sp()?;
         let e = m.hp.n_embd;
@@ -160,34 +170,35 @@ impl Drafter {
         m.k.rmsnorm_h(h, self.xn, self.enc_norm, self.h16, e, t, self.eps)?;
         for l in &self.layers {
             s.mm.run(h, &l.kv, self.h16, e, self.qkv, l.kv.rows, t)?;
-            self.store(h, &s.k, m, l, self.qkv, l.kv.rows, self.ipos.dev, t)?;
+            self.store(h, &s.k, m, l, self.qkv, l.kv.rows, self.ipos.dev, Rows::Of(self.islot.dev), t)?;
         }
         Ok(())
     }
-    /// the same for a prefill chunk (t rows of feat16, first position in the device int `pos`), with GEMMs and the prefill buffers
-    pub fn inject_prefill(&self, m: &DenseModel, h: &Hip, pr: &Pre, gm: &Gemm, k: &SpecKernels, pos: P, t: usize) -> Result<()> {
+    /// the same for a prefill chunk (t rows of feat16 of sequence `slot`, first position in the device int `pos`), with GEMMs and the prefill buffers
+    pub fn inject_prefill(&self, m: &DenseModel, h: &Hip, pr: &Pre, gm: &Gemm, k: &SpecKernels, pos: P, slot: usize, t: usize) -> Result<()> {
         let e = m.hp.n_embd;
         gm.gemm(h, self.fc.q, self.fc.w, self.fc.k, e, self.feat16, self.fc.k, pr.tb, e, t)?;
         m.k.rmsnorm_h(h, pr.tb, self.enc_norm, pr.xh, e, t, self.eps)?;
         for l in &self.layers {
             gm.gemm(h, l.kv.q, l.kv.w, e, l.kv.rows, pr.xh, e, pr.qkv, pr.qkvw, t)?;
-            self.store(h, k, m, l, pr.qkv, pr.qkvw, pos, t)?;
+            self.store(h, k, m, l, pr.qkv, pr.qkvw, pos, Rows::One(slot), t)?;
         }
         Ok(())
     }
 
-    /// the input of a draft pass
-    pub fn start(&self, h: &Hip, pending: i32, pos: usize) -> Result<()> {
-        let mut v = [self.mask; BLOCK];
-        v[0] = pending;
-        self.tok.put(h, &v)?;
-        self.dpos.put(h, &[pos as i32])
+    /// the input of a draft pass: per sequence (slot, pending token, its position), blocks of `b` tokens
+    pub fn start(&self, h: &Hip, reqs: &[(usize, i32, usize)], b: usize) -> Result<()> {
+        let row = |f: &dyn Fn(&(usize, i32, usize), usize) -> i32| -> Vec<i32> { reqs.iter().flat_map(|r| (0..b).map(move |i| (r, i))).map(|(r, i)| f(r, i)).collect() };
+        self.tok.put(h, &row(&|r, i| if i == 0 { r.1 } else { self.mask }))?;
+        self.dpos.put(h, &row(&|r, i| (r.2 + i) as i32))?;
+        self.dslot.put(h, &row(&|r, _| r.0 as i32))
     }
-    /// one draft pass: the candidates (host) and the selector gates of the block
-    pub fn record_draft(&self, m: &DenseModel, h: &Hip) -> Result<()> {
+    /// one draft pass over n blocks of b tokens: the candidates (host) and the selector gates of each row
+    pub fn record_draft(&self, m: &DenseModel, h: &Hip, n: usize, b: usize) -> Result<()> {
+        if n * b > BLOCK { bail!("draft pass of {n} blocks of {b} tokens"); }
         let (s, mz) = (m.sp()?, m.mz.as_ref().context("muse")?);
         let k = &s.k;
-        let (e, t, qd, kd) = (m.hp.n_embd, BLOCK, self.n_head * D, self.n_kv * D);
+        let (e, t, qd, kd) = (m.hp.n_embd, n * b, self.n_head * D, self.n_kv * D);
         let w = qd + 2 * kd;
         // the f16 activations of a product, then the product
         let mul = |a: &Mat, x: P, y: P, ldy: usize| -> Result<()> { k.to_f16(h, x, self.h16, a.k, t)?; s.mm.run(h, a, self.h16, a.k, y, ldy, t) };
@@ -196,49 +207,50 @@ impl Drafter {
         for l in &self.layers {
             mz.k.rmsnorm(h, self.x, l.attn_norm, self.xn, e, t, self.eps)?;
             fmat(&l.attn_proj, self.xn, self.dynamic)?;
-            k.conv(h, self.xn, self.dynamic, l.attn_base, self.xc, e, 0, t)?;
+            k.conv(h, self.xn, self.dynamic, l.attn_base, self.xc, e, 0, t, b)?;
             mul(&l.qkv, self.xc, self.qkv, w)?;
             mz.k.rmsnorm_heads(h, self.qkv, w, qd, l.q_norm, l.k_norm, self.n_head, self.n_kv, D, t, self.eps)?;
             k.rope(h, &RopeArgs { q: self.qkv, q_stride: w, k: off(self.qkv, qd * 4), v: off(self.qkv, (qd + kd) * 4), kv_stride: w, kc: l.kc, vc: l.vc,
-                kv_ctx: self.kv_ctx, pos: self.dpos.dev, ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: self.n_head, n_kv: self.n_kv, t })?;
-            k.attn(h, &AttnT { q: self.qkv, q_stride: w, kc: l.kc, vc: l.vc, kv_ctx: self.kv_ctx, win: self.win, pos: self.dpos.dev, scale: 1.0 / (D as f32).sqrt(),
-                op: self.op, ml: self.ml, ns: NS, n_kv: self.n_kv, gate: std::ptr::null_mut(), out: self.att, t }, true, false)?;
+                kv_ctx: self.kv_ctx, pos: self.dpos.dev, ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: self.n_head, n_kv: self.n_kv, t }, true, self.dslot.dev)?;
+            k.attn(h, &AttnT { q: self.qkv, q_stride: w, kc: l.kc, vc: l.vc, kv_ctx: self.kv_ctx, win: self.win, pos: self.dpos.dev, slot: self.dslot.dev, scale: 1.0 / (D as f32).sqrt(),
+                op: self.op, ml: self.ml, ns: NS, n_kv: self.n_kv, gate: std::ptr::null_mut(), out: self.att, t }, b, false)?;
             mul(&l.o, self.att, self.t, e)?;
-            k.conv(h, self.t, self.dynamic, l.attn_base, self.xc, e, 1, t)?;
+            k.conv(h, self.t, self.dynamic, l.attn_base, self.xc, e, 1, t, b)?;
             m.k.add(h, self.x, self.xc, self.x, t * e)?;
             mz.k.rmsnorm(h, self.x, l.ffn_norm, self.xn, e, t, self.eps)?;
             fmat(&l.ffn_proj, self.xn, self.dynamic)?;
-            k.conv(h, self.xn, self.dynamic, l.ffn_base, self.xc, e, 0, t)?;
+            k.conv(h, self.xn, self.dynamic, l.ffn_base, self.xc, e, 0, t, b)?;
             mul(&l.gu, self.xc, self.gu, 2 * self.ff)?;
             k.swiglu_h(h, self.gu, self.h16, self.ff, t)?;
             s.mm.run(h, &l.down, self.h16, self.ff, self.t, e, t)?;
-            k.conv(h, self.t, self.dynamic, l.ffn_base, self.xc, e, 1, t)?;
+            k.conv(h, self.t, self.dynamic, l.ffn_base, self.xc, e, 1, t, b)?;
             m.k.add(h, self.x, self.xc, self.x, t * e)?;
         }
         mz.k.rmsnorm(h, self.x, self.out_norm, self.xn, e, t, self.eps)?;
         fmat(&self.sel_hidden, self.xn, self.gate)?;
-        // the logits of the masks only (the row of the pending token has no draft); no scale and no cap, as in llama.cpp
-        k.to_f16(h, off(self.xn, e * 4), self.h16, e, t - 1)?;
-        s.mm.run(h, &m.w.lm_head, self.h16, e, self.logits, m.hp.n_vocab, t - 1)?;
-        k.topk(h, self.logits, self.top.ptr, m.hp.n_vocab, true, t - 1)
+        // no scale and no cap on the logits, as in llama.cpp (the row of a pending token has no draft)
+        mul(&m.w.lm_head, self.xn, self.logits, m.hp.n_vocab)?;
+        k.topk(h, self.logits, self.top.ptr, m.hp.n_vocab, true, t)
     }
-    /// wait for the draft pass and walk: the drafts and the softmax of each selected score over its 16 candidates
-    pub fn finish(&self, h: &Hip, pending: i32) -> Result<(Vec<i32>, Vec<f64>)> {
-        h.d2h_async(self.hgate.ptr, self.gate, BLOCK * self.rank * 4)?;
+    /// wait for the draft pass and walk over each block: the drafts and the softmax of each selected score over its 16 candidates
+    pub fn finish(&self, h: &Hip, reqs: &[(usize, i32, usize)], b: usize) -> Result<Vec<(Vec<i32>, Vec<f64>)>> {
+        h.d2h_async(self.hgate.ptr, self.gate, reqs.len() * b * self.rank * 4)?;
         h.stream_sync()?;
         let gates = unsafe { std::slice::from_raw_parts(self.hgate.ptr as *const f32, BLOCK * self.rank) };
         let nv = self.pred.len() / 2 / self.rank;
-        let (mut prev, mut ids, mut ps) = (pending, vec![], vec![]);
-        for i in 1..BLOCK {
-            let cand = topk_row(self.top.ptr, nv, TOP_K, i - 1);
-            let cond: Vec<f32> = bf16_row(&self.pred, prev, self.rank).zip(&gates[i * self.rank..]).map(|(a, b)| a * b).collect();
-            let score: Vec<f32> = cand.iter().map(|&(id, u)| u + bf16_row(&self.succ, id, self.rank).zip(&cond).map(|(a, b)| a * b).sum::<f32>()).collect();
-            let best = (0..score.len()).max_by(|&a, &b| score[a].total_cmp(&score[b])).context("drafter: no finite logit")?;
-            let z: f64 = score.iter().map(|&x| ((x - score[best]) as f64).exp()).sum();
-            prev = cand[best].0;
-            ids.push(prev);
-            ps.push(1.0 / z);
-        }
-        Ok((ids, ps))
+        reqs.iter().enumerate().map(|(q, r)| {
+            let (mut prev, mut ids, mut ps) = (r.1, vec![], vec![]);
+            for i in q * b + 1..(q + 1) * b {
+                let cand = topk_row(self.top.ptr, nv, TOP_K, i);
+                let cond: Vec<f32> = bf16_row(&self.pred, prev, self.rank).zip(&gates[i * self.rank..]).map(|(a, b)| a * b).collect();
+                let score: Vec<f32> = cand.iter().map(|&(id, u)| u + bf16_row(&self.succ, id, self.rank).zip(&cond).map(|(a, b)| a * b).sum::<f32>()).collect();
+                let best = (0..score.len()).max_by(|&a, &b| score[a].total_cmp(&score[b])).context("drafter: no finite logit")?;
+                let z: f64 = score.iter().map(|&x| ((x - score[best]) as f64).exp()).sum();
+                prev = cand[best].0;
+                ids.push(prev);
+                ps.push(1.0 / z);
+            }
+            Ok((ids, ps))
+        }).collect()
     }
 }

@@ -135,6 +135,32 @@ of the text.
 - Checks: `tools/muse/draft_server_check.py` (a server in the exact mode against a server without drafts; the fast mode against itself) and the Tier 1 test
   `gpu_dense_muse_spec_kernels`.
 
+## Requests at the Same Time
+
+- `xtx serve MODEL -np 3 -c 32768` runs 3 requests at the same time (maximum 4). Each slot has its own KV cache of `-c` tokens.
+- One verify batch has rows of all active requests (maximum 16 rows). With the drafter, one draft pass also has a block for each
+  request: 16 tokens for 1 request, 8 for each of 2, 4 for each of 3 or 4. The server gives the rows to the drafts with the
+  largest probability.
+- A finished request leaves its KV cache in the slot. When a conversation continues in another slot, the server copies the cache
+  on the device. When a slot gets another conversation, a long sequence goes to the host RAM cache first.
+- While a slot reads a prompt, the other slots wait for each chunk. The default chunk is 128 tokens (approximately 100 ms).
+  `--prefill-chunk N` changes it.
+- In the exact mode, the text of a request does not change with other requests. In the fast mode it can change at a near tie.
+- `/stats` shows a wrong number of drafts for rounds with 2 or more requests (the scheduler counts 2 for each request).
+
+Measured on 2026-12-23 (`-c 32768 -ub 1024 -np 3`, 5 different short prompts, 400 tokens for each answer; the total includes the
+prompts and the end, when fewer requests run):
+
+| Requests | No drafts, total (tok/s) | DFlash2 fast, total (tok/s) | DFlash2 fast, each request (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 1 | 50 | 83 | 91 |
+| 2 | 87 | 152 | 100 |
+| 3 | 128 | 168 | 67 |
+
+VRAM with 3 slots of 32768 tokens: 15350 MB without the drafter, 17622 MB with it (6 snapshots).
+Check: `tools/muse/parallel_server_check.py`. 19 of 19 texts (greedy, sampled, penalties, 4 conversations with long prompts)
+are equal to those of a server with one slot.
+
 ## Chat Format and Tool Calls
 
 - `src/models/dense/muse/chat.rs` renders the Muse chat format (fixtures: `tests/ref/muse/chat_cases.json`, 33 bodies).
@@ -504,8 +530,8 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
    window-aware skip of tiles) is the next large step; it also helps Llama (788 tok/s at 32k, 10).
 3. Tool calls and the recipient parser: done (see "Chat Format and Tool Calls"). A `response_format` with a JSON
    schema: done on 2026-12-23.
-4. Paged KV and more slots for the dense family. `xtx serve` runs one slot with contiguous KV. Multi-slot needs the
-   paged attention for D 128 / G 16 with the window, the `PromptKv` page view and the batch decode of `DenseModel`.
+4. More slots: done on 2026-12-23 with a fixed KV cache for each slot (see "Requests at the Same Time"). A paged KV pool, in which
+   two requests share a common prefix, is not done.
 5. The KV ring in the server: done on 2026-12-23 (see "KV Rings in the Server").
 6. The reuse of a shared system prompt: done with 5 (a snapshot at the end of the system prompt; without rings the server
    resumes at each position).

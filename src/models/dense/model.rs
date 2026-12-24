@@ -196,13 +196,17 @@ pub struct DenseModel {
     /// per layer: K and V cache and its slots (kv_ctx: ctx, or the ring of a window layer)
     pub(super) kv: Vec<(P, P)>,
     pub kvc: Vec<usize>,
+    /// sequences (server slots): the caches of one layer follow each other, [np][n_kv][slots][D]; the decode step uses the first
+    pub np: usize,
+    /// the sequence that a batched prefill writes
+    pub pslot: std::cell::Cell<usize>,
     /// Muse-Glimmer only: the device buffers and constants of its forward pass
     pub(in crate::models::dense) mz: Option<super::muse::forward::MuseRt>, // @model muse
     /// speculative decoding (verify batch, drafter): muse::spec::setup
     pub(in crate::models::dense) sp: Option<super::muse::spec::SpecRt>, // @model muse
     pub(in crate::models::dense) scale: f32, pub(in crate::models::dense) ts: f32,
-    /// the device sampler of the server (None outside `xtx serve`: the other commands use the argmax only)
-    pub smp: Option<crate::core::sampler::DevSampler>,
+    /// the device sampler of the server (one per sequence; empty outside `xtx serve`: the other commands use the argmax only)
+    pub smp: Vec<crate::core::sampler::DevSampler>,
     /// batched prefill (None: ub 0, prefill as decode steps only)
     pub pre: Option<Pre>, pub(in crate::models::dense) gm: Option<Gemm>,
 }
@@ -266,7 +270,9 @@ impl DenseModel {
     /// ub: tokens per chunk of the batched prefill (0: no batched prefill buffers)
     pub fn load(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize, ub: usize) -> Result<Self> { Self::load_ring(h, g, hp, ctx, ub, true) }
     /// `load`; ring false: the window layers get ctx slots as the global layers (the ring check of 11.10)
-    pub fn load_ring(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize, ub: usize, ring: bool) -> Result<Self> {
+    pub fn load_ring(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize, ub: usize, ring: bool) -> Result<Self> { Self::load_np(h, g, hp, ctx, ub, ring, 1) }
+    /// `load_ring` with KV caches for np sequences of ctx tokens
+    pub fn load_np(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize, ub: usize, ring: bool, np: usize) -> Result<Self> {
         Self::supported(g, hp)?;
         if ctx == 0 || ctx > hp.n_ctx_train { bail!("ctx {ctx}: 1 to {} (training context)", hp.n_ctx_train); }
         let p = plan(g, hp)?;
@@ -311,7 +317,7 @@ impl DenseModel {
         let mut kv = vec![];
         let mut kv_bytes = 0;
         for (l, &slots) in kvc.iter().enumerate() {
-            let kvb = nkv * slots * hp.head_dim * 2;
+            let kvb = np * nkv * slots * hp.head_dim * 2;
             let (kc, vc) = (ar.alloc(h, kvb, &format!("k_cache_{l}"))?, ar.alloc(h, kvb, &format!("v_cache_{l}"))?);
             h.memset_ptr(kc, 0, kvb)?; h.memset_ptr(vc, 0, kvb)?;
             kv.push((kc, vc));
@@ -358,14 +364,19 @@ impl DenseModel {
                  if rings > 0 { format!(", {rings} window layers with a ring of {} slots", kvc.iter().min().unwrap()) } else { String::new() }, ar.bytes() as f64 / 1048576.0);
         Ok(DenseModel {
             k: DnKernels::load(h)?, qk: QKernels::load(h)?, _sm: sm, argmax,
-            x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv, kvc,
+            x, xn, q, kx, vx, att, t, gt, up, act, logits, xq_e, xq_a, xq_f, op, ml, tok, pos, part, cnt, htok, kv, kvc, np, pslot: std::cell::Cell::new(0),
             mz, // @model muse
             sp: None, // @model muse
             scale: 1.0 / (hp.head_dim as f32).sqrt(), ts: theta_scale(hp.rope_base, hp.n_rot),
-            hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm, smp: None,
+            hp: hp.clone(), ctx, plan: p, arena: ar, w, pre, gm, smp: vec![],
         })
     }
 
+    /// the K and V cache of layer l for sequence `slot`
+    pub(in crate::models::dense) fn kv_at(&self, l: usize, slot: usize) -> (P, P) {
+        let o = slot * self.hp.layers[l].n_head_kv * self.kvc[l] * self.hp.head_dim * 2;
+        (off(self.kv[l].0, o), off(self.kv[l].1, o))
+    }
     pub(in crate::models::dense) fn mv(&self, h: &Hip, m: &Mat, xq: &Xq, y: P) -> Result<()> {
         let a = GemvArgs { w: m.w, k: m.k, nrows: m.rows, expert_stride: 0, ids: null(), nslots: 1, x_stride: 0 };
         self.qk.gemv_raw(h, m.q, QKernels::default_cfg(m.q, m.k), &a, xq.q.ptr, xq.d.ptr, y)

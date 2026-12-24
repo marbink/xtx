@@ -1,5 +1,5 @@
 //! The dense model behind `xtx serve` (stage 3, docs/REFACTOR_PLAN.md 10.3): the server traits of core::serve for
-//! `DenseModel` and the load sequence. Single slot (-np 1), contiguous KV (no pages): the prompt cache reuses a prefix
+//! `DenseModel` and the load sequence. One or more slots with contiguous KV each (no pages): the prompt cache reuses a prefix
 //! through device snapshots that hold only the position (the KV stays in place) and through the host-RAM copies of the
 //! KV ranges. Speculative decoding: muse/spec.rs, the core device sampler (`core::sampler::DevSampler`), the
 //! chat format of the architecture (models/dense/chat.rs FORMATS), stop on the end-of-generation ids of the vocabulary.
@@ -17,8 +17,9 @@ use crate::core::serve::cache::{PromptKv, HPAGE};
 use crate::core::serve::engine::{rss_anon_mb, Engine, ServeModel, ServeOpts, ServePrep};
 use crate::core::serve::http::*;
 use crate::core::serve::stats;
-use super::muse::spec::{self, MuseSpec}; // @model muse
-use crate::core::engine::SpecRound;
+use super::muse::spec::{self, MuseBatch, MuseBatchSpec, MuseSpec}; // @model muse
+use crate::core::engine::{BatchRound, BatchStep, SpecRound};
+use crate::core::kvpool::PAGE_TOKENS;
 use crate::core::tok::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -30,54 +31,55 @@ use std::sync::{Arc, Mutex, OnceLock};
 fn off(p: *mut c_void, b: usize) -> *mut c_void { unsafe { (p as *mut u8).add(b) as *mut c_void } }
 
 impl DenseModel {
-    fn smp(&self) -> Result<&crate::core::sampler::DevSampler> { self.smp.as_ref().context("the device sampler is not set up (xtx serve only)") }
+    fn smp(&self, slot: usize) -> Result<&crate::core::sampler::DevSampler> { self.smp.get(slot).context("the device sampler is not set up (xtx serve only)") }
 }
 
 /// Per-sequence state: the full KV rings of the window layers (they are valid at one position only); position-indexed: the KV
 /// of the first `pos` tokens of the layers with ctx slots (per layer, per KV head: K then V)
 impl SlotState for DenseModel {
     fn state_regions_slot(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        if slot != 0 { return vec![]; }
-        self.kv.iter().zip(&self.kvc).filter(|(_, &n)| n != self.ctx)
-            .flat_map(|(&(kc, vc), &n)| { let b = self.hp.layers[0].n_head_kv * n * self.hp.head_dim * 2; [(kc, b), (vc, b)] })
-            .chain(self.draft_kv(true, 0)) // @model muse
+        (0..self.kv.len()).map(|l| (self.kv_at(l, slot), self.kvc[l])).filter(|x| x.1 != self.ctx)
+            .flat_map(|((kc, vc), n)| { let b = self.hp.layers[0].n_head_kv * n * self.hp.head_dim * 2; [(kc, b), (vc, b)] })
+            .chain(self.draft_kv(slot, true, 0)) // @model muse
             .collect()
     }
     fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
-        if slot != 0 { return vec![]; }
         let (d, nkv) = (self.hp.head_dim, self.hp.layers[0].n_head_kv);
         let mut r = vec![];
-        for (&(kc, vc), &n) in self.kv.iter().zip(&self.kvc).filter(|(_, &n)| n == self.ctx) {
+        for ((kc, vc), n) in (0..self.kv.len()).map(|l| (self.kv_at(l, slot), self.kvc[l])).filter(|x| x.1 == self.ctx) {
             for c in [kc, vc] {
                 for kh in 0..nkv { r.push((off(c, kh * n * d * 2), pos.min(n) * d * 2)); }
             }
         }
-        r.extend(self.draft_kv(false, pos)); // @model muse
+        r.extend(self.draft_kv(slot, false, pos)); // @model muse
         r
     }
     fn reset_slot(&self, h: &Hip, slot: usize) -> Result<()> {
-        if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
+        // (the KV stays: the prompt cache can use it again)
         h.sync()?;
-        self.put_pos(h, 0)?;
-        self.put_token(h, 0)?;
-        if let Some(s) = &self.smp { s.reset(h)?; }
+        if slot == 0 {
+            self.put_pos(h, 0)?;
+            self.put_token(h, 0)?;
+        }
+        if let Some(s) = self.smp.get(slot) { s.reset(h)?; }
         h.sync()
     }
 }
 
-/// The prompt cache view: contiguous KV, no pages (every page method has its neutral value)
+/// The prompt cache view: contiguous KV per slot, no pages. For the scheduler of several slots, each slot always has the pages of
+/// its full context, so it never waits for memory (the other page methods have neutral values)
 impl PromptKv for DenseModel {
     fn paged(&self) -> bool { false }
     fn ctx(&self) -> usize { self.ctx }
-    fn total_pages(&self) -> usize { 0 }
+    fn total_pages(&self) -> usize { self.ctx.div_ceil(PAGE_TOKENS) }
     fn slot_page_counts(&self, _slot: usize) -> (usize, usize) { (0, 0) }
     fn slot_reclaimable_pages(&self, _slot: usize) -> usize { 0 }
-    fn reset_all(&self, h: &Hip) -> Result<()> { self.reset_slot(h, 0) }
+    fn reset_all(&self, h: &Hip) -> Result<()> { (0..self.np).try_for_each(|s| self.reset_slot(h, s)) }
     fn ensure_pages(&self, _h: &Hip, _slot: usize, up_to_tokens: usize) -> Result<()> {
         if up_to_tokens > self.ctx { bail!("{up_to_tokens} tokens > ctx {}", self.ctx); }
         Ok(())
     }
-    fn available_pages(&self) -> usize { 0 }
+    fn available_pages(&self) -> usize { self.np * self.ctx.div_ceil(PAGE_TOKENS) + 16 }
     fn paged_stats(&self) -> Option<crate::core::kvpool::KvPoolStats> { None }
     fn slot_pages_snapshot(&self, _slot: usize) -> Vec<u32> { vec![] }
     fn has_prefix(&self, _tokens: &[i32]) -> bool { false }
@@ -91,26 +93,23 @@ impl PromptKv for DenseModel {
 /// Sampled serving on the device: the core sampler on the decode logits row
 impl DeviceSampling for DenseModel {
     fn set_sampling_slot(&self, h: &Hip, slot: usize, s: &crate::core::shared::spec::Sampling) -> Result<bool> {
-        if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
-        let on = self.smp()?.set(h, s)?;
-        self.set_samp(on); // @model muse
+        let on = self.smp(slot)?.set(h, s)?;
+        self.set_samp(slot, on); // @model muse
         Ok(on)
     }
     fn masked_sample_slot(&self, h: &Hip, slot: usize, row: Option<usize>, bits: &[u32], pos: usize) -> Result<i32> {
-        if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
         let logits = match row { None => self.logits, Some(r) => self.verify_row(r)? }; // @model muse
-        self.smp()?.masked(h, logits, bits, pos)
+        self.smp(slot)?.masked(h, logits, bits, pos)
     }
     fn set_hist_slot(&self, h: &Hip, slot: usize, toks: &[i32]) -> Result<()> {
-        if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
-        self.smp()?.set_hist(h, toks)
+        self.smp(slot)?.set_hist(h, toks)
     }
     fn sample_first_slot(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<i32> {
-        if slot != 0 { bail!("dense model: slot {slot} (single slot)"); }
-        self.smp()?.sample_first(h, self.logits, self.pos, self.tok, self.htok.ptr, prompt)
+        if slot != 0 { bail!("dense model: the decode graph is for slot 0 (slot {slot})"); }
+        self.smp(0)?.sample_first(h, self.logits, self.pos, self.tok, self.htok.ptr, prompt)
     }
-    fn sample_pre(&self, h: &Hip) -> Result<()> { self.smp()?.pre(h, self.tok) }
-    fn sample_tok(&self, h: &Hip) -> Result<()> { self.smp()?.sample(h, self.logits, self.pos, self.tok, self.htok.ptr) }
+    fn sample_pre(&self, h: &Hip) -> Result<()> { self.smp(0)?.pre(h, self.tok) }
+    fn sample_tok(&self, h: &Hip) -> Result<()> { self.smp(0)?.sample(h, self.logits, self.pos, self.tok, self.htok.ptr) }
 }
 
 /// The chat side: the chat format of the architecture (models/dense/chat.rs FORMATS), the grammar vocabulary, the token
@@ -160,8 +159,11 @@ impl ServeModel for DenseModel {
         Ok(i32::from_le_bytes(v))
     }
     fn ingest_last_tok(&self, h: &Hip, _tok: i32, pos: usize) -> Result<()> { self.ingest_last(h, pos) }
-    fn prefill_slot(&self, _h: &Hip, _slot: usize, _pos0: usize, _hist: &[i32], _toks: &[i32], _want_last: bool) -> Result<()> {
-        bail!("dense model: single slot only (-np 1)")
+    fn prefill_slot(&self, h: &Hip, slot: usize, pos0: usize, _hist: &[i32], toks: &[i32], _want_last: bool) -> Result<()> {
+        self.pslot.set(slot);
+        let r = self.prefill_at(h, pos0, toks, toks.len(), |_, _| Ok(()));
+        self.pslot.set(0);
+        r.map(|_| ())
     }
     fn batch_mtp_nd() -> Option<usize> { None }
 }
@@ -172,15 +174,15 @@ fn window_kv(hp: &super::hparams::Hp, ctx: usize, ub: usize, ring: bool) -> usiz
 }
 /// the server uses KV rings when the rings and their `nsnap` snapshots need less memory than ctx slots per window layer (and
 /// there is a snapshot: without one, no prompt could resume)
-pub fn ring_pays(hp: &super::hparams::Hp, ctx: usize, ub: usize, nsnap: usize) -> bool {
-    nsnap > 0 && window_kv(hp, ctx, ub, true) * (1 + nsnap) < window_kv(hp, ctx, ub, false)
+pub fn ring_pays(hp: &super::hparams::Hp, ctx: usize, ub: usize, np: usize, nsnap: usize) -> bool {
+    nsnap > 0 && window_kv(hp, ctx, ub, true) * (np + nsnap) < np * window_kv(hp, ctx, ub, false)
 }
 
 fn no_flags() -> Vec<(&'static str, String, &'static str)> { vec![] }
 
 /// `xtx serve` of the registry entry (core::engine::ModelEntry::serve)
 pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
-    if c.np != 1 || c.kv_pool != c.ctx { bail!("dense model: -np {} / --kv-pool {}: single slot only (-np 1, the whole context)", c.np, c.kv_pool); }
+    let np = c.np;
     super::model::kv_check(a)?;
     let path = c.path.as_str();
     let g = crate::core::gguf::Gguf::open(path)?;
@@ -193,7 +195,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
     let ctx = c.ctx.min(hp.n_ctx_train.max(1));
-    let sh = Arc::new(Shared { tk: OnceLock::new(), chat: OnceLock::new(), model_name: name, ctx, np: 1, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
+    let sh = Arc::new(Shared { tk: OnceLock::new(), chat: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), active_slots: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, slots_info: Mutex::new(json!([])),
         dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new(), flags: no_flags });
     let _ = sh.tk.set(Tokenizer::from_gguf(&g)?);
@@ -210,16 +212,20 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     // default 1024: the fastest prefill of the dense models at 4k and 32k, and smaller KV rings than 2048
     let ub = if argv(a, &["-ub", "--ubatch-size", "--ub"]).is_some() { c.ub.clamp(64, 2048) } else { 1024 };
     let chat = super::chat::format_of(&hp.arch)?;
-    let ring = std::env::var("XTX_DENSE_KV_RING").as_deref() != Ok("off") && ring_pays(&hp, ctx, ub, c.nsnap);
+    if np > 1 && hp.muse_hp().is_none() { bail!("dense model: -np {np}: this architecture has one slot only (-np 1)"); } // @model muse
+    // several slots share the snapshots
+    let want_snap = if argv(a, &["--snapshots"]).is_some() { c.nsnap } else { c.nsnap.max(2 * np) };
+    let ring = std::env::var("XTX_DENSE_KV_RING").as_deref() != Ok("off") && ring_pays(&hp, ctx, ub, np, want_snap);
     // the need is checked before the load
     let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, ring)
-        + if ring { c.nsnap * window_kv(&hp, ctx, ub, true) } else { 0 };
+        + (np - 1) * hp.layers.iter().map(|l| 4 * l.n_head_kv * hp.head_dim * super::model::kv_slots(l.window, ctx, ub, ring)).sum::<usize>()
+        + if ring { want_snap * window_kv(&hp, ctx, ub, true) } else { 0 };
     let need = need + match &draft { Some(f) => super::muse::dflash::need_bytes(f, ctx, ub, ring)?, None => 0 }; // @model muse
     if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
-    let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, ring)?;
-    m.smp = Some(crate::core::sampler::DevSampler::new(&h, hp.n_vocab, ctx)?);
+    let mut m = DenseModel::load_np(&h, &g, &hp, ctx, ub, ring, np)?;
+    m.smp = (0..np).map(|_| crate::core::sampler::DevSampler::new(&h, hp.n_vocab, ctx)).collect::<Result<_>>()?;
     let graphs = !crate::flag(a, "--no-graph");
-    if use_spec { spec::setup(&mut m, &h, draft.as_deref())?; } // @model muse
+    if use_spec || np > 1 { spec::setup(&mut m, &h, draft.as_deref(), use_spec, graphs)?; } // @model muse
     let mut dec = crate::core::engine::Decoder::new(&m, &h, graphs)?;
     let ndg = dec.warmup(&m, &h)?;
     println!("decode: pre-captured {ndg} hipGraph(s)");
@@ -228,19 +234,28 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
         println!("speculative decoding: up to {} drafts, {} graph(s) captured", nd.min(spec::BMAX - 1), s.warmup(&m, &h)?);
         Some(s)
     } else { None };
+    // several slots: the drivers of the batches
+    let batch = if np > 1 {
+        let mut b = MuseBatch::new(&m, &h, graphs)?;
+        let mut n = b.warmup(&m, &h)?;
+        let bs = if use_spec { let mut s = MuseBatchSpec::new(&m, &h, graphs)?; n += s.warmup(&m, &h, None)?; Some(s) } else { None };
+        println!("{np} slots of {ctx} tokens: {n} more graph(s) captured");
+        Some((b, bs))
+    } else { None };
     let plan_mb = m.arena.bytes() >> 20;
     // with rings a prompt resumes only at a snapshot: also take one at the end of the first message (the system prompt)
     let head = if ring { (chat.msg_start)(&tk) } else { None };
-    let (pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, c.nsnap, c.cache_ram, c.ac, head, c.log,
+    let (mut pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, want_snap, c.cache_ram, c.ac, head, c.log,
         if ring { "KV rings of the window layers" } else { "position only" }, "KV")?;
     if ring && nsnap == 0 { bail!("no room for a snapshot of the KV rings in --budget-mb {}", c.budget); }
+    if np > 1 { pc.held = Some(vec![vec![]; np]); }
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB", used_load >> 20, (used_load - (total - free0)) >> 20);
     if c.vram_limit > 0 && (used_load >> 20) > c.vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {}", used_load >> 20, c.vram_limit); }
     let eog = tk.eog_ids();
     let gv = GVocab::new(tk.pieces(), &eog);
     *sh.info.lock().unwrap() = json!({"model": super::FAMILY, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
-        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": if use_spec { nd } else { 0 }, "draft": draft, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "snapshots": nsnap,
+        "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": if use_spec { nd } else { 0 }, "draft": draft, "ctx": ctx, "np": np, "kv_pool": np * ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
         "kv": "K f16 V f16", "kv_ring": ring,
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
@@ -250,10 +265,15 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
-    *sh.stats.cfg.lock().unwrap() = json!({"arch": hp.arch, "ctx": ctx, "np": 1, "kv_pool": ctx, "ub": ub, "mtp": 0, "kv": "K f16 V f16",
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": hp.arch, "ctx": ctx, "np": np, "kv_pool": np * ctx, "ub": ub, "mtp": if use_spec { nd } else { 0 }, "kv": "K f16 V f16",
         "cache_ram_mb": c.cache_ram, "snapshots": nsnap, "anchors": e.pc.ac.on, "host_page_mb": HPAGE >> 20});
     sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);
-    println!("xtx serve ({}): ready (ctx {ctx}, np 1, ub {ub}, prompt cache: {nsnap} device snapshots)", <DenseModel as ServeModel>::NAME);
+    println!("xtx serve ({}): ready (ctx {ctx}, np {np}, ub {ub}, prompt cache: {nsnap} device snapshots)", <DenseModel as ServeModel>::NAME);
+    if let Some((b, bs)) = batch {
+        // the prefill of one slot stops the others for a chunk: 128 tokens take about 100 ms
+        let chunk = if argv(a, &["--prefill-chunk"]).is_some() { c.prefill_chunk } else { 128 };
+        return e.run_multi(&jrx, np, chunk, b, bs);
+    }
     e.run_single(&jrx)
 }

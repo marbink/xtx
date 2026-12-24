@@ -21,14 +21,15 @@ static __device__ __forceinline__ uint32_t mx16(uint32_t v) {   // the value of 
 }
 static __device__ __forceinline__ float mx16f(float v) { return __uint_as_float(mx16(__float_as_uint(v))); }
 
-// V 0: decode, one token. V 1: verify, token blockIdx.z of the batch (position pos + z, q row z at z * q_stride, partials of
-// token z after those of token z - 1): each token is computed as in V 0. V 2: a block of T tokens without a causal limit
-// (the DFlash drafter): 4 query heads per KV head, so the 16 columns are the heads of 4 tokens (blockIdx.z * 4 ..); all
-// tokens see the keys up to pos + T - 1, and token t sees no key before its own window.
+// V 0: decode, one token. V 1: verify, row blockIdx.z of a batch (q row z at z * q_stride, partials of row z after those of
+// row z - 1): the token at position pos_p[z] of sequence slot_p[z], computed as in V 0. V 2: blocks of B tokens (B % 4 == 0)
+// without a causal limit (the DFlash drafter), one block per sequence: 4 query heads per KV head, so the 16 columns are the
+// heads of 4 tokens (blockIdx.z * 4 ..); the tokens of a block see the keys up to the last position of the block, and no key
+// before their own window. The caches of the sequences follow each other: [slot][n_kv][kv_ctx][D].
 template <int V>
 static __device__ __forceinline__ void mattn_dec(const float * __restrict__ q, int q_stride, const _Float16 * __restrict__ kc,
         const _Float16 * __restrict__ vc, int kv_ctx, int win, const int * __restrict__ pos_p, float scale, float * __restrict__ op,
-        float * __restrict__ ml, int T) {
+        float * __restrict__ ml, const int * __restrict__ slot_p, int B) {
     constexpr int D = 128, G = 16, NW = 4, KT = 16, CH = NW * KT, OS = D + 1;
     __shared__ uint32_t vt[NW][D][KT / 2];          // V^T tile of each wave: [d][key pair] (16 KB)
     __shared__ float os[NW][G][OS];                 // O of each wave (33 KB)
@@ -36,8 +37,8 @@ static __device__ __forceinline__ void mattn_dec(const float * __restrict__ q, i
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, col = lane & 15, hi = lane >> 4;
     const int h = blockIdx.x, s = blockIdx.y, NS = gridDim.y;
     const int z = V ? blockIdx.z : 0, t0 = V == 2 ? z * 4 : z, tc = V == 2 ? col >> 2 : 0;
-    const int pos = V == 0 ? pos_p[0] : V == 1 ? pos_p[0] + z : pos_p[0] + T - 1;      // the last visible key
-    const int posq = V == 2 ? pos_p[0] + t0 : pos;                                     // position of the first query token
+    const int pos = V == 2 ? pos_p[t0 / B * B] + B - 1 : pos_p[t0];      // the last visible key
+    const int posq = V == 2 ? pos_p[t0] : pos;                                     // position of the first query token
     int p0 = win > 0 ? posq - win + 1 : 0;
     if (p0 < 0) p0 = 0;
     if (pos - p0 + 1 > kv_ctx) p0 = pos - kv_ctx + 1;   // never read a slot twice (as dn::attn_dec)
@@ -49,7 +50,7 @@ static __device__ __forceinline__ void mattn_dec(const float * __restrict__ q, i
     h16x16 qf[D / 16];
     {
         const float4 * qh = (const float4 *)(q + (V == 0 ? (size_t)(h * G + col) * D :
-            V == 1 ? (size_t) z * q_stride + (size_t)(h * G + col) * D : (size_t) min(t0 + tc, T - 1) * q_stride + (size_t)(h * 4 + (col & 3)) * D));
+            V == 1 ? (size_t) z * q_stride + (size_t)(h * G + col) * D : (size_t)(t0 + tc) * q_stride + (size_t)(h * 4 + (col & 3)) * D));
 #pragma unroll
         for (int c = 0; c < D / 16; ++c)
 #pragma unroll
@@ -63,8 +64,9 @@ static __device__ __forceinline__ void mattn_dec(const float * __restrict__ q, i
     f32x8 o[D / 16];
 #pragma unroll
     for (int c = 0; c < D / 16; ++c) o[c] = f32x8{};
-    const _Float16 * kh = kc + (size_t)h * kv_ctx * D;
-    const _Float16 * vh = vc + (size_t)h * kv_ctx * D;
+    const size_t kvh = (V ? (size_t) slot_p[t0] * gridDim.x : 0) + h;
+    const _Float16 * kh = kc + kvh * kv_ctx * D;
+    const _Float16 * vh = vc + kvh * kv_ctx * D;
     for (int jt = j0 + w * KT; jt < j1; jt += CH) {
         // V tile -> LDS, transposed: item = (key pair kp, dims 8 db .. 8 db + 7); a key after j1 gives zeros (an unused slot
         // may hold any bits, and 0 * NaN is NaN)
