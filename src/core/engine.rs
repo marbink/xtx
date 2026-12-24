@@ -138,8 +138,8 @@ pub trait SpecRound<M: ?Sized>: Sized {
 pub struct SlotReq<'a> { pub slot: usize, pub tok: i32, pub pos: usize, pub seq: &'a [i32], pub sampled: bool }
 /// One active sequence's speculative round of a multi-slot round.
 pub struct SpecReq<'a> { pub slot: usize, pub pending: i32, pub pos: usize, pub hist: &'a [i32], pub sampled: bool }
-/// Per-slot result of a multi-slot round: emitted tokens, next pending token, accepted drafts, first verify row.
-pub struct SpecOut { pub emitted: Vec<i32>, pub next: i32, pub nacc: usize, pub tok_off: usize }
+/// Per-slot result of a multi-slot round: emitted tokens, next pending token, drafts verified and accepted, first verify row.
+pub struct SpecOut { pub emitted: Vec<i32>, pub next: i32, pub nd: usize, pub nacc: usize, pub tok_off: usize }
 
 /// The multi-slot (continuous batching) step driver of a model `M`. (A trait `BatchDecode` that names a model's driver
 /// types, as in the plan's sketch, comes with its first generic user, the server engine of phase P4: an unused trait

@@ -1256,8 +1256,8 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                                     let mut pending_fixup: Option<(usize, usize)> = None;
                                     let fin = {
                                         let sl = slots[s].as_mut().unwrap();
-                                        sl.rec.sp.round(false, nd_batch, n);
-                                        sl.draft_n += nd_batch as u64;
+                                        sl.rec.sp.round(false, out.nd, n);
+                                        sl.draft_n += out.nd as u64;
                                         sl.draft_acc += n as u64;
                                         let mut done_gram = false;
                                         if let Some(g) = sl.resp.grammar.as_mut() {

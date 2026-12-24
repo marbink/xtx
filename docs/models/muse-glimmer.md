@@ -146,7 +146,6 @@ of the text.
 - While a slot reads a prompt, the other slots wait for each chunk. The default chunk is 128 tokens (approximately 100 ms).
   `--prefill-chunk N` changes it.
 - In the exact mode, the text of a request does not change with other requests. In the fast mode it can change at a near tie.
-- `/stats` shows a wrong number of drafts for rounds with 2 or more requests (the scheduler counts 2 for each request).
 
 Measured on 2026-12-23 (`-c 32768 -ub 1024 -np 3`, 5 different short prompts, 400 tokens for each answer; the total includes the
 prompts and the end, when fewer requests run):

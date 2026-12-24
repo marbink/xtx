@@ -1060,6 +1060,7 @@ impl<'g> BatchRound<Q4<'g>> for BatchSpec {
             outs.push(BatchSpecOut {
                 emitted: vt[off..=off + n].to_vec(),
                 next: nexts[s],
+                nd,
                 nacc: n,
                 tok_off: off,
             });

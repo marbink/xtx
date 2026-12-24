@@ -559,7 +559,7 @@ impl BatchRound<DenseModel> for MuseBatchSpec {
     fn round(&mut self, m: &DenseModel, h: &Hip, reqs: &[SpecReq], _nd: usize, _dh: Option<&()>) -> Result<Vec<SpecOut>> {
         for r in reqs { if std::mem::take(&mut self.fresh[r.slot]) { self.d.begin(r.slot); } }
         let q: Vec<Req> = reqs.iter().map(|r| Req { slot: r.slot, pending: r.pending, hist: r.hist }).collect();
-        Ok(self.d.round(m, h, &q, None)?.into_iter().map(|r| SpecOut { nacc: r.row.len() - 1, emitted: r.row, next: r.next, tok_off: r.row0 }).collect())
+        Ok(self.d.round(m, h, &q, None)?.into_iter().map(|r| SpecOut { nd: r.nd, nacc: r.row.len() - 1, emitted: r.row, next: r.next, tok_off: r.row0 }).collect())
     }
     /// (as SpecDecode::spec_fixup: the scheduler gives the history to each round)
     fn fixup_slot(&mut self, m: &DenseModel, _h: &Hip, slot: usize, n_acc: usize, k_keep: usize, _sampled: bool) -> Result<()> {
