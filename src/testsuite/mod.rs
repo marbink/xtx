@@ -23,8 +23,7 @@ mod gguf_t;
 mod quant_t;
 pub mod tok_t;
 mod chat_t;
-mod dense;
-mod llama32; // @model llama32
+mod dense; // @model muse
 mod muse; // @model muse
 mod rope_t;
 mod ngram_t;

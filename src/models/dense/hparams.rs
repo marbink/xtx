@@ -9,7 +9,6 @@ use anyhow::{bail, Context, Result};
 
 /// the GGUF architectures of the dense family (one line per model)
 pub const ARCHS: &[&str] = &[
-    "llama", // @model llama32
     "muse-glimmer", // @model muse
 ];
 

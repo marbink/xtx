@@ -390,6 +390,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 
 | Variable | Default | Effect |
 | --- | --- | --- |
+| `XTX_TEST_MAX_NEW` | not set | Test hook: at most this number of generated tokens for each request |
 | `XTX_Q4_HC_F16` | `1` | Use FP16 for the prefill residual stream `R` (`0` = FP32) |
 | `XTX_Q4_MOE_PERSIST` | `1` | Use 2-bucket (`128/64`) persistent work-stealing MoE WMMA (`0` = grid tiles) |
 | `XTX_Q4_MOE_LPT` | `1` | Sort persistent MoE tiles by descending size (`0` = expert order) |

@@ -5,28 +5,40 @@ arch     muse-glimmer
 names    (?i)muse|glimmer
 lint     strict
 # files and directories of the model
-path     src/models/dense/muse/
-path     kernels/models/dense/muse/
+# Muse-Glimmer is the only model of the dense family, so the shared dense engine goes with it. When a second dense model
+# comes, list only the muse/ directories here again (the lines "@model muse" in the shared files are kept for this)
+path     src/models/dense/
+path     kernels/models/dense/
+path     src/testsuite/dense/
 path     src/testsuite/muse/
 path     tests/ref/muse/
 path     tools/ref/muse/
 path     tools/muse/
 path     tools/profiles/muse.sh
+path     tools/dense_gen_lib.py
+path     tools/dense_serve_smoke.py
+path     tools/prof_dense.py
+# core files that only the dense family uses now
+path     src/core/gemm.rs
+path     src/core/rope.rs
+path     src/core/sampler.rs
+path     src/core/spec/nospec.rs
+path     src/testsuite/rope_t.rs
+path     src/testsuite/gemm_t.rs
+lines    src/core/mod.rs ^pub mod (gemm|rope|sampler);
+lines    src/core/spec/mod.rs ^pub mod nospec;
+lines    src/testsuite/mod.rs ^mod (rope_t|gemm_t);
 # lines of shared files: "@model muse" at the line end, or a block "@model muse begin" ... "@model muse end"
 marker   muse
 # the model file (docs; its links in shared docs end with "<!-- @model muse -->")
 path     docs/models/muse-glimmer.md
 docfile  docs/models/muse-glimmer.md
 # the code object of the Muse kernels in kernels/build.list
-lines    kernels/build.list ^dense_muse(_spec|_mm)?\|
+lines    kernels/build.list ^dense[a-z_]*\|
 # the registry entry
 registry src/models/mod.rs &dense::muse::ENTRY
 # documentation to update by hand
 doc      README.md: the table rows (marked) and the link line (marked; removed by strip); AGENTS.md: the model list in the
-doc      introduction, the src/models/dense row, the --profile muse gate; docs/TESTING.md: the Llama / Muse mentions of the
-doc      tool profiles section; llama32 and generic text that names the model (tools/model_manifest.py scan muse, INFO)
+doc      introduction, the src/models/dense row, the --profile muse gate; docs/TESTING.md: the tool profiles section; generic text that names the model (tools/model_manifest.py scan muse, INFO)
 # shared parts that the model uses and that stay (other dense models can use them)
-shared   src/models/dense/{hparams,weights,model,kernels,chat,cmd,serve}.rs: the dense engine (window layers, KV ring, batched prefill)
-shared   kernels/models/dense/common/dense.hip: the window and the sigmoid gate of the attention (dn_attn_merge_d128_gate, dn_attn_merge_pre_d128_gate)
 shared   src/core/tok/tokenizer.rs: the GPT4O pre-tokenizer (GGUF pre "inkling2")
-shared   tools/dense_gen_lib.py, tools/prof_dense.py, tools/dense_serve_smoke.py

@@ -10,7 +10,6 @@ pub mod cmd;
 pub mod gemv_sweep;
 pub mod hparams;
 pub mod kernels;
-pub mod llama; // @model llama32
 pub mod model;
 pub mod muse; // @model muse
 pub mod serve;

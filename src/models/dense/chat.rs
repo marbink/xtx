@@ -22,7 +22,6 @@ pub struct DenseChat {
 
 /// the chat formats of the dense models (one line per model)
 pub static FORMATS: &[&DenseChat] = &[
-    &super::llama::chat::CHAT, // @model llama32
     &super::muse::chat::CHAT, // @model muse
 ];
 

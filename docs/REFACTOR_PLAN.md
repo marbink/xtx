@@ -1011,6 +1011,9 @@ D1 coarse traits; D2 modules plus a grep lint (workspace optional at the end of 
 
 ## 10. P6 design: a dense model behind the model interface
 
+Note (2026-12-24): the Llama 3 control model was removed after the Muse-Glimmer work. The last commit with it has the tag
+`llama32-last`. This section stays as the history of the dense family.
+
 Status (branch `p6-dense`, 2026-12-21): stage 1 (no GPU) done: references, core additions C1 to C3, `models/dense`
 (hyper-parameters, tensor map, weight plan, chat format, `dense-check`, `dense-chat`). Stage 2 (2026-12-21): steps 2.1 to 2.4 and 2.6 done
 and checked on the GPU. Tier 1 of the dense kernels passes (worst values in docs/TESTING.md). The eager forward of

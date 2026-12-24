@@ -210,9 +210,14 @@ are equal to those of a server with one slot.
 
 ### Tool Profile
 
-The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS) has the same runs as `llama32`, with these differences: vocabulary
-202048, about 16 GiB of free VRAM, token ids `out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed
-date `2024-07-26`, the references in `tools/ref/muse/` and the local KL references in `out/kl_ref_muse/`.
+The profile `muse` (Muse-Glimmer-1.5-30B UD-IQ3_XXS, `tools/profiles/muse.sh`): vocabulary 202048, about 16 GiB of free VRAM, token ids
+`out/muse/ids128k.txt` (BOS 200000), the Muse chat format with the fixed date `2024-07-26`, the references in `tools/ref/muse/` and
+the local KL references in `out/kl_ref_muse/`. The runs:
+
+- `ident_gate.sh`: 21 prompts, 128 greedy tokens, batched prefill (ub 512); graph replay and eager launches must give the same text.
+- `trace_gate.sh`: `dense-decode` (decode-bench, 4096-token prompt, 32 steps) and `dense-gen` (generate, 96 tokens). No server runs.
+- `kl_gate.sh`: `dense-forward` at depths 4096 and 32768. `perf_gate.sh`: decode-bench at the same depths, 4 runs, 128 tokens.
+
 The reference values: identity hash `c24a978c`; KL of the decode-step prefill against the batched
 prefill at 4096 is 0.00167 (top-1 100 %); prefill warm 1318 tok/s at 4096 and 1030 tok/s at 32768, decode 50.4 and
 49.2 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
@@ -232,6 +237,10 @@ baseline (3 rounds).
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `XTX_MUSE_MODEL` | the `UD-IQ3_XXS` file under `/models` (`tools/profiles/muse.sh`) | the model file of the profile `muse` and of the model-gated Tier 0 tests (`src/testsuite/muse/`); a test skips when the file is not there |
+| `XTX_CHAT_DATE` | today | the date in the system message (a fixed date for tests) |
+| `XTX_DENSE_KV_RING` | on | `off`: `ctx` KV slots for all layers in the server |
+| `XTX_DENSE_LOOKUP` | on | `off`: no drafts from the text |
+| `XTX_DENSE_VERIFY` | fast | `exact`: only verify batches that are bit-exact equal to the decode steps (up to 8 tokens) |
 
 ## Design and Results (section 11 of the refactor plan)
 

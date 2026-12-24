@@ -66,8 +66,7 @@ A GPU page fault can stop the computer. Obey these rules:
 
 Command: `tools/test_all.sh --tier0` (or `cargo test --release --offline` in the container).
 Add `--model` to also run the tests that read the real GGUF files. These tests do not use the GPU. They read the Qwen4 file
-(`XTX_Q4_MODEL`) and the file of the dense validation model (`XTX_DENSE_MODEL`, default: the Llama-3.2-1B-Instruct `Q8_0`
-file of the bartowski repository under `/models`). A test skips with a note when its file is not there.
+(`XTX_Q4_MODEL`) and the file of each other model (its variable is in its model file). A test skips with a note when its file is not there.
 Time: 15 s to build, less than 1 s to run (6 s with `--model`).
 
 The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the source files.
@@ -77,10 +76,9 @@ The tests are in `src/testsuite/` and in the `#[cfg(test)]` modules of the sourc
 | GGUF read, all value types, alignment, bad files, split files, PLE shard | `gguf_t.rs` | files written by the test |
 | Dequantization reference for 14 quant types (Q5_K since C10) | `quant_t.rs`, `qref.rs` | gguf-py output in `tests/ref/quant_fixtures.json` |
 | Tokenizer (synthetic vocabulary, real vocabulary) | `tok_t.rs` | llama.cpp token ids in `tests/ref/tokenizer_cases.json` |
-| Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS (`tok_t.rs`); real Llama 3.2 vocabulary (59 texts, end-of-generation ids) | `llama32/mod.rs` | llama.cpp token ids in `tests/ref/llama32/tokenizer_cases.json` |
-| Dense model: hyperparameters, tensor map, weight plan (synthetic files); Llama 3.2 1B description and layout hash; the engine layout (the weight addresses of the forward pass, made with fake addresses) is equal to the plan | `llama32/mod.rs`, `dense/mod.rs` | `tests/ref/llama32/model.json` |
-| Llama 3 chat template (20 requests, 1 error), prompt and prefill token ids | `llama32/chat_t.rs` | llama.cpp output in `tests/ref/llama32/chat_cases.json` |
-| RoPE llama3 frequency factors | `rope_t.rs`, `llama32/mod.rs` | the `rope_freqs.weight` tensor of Llama 3.2 1B |
+| Tokenizer, `llama3` pre-tokenizer (`llama-bpe`): splitter rules, BOS | `tok_t.rs` | rules of llama.cpp |
+| Dense engine: KV slots, KV format | `dense/mod.rs` | formulas |
+| RoPE llama3 frequency factors | `rope_t.rs` | the formula of llama.cpp |
 | KV cache byte sizes with a head-dim parameter | `kvfmt_t.rs` | the old formulas (head dim 256) |
 | N-gram and suffix drafter | `ngram_t.rs` | brute-force search |
 | Paged KV pool and prefix cache | `kvpool_t.rs` | shadow model (random operations) |
@@ -91,8 +89,6 @@ If a test fails:
 - Fixture tests (`tests/ref/*.json`): the code no longer agrees with gguf-py or llama.cpp. Find the error in the code.
   Change a fixture only if the reference itself changed. The generators are `tools/gen_quant_fixtures.py` and
   `tools/gen_text_fixtures.py`.
-- `llama32_model_description`: the Llama 3.2 model description changed. If the change is correct, run
-  `XTX_REGEN_REF=1 cargo test llama32_model_description` with the model and examine the diff of `tests/ref/llama32/model.json`.
 - Server shape tests: a client can stop working. Examine the JSON field that the message names.
 
 ## Tier 1: GPU kernel tests
@@ -583,7 +579,7 @@ a command-line option). Give the reason for each entry. A kernel name must not c
 rename.
 
 Model names of the dense models. The lint also runs `tools/model_manifest.py lint` (python3). For each manifest with
-`lint strict` (`manifests/llama32.manifest`, `manifests/muse.manifest`), the `names` regex of the model must not match a
+`lint strict` (`manifests/muse.manifest`), the `names` regex of the model must not match a
 code line (comments are not checked) of:
 
 - a core file (`src/core`, `kernels/core`, `kernels/lib`, `src/main.rs`, the shared files of `src/testsuite`): never, except
@@ -660,17 +656,7 @@ directory. The server check (`tools/mtp_server_check.sh`, `--np "1 3"`) covers t
 
 The gate tools have values for the first model built in. A second model gives its values in a tool profile,
 `tools/profiles/<name>.sh` (core addition C5). Use `--profile <name>` with `tools/ident_gate.sh`, `tools/trace_gate.sh`,
-`tools/kl_gate.sh` and `tools/perf_gate.sh`. Without `--profile` the tools do the same as before. The profile
-`llama32` (Llama-3.2-1B-Instruct Q8_0) sets:
-
-| Tool | Profile values |
-|---|---|
-| all | model file, vocabulary 128256, about 4 GiB of free VRAM, token ids `out/llama32/ids128k.txt` (BOS and the first 131071 tokens of the first `CORPUS` file, made by the profile with the tokenizer of the model file, no GPU) |
-| `ident_gate.sh` | the 21 prompts of the first model in the Llama 3 chat template with the fixed date `26-Jul-2024`, 128 greedy tokens, batched prefill (ub 512). Run A uses graph replay, run B uses eager launches: both must give the same text. There are no verify rows (no speculative decoding) |
-| `trace_gate.sh` | runs `dense-decode` (decode-bench, 4096-token prompt, ub 512, 32 steps) and `dense-gen` (generate, the fixed n-gram prompt, 96 tokens). Group `cli` = both runs. There are no server runs yet |
-| `kl_gate.sh` | `dense-forward`, depths 4096 and 32768, ub 512. `capture` also stores the KL of the decode-step prefill against the batched prefill at 4096 |
-| `perf_gate.sh` | decode-bench at depths 4096 and 32768: 4 runs in one process (run 1 cold, runs 2 to 4 warm), 128 tokens. There is no MTP2 metric, so the MTP2 identity check is not done |
-
+`tools/kl_gate.sh` and `tools/perf_gate.sh`. Without `--profile` the tools do the same as before.
 Each other model gives its profile values in its model file (`docs/models/<model>.md`).
 
 ## Reference files
@@ -679,10 +665,6 @@ Each other model gives its profile values in its model file (`docs/models/<model
 |---|---|---|
 | `tests/ref/quant_fixtures.json` | `tools/gen_quant_fixtures.py` | random blocks and gguf-py dequantization |
 | `tests/ref/tokenizer_cases.json`, `tests/ref/chat4_cases.json` | `tools/gen_text_fixtures.py` | llama.cpp output |
-| `tests/ref/llama32/tokenizer_cases.json`, `tests/ref/llama32/chat_cases.json` | `tools/llama32/gen_fixtures.py` | llama.cpp upstream output for the dense validation model (CPU, vocabulary only) |
-| `tests/ref/llama32/model.json` | `XTX_REGEN_REF=1 cargo test llama32_model_description` | dense model description (hyperparameters, weight plan layout lines and hash) |
-| `tools/ref/llama32/greedy_ref.json`, `tools/ref/llama32/kl_ref.json` | `tools/llama32/gen_refs.py` | greedy text and teacher-forced logits summary of the reference llama.cpp build (`LLAMA_BIN`, CPU only). The full logits are local: `out/dense_ref/kl/` |
-| `tools/ref/llama32/ident_gate.ref`, `launch_trace.json`, `kl_gate.json`, `perf_baseline.json` | `tools/ident_gate.sh --update`, `tools/trace_gate.sh capture`, `tools/kl_gate.sh capture`, `tools/perf_gate.sh --write-baseline`, each with `--profile llama32` | xtx references of the dense validation model (see "Tool profiles"). Local: `out/llama32/ids128k.txt`, `out/kl_ref_llama32/`, `out/trace/llama32-reference-*.txt` |
 | `tools/ref/kernel_resources.json` | `tools/kernel_resources.py write-baseline` | resources and code hash of each kernel (one line per kernel) |
 | `tools/ref/weight_layout.json` | `tools/layout_hash.py write-baseline` | weight-layout hash of each loader configuration, block hashes of `main` |
 | `tools/ref/model_lint.txt` | `tools/model_lint.sh --write-baseline` | model lint counts of each scanned file |
