@@ -899,6 +899,8 @@ These ideas for the prefill attention gave no gain, tested with real text:
 
 - The default of the server is now `-ub 2048`. The products of a chunk have more workgroups, so fewer CUs are idle at the end of a launch.
   3072 tokens are slower than 2048. Cost: larger KV rings and buffers.
+  When `--budget-mb` has no room for the larger rings and all the snapshots, the default is 1024 (`-c 524288` with DFlash2): with one
+  snapshot, the server read a prompt of 131072 tokens again for each request.
 - `dn_mnext_6656` calculates the post norm, the residual add and the next norm in one pass over the rows (bit-exact, before: 3 launches).
 
 | Warm prefill (tok/s) | 6144 tokens | 24576 tokens |
@@ -924,6 +926,9 @@ accepted come first, as many as give the most expected tokens per ms.
 |---|---|---|
 | Server, 12 greedy prompts of up to 512 tokens (also drafts from the text), 2 rounds | 128.2, 128.7 | 139.0, 139.0 (+8 %) |
 | `generate`, 12 other prompts of 400 tokens, DFlash2 only | 113.5 (3.51 tokens per round) | 125.0 (4.37 tokens per round) |
+
+With real text as the prompt (`tools/llama_depth.py`, 14 requests of 128 tokens at each depth), the tree gives 106.3 tok/s and the chain 89.4 at 4k
+(faster in 11 of 14), and 126.8 and 123.8 at 32k (faster in 6 of 14).
 
 The splits of the attention are now 48 for a decode step and a verify batch of up to 8 tokens, and 24 for 9 to 16 tokens: always 96
 workgroups, one for each CU. At 128k tokens, one step takes 21.6 ms (before 22.0) and a batch of 8 tokens 31.5 ms (before 32.7).

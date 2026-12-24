@@ -10,8 +10,8 @@ The README tables compare `xtx` with the reference llama.cpp build (commit `63cc
 ### Protocol
 
 - Both engines run as HTTP servers (`xtx serve` and `llama-server`). One server runs at a time. The models run one after the other.
-- `tools/llama_depth.py` sends the same requests to both servers. For each depth D, one request fills the prompt cache with D tokens. Then 1 warm-up request and 3 measured requests follow. Each request is the cached D-token prefix, a new 2048-token chunk and 128 greedy tokens.
-- Prefill speed is the speed of the new chunk (server timings). Decode speed is (generated tokens - 1) / generation time. The table shows the median of the 3 measured requests.
+- `tools/llama_depth.py` sends the same requests to both servers. For each depth D, one request fills the prompt cache with D tokens. Then 1 warm-up request and 3 measured requests follow (10 for the decode of Muse with drafts, because its speed depends on the text). Each request is the cached D-token prefix, a new 2048-token chunk and 128 greedy tokens.
+- Prefill speed is the speed of the new chunk (server timings). Decode speed is (generated tokens - 1) / generation time. The table shows the median of the measured requests.
 - The token ids are real text. `xtx tokenize --add-bos` makes them once per model. Both engines get the same id list.
 - Per depth, the engines alternate: `xtx` plain, llama.cpp plain, `xtx` with drafts, llama.cpp with drafts.
 - `LONG=1` measures the long contexts: 240k tokens for Qwen4, and 128k, 256k and 480k tokens for Muse (approximately 2 hours).

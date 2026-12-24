@@ -12,7 +12,7 @@
 # Engines and flags (ctx: Qwen4 131072, Muse 49152 for both engines; -np 1):
 #   xtx serve      Qwen4: -ub 2048 -ctk f16 -ctv q8_0 --cache-ram 1024 (the defaults); plain: --spec-type none;
 #                  MTP2: --spec-type draft-mtp --spec-draft-n-max 2 --mtp-adaptive off, XTX_Q4_NGRAM=0 (MTP drafts only,
-#                  as llama.cpp draft-mtp: no prompt-lookup drafts). Muse: -ub 2048 --cache-ram 1024 (f16 KV);
+#                  as llama.cpp draft-mtp: no prompt-lookup drafts). Muse: --cache-ram 1024 (default -ub, f16 KV);
 #                  plain: --spec-type none; drafts: -md with the DFlash2 drafter.
 #   llama-server   /app/llama-server of the image LLAMA_BENCH_IMAGE (or $LLAMA_BIN/llama-server when it is not set), -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024
 #                  --jinja, KV = the xtx default of the model (Qwen4 -ctk f16 -ctv q8_0, Muse -ctk f16 -ctv f16),
@@ -145,7 +145,7 @@ for MODEL in $MODELS; do
     # @model qwen4 end
     # @model muse begin
     muse)  M=$MUSEM; NEED_MB=19000; DEPTHS="4096 32768"; ENGINES="xp lp xm lm"; XUB=2048
-           XFLAGS="-c 49152 -np 1 -ub 2048 --cache-ram 1024"
+           XFLAGS="-c 49152 -np 1 --cache-ram 1024"
            LFLAGS="-c 49152 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv f16"
            [ -n "${LONG:-}" ] && { DEPTHS="131072 262144 491520"; XFLAGS=${XFLAGS/49152/524288}; LFLAGS=${LFLAGS/49152/524288}; };;
     # @model muse end

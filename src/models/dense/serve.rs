@@ -211,18 +211,25 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
-    // default 2048: the fastest prefill (1.7 % faster than 1024, 3072 is slower)
-    let ub = if argv(a, &["-ub", "--ubatch-size", "--ub"]).is_some() { c.ub.clamp(64, 2048) } else { 2048 };
     let chat = super::chat::format_of(&hp.arch)?;
     if np > 1 && hp.muse_hp().is_none() { bail!("dense model: -np {np}: this architecture has one slot only (-np 1)"); } // @model muse
     // several slots share the snapshots
     let want_snap = if argv(a, &["--snapshots"]).is_some() { c.nsnap } else { c.nsnap.max(2 * np) };
-    let ring = std::env::var("XTX_DENSE_KV_RING").as_deref() != Ok("off") && ring_pays(&hp, ctx, ub, np, want_snap);
+    let ring_of = |ub: usize| std::env::var("XTX_DENSE_KV_RING").as_deref() != Ok("off") && ring_pays(&hp, ctx, ub, np, want_snap);
     // the need is checked before the load
-    let need = super::model::need_bytes(&hp, super::weights::plan(&g, &hp)?.total_bytes(), ctx, ub, ring)
-        + (np - 1) * hp.layers.iter().map(|l| 4 * l.n_head_kv * hp.head_dim * super::model::kv_slots(l.window, ctx, ub, ring)).sum::<usize>()
-        + if ring { want_snap * window_kv(&hp, ctx, ub, true) } else { 0 };
-    let need = need + match &draft { Some(f) => super::muse::dflash::need_bytes(f, ctx, ub, ring)?, None => 0 }; // @model muse
+    let plan = super::weights::plan(&g, &hp)?.total_bytes();
+    let need_of = |ub: usize| -> Result<usize> {
+        let ring = ring_of(ub);
+        let need = super::model::need_bytes(&hp, plan, ctx, ub, ring)
+            + (np - 1) * hp.layers.iter().map(|l| 4 * l.n_head_kv * hp.head_dim * super::model::kv_slots(l.window, ctx, ub, ring)).sum::<usize>()
+            + if ring { want_snap * window_kv(&hp, ctx, ub, true) } else { 0 };
+        let need = need + match &draft { Some(f) => super::muse::dflash::need_bytes(f, ctx, ub, ring)?, None => 0 }; // @model muse
+        Ok(need)
+    };
+    // default 2048: the fastest prefill (1.7 % faster than 1024; 3072 is slower). 1024 when the budget has no room for the larger KV rings and
+    // all their snapshots: with too few snapshots the server reads a long prompt again
+    let ub = if argv(a, &["-ub", "--ubatch-size", "--ub"]).is_some() { c.ub.clamp(64, 2048) } else if need_of(2048)? <= c.budget << 20 { 2048 } else { 1024 };
+    let (ring, need) = (ring_of(ub), need_of(ub)?);
     if free0 < need { bail!("GPU busy: {} MiB free, about {} MiB needed (ctx {ctx}, ub {ub})", free0 >> 20, need >> 20); }
     let mut m = DenseModel::load_np(&h, &g, &hp, ctx, ub, ring, np)?;
     m.smp = (0..np).map(|_| crate::core::sampler::DevSampler::new(&h, hp.n_vocab, ctx)).collect::<Result<_>>()?;
