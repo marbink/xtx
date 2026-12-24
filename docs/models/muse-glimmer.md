@@ -8,7 +8,7 @@ changes.
 
 | GGUF architecture | Model | Family | Status |
 | --- | --- | --- | --- |
-| `muse-glimmer` | **Muse-Glimmer-1.5-30B**, GGUF `UD-IQ3_XXS` | dense | Single slot. No tool calls. No reasoning split in the server output. |
+| `muse-glimmer` | **Muse-Glimmer-1.5-30B**, GGUF `UD-IQ3_XXS` | dense | 1 to 4 requests at the same time, tool calls, JSON schemas, DFlash2 drafts |
 
 Muse-Glimmer adds window attention (window 2048 on 39 of 52 layers, with a KV ring), global layers without RoPE, QK-norm, an attention gate, post norms, and a soft cap on the logits.
 
@@ -25,23 +25,27 @@ Prefill and decode use WMMA attention kernels (section 11.16 below). The table c
 (commit 63cce87) on the same RX 7900 XTX, with the same token ids and `tools/readme_bench.sh` (medians of 3 requests).
 Prefill is the speed of 2048 new tokens after a cached prefix of the given depth.
 
-| Depth | Prefill, xtx / llama.cpp (tok/s) | Decode, xtx / llama.cpp (tok/s) | Decode with DFlash2, xtx / llama.cpp (tok/s) |
-| ---: | ---: | ---: | ---: |
-| 4k | 1263 / 983 (1.28x) | 50.5 / 42.4 (1.19x) | 63.3 / 55.2 (1.15x) |
-| 32k | 869 / 855 (1.02x) | 49.1 / 41.1 (1.19x) | 100.0 / 65.9 (1.52x) |
+| Tokens per second | xtx | llama.cpp | Speedup |
+| --- | ---: | ---: | ---: |
+| Prefill, 4k | 1437 | 979 | 1.47x |
+| Prefill, 32k | 1265 | 852 | 1.48x |
+| Decode, 4k | 51.5 | 42.3 | 1.22x |
+| Decode, 32k | 50.0 | 41.1 | 1.22x |
+| Decode with DFlash2, 4k | 94.0 | 55.1 | 1.71x |
+| Decode with DFlash2, 32k | 115.0 | 65.8 | 1.75x |
 
 Measured on 2026-12-24, llama.cpp with `-ub 1024` (its best value) and `--spec-draft-n-max 15`. The decode with drafts depends on the text: the
-3 requests gave 53 to 92 tok/s (xtx) and 29 to 58 tok/s (llama.cpp) at 4k, 79 to 110 and 50 to 72 at 32k.
+3 requests gave 66 to 105 tok/s (xtx) and 29 to 58 tok/s (llama.cpp) at 4k, 88 to 132 and 51 to 72 at 32k.
 With the drafter, the prefill of xtx is approximately 1 % slower.
 
-| First prompt (empty cache) | xtx / llama.cpp (tok/s) | Time to read it, xtx / llama.cpp (s) |
-| ---: | ---: | ---: |
-| 4096 tokens | 1386 / 1021 | 3.0 / 4.0 |
-| 32768 tokens | 1094 / 1017 | 30.0 / 32.2 |
+| First prompt (empty cache) | xtx | llama.cpp |
+| --- | ---: | ---: |
+| 4096 tokens | 1486 tok/s, 2.8 s | 1021 tok/s, 4.0 s |
+| 32768 tokens | 1386 tok/s, 23.6 s | 1017 tok/s, 32.2 s |
 
-VRAM at `-c 49152`: 14396 MiB without the drafter (llama.cpp 13790), 16454 MiB with it (llama.cpp 16605).
+VRAM at `-c 49152`: 14393 MiB without the drafter (llama.cpp 13790), 16454 MiB with it (llama.cpp 16605).
 
-Prefill speed by chunk size (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
+Prefill speed by chunk size, before 11.19 (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
 default of the server for the dense models is `-ub 1024`.
 
 | Depth | `-ub 512` | `-ub 1024` | `-ub 2048` |
@@ -58,7 +62,7 @@ default of the server for the dense models is `-ub 1024`.
 
 ### Dense Model Values (from the README)
 
-We measured these values on one RX 7900 XTX with the batched prefill (`--ub 512`) and an f16 KV cache.
+We measured these values before 11.19 on one RX 7900 XTX with the batched prefill (`--ub 512`) and an f16 KV cache.
 `Decode` is the plain greedy decode speed after the prompt.
 These values are from `decode-bench`: the prefill speed is the mean of the full prompt.
 
@@ -127,17 +131,18 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
   drafter. This is on by default, also without a drafter. `XTX_DENSE_LOOKUP=off` stops it.
 - `xtx generate GGUF .. --draft DRAFTER|none` decodes each prompt with and without drafts and compares the tokens.
 
-Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of up to 512 tokens, tokens per second):
+Measured on 2026-12-23 (`-c 32768 -ub 1024`, greedy, 6 prompts of up to 512 tokens, tokens per second). The fast
+column is of 2026-12-24, after 11.21; the other columns are older:
 
 | Prompt | xtx plain | xtx, text drafts only | xtx DFlash2, exact | xtx DFlash2, fast | llama.cpp plain | llama.cpp DFlash2, n-max 3 / 7 / 15 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| code | 51 | 69.4 | 93.2 | 125.6 | 43.4 | 74.2 / 77.3 / 82.3 |
-| edit | 51 | 100.5 | 135.9 | 303.4 | 43.2 | 98.1 / 132.4 / 195.5 |
-| prose | 51 | 55.0 | 73.3 | 72.0 | 43.4 | 61.2 / 45.3 / 46.1 |
-| chat (Italian) | 51 | 57.9 | 69.2 | 72.5 | 43.4 | 52.3 / 43.8 / 40.7 |
-| math | 51 | 63.8 | 119.9 | 212.2 | 43.3 | 93.3 / 124.0 / 146.3 |
-| json | 51 | 69.8 | 115.6 | 181.8 | 43.3 | 92.3 / 108.8 / 126.1 |
-| all | 51 | 66.6 | 94.8 | 121.4 | 43.3 | 74.2 / 72.4 / 76.3 |
+| code | 51 | 69.4 | 93.2 | 147.5 | 43.4 | 74.2 / 77.3 / 82.3 |
+| edit | 51 | 100.5 | 135.9 | 344.8 | 43.2 | 98.1 / 132.4 / 195.5 |
+| prose | 51 | 55.0 | 73.3 | 76.6 | 43.4 | 61.2 / 45.3 / 46.1 |
+| chat (Italian) | 51 | 57.9 | 69.2 | 72.1 | 43.4 | 52.3 / 43.8 / 40.7 |
+| math | 51 | 63.8 | 119.9 | 246.7 | 43.3 | 93.3 / 124.0 / 146.3 |
+| json | 51 | 69.8 | 115.6 | 208.4 | 43.3 | 92.3 / 108.8 / 126.1 |
+| all | 51 | 66.6 | 94.8 | 131.3 | 43.3 | 74.2 / 72.4 / 76.3 |
 
 The texts of the fast mode are not the same as the texts of the exact mode, so the speed of one prompt also contains the difference
 of the text.
@@ -159,13 +164,13 @@ of the text.
 - In the exact mode, the text of a request does not change with other requests. In the fast mode it can change at a near tie.
 
 Measured on 2026-12-23 (`-c 32768 -ub 1024 -np 3`, 5 different short prompts, 400 tokens for each answer; the total includes the
-prompts and the end, when fewer requests run):
+prompts and the end, when fewer requests run). The DFlash2 columns are of 2026-12-24, after 11.20:
 
 | Requests | No drafts, total (tok/s) | DFlash2 fast, total (tok/s) | DFlash2 fast, each request (tok/s) |
 | ---: | ---: | ---: | ---: |
-| 1 | 50 | 83 | 91 |
-| 2 | 87 | 152 | 100 |
-| 3 | 128 | 168 | 67 |
+| 1 | 50 | 85 | 98 |
+| 2 | 87 | 168 | 113 |
+| 3 | 128 | 189 | 77 |
 
 VRAM with 3 slots of 32768 tokens: 15350 MB without the drafter, 17622 MB with it (6 snapshots).
 Check: `tools/muse/parallel_server_check.py`. 19 of 19 texts (greedy, sampled, penalties, 4 conversations with long prompts)
@@ -229,7 +234,7 @@ the local KL references in `out/kl_ref_muse/`. The runs:
 - `trace_gate.sh`: `dense-decode` (decode-bench, 4096-token prompt, 32 steps) and `dense-gen` (generate, 96 tokens). No server runs.
 - `kl_gate.sh`: `dense-forward` at depths 4096 and 32768. `perf_gate.sh`: decode-bench at the same depths, 4 runs, 128 tokens.
 
-The reference values: identity hash `c24a978c`; KL of the decode-step prefill against the batched
+The reference values: identity hash `c46f6e91` (after 11.21; before 11.19: `c24a978c`); KL of the decode-step prefill against the batched
 prefill at 4096 is 0.00167 (top-1 100 %); prefill warm 1318 tok/s at 4096 and 1030 tok/s at 32768, decode 50.4 and
 49.2 tok/s. One profile run takes a long time: about 30 minutes for the identity gate, 1 hour for the performance
 baseline (3 rounds).
@@ -764,3 +769,20 @@ texts, and with 3 slots in 19 of 19; the fast mode gives the same text again in 
 
 The limit of the 16-token products is the preparation of the weights: without any memory load they still take 20 of 25 ms, and with a
 quarter of the WMMAs 23 ms. More drafts from the text (15, not 7) gave no change.
+
+#### 11.21 Decode: Q, K, V and the gate in one launch, Q4_K with 32 lanes (done)
+
+- Q|K|V and the attention gate have the same input. One launch calculates the two matrices (`dn_gemv2_*`), so the GPU is not idle between
+  them. The bits are the same as with two launches. For verify batches of 2 and 3 tokens it was slower (+0.5 ms), so they keep two
+  launches. The 16-token products use one launch too (`dn_mm16x2_*`, -0.2 ms).
+- Q4_K matrices use 32 lanes for each row (`dn_gemv_q4_k_t32_b1` to `b8`; the core uses 16). This changes the rounding: the identity
+  hash is now `c46f6e91`.
+
+| Decode, GPU time per token (ms) | Before | One launch | And Q4_K with 32 lanes |
+|---|---|---|---|
+| Depth 128 | 19.54 | 19.32 | 19.10 |
+| Depth 4096 | 19.84 | 19.57 | 19.40 (-2.3 %) |
+
+Checks: KL against llama.cpp 0.00042 (decode), 0.00039 (batch of 16 tokens), top-1 100 %; exact mode equal to the plain decode in 15 of 15
+texts; graph = eager. With DFlash2, the 12 prompts of 11.20 give 130.1 tok/s (31.1 ms per round; 11.20: 31.8 ms and 132.2 tok/s, because
+the texts are different).

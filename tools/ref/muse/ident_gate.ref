@@ -1,24 +1,24 @@
 # xtx greedy identity gate reference (tools/ident_gate.sh). Written by --update; edit only by re-running it.
-# build 5ff2793, 2026-12-24, env default
-hash a7051f69
+# build d2ca40b, 2026-12-24, env default
+hash c46f6e91
 prompt c01_sky.nothink 19d1af3c
-prompt c02_story.nothink bd725939
-prompt c03_tips.chat 5351bcb6
-prompt c04_translate.nothink 68bf572b
+prompt c02_story.nothink a836d4e2
+prompt c03_tips.chat cc980472
+prompt c04_translate.nothink 6d8c979b
 prompt c05_time.chat ef25568d
 prompt c06_table.nothink 1c44032e
 prompt k01_fib dc16e4b3
-prompt k02_list 5c73f2e5
-prompt k03_rust.nothink 5f4003a1
-prompt k04_shell.nothink 3bdfe2f2
-prompt p1_capital 61d6618f
-prompt p2_haiku.nothink 37493ab9
+prompt k02_list c33bedda
+prompt k03_rust.nothink e06ccdf8
+prompt k04_shell.nothink 9abe8e09
+prompt p1_capital 1ca7178f
+prompt p2_haiku.nothink e0acb059
 prompt p3_math.chat a9051fb5
 prompt p5_code 589b5613
 prompt p6_long 8cdb0b47
-prompt q01_dates.nothink c794cfaa
-prompt q02_history.nothink a5d0bae2
+prompt q01_dates.nothink 92058b98
+prompt q02_history.nothink 4b247501
 prompt q03_mutex.chat 1d88248e
 prompt q04_train.chat 7af73e3d
 prompt q05_translate.nothink 8c46fa48
-prompt q06_list 3ee900d1
+prompt q06_list 8b3068cc

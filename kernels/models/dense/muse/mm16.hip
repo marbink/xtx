@@ -142,13 +142,13 @@ static __device__ __forceinline__ void spread8(uint32_t * a, uint32_t * b) {
 
 template <class T>
 static __device__ __forceinline__ void mm16(const uint8_t * __restrict__ W, int K, const _Float16 * __restrict__ X, int ldx,
-        float * __restrict__ Y, int ldy, int M) {
+        float * __restrict__ Y, int ldy, int M, int bx) {
     constexpr int NW = 8, STEP = 64 * NW, GPB = T::QK / 32, LT = Deq<T>::LT;
     __shared__ uint4 Tl[LT > 0 ? LT : 1];
     __shared__ f32x8 part[NW][32];
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, col = lane & 15, hi = lane >> 4;
     if constexpr (LT > 0) { Deq<T>::init(Tl, tid); __syncthreads(); }
-    const uint8_t * wrow = W + (size_t)(blockIdx.x * 16 + col) * ((size_t)(K / T::QK) * T::BYTES);
+    const uint8_t * wrow = W + (size_t)(bx * 16 + col) * ((size_t)(K / T::QK) * T::BYTES);
     const _Float16 * xrow = X + (size_t)(col < M ? col : 0) * ldx;
     f32x8 acc = f32x8{};
     constexpr int XN = 8, XS = 8;
@@ -193,9 +193,17 @@ static __device__ __forceinline__ void mm16(const uint8_t * __restrict__ W, int 
     float s = 0.f;
 #pragma unroll
     for (int i = 0; i < NW; ++i) s += part[i][lane][w];
-    if (t < M) Y[(size_t) t * ldy + blockIdx.x * 16 + col] = s;
+    if (t < M) Y[(size_t) t * ldy + bx * 16 + col] = s;
 }
 #define MM16(name, T) \
     extern "C" __global__ void __launch_bounds__(256) dn_mm16_##name(const uint8_t * W, int K, const _Float16 * X, int ldx, float * Y, int ldy, int M) { \
-        mm16<T>(W, K, X, ldx, Y, ldy, M); }
+        mm16<T>(W, K, X, ldx, Y, ldy, M, blockIdx.x); }
 MM16(q4_k, T_Q4_K) MM16(iq3_s, T_IQ3_S) MM16(iq3_xxs, T_IQ3_XXS) MM16(iq2_s, T_IQ2_S) MM16(q5_k, T_Q5_K)
+
+// two matrices with the same input in one launch (as gemv2.hip): rows / 16 workgroups for A, then those of B
+#define MM16X2(na, TA, nb, TB) \
+    extern "C" __global__ void __launch_bounds__(256) dn_mm16x2_##na##_##nb(const uint8_t * wa, const uint8_t * wb, int K, const _Float16 * X, \
+            float * ya, float * yb, int ga, int lda, int ldb, int M) { \
+        const int g = blockIdx.x; \
+        if (g < ga) mm16<TA>(wa, K, X, K, ya, lda, M, g); else mm16<TB>(wb, K, X, K, yb, ldb, M, g - ga); }
+MM16X2(q4_k, T_Q4_K, iq3_xxs, T_IQ3_XXS) MM16X2(q4_k, T_Q4_K, iq3_s, T_IQ3_S) MM16X2(q5_k, T_Q5_K, iq3_xxs, T_IQ3_XXS) MM16X2(q5_k, T_Q5_K, iq3_s, T_IQ3_S)

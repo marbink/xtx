@@ -1,7 +1,10 @@
 //! The Muse-Glimmer kernels (code object `dense_muse`, kernels/models/dense/muse/muse.hip) and their launch code: the Q4_K
 //! embedding, the LM head scale and soft cap, the QK-norm of the batched prefill, the attention (decode and batched prefill). Tier 1 tests: src/testsuite/muse/gpu_t.rs.
 use super::super::kernels::AttnArgs;
+use super::super::model::Mat;
+use crate::core::gguf::QType;
 use crate::core::hip::{Args, Hip, Kernel, Module};
+use crate::core::quant::gemv::QKernels;
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
 
@@ -14,13 +17,20 @@ const PRE_NW: usize = 8;
 pub const NORM_N: usize = 6656;
 
 pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel,
-                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel }
+                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel,
+                         _m2: Module, gemv2: Vec<(QType, QType, Kernel)>, q4: Vec<Kernel> }
 
 impl MuseKernels {
     pub fn load(h: &Hip) -> Result<Self> {
         let m = h.load_module(&std::fs::read("kernels/dense_muse.hsaco").context("kernels/dense_muse.hsaco (run ./build.sh)")?)?;
         let k = |n: &str| h.kernel(&m, n);
-        Ok(MuseKernels { embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?,
+        let m2 = h.load_module(&std::fs::read("kernels/dense_muse_gemv2.hsaco").context("kernels/dense_muse_gemv2.hsaco (run ./build.sh)")?)?;
+        let mut gemv2 = vec![];
+        for a in [QType::Q4K, QType::Q5K] { for b in [QType::IQ3XXS, QType::IQ3S] {
+            gemv2.push((a, b, h.kernel(&m2, &format!("dn_gemv2_{}_{}", a.kname().unwrap(), b.kname().unwrap()))?));
+        } }
+        let q4 = (1..=8).map(|n| h.kernel(&m2, &format!("dn_gemv_q4_k_t32_b{n}"))).collect::<Result<_>>()?;
+        Ok(MuseKernels { q4, _m2: m2, gemv2, embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?,
                          attn_pre: k("dn_mattn_pre_d128_g16")?, merge_pre: k("dn_mattn_merge_pre_d128_gate")?,
                          attn_dec: k("dn_mattn_dec_d128_g16")?, merge_dec: k("dn_mattn_merge_d128_gate")?, rmsnorm: k("dn_mrmsnorm_6656")?, rmsnorm_h: k("dn_mrmsnorm_h_6656")?, _m: m })
     }
@@ -71,5 +81,23 @@ impl MuseKernels {
     pub fn rmsnorm_h(&self, h: &Hip, x: P, w: P, y16: P, n: usize, rows: usize, eps: f32) -> Result<()> {
         if n != NORM_N { bail!("dn_mrmsnorm_h: n {n} (instantiated: {NORM_N})"); }
         h.run(&self.rmsnorm_h, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y16).i64(fbits(eps)))
+    }
+    /// y [t][ytok] = the GEMVs of the t q8 rows xq [t][K] (t <= 8 for Q4_K) with the matrix m: Q4_K with 32 lanes for each row, the other types with the
+    /// kernels of the core. A token has the same bits for each t
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv(&self, h: &Hip, qk: &QKernels, m: &Mat, xq: P, xd: P, y: P, ytok: usize, t: usize) -> Result<()> {
+        if m.q != QType::Q4K || t > self.q4.len() { return qk.gemvb_raw(h, m.q, m.w, m.k, m.rows, xq, xd, y, t, m.k, ytok).map(|_| ()); }
+        h.run(&self.q4[t - 1], (m.rows.div_ceil(4) as u32, 1, 1), 128, &mut Args::new().ptr(m.w).ptr(xq).ptr(xd).ptr(y).i32(m.k as i32).i32(m.rows as i32)
+            .i32(m.k as i32).i32(ytok as i32))
+    }
+    /// ya = the GEMV of the q8 row xq with matrix a, yb with matrix b, in one launch: the same bits as the two GEMVs of the core. false
+    /// (nothing launched): no kernel for the two types
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv2(&self, h: &Hip, a: &Mat, b: &Mat, xq: P, xd: P, ya: P, yb: P) -> Result<bool> {
+        let Some(k) = self.gemv2.iter().find(|k| (k.0, k.1) == (a.q, b.q)).filter(|_| a.k == b.k && a.k >= 2048 && a.rows % 8 == 0 && b.rows % 8 == 0) else { return Ok(false) };
+        let ga = a.rows / 4; // 32 lanes for each row
+        h.run(&k.2, ((ga + b.rows / 8) as u32, 1, 1), 128, &mut Args::new().ptr(a.w).ptr(b.w).ptr(xq).ptr(xd).ptr(ya).ptr(yb).i32(a.k as i32)
+            .i32(a.rows as i32).i32(b.rows as i32))?;
+        Ok(true)
     }
 }

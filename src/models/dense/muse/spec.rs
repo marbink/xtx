@@ -93,13 +93,15 @@ impl SpecKernels {
     }
 }
 /// matrix products for 1 to 16 tokens (kernels/models/dense/muse/mm16.hip): f16 activations, the same bits per token in each batch
-pub struct Mm16 { _m: Module, k: Vec<(crate::core::gguf::QType, Kernel)> }
+pub struct Mm16 { _m: Module, k: Vec<(crate::core::gguf::QType, Kernel)>, k2: Vec<(crate::core::gguf::QType, crate::core::gguf::QType, Kernel)> }
 impl Mm16 {
     pub fn load(h: &Hip) -> Result<Self> {
         use crate::core::gguf::QType::*;
         let m = h.load_module(&std::fs::read("kernels/dense_muse_mm.hsaco").context("kernels/dense_muse_mm.hsaco (run ./build.sh)")?)?;
         let k = [Q4K, IQ3S, IQ3XXS, IQ2S, Q5K].into_iter().map(|q| Ok((q, h.kernel(&m, &format!("dn_mm16_{}", q.kname().unwrap()))?))).collect::<Result<_>>()?;
-        Ok(Mm16 { _m: m, k })
+        let mut k2 = vec![];
+        for a in [Q4K, Q5K] { for b in [IQ3XXS, IQ3S] { k2.push((a, b, h.kernel(&m, &format!("dn_mm16x2_{}_{}", a.kname().unwrap(), b.kname().unwrap()))?)); } }
+        Ok(Mm16 { _m: m, k, k2 })
     }
     /// y [t][ldy] f32 = the products of the f16 rows x [t][ldx] with the rows of m
     #[allow(clippy::too_many_arguments)]
@@ -107,6 +109,17 @@ impl Mm16 {
         if !(1..=16).contains(&t) || m.rows % 16 != 0 || m.k % 256 != 0 { bail!("mm16: {t} tokens, matrix {} x {}", m.rows, m.k); }
         let k = &self.k.iter().find(|x| x.0 == m.q).with_context(|| format!("mm16: no kernel for {:?}", m.q))?.1;
         h.run(k, ((m.rows / 16) as u32, 1, 1), 256, &mut Args::new().ptr(m.w).i32(m.k as i32).ptr(x).i32(ldx as i32).ptr(y).i32(ldy as i32).i32(t as i32))
+    }
+}
+impl Mm16 {
+    /// `run` for the matrices a and b with the same input x [t][K], in one launch (the same bits); false: no kernel for the two types
+    #[allow(clippy::too_many_arguments)]
+    pub fn run2(&self, h: &Hip, a: &Mat, b: &Mat, x: P, ya: P, lda: usize, yb: P, ldb: usize, t: usize) -> Result<bool> {
+        let Some(k) = self.k2.iter().find(|k| (k.0, k.1) == (a.q, b.q)) else { return Ok(false) };
+        if !(1..=16).contains(&t) || a.rows % 16 != 0 || b.rows % 16 != 0 || a.k != b.k || a.k % 256 != 0 { bail!("mm16: {t} tokens, matrices {} x {}, {} x {}", a.rows, a.k, b.rows, b.k); }
+        h.run(&k.2, (((a.rows + b.rows) / 16) as u32, 1, 1), 256, &mut Args::new().ptr(a.w).ptr(b.w).i32(a.k as i32).ptr(x).ptr(ya).ptr(yb).i32((a.rows / 16) as i32)
+            .i32(lda as i32).i32(ldb as i32).i32(t as i32))?;
+        Ok(true)
     }
 }
 /// bytes of the partials of `topk` for t rows of n values
@@ -191,7 +204,7 @@ impl DenseModel {
     pub(super) fn sp(&self) -> Result<&SpecRt> { self.sp.as_ref().context("speculative decoding is not set up") }
     /// GEMV of t rows (q8 activations in b, rows of m.k values) -> y [t][ytok]
     pub(super) fn mvb(&self, h: &Hip, m: &Mat, b: (P, P), y: P, ytok: usize, t: usize) -> Result<()> {
-        self.qk.gemvb_raw(h, m.q, m.w, m.k, m.rows, b.0, b.1, y, t, m.k, ytok).map(|_| ())
+        self.mz.as_ref().context("muse")?.k.gemv(h, &self.qk, m, b.0, b.1, y, ytok, t)
     }
     pub(super) fn quant_t(&self, h: &Hip, x: P, b: (P, P), n: usize) -> Result<()> { self.qk.quantize(h, &DevBuf { ptr: x, bytes: 4 * n }, &xq(b, n)) }
 
@@ -223,11 +236,20 @@ impl DenseModel {
             if let Some(df) = &s.drafter { df.tap(h, &s.k, l, s.x, t)?; }
             norm(s.x, lw.attn_norm)?;
             let (kp, vp) = (off(s.qkv, qd * 4), off(s.qkv, (qd + kd) * 4));
-            match fused(&[&lw.q, &lw.k, &lw.v]) {
-                Some(m) => mul(&m, s.xn, s.xqe, s.qkv, w)?,
-                None => for (m, y) in [(&lw.q, s.qkv), (&lw.k, kp), (&lw.v, vp)] { mul(m, s.xn, s.xqe, y, w)?; },
+            let qkv = fused(&[&lw.q, &lw.k, &lw.v]);
+            // Q|K|V and the gate in one launch (the same bits)
+            let both = match &qkv {
+                Some(m) if mm => s.mm.run2(h, m, &mw.gate, s.xn, s.qkv, w, s.g, qd, t)?,
+                Some(m) if t == 1 => mz.k.gemv2(h, m, &mw.gate, s.xqe.0, s.xqe.1, s.qkv, s.g)?,
+                _ => false,
+            };
+            if !both {
+                match qkv {
+                    Some(m) => mul(&m, s.xn, s.xqe, s.qkv, w)?,
+                    None => for (m, y) in [(&lw.q, s.qkv), (&lw.k, kp), (&lw.v, vp)] { mul(m, s.xn, s.xqe, y, w)?; },
+                }
+                mul(&mw.gate, s.xn, s.xqe, s.g, qd)?;
             }
-            mul(&mw.gate, s.xn, s.xqe, s.g, qd)?;
             mz.k.rmsnorm_heads(h, s.qkv, w, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
             s.k.rope(h, &RopeArgs { q: s.qkv, q_stride: w, k: kp, v: vp, kv_stride: w, kc, vc, kv_ctx, pos: s.pos.dev, ff: std::ptr::null_mut(),
                 theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t }, false, s.slot.dev)?;
@@ -280,8 +302,8 @@ impl DenseModel {
 
 /// time of a verify batch of 1 to BMAX tokens and of the drafter (ms, graph replay at depth 4k): only the choice of the number
 /// of drafts uses it, so a wrong value costs speed and never changes the output
-const VERIFY_MS: [f64; BMAX] = [19.8, 20.7, 22.5, 26.1, 26.5, 26.8, 27.2, 27.5, 28.0, 28.4, 28.7, 29.1, 29.5, 29.8, 30.1, 30.4];
-const EXACT_MS: [f64; EXACT_MAX] = [19.7, 20.8, 22.5, 27.0, 32.1, 40.0, 42.3, 47.4];
+const VERIFY_MS: [f64; BMAX] = [19.4, 20.6, 22.4, 25.9, 26.3, 26.6, 27.0, 27.3, 27.8, 28.2, 28.5, 28.9, 29.3, 29.6, 29.9, 30.2];
+const EXACT_MS: [f64; EXACT_MAX] = [19.4, 20.4, 22.2, 27.9, 30.0, 41.7, 44.5, 48.9];
 const DRAFT_MS: f64 = 5.1;
 /// how many of the drafts with these probabilities to verify, and the expected tokens per ms of this choice (the largest)
 pub fn choose(p: &[f64], fixed_ms: f64, ms: &[f64]) -> (usize, f64) {

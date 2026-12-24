@@ -373,3 +373,49 @@ fn gpu_dense_muse_mm16() {
         }
     }
 }
+
+/// The Muse GEMVs (gemv2.hip) with q8 activations: the CPU product, the same bits for a token in each batch (Q4_K), and the same bits for two
+/// matrices in one launch as in two launches
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_gemv2() {
+    use crate::core::quant::gemv::QKernels;
+    use crate::models::dense::model::Mat;
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let (mk, qk) = (MuseKernels::load(&g.h).unwrap(), QKernels::load(&g.h).unwrap());
+    let mut r = Rng::new(76);
+    let (k, t) = (6656usize, 8usize);
+    // q8 rows and one scale for 32 values
+    let xq: Vec<i8> = (0..t * k).map(|_| (r.f32() * 127.0) as i8).collect();
+    let xd: Vec<f32> = (0..t * k / 32).map(|_| r.f32().abs() / 64.0).collect();
+    let (dq, dd) = (g.up(&xq.iter().map(|&v| v as u8).collect::<Vec<_>>()), g.up(&fb(&xd)));
+    let mut mats = vec![];
+    for (q, rows) in [(QType::Q4K, 72usize), (QType::Q5K, 72), (QType::IQ3XXS, 56), (QType::IQ3S, 56)] {
+        let raw = qref::random_blocks(q, rows * k / 256, &mut r);
+        let (w, dw) = (qref::dequant(q, &raw), g.up(&raw));
+        let m = Mat { w: dw.p(), q, k, rows };
+        let run = |t: usize| { let y = g.buf(t * rows * 4); mk.gemv(&g.h, &qk, &m, dq.p(), dd.p(), y.p(), rows, t).unwrap(); let v = g.f32s(&y, "muse gemv"); g.free(y); v };
+        let y = run(1);
+        let mut worst = 0f64;
+        for n in 0..rows {
+            let (a, b) = (0..k).fold((0f64, 0f64), |(a, b), i| { let v = w[n * k + i] as f64 * xq[i] as f64 * xd[i / 32] as f64; (a + v, b + v.abs()) });
+            worst = worst.max((y[n] as f64 - a).abs() / b.max(1e-30));
+        }
+        assert!(worst < 1e-5, "muse gemv {q:?}: relative error {worst:.1e}");
+        if q == QType::Q4K {
+            let all = run(t);
+            for u in 1..t { assert!(run(u).iter().zip(&all).all(|(a, b)| a.to_bits() == b.to_bits()), "muse gemv {q:?}: a batch of {u} gives other bits"); }
+        }
+        eprintln!("muse gemv {q:?}: worst rel {worst:.1e}");
+        mats.push((m, dw, y));
+    }
+    for a in 0..2 { for b in 2..4 {
+        let ((ma, _, ya), (mb, _, yb)) = (&mats[a], &mats[b]);
+        let (oa, ob) = (g.buf(ma.rows * 4), g.buf(mb.rows * 4));
+        assert!(mk.gemv2(&g.h, ma, mb, dq.p(), dd.p(), oa.p(), ob.p()).unwrap(), "no kernel for {:?} {:?}", ma.q, mb.q);
+        for (o, y) in [(oa, ya), (ob, yb)] { assert!(g.f32s(&o, "gemv2").iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()), "gemv2 {:?} {:?}: other bits", ma.q, mb.q); g.free(o); }
+    } }
+    for (_, dw, _) in mats { g.free(dw); }
+    g.free(dq); g.free(dd);
+}

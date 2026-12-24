@@ -5,7 +5,7 @@ flags of each model are in its model file (`docs/models/<model>.md`).
 
 ## README Table
 
-The README table compares `xtx` with the reference llama.cpp build on the same GPU.
+The README tables compare `xtx` with the reference llama.cpp build (commit `63cce87`, 2026-12-22) on the same GPU.
 
 ### Protocol
 
@@ -15,7 +15,7 @@ The README table compares `xtx` with the reference llama.cpp build on the same G
 - The token ids are real text. `xtx tokenize --add-bos` makes them once per model. Both engines get the same id list.
 - Per depth, the engines alternate: `xtx` plain, llama.cpp plain, `xtx` with drafts, llama.cpp with drafts.
 - VRAM is the peak of the device memory counter during the run, minus the value before the server starts.
-- `tools/readme_bench.sh` runs the measurement (GPU). `tools/readme_table.py DIR --update README.md` writes the table rows into the README (no GPU).
+- `tools/readme_bench.sh` runs the measurement (GPU). `tools/readme_table.py DIR --update README.md` writes the tables of the measured models into the README (no GPU).
 
 ### Common Flags
 

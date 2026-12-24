@@ -95,6 +95,8 @@ impl DenseModel {
         }
     }
 
+    /// GEMV of one token with the q8 activations xq
+    fn mv_muse(&self, h: &Hip, mz: &MuseRt, m: &Mat, xq: &crate::core::quant::gemv::Xq, y: P) -> Result<()> { mz.k.gemv(h, &self.qk, m, xq.q.ptr, xq.d.ptr, y, 0, 1) }
     fn drafter(&self) -> Option<(&super::spec::SpecRt, &super::dflash::Drafter)> { self.sp.as_ref().and_then(|s| s.drafter.as_ref().map(|d| (s, d))) }
 
     /// One Muse-Glimmer decode step (docs/models/muse-glimmer.md 11.3, the order of llama.cpp src/models/muse-glimmer.cpp):
@@ -132,15 +134,27 @@ impl DenseModel {
             // Q, K, V: one GEMV over the three matrices (one matrix in memory) into mz.qkv, else three GEMVs into the same
             // places; every row is computed as in a separate GEMV (same config: default_cfg depends on the type and K only)
             let (qp, kp, vp) = (mz.qkv, off(mz.qkv, qd * 4), off(mz.qkv, (qd + nkv * d) * 4));
-            match fused(&[&lw.q, &lw.k, &lw.v]) {
-                Some(m) => { let _o = prof::op(|| wop("attn_qkv", &m)); self.mv(h, &m, &self.xq_e, qp)?; }
-                None => {
-                    { let _o = prof::op(|| wop("attn_q", &lw.q)); self.mv(h, &lw.q, &self.xq_e, qp)?; }
-                    { let _o = prof::op(|| wop("attn_k", &lw.k)); self.mv(h, &lw.k, &self.xq_e, kp)?; }
-                    { let _o = prof::op(|| wop("attn_v", &lw.v)); self.mv(h, &lw.v, &self.xq_e, vp)?; }
+            let qkv = fused(&[&lw.q, &lw.k, &lw.v]);
+            // and the gate projection in the same launch (the same bits)
+            let both = match &qkv {
+                Some(m) => {
+                    let _o = prof::op(|| wop("attn_qkv_gate", m).bytes((mat_bytes(m) + mat_bytes(&mw.gate)) as u64));
+                    mz.k.gemv2(h, m, &mw.gate, self.xq_e.q.ptr, self.xq_e.d.ptr, qp, mz.g)?
                 }
+                None => false,
+            };
+            if !both {
+                match qkv {
+                    Some(m) => { let _o = prof::op(|| wop("attn_qkv", &m)); self.mv_muse(h, mz, &m, &self.xq_e, qp)?; }
+                    None => {
+                        { let _o = prof::op(|| wop("attn_q", &lw.q)); self.mv_muse(h, mz, &lw.q, &self.xq_e, qp)?; }
+                        { let _o = prof::op(|| wop("attn_k", &lw.k)); self.mv_muse(h, mz, &lw.k, &self.xq_e, kp)?; }
+                        { let _o = prof::op(|| wop("attn_v", &lw.v)); self.mv_muse(h, mz, &lw.v, &self.xq_e, vp)?; }
+                    }
+                }
+                let _o = prof::op(|| wop("attn_gate", &mw.gate));
+                self.mv_muse(h, mz, &mw.gate, &self.xq_e, mz.g)?;
             }
-            { let _o = prof::op(|| wop("attn_gate", &mw.gate)); self.mv(h, &mw.gate, &self.xq_e, mz.g)?; }
             // QK-norm: one RMSNorm per head of d values, in place, Q and K heads in one launch (the arithmetic of dn_rmsnorm)
             {
                 let _o = prof::op(|| eop("qk_norm", 8 * (hp.n_head + nkv) * d));
@@ -158,7 +172,7 @@ impl DenseModel {
                     ml: mz.ml, ns: DEC_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
             }
             { let _o = prof::op(|| eop("quant", 4 * hp.n_head * d + hp.n_head * d * 9 / 8)); self.quant(h, self.att, &self.xq_a)?; }
-            { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv(h, &lw.o, &self.xq_a, self.t)?; }
+            { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv_muse(h, mz, &lw.o, &self.xq_a, self.t)?; }
             { let _o = prof::op(|| eop("norm", 12 * e)); mz.k.rmsnorm(h, self.t, mw.post_attn, self.t, e, 1, mz.post_eps)?; }
             { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
             { let _o = prof::op(|| eop("norm", 12 * e)); mz.k.rmsnorm(h, self.x, lw.ffn_norm, self.xn, e, 1, hp.eps)?; }
@@ -166,22 +180,22 @@ impl DenseModel {
             // gate and up: one GEMV over the two matrices into mz.gu (gate rows, then up rows), else two GEMVs
             let (gp, up) = (mz.gu, off(mz.gu, hp.n_ff * 4));
             match fused(&[&lw.gate, &lw.up]) {
-                Some(m) => { let _o = prof::op(|| wop("ffn_gate_up", &m)); self.mv(h, &m, &self.xq_e, gp)?; }
+                Some(m) => { let _o = prof::op(|| wop("ffn_gate_up", &m)); self.mv_muse(h, mz, &m, &self.xq_e, gp)?; }
                 None => {
-                    { let _o = prof::op(|| wop("ffn_gate", &lw.gate)); self.mv(h, &lw.gate, &self.xq_e, gp)?; }
-                    { let _o = prof::op(|| wop("ffn_up", &lw.up)); self.mv(h, &lw.up, &self.xq_e, up)?; }
+                    { let _o = prof::op(|| wop("ffn_gate", &lw.gate)); self.mv_muse(h, mz, &lw.gate, &self.xq_e, gp)?; }
+                    { let _o = prof::op(|| wop("ffn_up", &lw.up)); self.mv_muse(h, mz, &lw.up, &self.xq_e, up)?; }
                 }
             }
             { let _o = prof::op(|| eop("swiglu", 12 * hp.n_ff)); self.k.swiglu(h, gp, up, self.act, hp.n_ff)?; }
             { let _o = prof::op(|| eop("quant", 4 * hp.n_ff + hp.n_ff * 9 / 8)); self.quant(h, self.act, &self.xq_f)?; }
-            { let _o = prof::op(|| wop("ffn_down", &lw.down)); self.mv(h, &lw.down, &self.xq_f, self.t)?; }
+            { let _o = prof::op(|| wop("ffn_down", &lw.down)); self.mv_muse(h, mz, &lw.down, &self.xq_f, self.t)?; }
             { let _o = prof::op(|| eop("norm", 12 * e)); mz.k.rmsnorm(h, self.t, mw.post_ffn, self.t, e, 1, mz.post_eps)?; }
             { let _o = prof::op(|| eop("add", 12 * e)); self.k.add(h, self.x, self.t, self.x, e)?; }
         }
         let n = hp.n_vocab;
         { let _o = prof::op(|| eop("norm", 12 * e)); mz.k.rmsnorm(h, self.x, self.w.out_norm, self.xn, e, 1, hp.eps)?; }
         { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
-        { let _o = prof::op(|| wop("lm_head", &self.w.lm_head)); self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?; }
+        { let _o = prof::op(|| wop("lm_head", &self.w.lm_head)); self.mv_muse(h, mz, &self.w.lm_head, &self.xq_e, self.logits)?; }
         { let _o = prof::op(|| eop("softcap", 8 * n)); mz.k.softcap(h, self.logits, self.logits, n, mz.logit_scale, mz.softcap)?; }
         let _o = prof::op(|| eop("argmax", 4 * n));
         let gr = n.div_ceil(1024).clamp(1, 256) as u32;
@@ -246,7 +260,7 @@ impl DenseModel {
             for r in from.saturating_sub(p0).min(t)..t {
                 mz.k.rmsnorm(h, off(pr.xb, r * e * 4), self.w.out_norm, self.xn, e, 1, hp.eps)?;
                 self.quant(h, self.xn, &self.xq_e)?;
-                self.mv(h, &self.w.lm_head, &self.xq_e, self.logits)?;
+                self.mv_muse(h, mz, &self.w.lm_head, &self.xq_e, self.logits)?;
                 mz.k.softcap(h, self.logits, self.logits, nv, mz.logit_scale, mz.softcap)?;
                 let l = self.read_logits(h)?;
                 rows(p0 + r, &l)?;
