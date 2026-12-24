@@ -86,6 +86,51 @@ extern "C" __global__ void __launch_bounds__(256) dn_mrmsnorm_6656(const float *
 // the same with an f16 result (dn_rmsnorm_h)
 extern "C" __global__ void __launch_bounds__(256) dn_mrmsnorm_h_6656(const float * x, const float * w, _Float16 * y, float eps) { mrmsnorm<6656>(x, w, y, eps); }
 
+// The end of a block of the prefill in one pass over the rows: t' = mrmsnorm(t, w1), x += t', y16 = dn_rmsnorm_h(x, w2). The same bits as
+// the three launches. One workgroup for each row
+extern "C" __global__ void __launch_bounds__(256) dn_mnext_6656(float * x, const float * t, const float * __restrict__ w1, const float * __restrict__ w2,
+        __half * y, float eps1, float eps2) {
+    constexpr int N = 6656, C = N / 256;
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    float * xr = x + (size_t) blockIdx.x * N + tid;
+    const float * tr = t + (size_t) blockIdx.x * N + tid;
+    __half * yr = y + (size_t) blockIdx.x * N + tid;
+    float tv[C], xv[C], wv[C];
+#pragma unroll
+    for (int i = 0; i < C; ++i) tv[i] = tr[i * 256];
+#pragma unroll
+    for (int i = 0; i < C; ++i) xv[i] = xr[i * 256];
+#pragma unroll
+    for (int i = 0; i < C; ++i) wv[i] = w1[tid + i * 256];
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < C; ++i) s = fmaf(tv[i], tv[i], s);
+    s = block_sum<256>(s, red);
+    float sc = 1.0f / sqrtf(s / (float) N + eps1);
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        float r = (tv[i] * sc) * wv[i];
+        asm volatile("" : "+v"(r));                    // no fused multiply-add: the sum of the rounded product, as dn_add
+        xv[i] += r;
+    }
+#pragma unroll
+    for (int i = 0; i < C; ++i) xr[i * 256] = xv[i];
+#pragma unroll
+    for (int i = 0; i < C; ++i) wv[i] = w2[tid + i * 256];
+    s = 0.f;
+#pragma unroll
+    for (int i = 0; i < C; ++i) s = fmaf(xv[i], xv[i], s);
+    s = block_sum<256>(s, red);
+    sc = 1.0f / sqrtf(s / (float) N + eps2);
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        float r = (xv[i] * sc) * wv[i];
+        asm volatile("" : "+v"(r));
+        yr[i * 256] = __float2half(r);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Prefill attention of Muse-Glimmer (head dim 128, 16 query heads per KV head; docs/models/muse-glimmer.md 11.16): WMMA
 // flash attention over the linear f16 KV cache of the dense engine. The KV layout and the partials are those of
@@ -106,10 +151,12 @@ extern "C" __global__ void __launch_bounds__(256) dn_mrmsnorm_h_6656(const float
 static __device__ __forceinline__ float exp_w(float x) {
     return __builtin_amdgcn_exp2f(x * 1.44269504f);
 }
-template <int NW>
+// TREE: the tokens are the rows of a tree of drafts (row 0: its root). Row z is stored at position pos_p[0] + z, its position in the text is
+// tpos[z], and it sees the keys before the tree and the rows of the bit mask anc[z] (its ancestors and itself).
+template <int NW, bool TREE = false>
 static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, int q_stride, const _Float16 * __restrict__ kc,
         const _Float16 * __restrict__ vc, int kv_ctx, int win, const int * __restrict__ pos_p, float scale, float * __restrict__ op,
-        float * __restrict__ ml, int T, const int * __restrict__ slot_p) {
+        float * __restrict__ ml, int T, const int * __restrict__ slot_p, const int * __restrict__ tpos = nullptr, const int * __restrict__ anc = nullptr) {
     constexpr int D = 128, G = 16, DC = D / 16, KB = 64, NT = NW * 32;
     // LDS has 32 banks of 4 bytes. The 16 rows of a WMMA fragment are read at the same time: with rows of 256 or 128 bytes they all are in
     // the same 4 banks, and the full kernel was 3.5 times slower. 16 bytes more for each row spread them over all the banks. The lanes that
@@ -122,9 +169,10 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
     const int z0 = blockIdx.z * NW, z = z0 + w, pos0 = pos_p[0];
     const bool on = z < T;                                               // wave-uniform
     const int pos = pos0 + z;
-    const int p0 = win > 0 ? max(pos - win + 1, 0) : 0;                  // the visible keys of the wave's token: p0 .. pos
+    const uint32_t vis = TREE ? (uint32_t) anc[on ? z : z0] : 0;
+    const int p0 = win > 0 ? max((TREE ? tpos[on ? z : z0] : pos) - win + 1, 0) : 0;                  // the visible keys of the wave's token: p0 .. pos
     const int end = pos0 + min(z0 + NW, T);                              // keys of the workgroup: beg .. end - 1
-    const int beg = (win > 0 ? max(pos0 + z0 - win + 1, 0) : 0) & ~(KB - 1);
+    const int beg = (win > 0 ? max(pos0 + (TREE ? 0 : z0) - win + 1, 0) : 0) & ~(KB - 1);
     const int span = ((end - beg + NS - 1) / NS + KB - 1) & ~(KB - 1);
     const int j0 = beg + s * span, j1 = min(j0 + span, end);
     h16x16 qf[DC];
@@ -179,6 +227,14 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
                 for (int pt = 0; pt < KB / 16; ++pt) st[pt] = wmma(frag_x16f((const _Float16 *) &ks[pt * 16 + col][2 * c]), qf[c], st[pt]);
             // element v of tile pt: key jb + 16 pt + 2 v + hi, head col
             float mx = -INFINITY;
+            if (TREE && jb + KB > pos0)                                  // the last blocks: no row of another branch
+#pragma unroll 1
+                for (int i = 0; i < NW * 2; ++i) {
+                    const int j = pos0 + i - jb;                         // key pos0 + i: element (j % 16) / 2 of tile j / 16, lanes with hi = j % 2
+                    if (!((vis >> i) & 1) && j >= 0 && j < KB && (j & 1) == hi)
+#pragma unroll
+                        for (int e = 0; e < KB / 2; ++e) if (e == j >> 1) st[e >> 3][e & 7] = -INFINITY;
+                }
 #pragma unroll
             for (int pt = 0; pt < KB / 16; ++pt)
 #pragma unroll
@@ -227,6 +283,9 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
 extern "C" __global__ void __launch_bounds__(256) dn_mattn_pre_d128_g16(const float * q, int q_stride, const _Float16 * kc,
         const _Float16 * vc, int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, int T, const int * slot_p) {
     mattn_pre<8>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, T, slot_p); }
+extern "C" __global__ void __launch_bounds__(256) dn_mattn_tree_d128_g16(const float * q, int q_stride, const _Float16 * kc,
+        const _Float16 * vc, int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, int T, const int * slot_p, const int * tpos, const int * anc) {
+    mattn_pre<8, true>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, T, slot_p, tpos, anc); }
 // the gated merge of the splits (the same code as dn_attn_merge_pre_d128_gate of dense.hip)
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_merge_pre_d128_gate(const float * op, const float * ml, const float * gate, __half * out, int ns) {
     dn::attn_merge<128, true, true, __half>(op, ml, gate, out, ns); }

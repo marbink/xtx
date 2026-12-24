@@ -96,11 +96,11 @@ extern "C" __global__ void __launch_bounds__(256) dn_df_conv(const float * __res
 // RoPE on Q (in place) and K, and the store of K and V (f16) at slot pos % kv_ctx: grid (n_head + n_kv, T), block 64; the
 // arguments and the arithmetic of dn_rope_kv (kernels/models/dense/common/dense.hip). NEOX: pairs (i, i + D / 2), else (2 i, 2 i + 1).
 // slot_p: row t is the token at position pos_p[t] of sequence slot_p[t] (caches as in mattn_dec.h); null: position pos_p[0] + t,
-// one sequence. n_head 0: K and V only. n_rot 0: no rotation.
+// one sequence. store_p: K and V of row t go to position store_p[t] (null: its position). n_head 0: K and V only. n_rot 0: no rotation.
 template <bool NEOX>
 static __device__ __forceinline__ void rope_rows(float * __restrict__ q, int q_stride, const float * __restrict__ k, const float * __restrict__ v,
         int kv_stride, __half * __restrict__ kc, __half * __restrict__ vc, int kv_ctx, const int * __restrict__ pos_p, float theta_scale, int n_rot,
-        int n_head, const int * __restrict__ slot_p) {
+        int n_head, const int * __restrict__ slot_p, const int * __restrict__ store_p) {
     constexpr int D = 128;
     const int t = blockIdx.y, i = threadIdx.x, hb = blockIdx.x, pos = slot_p ? pos_p[t] : pos_p[0] + t;
     const int a = NEOX ? i : 2 * i, b = NEOX ? i + D / 2 : 2 * i + 1;
@@ -120,7 +120,7 @@ static __device__ __forceinline__ void rope_rows(float * __restrict__ q, int q_s
     const float * xk = k + (size_t) t * kv_stride + (size_t) hk * D;
     const float * xv = v + (size_t) t * kv_stride + (size_t) hk * D;
     const float x0 = xk[a], x1 = xk[b];
-    const size_t o = (((size_t)(slot_p ? slot_p[t] : 0) * nkv + hk) * kv_ctx + (size_t)(pos % kv_ctx)) * D;
+    const size_t o = (((size_t)(slot_p ? slot_p[t] : 0) * nkv + hk) * kv_ctx + (size_t)((store_p ? store_p[t] : pos) % kv_ctx)) * D;
     kc[o + a] = __float2half(x0 * c - x1 * s);
     kc[o + b] = __float2half(x0 * s + x1 * c);
     vc[o + a] = __float2half(xv[a]);
@@ -128,7 +128,16 @@ static __device__ __forceinline__ void rope_rows(float * __restrict__ q, int q_s
 }
 #define ROPE_ROWS(name, NEOX) \
 extern "C" __global__ void __launch_bounds__(64) name(float * q, int q_stride, const float * k, const float * v, int kv_stride, __half * kc, \
-        __half * vc, int kv_ctx, const int * pos_p, float theta_scale, int n_rot, int n_head, const int * slot_p) { \
-    rope_rows<NEOX>(q, q_stride, k, v, kv_stride, kc, vc, kv_ctx, pos_p, theta_scale, n_rot, n_head, slot_p); }
+        __half * vc, int kv_ctx, const int * pos_p, float theta_scale, int n_rot, int n_head, const int * slot_p, const int * store_p) { \
+    rope_rows<NEOX>(q, q_stride, k, v, kv_stride, kc, vc, kv_ctx, pos_p, theta_scale, n_rot, n_head, slot_p, store_p); }
 ROPE_ROWS(dn_sp_rope_kv, false)
 ROPE_ROWS(dn_df_rope_kv, true)
+// The accepted branch of a tree of drafts: K and V of the n positions from `from` move to the positions from `to` (to < from), for each layer.
+// tab [layer][3]: address of K, address of V, kv_ctx. Grid (layers * 2, KV heads)
+extern "C" __global__ void __launch_bounds__(64) dn_sp_kv_move(const uint64_t * tab, int slot, int from, int to, int n) {
+    constexpr int D = 128;
+    const uint64_t * r = tab + (blockIdx.x >> 1) * 3;
+    const int ctx = (int) r[2];
+    uint32_t * c = (uint32_t *) r[blockIdx.x & 1] + ((size_t) slot * gridDim.y + blockIdx.y) * ctx * (D / 2) + threadIdx.x;
+    for (int i = 0; i < n; ++i) c[(size_t)((to + i) % ctx) * (D / 2)] = c[(size_t)((from + i) % ctx) * (D / 2)];
+}

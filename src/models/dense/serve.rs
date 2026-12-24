@@ -211,8 +211,8 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let h = Hip::new()?;
     let (free0, total) = h.mem_info()?;
     println!("VRAM before load: device used {} MB of {} MB (all processes)", (total - free0) >> 20, total >> 20);
-    // default 1024: the fastest prefill of the dense models at 4k and 32k, and smaller KV rings than 2048
-    let ub = if argv(a, &["-ub", "--ubatch-size", "--ub"]).is_some() { c.ub.clamp(64, 2048) } else { 1024 };
+    // default 2048: the fastest prefill (1.7 % faster than 1024, 3072 is slower)
+    let ub = if argv(a, &["-ub", "--ubatch-size", "--ub"]).is_some() { c.ub.clamp(64, 2048) } else { 2048 };
     let chat = super::chat::format_of(&hp.arch)?;
     if np > 1 && hp.muse_hp().is_none() { bail!("dense model: -np {np}: this architecture has one slot only (-np 1)"); } // @model muse
     // several slots share the snapshots

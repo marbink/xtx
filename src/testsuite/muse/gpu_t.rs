@@ -8,6 +8,7 @@ use super::super::util::{f16_to_f32, f32_to_f16, Rng};
 use crate::core::gguf::QType;
 use crate::models::dense::kernels::{AttnArgs, DnKernels};
 use crate::models::dense::muse::kernels::MuseKernels;
+use crate::models::dense::muse::spec::SpecKernels;
 
 /// LM head soft cap vs f64 tanh of the same f32 argument, relative to max(|y|, 1e-3 cap): tanhf (a few ulp) and one
 /// product [1.7e-7]
@@ -117,6 +118,72 @@ fn gpu_dense_rmsnorm_heads() {
 /// WMMA prefill attention vs f64, relative to sum p|V| / sum p: f16 rounding of q * scale and of the weights (2^-11 each,
 /// the first one times the score size) and of the output
 const TOL_PRE: f64 = 4e-3;
+
+/// dn_mattn_tree_d128_g16: the rows of a tree of drafts see the keys before the tree and their ancestors only; and dn_sp_kv_move
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_attn_tree() {
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let k = MuseKernels::load(&g.h).unwrap();
+    let mut r = Rng::new(73);
+    let (nkv, d, gq) = (2usize, 128usize, 16usize);
+    let (nh, qs) = (nkv * gq, nkv * gq * d + 2 * nkv * d);
+    let scale = 1.0 / (d as f32).sqrt();
+    // parents of the rows 1..: two chains, and branches at the root and in the middle
+    let parents = [0usize, 1, 2, 3, 0, 5, 6, 2, 8, 9, 10, 4, 12, 9, 14];
+    for &(kv_ctx, win, pos0, t, ns) in &[(512usize, 0usize, 200usize, 16usize, 1usize), (512, 0, 250, 11, 3), (256, 64, 1000, 16, 2), (256, 64, 30, 5, 1)] {
+        let mut path = vec![vec![0usize]];
+        for z in 1..t { let mut p = path[parents[z - 1]].clone(); p.push(z); path.push(p); }
+        let mut c = || -> Vec<u16> { (0..nkv * kv_ctx * d).map(|_| f32_to_f16(r.f32())).collect() };
+        let (kc, vc) = (c(), c());
+        let q: Vec<f32> = (0..t * qs).map(|_| r.f32() * 8.0).collect();
+        let gate = vec![0f32; t * nh * d];
+        let tpos: Vec<i32> = path.iter().map(|p| (pos0 + p.len() - 1) as i32).collect();
+        let anc: Vec<i32> = path.iter().map(|p| p.iter().map(|&i| 1 << i).sum()).collect();
+        let (dk, dv, dq, dpos, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos0 as i32])), g.up(&fb(&gate)));
+        let (dt, da) = (g.up(&ib(&tpos)), g.up(&ib(&anc)));
+        let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 2));
+        let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p() };
+        k.attn_rows(&g.h, &a, qs, t, std::ptr::null_mut(), Some((dt.p(), da.p()))).unwrap();
+        let got = g.get(&out, "muse tree attention out");
+        // the CPU: the path of the row as consecutive positions
+        let pack = |c: &[u16], p: &[usize]| -> Vec<u16> {
+            let mut x = c.to_vec();
+            for h in 0..nkv { for (i, &row) in p.iter().enumerate() {
+                let at = |pos: usize| (h * kv_ctx + pos % kv_ctx) * d;
+                x[at(pos0 + i)..][..d].copy_from_slice(&c[at(pos0 + row)..][..d]);
+            } }
+            x
+        };
+        let mut worst = 0f64;
+        for (z, p) in path.iter().enumerate() {
+            let (pk, pv, pos) = (pack(&kc, p), pack(&vc, p), tpos[z] as usize);
+            let p0 = if win > 0 { (pos + 1).saturating_sub(win) } else { 0 };
+            for hq in 0..nh {
+                let want = cpu_attn(&q[z * qs + hq * d..z * qs + (hq + 1) * d], scale, &pk, &pv, hq / gq, kv_ctx, d, p0, pos);
+                for i in 0..d {
+                    let o = (z * nh + hq) * d + i;
+                    let gv = f16_to_f32(u16::from_le_bytes([got[2 * o], got[2 * o + 1]])) as f64;
+                    let e = (gv - want[i].0 * 0.5).abs() / (want[i].1 * 0.5).max(1e-3);
+                    worst = worst.max(e);
+                    assert!(e <= TOL_PRE, "tree attention kv_ctx {kv_ctx} win {win} row {z} head {hq} dim {i}: gpu {gv} cpu {} rel {e:.2e}", want[i].0 * 0.5);
+                }
+            }
+        }
+        // the last path moves to consecutive positions
+        let p = &path[t - 1];
+        let n = p.iter().enumerate().take_while(|(i, x)| i == *x).count();
+        if p[n..].windows(2).all(|x| x[1] == x[0] + 1) && n < p.len() {
+            let tab = g.up(&[dk.p() as u64, dv.p() as u64, kv_ctx as u64].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            SpecKernels::load(&g.h).unwrap().kv_move(&g.h, tab.p(), 1, nkv, 0, pos0 + p[n], pos0 + n, p.len() - n).unwrap();
+            assert!(g.get(&dk, "K") == hb(&pack(&kc, p)) && g.get(&dv, "V") == hb(&pack(&vc, p)), "kv_move: another cache");
+        }
+        eprintln!("dn_mattn_tree kv_ctx {kv_ctx} win {win} pos {pos0} rows {t} splits {ns}: worst rel {worst:.1e}");
+        for b in [op, ml, out] { g.free(b); }
+        for b in [dk, dv, dq, dpos, dg, dt, da] { g.free(b); }
+    }
+}
 
 /// dn_mattn_pre_d128_g16 and its gated merge: global and window layers, a ring that wraps, token counts that
 /// are not a multiple of the workgroup, positions around the 64-key blocks
@@ -311,7 +378,7 @@ fn gpu_dense_muse_spec_kernels() {
     let (dkv, dp, dk, dv) = (g.up(&fb(&kv)), g.up(&ib(&[pos as i32])), g.buf(nkv * kv_ctx * d * 2), g.buf(nkv * kv_ctx * d * 2));
     let ts = crate::core::rope::theta_scale(500000.0, d);
     sk.rope(&g.h, &RopeArgs { q: null(), q_stride: 0, k: dkv.p(), v: unsafe { (dkv.p() as *mut u8).add(nkv * d * 4) as _ }, kv_stride: 2 * nkv * d, kc: dk.p(), vc: dv.p(), kv_ctx,
-        pos: dp.p(), ff: null(), theta_scale: ts, n_rot: d, n_head: 0, n_kv: nkv, t }, true, null()).unwrap();
+        pos: dp.p(), ff: null(), theta_scale: ts, n_rot: d, n_head: 0, n_kv: nkv, t }, true, null(), null()).unwrap();
     let h16 = |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
     let (gk, gv) = (h16(g.get(&dk, "rope k")), h16(g.get(&dv, "rope v")));
     for z in 0..t { for hk in 0..nkv { for i in 0..64 {

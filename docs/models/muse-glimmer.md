@@ -57,7 +57,7 @@ VRAM at `-c 49152`: 14394 MiB without the drafter (llama.cpp 13790), 16452 MiB w
 VRAM at `-c 524288` (the rows from 128k): 20430 MiB without the drafter (llama.cpp 20750), 22488 MiB with it (llama.cpp 23179).
 
 Prefill speed by chunk size, before 11.19 (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
-default of the server for the dense models is `-ub 1024`.
+default of the server is now `-ub 2048` (11.26).
 
 | Depth | `-ub 512` | `-ub 1024` | `-ub 2048` |
 | ---: | ---: | ---: | ---: |
@@ -68,7 +68,7 @@ default of the server for the dense models is `-ub 1024`.
 
 | Item | `xtx serve` | `llama-server` |
 | --- | --- | --- |
-| Context and KV cache | `-c 49152 -ub 1024` (f16 KV cache) | `-c 49152 -ctk f16 -ctv f16` |
+| Context and KV cache | `-c 49152 -ub 2048` (f16 KV cache) | `-c 49152 -ctk f16 -ctv f16` |
 | Decode with drafts | `-md DRAFTER`, `XTX_DENSE_LOOKUP=off` | `--spec-type draft-dflash2 -md DRAFTER -ngld 99 --spec-draft-n-max 15` |
 
 ### Dense Model Values (from the README)
@@ -290,6 +290,7 @@ baseline (3 rounds).
 | `XTX_CHAT_DATE` | today | the date in the system message (a fixed date for tests) |
 | `XTX_DENSE_KV_RING` | on | `off`: `ctx` KV slots for all layers in the server |
 | `XTX_DENSE_LOOKUP` | on | `off`: no drafts from the text |
+| `XTX_DENSE_TREE` | on | `off`: the drafts of DFlash2 are one chain, not a tree (11.27) |
 | `XTX_DENSE_VERIFY` | fast | `exact`: only verify batches that are bit-exact equal to the decode steps (up to 8 tokens) |
 
 ## Design and Results (section 11 of the refactor plan)
@@ -893,3 +894,43 @@ These ideas for the prefill attention gave no gain, tested with real text:
 - All the tokens of a chunk on the same part of the keys at the same time (another launch order): no change in total up to 128k. With 8
   splits the attention is 4.5 % faster at 124k, but it needs 100 MB more VRAM. If all the keys came from the cache, the gain would be 14 %.
 - The same bank change in the decode attention: no gain.
+
+#### 11.26 Prefill chunks of 2048 tokens, one launch for the norms and the residual add (done)
+
+- The default of the server is now `-ub 2048`. The products of a chunk have more workgroups, so fewer CUs are idle at the end of a launch.
+  3072 tokens are slower than 2048. Cost: larger KV rings and buffers.
+- `dn_mnext_6656` calculates the post norm, the residual add and the next norm in one pass over the rows (bit-exact, before: 3 launches).
+
+| Warm prefill (tok/s) | 6144 tokens | 24576 tokens |
+|---|---|---|
+| Chunks of 1024 / 2048 / 3072 tokens (2 rounds) | 1588 / 1618 / 1607 | 1513 / 1539 / 1531 |
+| 3 launches / 1 launch (chunks of 1024, 3 rounds) | 1592 / 1607 (+0.95 %) | — |
+
+This idea gave no gain: K steps of 32 weights (not 64) in the products of `gemm.h`. More waves fit in a SIMD, but the prefill is 2 to 3 % slower.
+
+#### 11.27 A tree of drafts for DFlash2, 96 workgroups for the decode attention (done)
+
+At the first wrong draft, the second candidate of the drafter is the right token in 40 % of the cases, and the third in 14 % (4788 positions of
+12 texts). A verify batch of 16 tokens takes only 16 % more time than one of 4. Thus a batch now has a tree: the first chain, and at uncertain
+places the second and third candidates with the chains after them (`Tree` in `spec.rs`). The parts with the largest probability to be
+accepted come first, as many as give the most expected tokens per ms.
+
+- `dn_mattn_tree_d128_g16`: each row sees the keys before the tree and its ancestors only (a bit mask). Row z is stored at position
+  pos + z of the KV cache. After an accepted branch, `dn_sp_kv_move` moves its rows to their places.
+- The tree is only for one sequence in the fast mode. `XTX_DENSE_TREE=off` stops it. The exact mode does not change.
+- The number of accepted drafts per draft is lower than before, because more drafts go into a batch.
+
+| Tokens per second | Chain | Tree |
+|---|---|---|
+| Server, 12 greedy prompts of up to 512 tokens (also drafts from the text), 2 rounds | 128.2, 128.7 | 139.0, 139.0 (+8 %) |
+| `generate`, 12 other prompts of 400 tokens, DFlash2 only | 113.5 (3.51 tokens per round) | 125.0 (4.37 tokens per round) |
+
+The splits of the attention are now 48 for a decode step and a verify batch of up to 8 tokens, and 24 for 9 to 16 tokens: always 96
+workgroups, one for each CU. At 128k tokens, one step takes 21.6 ms (before 22.0) and a batch of 8 tokens 31.5 ms (before 32.7).
+
+Checks: identity hash `c46f6e91` (no change); KL against llama.cpp 0.00042 (decode) and 0.00039 (batch of 16 tokens); exact mode equal to the
+plain decode in 15 of 15 texts; the fast mode gives the same text again in 15 of 15; tool check PASS; the tree attention and the KV move
+against the CPU (`gpu_dense_muse_attn_tree`).
+
+These ideas gave no gain in a simulation with the recorded drafts: the verify times of the real depth in the choice of the number of drafts
+(at most +0.3 %), and a smaller vocabulary for the drafter (2 to 10 % slower).

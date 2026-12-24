@@ -160,7 +160,7 @@ impl Drafter {
         let (o, slots) = match rows { Rows::Of(p) => (0, p), Rows::One(s) => (s * self.n_kv * self.kv_ctx * D * 2, std::ptr::null_mut()) };
         mz.k.rmsnorm_heads(h, kv, stride, 0, l.q_norm, l.k_norm, 0, self.n_kv, D, t, self.eps)?;
         k.rope(h, &RopeArgs { q: std::ptr::null_mut(), q_stride: 0, k: kv, v: off(kv, kd * 4), kv_stride: stride, kc: off(l.kc, o), vc: off(l.vc, o), kv_ctx: self.kv_ctx, pos,
-            ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: 0, n_kv: self.n_kv, t }, true, slots)
+            ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: 0, n_kv: self.n_kv, t }, true, slots, std::ptr::null_mut())
     }
     /// the features of the last verify batch (t rows, positions in ipos, sequences in islot) -> K and V of each layer
     pub fn record_inject(&self, m: &DenseModel, h: &Hip, t: usize) -> Result<()> {
@@ -211,7 +211,7 @@ impl Drafter {
             mul(&l.qkv, self.xc, self.qkv, w)?;
             mz.k.rmsnorm_heads(h, self.qkv, w, qd, l.q_norm, l.k_norm, self.n_head, self.n_kv, D, t, self.eps)?;
             k.rope(h, &RopeArgs { q: self.qkv, q_stride: w, k: off(self.qkv, qd * 4), v: off(self.qkv, (qd + kd) * 4), kv_stride: w, kc: l.kc, vc: l.vc,
-                kv_ctx: self.kv_ctx, pos: self.dpos.dev, ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: self.n_head, n_kv: self.n_kv, t }, true, self.dslot.dev)?;
+                kv_ctx: self.kv_ctx, pos: self.dpos.dev, ff: std::ptr::null_mut(), theta_scale: self.ts, n_rot: D, n_head: self.n_head, n_kv: self.n_kv, t }, true, self.dslot.dev, std::ptr::null_mut())?;
             k.attn(h, &AttnT { q: self.qkv, q_stride: w, kc: l.kc, vc: l.vc, kv_ctx: self.kv_ctx, win: self.win, pos: self.dpos.dev, slot: self.dslot.dev, scale: 1.0 / (D as f32).sqrt(),
                 op: self.op, ml: self.ml, ns: NS, n_kv: self.n_kv, gate: std::ptr::null_mut(), out: self.att, t }, b, false)?;
             mul(&l.o, self.att, self.t, e)?;
@@ -231,6 +231,19 @@ impl Drafter {
         // no scale and no cap on the logits, as in llama.cpp (the row of a pending token has no draft)
         mul(&m.w.lm_head, self.xn, self.logits, m.hp.n_vocab)?;
         k.topk(h, self.logits, self.top.ptr, m.hp.n_vocab, true, t)
+    }
+    /// the candidates of row i of the last draft pass after the token prev: (token, probability), the most probable one first
+    pub fn after(&self, i: usize, prev: i32) -> Vec<(i32, f64)> {
+        let nv = self.pred.len() / 2 / self.rank;
+        let gates = unsafe { std::slice::from_raw_parts(self.hgate.ptr as *const f32, BLOCK * self.rank) };
+        let cond: Vec<f32> = bf16_row(&self.pred, prev, self.rank).zip(&gates[i * self.rank..]).map(|(a, b)| a * b).collect();
+        let mut v: Vec<(i32, f64)> = topk_row(self.top.ptr, nv, TOP_K, i).iter()
+            .map(|&(id, u)| (id, (u + bf16_row(&self.succ, id, self.rank).zip(&cond).map(|(a, b)| a * b).sum::<f32>()) as f64)).collect();
+        let m = v.iter().map(|x| x.1).fold(f64::MIN, f64::max);
+        let z: f64 = v.iter().map(|x| (x.1 - m).exp()).sum();
+        for x in &mut v { x.1 = (x.1 - m).exp() / z; }
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
     }
     /// wait for the draft pass and walk over each block: the drafts and the softmax of each selected score over its 16 candidates
     pub fn finish(&self, h: &Hip, reqs: &[(usize, i32, usize)], b: usize) -> Result<Vec<(Vec<i32>, Vec<f64>)>> {

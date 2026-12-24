@@ -37,7 +37,7 @@ const NS: usize = super::forward::DEC_SPLITS;
 const TOPK_CHUNK: usize = 8192;
 
 pub struct SpecKernels { _m: Module, ver: Kernel, blk: Kernel, merge_gate: Kernel, merge: Kernel, merge_gate_h: Kernel, swiglu: Kernel, swiglu_h: Kernel, tap_h: Kernel,
-                         top1: Kernel, top16: Kernel, conv: Kernel, rope: Kernel, rope_neox: Kernel }
+                         top1: Kernel, top16: Kernel, conv: Kernel, rope: Kernel, rope_neox: Kernel, kv_move: Kernel }
 /// arguments of the attention over t rows (q rows of q_stride floats); pos and slot: per row the position and the sequence
 pub struct AttnT { pub q: P, pub q_stride: usize, pub kc: P, pub vc: P, pub kv_ctx: usize, pub win: usize, pub pos: P, pub slot: P, pub scale: f32, pub op: P, pub ml: P, pub ns: usize,
                    pub n_kv: usize, pub gate: P, pub out: P, pub t: usize }
@@ -48,7 +48,7 @@ impl SpecKernels {
         let k = |n: &str| h.kernel(&m, n);
         Ok(SpecKernels { ver: k("dn_mattn_ver_d128_g16")?, blk: k("dn_mattn_blk_d128_g4")?, merge_gate: k("dn_sp_merge_gate")?, merge: k("dn_sp_merge")?,
             merge_gate_h: k("dn_sp_merge_gate_h")?, swiglu: k("dn_sp_swiglu")?, swiglu_h: k("dn_sp_swiglu_h")?, tap_h: k("dn_sp_tap_h")?, top1: k("dn_sp_top1")?, top16: k("dn_sp_top16")?,
-            conv: k("dn_df_conv")?, rope: k("dn_sp_rope_kv")?, rope_neox: k("dn_df_rope_kv")?, _m: m })
+            conv: k("dn_df_conv")?, rope: k("dn_sp_rope_kv")?, rope_neox: k("dn_df_rope_kv")?, kv_move: k("dn_sp_kv_move")?, _m: m })
     }
     /// attention of t rows with the merge: `block` 0 = causal, 16 heads per KV head, gated (the target); else blocks of `block`
     /// tokens without a causal limit, 4 heads per KV head (the drafter). f16_out: `out` is f16
@@ -85,11 +85,16 @@ impl SpecKernels {
         h.run(&self.conv, (n.div_ceil(256) as u32, t as u32, 1), 256, &mut Args::new().ptr(x).ptr(dynamic).ptr(base).ptr(y).i32(n as i32).i32(side).i32(b as i32))
     }
     /// RoPE and the KV store (head dim 128): the fields of RopeArgs; n_head 0 = K and V only. slots: per row the sequence (and `pos` has
-    /// the position of each row), or null: positions from pos[0] of one sequence
-    pub fn rope(&self, h: &Hip, a: &RopeArgs, neox: bool, slots: P) -> Result<()> {
+    /// the position of each row), or null: positions from pos[0] of one sequence. store: per row the position in the cache, or null (its position)
+    pub fn rope(&self, h: &Hip, a: &RopeArgs, neox: bool, slots: P, store: P) -> Result<()> {
         if a.n_rot > 128 || !a.ff.is_null() { bail!("dn_df_rope_kv: n_rot {}", a.n_rot); }
         h.run(if neox { &self.rope_neox } else { &self.rope }, ((a.n_head + a.n_kv) as u32, a.t as u32, 1), 64, &mut Args::new().ptr(a.q).i32(a.q_stride as i32).ptr(a.k).ptr(a.v)
-            .i32(a.kv_stride as i32).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).ptr(a.pos).i64(fbits(a.theta_scale)).i32(a.n_rot as i32).i32(a.n_head as i32).ptr(slots))
+            .i32(a.kv_stride as i32).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).ptr(a.pos).i64(fbits(a.theta_scale)).i32(a.n_rot as i32).i32(a.n_head as i32).ptr(slots).ptr(store))
+    }
+    /// K and V of n positions of sequence `slot` from position `from` to position `to` (to < from), in the nl layers of the table tab (kc, vc, kv_ctx)
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_move(&self, h: &Hip, tab: P, nl: usize, n_kv: usize, slot: usize, from: usize, to: usize, n: usize) -> Result<()> {
+        h.run(&self.kv_move, (2 * nl as u32, n_kv as u32, 1), 64, &mut Args::new().ptr(tab).i32(slot as i32).i32(from as i32).i32(to as i32).i32(n as i32))
     }
 }
 /// matrix products for 1 to 16 tokens (kernels/models/dense/muse/mm16.hip): f16 activations, the same bits per token in each batch
@@ -153,6 +158,9 @@ pub struct SpecRt {
     pub exact: bool,
     /// rows of a verify batch: token, position, sequence, and position + 1 (the RNG position of the sampler)
     pub tok: Feed, pub pos: Feed, pub slot: Feed, pub next: Feed,
+    /// a tree of drafts: per row its position in the cache and the bit mask of the rows it sees; the table of the KV caches (SpecKernels::kv_move);
+    /// the rows of the accepted path (empty: the first rows)
+    store: Feed, anc: Feed, kvtab: P, path: RefCell<Vec<usize>>, pub tree: bool,
     x: P, xn: P, qkv: P, g: P, op: P, ml: P, att: P, t: P, gu: P, act: P, pub logits: P,
     xqe: (P, P), xqa: (P, P), xqf: (P, P),
     top: DevBuf,
@@ -172,7 +180,7 @@ impl SpecRt {
     /// a batch of t rows uses the 16-token products
     fn mm_batch(&self, t: usize) -> bool { t > if self.exact { EXACT_MAX } else { GEMV_MAX } }
     /// the key of a verify graph; one: the rows are consecutive tokens of one sequence (another attention kernel for a batch with Mm16)
-    fn ver_key(&self, t: usize, one: bool) -> usize { if one && self.mm_batch(t) { t + 100 } else { t } }
+    fn ver_key(&self, t: usize, one: bool, tree: bool) -> usize { if tree { t + 200 } else if one && self.mm_batch(t) { t + 100 } else { t } }
 }
 pub fn xq(b: (P, P), n: usize) -> Xq { Xq { q: DevBuf { ptr: b.0, bytes: n }, d: DevBuf { ptr: b.1, bytes: n / 8 }, n } }
 
@@ -187,7 +195,7 @@ pub fn setup(m: &mut DenseModel, h: &Hip, draft: Option<&str>, on: bool, graphs:
     let drafter = match draft { Some(f) => Some(Drafter::load(m, h, f)?), None => None };
     let ar = &mut m.arena;
     let mut feed = |name: &str| Feed::new(h, ar, BMAX, name);
-    let (tok, pos, slot, next) = (feed("ver_tok")?, feed("ver_pos")?, feed("ver_slot")?, feed("ver_next")?);
+    let (tok, pos, slot, next, store, anc) = (feed("ver_tok")?, feed("ver_pos")?, feed("ver_slot")?, feed("ver_next")?, feed("ver_store")?, feed("ver_anc")?);
     let mut f = |n: usize, name: &str| ar.alloc(h, BMAX * n * 4, name);
     let (x, xn, qkv, g) = (f(e, "ver_x")?, f(e, "ver_xn")?, f(qkvn, "ver_qkv")?, f(qd, "ver_gate")?);
     let (op, ml) = (f(hp.n_head * NS * hp.head_dim, "ver_op")?, f(hp.n_head * NS * 2, "ver_ml")?);
@@ -195,7 +203,10 @@ pub fn setup(m: &mut DenseModel, h: &Hip, draft: Option<&str>, on: bool, graphs:
     let mut xq2 = |n: usize, name: &str| -> Result<(P, P)> { Ok((ar.alloc(h, BMAX * n, &format!("{name}_q"))?, ar.alloc(h, BMAX * n / 8, &format!("{name}_d"))?)) };
     let (xqe, xqa, xqf) = (xq2(e, "ver_xqe")?, xq2(qd, "ver_xqa")?, xq2(ff, "ver_xqf")?);
     let stok = ar.alloc(h, 4, "ver_stok")?;
-    m.sp = Some(SpecRt { k, mm, exact, on, graphs: RefCell::new(Graphs { on: graphs, ..Default::default() }), tok, pos, slot, next, x, xn, qkv, g, op, ml, att, t, gu, act, logits, xqe, xqa, xqf, top: h.host_alloc(topk_bytes(nv, 1, BMAX))?,
+    let kvtab = ar.alloc(h, hp.n_layer * 24, "ver_kvtab")?;
+    h.h2d_ptr(kvtab, &m.kv.iter().zip(&m.kvc).flat_map(|(k, &c)| [k.0 as u64, k.1 as u64, c as u64]).flat_map(u64::to_le_bytes).collect::<Vec<u8>>())?;
+    let tree = !exact && drafter.is_some() && std::env::var("XTX_DENSE_TREE").as_deref() != Ok("off");
+    m.sp = Some(SpecRt { k, mm, exact, on, graphs: RefCell::new(Graphs { on: graphs, ..Default::default() }), tok, pos, slot, next, store, anc, kvtab, path: RefCell::new(vec![]), tree, x, xn, qkv, g, op, ml, att, t, gu, act, logits, xqe, xqa, xqf, top: h.host_alloc(topk_bytes(nv, 1, BMAX))?,
         stok, hstok: h.host_alloc(64)?, drafter, samp: vec![Cell::new(false); m.np], hist_dirty: vec![Cell::new(false); m.np], drafted: Cell::new(0), accepted: Cell::new(0) });
     Ok(())
 }
@@ -213,9 +224,11 @@ impl DenseModel {
     /// Up to GEMV_MAX tokens the matrices use the core GEMVs with q8 activations: bit-exact equal to the decode steps. Larger
     /// batches use Mm16 with f16 activations (as the prefill): the rounding is different, so a near tie can give another token.
     /// one: the rows are consecutive tokens of one sequence, so a batch with Mm16 uses the prefill attention (its tokens share the K and V reads)
-    pub fn record_verify(&self, h: &Hip, t: usize, one: bool) -> Result<()> {
+    /// tree: the rows are a tree of drafts of one sequence (sp.store, sp.anc)
+    pub fn record_verify(&self, h: &Hip, t: usize, one: bool, tree: bool) -> Result<()> {
         let (s, mz): (&SpecRt, &MuseRt) = (self.sp()?, self.mz.as_ref().context("muse")?);
         let mm = s.mm_batch(t);
+        if tree && !mm { bail!("a tree of drafts with {t} rows"); }
         let hp = &self.hp;
         let (e, d, ff, nv, nkv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab, hp.layers[0].n_head_kv);
         let (qd, kd) = (hp.n_head * d, nkv * d);
@@ -252,10 +265,10 @@ impl DenseModel {
             }
             mz.k.rmsnorm_heads(h, s.qkv, w, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
             s.k.rope(h, &RopeArgs { q: s.qkv, q_stride: w, k: kp, v: vp, kv_stride: w, kc, vc, kv_ctx, pos: s.pos.dev, ff: std::ptr::null_mut(),
-                theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t }, false, s.slot.dev)?;
+                theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t }, false, s.slot.dev, if tree { s.store.dev } else { std::ptr::null_mut() })?;
             if mm && one {
-                mz.k.attn_pre(h, &AttnArgs { q: s.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, scale: self.scale, op: s.op, ml: s.ml, ns: NS, n_kv: nkv,
-                    gate: s.g, out: s.att }, w, t, s.slot.dev)?;
+                mz.k.attn_rows(h, &AttnArgs { q: s.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: if tree { s.store.dev } else { s.pos.dev }, scale: self.scale, op: s.op, ml: s.ml,
+                    ns: NS / t.div_ceil(super::kernels::PRE_NW), n_kv: nkv, gate: s.g, out: s.att }, w, t, s.slot.dev, tree.then_some((s.pos.dev, s.anc.dev)))?;
             } else {
                 s.k.attn(h, &AttnT { q: s.qkv, q_stride: w, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, slot: s.slot.dev, scale: self.scale, op: s.op, ml: s.ml,
                     ns: NS, n_kv: nkv, gate: s.g, out: s.att, t }, 0, mm)?;
@@ -282,6 +295,7 @@ impl DenseModel {
     pub(in crate::models::dense) fn set_samp(&self, slot: usize, on: bool) { if let Some(s) = &self.sp { s.samp[slot].set(on); s.hist_dirty[slot].set(false); } }
     pub(in crate::models::dense) fn verify_row(&self, r: usize) -> Result<P> {
         if r >= BMAX { bail!("verify row {r} >= {BMAX}"); }
+        let r = self.sp()?.path.borrow().get(r).copied().unwrap_or(r);
         Ok(off(self.sp()?.logits, r * self.hp.n_vocab * 4))
     }
     /// the KV cache of the drafter for the prompt cache, sequence `slot`: the full rings (`ring`), or the first pos tokens of ctx slots
@@ -412,6 +426,64 @@ pub fn allocate(p: &[Vec<f64>], fixed_ms: f64, ms: &[f64]) -> Vec<usize> {
     out
 }
 
+/// A tree of drafts: the first chain of the drafter, and at uncertain places its second and third candidates with the chains after them.
+/// At the first wrong draft of a chain, the second candidate is the right token in 40 % of the cases, the third in 14 % (12 prompts, 2026-12-24).
+pub struct Tree { rows: Vec<Row>, main: usize }
+/// a row of the verify batch: its token (None: the pending token), its parent row, its depth and the bit mask of its ancestors and itself
+#[derive(Clone)]
+struct Row { tok: Option<i32>, parent: usize, depth: usize, anc: i32 }
+/// the probability of the second and of the third candidate after a right chain (logistic: 1, its logit, the logit of the first candidate, position / 5)
+const ALT: [[f64; 4]; 2] = [[-0.281, 0.929, 0.213, -0.066], [-0.380, 0.922, 0.100, 0.072]];
+impl Tree {
+    #[allow(clippy::too_many_arguments)]
+    /// ids, raw: the first chain and its probabilities; p: the corrected ones. None: a chain (or no draft) is expected to be as good
+    fn choose(df: &Drafter, cal: &Calib, pending: i32, ids: &[i32], raw: &[f64], p: &[f64], fixed_ms: f64, ms: &[f64]) -> Option<Tree> {
+        let lg = |x: f64, lo: f64, hi: f64| { let x = x.clamp(1e-9, 1.0 - 1e-9); (x / (1.0 - x)).ln().clamp(lo, hi) };
+        // the parts of the tree that can grow: (probability to reach and accept it, branch (its place, candidate; None: first chain), index in the
+        // chain, token)
+        let mut open: Vec<(f64, Option<(usize, usize)>, usize, i32)> = vec![(p[0], None, 0, ids[0])];
+        let branches = |open: &mut Vec<_>, i: usize, reach: f64| {
+            let c = df.after(i + 1, if i == 0 { pending } else { ids[i - 1] });
+            for (k, (a, &(tok, q))) in ALT.iter().zip(&c[1..]).enumerate() {
+                let z = a[0] + a[1] * lg(q, -9.0, 6.0) + a[2] * lg(raw[i], -6.0, 12.0) + a[3] * i as f64 / 5.0;
+                open.push((reach * (1.0 / (1.0 + (-z).exp())).min(1.0 - p[i]), Some((i, k)), 0, tok));
+            }
+        };
+        branches(&mut open, 0, 1.0);
+        let (mut order, mut exp, mut best, mut rate) = (vec![], 1.0, 0, 1.0 / (fixed_ms + ms[0]));
+        while order.len() + 1 < ms.len() && !open.is_empty() {
+            let k = (0..open.len()).max_by(|&a, &b| open[a].0.total_cmp(&open[b].0)).unwrap();
+            let x = open.swap_remove(k);
+            exp += x.0;
+            order.push(x);
+            let r = exp / (fixed_ms + ms[order.len()]);
+            if r > rate { (best, rate) = (order.len(), r); }
+            match x.1 {
+                None if x.2 + 1 < ids.len() => {
+                    open.push((x.0 * p[x.2 + 1], None, x.2 + 1, ids[x.2 + 1]));
+                    branches(&mut open, x.2 + 1, x.0);
+                }
+                Some((i, _)) if i + x.2 + 1 < ids.len() => {
+                    let (tok, q) = df.after(i + x.2 + 2, x.3)[0];
+                    open.push((x.0 * cal.acc[Calib::bin(q)], x.1, x.2 + 1, tok));
+                }
+                _ => {}
+            }
+        }
+        order.truncate(best);
+        if order.len() < GEMV_MAX || order.iter().all(|x| x.1.is_none()) { return None; }
+        let main = order.iter().filter(|x| x.1.is_none()).count();
+        order.sort_by_key(|x| (x.1, x.2)); // the first chain, then each branch
+        let mut rows = vec![Row { tok: None, parent: 0, depth: 0, anc: 1 }];
+        for x in order {
+            let parent = match x { (_, Some((i, _)), 0, _) => i, (_, None, 0, _) => 0, _ => rows.len() - 1 };
+            let (depth, anc) = (rows[parent].depth + 1, rows[parent].anc | 1 << rows.len());
+            rows.push(Row { tok: Some(x.3), parent, depth, anc });
+        }
+        Some(Tree { rows, main })
+    }
+}
+
 /// one sequence of a round
 pub struct Req<'a> { pub slot: usize, pub pending: i32, pub hist: &'a [i32] }
 /// its result: the pending token and the accepted drafts, the next pending token, the number of drafts, copied from the text or not,
@@ -438,16 +510,22 @@ impl Driver {
     fn begin(&mut self, slot: usize) { self.calib[slot].acc = CAL0; if let Some(l) = self.lookup[slot].as_mut() { l.begin(); } }
     /// verify rows (slot, token, position): the graph, then wait. Then the features go into the drafter's cache, also those of
     /// rejected drafts: later tokens at these positions replace them before a read
-    fn verify(&mut self, m: &DenseModel, h: &Hip, rows: &[(usize, i32, usize)]) -> Result<()> {
+    /// tree: the rows of the ancestors of each row and itself (bits), when the rows are a tree of drafts
+    fn verify(&mut self, m: &DenseModel, h: &Hip, rows: &[(usize, i32, usize)], tree: Option<&[i32]>) -> Result<()> {
         let s = m.sp()?;
+        s.path.borrow_mut().clear();
+        if let Some(a) = tree {
+            s.anc.put(h, a)?;
+            s.store.put(h, &(0..rows.len()).map(|i| (rows[0].2 + i) as i32).collect::<Vec<_>>())?;
+        }
         let col = |f: fn(&(usize, i32, usize)) -> i32| rows.iter().map(f).collect::<Vec<i32>>();
         s.tok.put(h, &col(|r| r.1))?;
         s.pos.put(h, &col(|r| r.2 as i32))?;
         s.slot.put(h, &col(|r| r.0 as i32))?;
         if rows.iter().any(|r| s.samp[r.0].get()) { s.next.put(h, &col(|r| r.2 as i32 + 1))?; }
         let g = &mut *s.graphs.borrow_mut();
-        let one = rows.windows(2).all(|r| r[1].0 == r[0].0 && r[1].2 == r[0].2 + 1);
-        launch(h, g.on, &mut g.ver, s.ver_key(rows.len(), one), || m.record_verify(h, rows.len(), one))?;
+        let one = tree.is_some() || rows.windows(2).all(|r| r[1].0 == r[0].0 && r[1].2 == r[0].2 + 1);
+        launch(h, g.on, &mut g.ver, s.ver_key(rows.len(), one, tree.is_some()), || m.record_verify(h, rows.len(), one, tree.is_some()))?;
         h.stream_sync()
     }
     fn inject(&mut self, m: &DenseModel, h: &Hip, rows: &[(usize, i32, usize)]) -> Result<()> {
@@ -467,7 +545,7 @@ impl Driver {
     /// one decode step of each sequence (its token at the end of `hist`)
     fn step(&mut self, m: &DenseModel, h: &Hip, reqs: &[SlotReq]) -> Result<Vec<i32>> {
         let rows: Vec<_> = reqs.iter().map(|r| (r.slot, r.tok, r.pos)).collect();
-        self.verify(m, h, &rows)?;
+        self.verify(m, h, &rows, None)?;
         let out = reqs.iter().enumerate().map(|(i, r)| Self::token(m, h, r.slot, &r.seq[..r.pos], i, 0)).collect::<Result<_>>()?;
         self.inject(m, h, &rows)?;
         Ok(out)
@@ -511,6 +589,11 @@ impl Driver {
                 fixed = DRAFT_MS;
             }
         }
+        // one sequence with drafts of the drafter: a tree, when it is expected to be better than the chain
+        if let (true, [r], true) = (s.tree && fixed > 0.0, reqs, d[0].0.len() > 1) {
+            let ms = &ms[..ms.len().min(m.ctx - r.hist.len())];
+            if let Some(t) = Tree::choose(s.drafter.as_ref().context("drafter")?, &self.calib[r.slot], r.pending, &d[0].0, &d[0].2, &d[0].1, fixed, ms) { return self.round_tree(m, h, r, t, &d[0].2, fixed).map(|x| vec![x]); }
+        }
         if forced.is_none() {
             let p: Vec<Vec<f64>> = d.iter().zip(reqs).map(|(x, r)| x.1[..x.1.len().min(m.ctx - r.hist.len() - 1)].to_vec()).collect();
             for (x, n) in d.iter_mut().zip(allocate(&p, fixed, ms)) { x.0.truncate(n); x.2.truncate(n); }
@@ -522,7 +605,7 @@ impl Driver {
             rows.extend(std::iter::once(r.pending).chain(x.0.iter().copied()).enumerate().map(|(i, t)| (r.slot, t, r.hist.len() + i)));
             o
         }).collect();
-        self.verify(m, h, &rows)?;
+        self.verify(m, h, &rows, None)?;
         let mut out = vec![];
         for ((r, x), &row0) in reqs.iter().zip(&d).zip(&row0) {
             let mut n = 0;
@@ -546,6 +629,40 @@ impl Driver {
         self.t_ver[rows.len()].0 += 1; self.t_ver[rows.len()].1 += t0.elapsed().as_secs_f64() * 1e3;
         Ok(out)
     }
+    /// the rest of a round of one sequence with a tree of drafts; p: the probabilities (drafter) of its first chain
+    fn round_tree(&mut self, m: &DenseModel, h: &Hip, r: &Req, t: Tree, p: &[f64], fixed: f64) -> Result<Res> {
+        let s = m.sp()?;
+        let (t0, pos) = (Instant::now(), r.hist.len());
+        let rows: Vec<_> = t.rows.iter().map(|x| (r.slot, x.tok.unwrap_or(r.pending), pos + x.depth)).collect();
+        self.verify(m, h, &rows, Some(&t.rows.iter().map(|x| x.anc).collect::<Vec<_>>()))?;
+        // from the root: the row after the current one that has the token of the target
+        let mut path = vec![0];
+        let next = loop {
+            let at = *path.last().unwrap();
+            let tk = Self::token(m, h, r.slot, r.hist, at, path.len() - 1)?;
+            match t.rows.iter().position(|x| x.tok == Some(tk) && x.parent == at) { Some(i) => path.push(i), None => break tk }
+        };
+        // the accepted rows follow each other in the cache: only a branch moves
+        let k = path.iter().enumerate().take_while(|(i, x)| i == *x).count();
+        if k < path.len() { s.k.kv_move(h, s.kvtab, m.hp.n_layer, m.hp.layers[0].n_head_kv, r.slot, pos + path[k], pos + k, path.len() - k)?; }
+        self.calib[r.slot].observe(&p[..t.main], k - 1);
+        // the features of the other rows go to later positions, where the next tokens replace them
+        let mut at: Vec<_> = rows.clone();
+        let mut free = pos + path.len();
+        for (i, x) in at.iter_mut().enumerate() { x.2 = path.iter().position(|&j| j == i).map(|j| pos + j).unwrap_or_else(|| { free += 1; free - 1 }); }
+        let row: Vec<i32> = path.iter().map(|&i| rows[i].1).collect();
+        if let Some(l) = self.lookup[r.slot].as_mut() {
+            let mut after = row[1..].to_vec();
+            after.push(next);
+            l.observe(&after, fixed + s.ms()[rows.len() - 1]);
+        }
+        s.drafted.set(s.drafted.get() + rows.len() as u64 - 1);
+        s.accepted.set(s.accepted.get() + path.len() as u64 - 1);
+        self.inject(m, h, &at)?;
+        *s.path.borrow_mut() = path;
+        self.t_ver[rows.len()].0 += 1; self.t_ver[rows.len()].1 += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(Res { row, next, nd: rows.len() - 1, copy: false, row0: 0 })
+    }
 }
 /// capture the graphs of the verify batches of up to `t` rows, of the drafter for up to `np` sequences, and of its cache
 fn warm(m: &DenseModel, h: &Hip, t: usize, np: usize) -> Result<usize> {
@@ -556,7 +673,10 @@ fn warm(m: &DenseModel, h: &Hip, t: usize, np: usize) -> Result<usize> {
     for t in 1..=t.min(s.ms().len()) {
         for one in [true, false] {
             if !one && (np == 1 || !s.mm_batch(t)) { continue; }
-            if let std::collections::hash_map::Entry::Vacant(e) = g.ver.entry(s.ver_key(t, one)) { e.insert(capture(h, || m.record_verify(h, t, one))?); }
+            if let std::collections::hash_map::Entry::Vacant(e) = g.ver.entry(s.ver_key(t, one, false)) { e.insert(capture(h, || m.record_verify(h, t, one, false))?); }
+        }
+        if s.tree && s.on && s.mm_batch(t) {
+            if let std::collections::hash_map::Entry::Vacant(e) = g.ver.entry(s.ver_key(t, true, true)) { e.insert(capture(h, || m.record_verify(h, t, true, true))?); }
         }
         if let (Some(d), std::collections::hash_map::Entry::Vacant(e)) = (&s.drafter, g.inj.entry(t)) { e.insert(capture(h, || d.record_inject(m, h, t))?); }
     }
@@ -682,7 +802,7 @@ pub fn bench(m: &DenseModel, h: &Hip, pos: usize, profiled: bool) -> Result<()> 
     s.pos.put(h, &rows.iter().map(|i| pos as i32 + i).collect::<Vec<_>>())?;
     s.slot.put(h, &[0; BMAX])?;
     let lim = s.ms().len();
-    for t in if profiled { lim..=lim } else { 1..=lim } { time(&format!("verify {t}"), &|| m.record_verify(h, t, true))?; }
+    for t in if profiled { lim..=lim } else { 1..=lim } { time(&format!("verify {t}"), &|| m.record_verify(h, t, true, false))?; }
     if let Some(d) = &s.drafter {
         d.ipos.put(h, &rows.iter().map(|i| pos as i32 + i).collect::<Vec<_>>())?;
         d.islot.put(h, &[0; BMAX])?;
@@ -699,7 +819,7 @@ pub fn verify_all(m: &DenseModel, h: &Hip, toks: &[i32], from: usize, t: usize) 
     let mut out = vec![];
     for (i, c) in toks[from..].chunks(t).enumerate() {
         let rows: Vec<_> = c.iter().enumerate().map(|(j, &x)| (0, x, from + i * t + j)).collect();
-        d.verify(m, h, &rows)?;
+        d.verify(m, h, &rows, None)?;
         for r in 0..c.len() { out.push(m.verify_logits(h, r)?); }
     }
     Ok(out)

@@ -29,8 +29,8 @@ pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Op
                     /// partials of the decode attention: [n_head][DEC_SPLITS][head dim] and [n_head][DEC_SPLITS][2] f32
                     pub op: P, pub ml: P }
 
-/// splits (workgroups per KV head) of the decode attention
-pub(super) const DEC_SPLITS: usize = 32;
+/// splits (workgroups per KV head) of the decode attention: 2 KV heads * 48 = 96 workgroups, one for each CU (32 and 64 are slower at 128k tokens)
+pub(super) const DEC_SPLITS: usize = 48;
 
 /// Q|K|V (and gate|up) of a layer as one matrix: the matrices follow each other in memory and have one type and one row
 /// length (the weight plan places them so); None: separate GEMVs
@@ -233,7 +233,7 @@ impl DenseModel {
                 let lh = &hp.layers[l];
                 let ((kc, vc), kv_ctx) = (self.kv_at(l, self.pslot.get()), self.kvc[l]);
                 if let Some((s, d)) = self.drafter() { d.tap_prefill(h, &s.k, l, pr.xb, t)?; }
-                self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?;
+                if l == 0 { self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?; }
                 if pr.qkv_fused {
                     gm.gemm(h, lw.q.q, lw.q.w, e, pr.qkvw, pr.xh, e, pr.qkv, pr.qkvw, t)?;
                 } else {
@@ -247,13 +247,16 @@ impl DenseModel {
                     ml: pr.ml, ns: PRE_SPLITS, n_kv: nkv, gate: pr.gq, out: pr.att16 };
                 mz.k.attn_pre(h, &aa, pr.qkvw, t, null())?;
                 gm.gemm(h, lw.o.q, lw.o.w, qd, e, pr.att16, qd, pr.tb, e, t)?;
-                mz.k.rmsnorm(h, pr.tb, mw.post_attn, pr.tb, e, t, mz.post_eps)?;
-                self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
-                self.k.rmsnorm_h(h, pr.xb, lw.ffn_norm, pr.xh, e, t, hp.eps)?;
+                mz.k.next(h, pr.xb, pr.tb, mw.post_attn, lw.ffn_norm, pr.xh, t, mz.post_eps, hp.eps)?;
                 gm.gemm_sw(h, lw.gate.q, lw.gate.w, e, 2 * ff, pr.xh, e, pr.act16, ff, t)?;
                 gm.gemm(h, lw.down.q, lw.down.w, ff, e, pr.act16, ff, pr.tb, e, t)?;
-                mz.k.rmsnorm(h, pr.tb, mw.post_ffn, pr.tb, e, t, mz.post_eps)?;
-                self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
+                match self.w.layers.get(l + 1) {
+                    Some(n) => mz.k.next(h, pr.xb, pr.tb, mw.post_ffn, n.attn_norm, pr.xh, t, mz.post_eps, hp.eps)?,
+                    None => {
+                        mz.k.rmsnorm(h, pr.tb, mw.post_ffn, pr.tb, e, t, mz.post_eps)?;
+                        self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;
+                    }
+                }
             }
             if let Some((s, d)) = self.drafter() { d.inject_prefill(self, h, pr, gm, &s.k, self.pos, self.pslot.get(), t)?; }
             // logits of the chunk's positions >= from: the decode LM head per row
