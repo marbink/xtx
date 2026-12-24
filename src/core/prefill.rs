@@ -120,7 +120,7 @@ pub const GEMM_TYPES: [QType; 11] = [QType::Q8_0, QType::Q2K, QType::Q3K, QType:
                                      QType::IQ3XXS, QType::Q4K, QType::IQ4NL, QType::Q5K];
 
 /// types with fast-dequantisation GEMM kernels (gemm_*_fd, kernels/lib/gemm.h FDQ): bit-identical outputs, less VALU work
-pub const FD_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];
+pub const FD_TYPES: [QType; 8] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K, QType::IQ2S, QType::Q5K];
 /// XTX_Q4_DEQ_FAST: the quantised-weight GEMMs of the types in FD_TYPES use the _fd kernels. Unset / "1" = all of them,
 /// "0" = the old kernels, or a comma-separated list of type names (e.g. "q6_k,q8_0") = only those
 pub fn deq_fast(q: QType) -> bool {
@@ -133,7 +133,7 @@ pub fn deq_fast(q: QType) -> bool {
 }
 
 /// types with the experimental pipelined / probe GEMM kernels (gemm_*_fd_pl*, gemm_*_m128_fd_x*, kernels/lib/gemm.h gemm_pl_impl)
-pub const PL_TYPES: [QType; 6] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K];
+pub const PL_TYPES: [QType; 8] = [QType::Q8_0, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4XS, QType::Q4K, QType::IQ2S, QType::Q5K];
 /// XTX_Q4_GEMM_PIPE (default 1 = software pipelining, 0 = off): the _fd GEMMs of PL_TYPES use gemm_pl_impl; value = bit mask, 1 = software pipelining
 /// (the next K step's global loads overlap the WMMA), 2 = conflict-free LDS stores (other thread roles for the tile fill),
 /// 4 = LDS fragment prefetch; kernels for 1, 3, 4, 5, 7; "split" = the same kernel without
@@ -148,7 +148,7 @@ pub fn gemm_probe() -> Option<char> {
     opts().gemm_probe
 }
 
-/// XTX_Q4_GEMM_PIPE_TYPES: the PL_TYPES that use XTX_Q4_GEMM_PIPE in the engine (default all six _fd types; the measured
+/// XTX_Q4_GEMM_PIPE_TYPES: the PL_TYPES that use XTX_Q4_GEMM_PIPE in the engine (default all _fd types; the measured
 /// ones; "all" = every PL_TYPES entry, else a comma list of kernel type names). The forced modes (PK::load_cfg with Some)
 /// cover all PL_TYPES.
 pub fn gemm_pipe_type(q: QType) -> bool {

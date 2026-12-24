@@ -404,7 +404,8 @@ static __device__ __forceinline__ void gemm_impl(const uint8_t * __restrict__ W,
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m128p_sw_fd(const uint8_t * W, long long es, int K, \
         const _Float16 * X, int ldx, const int * xr, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_impl<T, 128, true, true, true>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
-#define XTX_FOR_FD_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
+#define XTX_FOR_FD_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K) \
+    X(iq2_s, T_IQ2_S) X(q5_k, T_Q5_K)
 
 // ---------------------------------------------------------------- GEMM pipelining experiments (gemm_*_fd_pl*, gemm_*_fd_x*)
 // FDS<T>: FDQ<T>::deqh split in two: load(b, c) = all global loads of the 32-weight group into registers (R), deqr(R, c, o,
@@ -569,6 +570,73 @@ template <> struct FDS<T_Q4_K> {
             o[2*t + 1] = hu(h2v{(_Float16) __builtin_fmaf((float) x1[0], d1, -m1), (_Float16) __builtin_fmaf((float) x1[1], d1, -m1)});
         }
     }
+};
+// IQ2_S: old = f16(+-(d * (sc + 0.5) / 4) * g), g in {8, 25, 43}: exact in f32 (11 + 5 + 6 bits). New: +-g exact in f16, mulh2 by the same
+// scale: one rounding of the same product. LDS table: the grid (1024 x 8 values) as 4-bit codes (g >> 4 = 0, 1, 2; values 0..3 in
+// the low nibbles, 4..7 in the high ones), 4 KB: with the 8 KB of the byte grid only 2 (not 3) workgroups fit in the LDS of a WGP.
+template <> struct FDS<T_IQ2_S> {
+    static constexpr bool ON = true;
+    struct R { uint32_t g, sg, d, qh, sc; };
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int ib) { return R{a.q1(2 + 4*ib), a.q1(34 + 4*ib), a.q1(0), a.b1(66 + ib), a.b1(74 + ib)}; }
+    static __device__ __forceinline__ R load(const uint8_t * b, int c) { return loadu(BPtr{b}, c); }
+    static __device__ __forceinline__ void deqr(const R & r, int, uint32_t * o, const uint4 * tab) {
+        const float d = h2f(r.d & 0xFFFF) * 0.125f;
+        const h2v cc = h2s(1024.f);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t w = ((const uint32_t *) tab)[((r.g >> (8*il)) & 0xFF) | (((r.qh >> (2*il)) & 3) << 8)];
+            const uint32_t a = __builtin_amdgcn_perm(0u, 0x002B1908u, w & 0x03030303u), b = __builtin_amdgcn_perm(0u, 0x002B1908u, (w >> 4) & 0x03030303u);
+            const uint32_t v[4] = {mag_lo(a), mag_hi(a), mag_lo(b), mag_hi(b)};
+            const float db = d * (float)(2*((r.sc >> (4*(il/2))) & 0xF) + 1);
+            const uint32_t s = r.sg >> (8*il);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t sm = (((s >> (2*j)) & 1) << 15) | (((s >> (2*j + 1)) & 1) << 31);
+                o[4*il + j] = mulh2(uh(hu(uh(v[j]) - cc) ^ sm), db);
+            }
+        }
+    }
+};
+template <> struct FDQ<T_IQ2_S> {
+    static constexpr bool ON = true;
+    static constexpr int LT = 256;
+    static __device__ __forceinline__ void init(uint4 * tab, int tid) {
+        uint32_t w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const uint2 g = ((const uint2 *) iq2s_grid)[4*tid + i]; w[i] = ((g.x >> 4) & 0x03030303u) | (g.y & 0x30303030u); }
+        tab[tid] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int ib, uint32_t * o, const uint4 * tab) { FDS<T_IQ2_S>::deqr(FDS<T_IQ2_S>::load(b, ib), ib, o, tab); }
+};
+// Q5_K: as Q4_K, with the fifth bit of each value from the 32 bytes at 16 (bit c of byte l)
+template <> struct FDS<T_Q5_K> {
+    static constexpr bool ON = true;
+    struct R { u32x4e h, hb0, hb1, q0, q1; };
+    template <class A> static __device__ __forceinline__ R loadu(const A & a, int c) {
+        const int j = c / 2;
+        return R{a.q4(0), a.q4(16), a.q4(32), a.q4(48 + 32*j), a.q4(64 + 32*j)};
+    }
+    static __device__ __forceinline__ R load(const uint8_t * b, int c) { return loadu(BPtr{b}, c); }
+    static __device__ __forceinline__ void deqr(const R & r, int c, uint32_t * o, const uint4 *) {
+        const uint32_t scw[3] = {r.h.y, r.h.z, r.h.w};
+        int sc, m; q4k_sm_reg(scw, c, sc, m);
+        const float d1 = h2f(r.h.x & 0xFFFF) * (float) sc, m1 = h2f(r.h.x >> 16) * (float) m;
+        const uint32_t q[8] = {r.q0.x, r.q0.y, r.q0.z, r.q0.w, r.q1.x, r.q1.y, r.q1.z, r.q1.w};
+        const uint32_t hb[8] = {r.hb0.x, r.hb0.y, r.hb0.z, r.hb0.w, r.hb1.x, r.hb1.y, r.hb1.z, r.hb1.w};
+        const h2v cc = h2s(1024.f);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t w = ((q[t] >> (4 * (c % 2))) & 0x0F0F0F0Fu) | (((hb[t] >> c) & 0x01010101u) << 4);
+            const h2v x0 = uh(mag_lo(w)) - cc, x1 = uh(mag_hi(w)) - cc;
+            o[2*t] = hu(h2v{(_Float16) __builtin_fmaf((float) x0[0], d1, -m1), (_Float16) __builtin_fmaf((float) x0[1], d1, -m1)});
+            o[2*t + 1] = hu(h2v{(_Float16) __builtin_fmaf((float) x1[0], d1, -m1), (_Float16) __builtin_fmaf((float) x1[1], d1, -m1)});
+        }
+    }
+};
+template <> struct FDQ<T_Q5_K> {
+    static constexpr bool ON = true; static constexpr int LT = 0;
+    static __device__ __forceinline__ void init(uint4 *, int) {}
+    static __device__ __forceinline__ void deqh(const uint8_t * b, int c, uint32_t * o, const uint4 * tab) { FDS<T_Q5_K>::deqr(FDS<T_Q5_K>::load(b, c), c, o, tab); }
 };
 // registers the compiler must treat as unknown (probe a: data loaded once, dequantised again every K step)
 template <class V> static __device__ __forceinline__ void opaque(V & v) {
@@ -827,7 +895,8 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m256_fd_pl##P(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_pl_impl<T, 256, false, 0, P, 4>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
 #define GEMM_PL_W4_ALL(name, T) GEMM_PL_W4(name, T, 1) GEMM_PL_W4(name, T, 3) GEMM_PL_W4(name, T, 11)
-#define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K)
+#define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K) \
+    X(iq2_s, T_IQ2_S) X(q5_k, T_Q5_K)
 // f16 output switch: the default (PL 1) GEMMs with an f16 output (Y f16 [rows][ldy]); same WMMA chains, the f32 result rounded once
 #define GEMM_PL_H(name, T) \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd_pl1_h(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \

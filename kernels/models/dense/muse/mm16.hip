@@ -10,7 +10,7 @@
 
 static __device__ __forceinline__ uint32_t swap16(uint32_t v) { return __builtin_amdgcn_permlanex16(0u, v, 0x76543210u, 0xfedcba98u, false, false); }
 
-// 32 weights as 16 packed f16 pairs: the registers of a unit, then the values. As the FDS of gemm.h, but the scale of a group is one f16
+// 32 weights as 16 packed f16 pairs: the registers of a unit, then the values. By default the FDS of gemm.h; for Q4_K, IQ3_S and IQ3_XXS the scale of a group is one f16
 // value (d * group scale, rounded one time) and the weights use packed f16 operations: a weight differs by 2^-11 of its value at most
 template <class T> struct Deq {
     using R = typename FDS<T>::R;
@@ -19,56 +19,6 @@ template <class T> struct Deq {
     static __device__ __forceinline__ R load(const uint8_t * b, int c) { return FDS<T>::load(b, c); }
     static __device__ __forceinline__ void run(const R & r, int c, uint32_t * o, const uint4 * tab) { FDS<T>::deqr(r, c, o, tab); }
 };
-// Q5_K: the values of T_Q5_K::deq, rounded to f16 (one fma, as Q4_K)
-template <> struct Deq<T_Q5_K> {
-    struct R { u32x4e h, hb0, hb1, q0, q1; };
-    static constexpr int LT = 0;
-    static __device__ __forceinline__ void init(uint4 *, int) {}
-    static __device__ __forceinline__ R load(const uint8_t * b, int c) {
-        const int j = c / 2;
-        return R{WLD(u32x4e, b), WLD(u32x4e, b + 16), WLD(u32x4e, b + 32), WLD(u32x4e, b + 48 + 32 * j), WLD(u32x4e, b + 64 + 32 * j)};
-    }
-    static __device__ __forceinline__ void run(const R & r, int c, uint32_t * o, const uint4 *) {
-        const uint32_t scw[3] = {r.h.y, r.h.z, r.h.w};
-        int sc, m; q4k_sm_reg(scw, c, sc, m);
-        const float d1 = h2f(r.h.x & 0xFFFF) * (float) sc, m1 = h2f(r.h.x >> 16) * (float) m;
-        const uint32_t q[8] = {r.q0.x, r.q0.y, r.q0.z, r.q0.w, r.q1.x, r.q1.y, r.q1.z, r.q1.w};
-        const uint32_t hb[8] = {r.hb0.x, r.hb0.y, r.hb0.z, r.hb0.w, r.hb1.x, r.hb1.y, r.hb1.z, r.hb1.w};
-        const h2v cc = h2s(1024.f);
-#pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t w = ((q[t] >> (4 * (c % 2))) & 0x0F0F0F0Fu) | (((hb[t] >> c) & 0x01010101u) << 4);
-            const h2v x0 = uh(mag_lo(w)) - cc, x1 = uh(mag_hi(w)) - cc;
-            o[2*t] = hu(h2v{(_Float16) __builtin_fmaf((float) x0[0], d1, -m1), (_Float16) __builtin_fmaf((float) x0[1], d1, -m1)});
-            o[2*t + 1] = hu(h2v{(_Float16) __builtin_fmaf((float) x1[0], d1, -m1), (_Float16) __builtin_fmaf((float) x1[1], d1, -m1)});
-        }
-    }
-};
-// IQ2_S: d * (2 sc + 1) / 8 * (+- g), with the grid (1024 x 8 bytes) in LDS
-template <> struct Deq<T_IQ2_S> {
-    using R = T_IQ2_S::R;
-    static constexpr int LT = 512;
-    static __device__ __forceinline__ void init(uint4 * tab, int tid) { tab[tid] = ((const uint4 *) iq2s_grid)[tid]; tab[256 + tid] = ((const uint4 *) iq2s_grid)[256 + tid]; }
-    static __device__ __forceinline__ R load(const uint8_t * b, int c) { return T_IQ2_S::load(b, c); }
-    static __device__ __forceinline__ void run(const R & r, int, uint32_t * o, const uint4 * tab) {
-        const uint32_t qh = (r.qh >> 16) & 0xFF, sc = r.sc >> 24;
-        const float d = h2f(r.d & 0xFFFF) * 0.125f;
-#pragma unroll
-        for (int il = 0; il < 4; ++il) {
-            const uint2 g = ((const uint2 *) tab)[((r.g >> (8 * il)) & 0xFF) | (((qh >> (2 * il)) & 3) << 8)];
-            const float db = d * (float)(2 * ((sc >> (4 * (il / 2))) & 0xF) + 1);
-            const uint32_t s = r.sg >> (8 * il);
-            const uint32_t v[4] = {mag_lo(g.x), mag_hi(g.x), mag_lo(g.y), mag_hi(g.y)};
-            const h2v cc = h2s(1024.f);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t sm = (((s >> (2 * j)) & 1) << 15) | (((s >> (2 * j + 1)) & 1) << 31);
-                o[4 * il + j] = hu(uh(hu(uh(v[j]) - cc) ^ sm) * h2s(db));
-            }
-        }
-    }
-};
-
 static __device__ __forceinline__ h2v fma2(h2v a, h2v b, h2v c) { return __builtin_elementwise_fma(a, b, c); }
 template <> struct Deq<T_Q4_K> {
     using R = FDS<T_Q4_K>::R;

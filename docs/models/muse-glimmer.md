@@ -786,3 +786,16 @@ quarter of the WMMAs 23 ms. More drafts from the text (15, not 7) gave no change
 Checks: KL against llama.cpp 0.00042 (decode), 0.00039 (batch of 16 tokens), top-1 100 %; exact mode equal to the plain decode in 15 of 15
 texts; graph = eager. With DFlash2, the 12 prompts of 11.20 give 130.1 tok/s (31.1 ms per round; 11.20: 31.8 ms and 132.2 tok/s, because
 the texts are different).
+
+#### 11.22 Fast prefill products for IQ2_S and Q5_K (done)
+
+`kernels/lib/gemm.h` now has the fast weight preparation (`FDQ`, `FDS`) for these two types too, so they use the same pipelined products as
+the other six. The results are bit-exact equal (identity hash `c46f6e91`, no change). The IQ2_S grid is in LDS as 4-bit codes (4 KB): with
+the byte grid (8 KB), fewer workgroups fit in LDS (6.66 ms, not 6.31 ms). `mm16.hip` uses the same code; its copy is removed.
+
+| 1024 tokens | Before | After |
+|---|---|---|
+| IQ2_S gate and up of one layer (ms) | 6.97 | 6.31 |
+| Q5_K products, mean (ms) | 0.90 | 0.71 |
+| Warm prefill, 4096 tokens (tok/s, 3 alternating rounds) | 1486 | 1496 (+0.7 %) |
+| Warm prefill, 32768 tokens (tok/s) | 1378 | 1390 (+0.9 %) |
