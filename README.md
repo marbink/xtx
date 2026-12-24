@@ -9,7 +9,7 @@ A fast LLM server for one AMD Radeon RX 7900 XTX. The host is Rust, the GPU kern
 
 ## Performance
 
-Tokens per second on the same GPU with the same tokens. 4k, 32k and 96k are the tokens already in the context.
+Tokens per second on the same GPU with the same tokens. The size (4k to 480k) is the number of tokens already in the context.
 
 <!-- readme-table begin -->
 <!-- @model qwen4 begin -->
@@ -20,13 +20,17 @@ Tokens per second on the same GPU with the same tokens. 4k, 32k and 96k are the 
 | Prompt, 4k | **4407** | 2364 | 1.86x |
 | Prompt, 32k | **7668** | 2831 | 2.71x |
 | Prompt, 96k | **4839** | 2123 | 2.28x |
+| Prompt, 240k | **6243** | 2017 | 3.10x |
 | Decode, 4k | **173** | 70 | 2.49x |
 | Decode, 32k | **180** | 62 | 2.93x |
 | Decode, 96k | **170** | 46 | 3.66x |
+| Decode, 240k | **169** | 31 | 5.52x |
 | Decode with MTP, 4k | **296** | 106 | 2.79x |
 | Decode with MTP, 32k | **382** | 126 | 3.02x |
 | Decode with MTP, 96k | **275** | 92 | 3.01x |
-| VRAM (GiB) | **18.8** | 19.8 | — |
+| Decode with MTP, 240k | **353** | 97 | 3.65x |
+| VRAM in GiB, 128k context | **18.8** | 19.8 | — |
+| VRAM in GiB, 256k context | **20.8** | 23.2 | — |
 <!-- @model qwen4 end -->
 
 <!-- @model muse begin -->
@@ -34,13 +38,23 @@ Tokens per second on the same GPU with the same tokens. 4k, 32k and 96k are the 
 
 | Test | xtx | llama.cpp | Speedup |
 | --- | ---: | ---: | ---: |
-| Prompt, 4k | **1437** | 979 | 1.47x |
-| Prompt, 32k | **1265** | 852 | 1.48x |
-| Decode, 4k | **51** | 42 | 1.22x |
-| Decode, 32k | **50** | 41 | 1.22x |
-| Decode with DFlash2, 4k | **94** | 55 | 1.71x |
-| Decode with DFlash2, 32k | **115** | 66 | 1.75x |
-| VRAM (GiB) | **14.1** | 13.5 | — |
+| Prompt, 4k | **1477** | 983 | 1.50x |
+| Prompt, 32k | **1289** | 857 | 1.50x |
+| Prompt, 128k | **894** | 593 | 1.51x |
+| Prompt, 256k | **635** | 420 | 1.51x |
+| Prompt, 480k | **424** | 279 | 1.52x |
+| Decode, 4k | **52** | 42 | 1.22x |
+| Decode, 32k | **50** | 41 | 1.21x |
+| Decode, 128k | **46** | 37 | 1.22x |
+| Decode, 256k | **41** | 34 | 1.22x |
+| Decode, 480k | **35** | 28 | 1.25x |
+| Decode with DFlash2, 4k | **103** | 55 | 1.87x |
+| Decode with DFlash2, 32k | **115** | 66 | 1.73x |
+| Decode with DFlash2, 128k | **78** | 45 | 1.73x |
+| Decode with DFlash2, 256k | **97** | 53 | 1.83x |
+| Decode with DFlash2, 480k | **116** | 68 | 1.71x |
+| VRAM in GiB, 48k context | **14.1** | 13.5 | — |
+| VRAM in GiB, 512k context | **20.0** | 20.3 | — |
 <!-- @model muse end -->
 <!-- readme-table end -->
 

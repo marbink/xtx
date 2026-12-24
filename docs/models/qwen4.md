@@ -52,16 +52,21 @@ Every speculative decode run produces the exact same tokens as plain greedy deco
 ### README Table Notes
 
 The README gives the prompt speed for new text: it includes the reads of the PLE table from the disk. The 32k text of the test repeats
-itself, so its table rows are already in RAM. The same text a second time, with all table rows in RAM (tokens per second):
+itself, so its table rows are already in RAM. This is also true for most of the 240k text. The same text a second time, with all table rows in RAM (tokens per second):
 
 | Depth | xtx | llama.cpp | Speedup |
 | ---: | ---: | ---: | ---: |
 | 4k | 7999 | 3062 | 2.61x |
 | 32k | 7681 | 2810 | 2.73x |
 | 96k | 7340 | 2466 | 2.98x |
+| 240k | 6764 | 2070 | 3.27x |
 
 The drafts come from the MTP layer of the model, 2 for each round in the two engines. At 32k, the two engines accepted almost all drafts.
-The context size of the server is 131072.
+The context size of the server is 131072 (128k), and 262144 (256k) for the 240k rows.
+
+At 240k, the two engines accepted 99 % of the drafts (median), because the text repeats itself. Text with fewer accepted drafts is slower.
+llama.cpp with MTP does not fit in the VRAM at `-c 262144` with `-ub 2048`, its best value: it stops at the first long prompt. Thus its
+MTP row at 240k uses `-ub 1024`. The other llama.cpp rows use `-ub 2048`. With MTP, `xtx` uses 22302 MiB at this context size.
 
 ### Concurrent Serving (`-np 3`, Batched MTP, `160k` KV Pool)
 

@@ -109,10 +109,11 @@ up() {  # ENGINE -> server on its port; sets URL, T0, BASE
         URL=http://127.0.0.1:$PX; NAME=$NX;;
     l*) local X="--spec-type none"; [ $e = lm ] && X="--spec-type draft-mtp --spec-draft-n-max 2"
         [ $e$MODEL = lmmuse ] && X="--spec-type draft-dflash2 -md $MUSED -ngld 99 --spec-draft-n-max 15"  # @model muse
-        log "start llama-server ($e): $LFLAGS -ub $UB -b $(( UB > 2048 ? UB : 2048 )) $X"
+        local U=; [ $e$MODEL${LONG:+long} = lmqwen4long ] && U=1024  # @model qwen4 (-ub 2048 with MTP does not fit in 24 GB at -c 262144)
+        log "start llama-server ($e): $LFLAGS -ub ${U:=$UB} -b $(( U > 2048 ? U : 2048 )) $X"
         docker run -d --name $NL --user "$(id -u):$(id -g)" $XTX_GPU -e HOME=/tmp -p 127.0.0.1:$PL:$PL \
           -v "$XTX_MODELS:/models:ro" $LRUN -m "$M" --host 0.0.0.0 --port $PL $LFLAGS \
-          -ub $UB -b $(( UB > 2048 ? UB : 2048 )) $X > /dev/null
+          -ub $U -b $(( U > 2048 ? U : 2048 )) $X > /dev/null
         URL=http://127.0.0.1:$PL; NAME=$NL;;
   esac
   if wait_health $URL $NAME; then log "  ready after $(( $(date +%s) - T0 )) s (VRAM idle $BASE MiB)"; return 0; fi

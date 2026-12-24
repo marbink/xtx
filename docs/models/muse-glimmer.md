@@ -27,15 +27,25 @@ Prefill is the speed of 2048 new tokens after a cached prefix of the given depth
 
 | Tokens per second | xtx | llama.cpp | Speedup |
 | --- | ---: | ---: | ---: |
-| Prefill, 4k | 1437 | 979 | 1.47x |
-| Prefill, 32k | 1265 | 852 | 1.48x |
+| Prefill, 4k | 1477 | 983 | 1.50x |
+| Prefill, 32k | 1289 | 857 | 1.50x |
+| Prefill, 128k | 894 | 593 | 1.51x |
+| Prefill, 256k | 635 | 420 | 1.51x |
+| Prefill, 480k | 424 | 279 | 1.52x |
 | Decode, 4k | 51.5 | 42.3 | 1.22x |
-| Decode, 32k | 50.0 | 41.1 | 1.22x |
-| Decode with DFlash2, 4k | 94.0 | 55.1 | 1.71x |
-| Decode with DFlash2, 32k | 115.0 | 65.8 | 1.75x |
+| Decode, 32k | 50.0 | 41.2 | 1.21x |
+| Decode, 128k | 45.6 | 37.4 | 1.22x |
+| Decode, 256k | 41.1 | 33.6 | 1.22x |
+| Decode, 480k | 34.7 | 27.7 | 1.25x |
+| Decode with DFlash2, 4k | 103.3 | 55.2 | 1.87x |
+| Decode with DFlash2, 32k | 114.6 | 66.0 | 1.73x |
+| Decode with DFlash2, 128k | 77.7 | 44.9 | 1.73x |
+| Decode with DFlash2, 256k | 97.0 | 52.9 | 1.83x |
+| Decode with DFlash2, 480k | 115.9 | 67.8 | 1.71x |
 
 Measured on 2026-12-24, llama.cpp with `-ub 1024` (its best value) and `--spec-draft-n-max 15`. The decode with drafts depends on the text: the
-3 requests gave 66 to 105 tok/s (xtx) and 29 to 58 tok/s (llama.cpp) at 4k, 88 to 132 and 51 to 72 at 32k.
+3 requests gave 65 to 117 tok/s (xtx) and 29 to 58 tok/s (llama.cpp) at 4k, 94 to 132 and 51 to 72 at 32k, 65 to 84 and 37 to 46 at
+128k, 40 to 98 and 21 to 73 at 256k, 90 to 171 and 57 to 102 at 480k. Thus a higher value at a larger depth comes from the text.
 With the drafter, the prefill of xtx is approximately 1 % slower.
 
 | First prompt (empty cache) | xtx | llama.cpp |
@@ -43,7 +53,8 @@ With the drafter, the prefill of xtx is approximately 1 % slower.
 | 4096 tokens | 1486 tok/s, 2.8 s | 1021 tok/s, 4.0 s |
 | 32768 tokens | 1386 tok/s, 23.6 s | 1017 tok/s, 32.2 s |
 
-VRAM at `-c 49152`: 14393 MiB without the drafter (llama.cpp 13790), 16454 MiB with it (llama.cpp 16605).
+VRAM at `-c 49152`: 14394 MiB without the drafter (llama.cpp 13790), 16452 MiB with it (llama.cpp 16605).
+VRAM at `-c 524288` (the rows from 128k): 20430 MiB without the drafter (llama.cpp 20750), 22488 MiB with it (llama.cpp 23179).
 
 Prefill speed by chunk size, before 11.19 (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
 default of the server for the dense models is `-ub 1024`.
@@ -76,6 +87,11 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 - With KV rings (see "KV Rings in the Server"), a prompt can resume only at a snapshot. An edit of an old message, or a new
   answer for an old turn after a change of conversation, can compute the full prompt again.
 
+## Weight Types with Drafts
+
+The fast verification of the drafts accepts the weight types Q4_K, Q5_K, IQ2_S, IQ3_XXS and IQ3_S: these are all the matrix types of the
+`UD-IQ3_XXS` file. For a file with other types, use `--spec-type none` or `XTX_DENSE_VERIFY=exact`.
+
 ## Long Context
 
 The training context of the model is 1048576 tokens. A token of context costs 13 KB of VRAM, because only the 13 global layers keep it.
@@ -90,7 +106,7 @@ Measured on 2026-12-24 (`-ub 1024`, 4 snapshots; real text and code with three s
 | 524288 | 20208 / 22236 | 498859 | 752 | 663 | 3 of 3 |
 
 - The next message of the conversation starts after 0.2 to 0.3 s: the text stays in the KV cache.
-- Decode without drafts at 499k tokens: 38 tok/s. With DFlash2, the server holds 524288 tokens, but we did not test it with a full context.
+- Decode without drafts at 499k tokens: 38 tok/s. With DFlash2, the server also works at 480k tokens (see the table in Performance).
 - To return to a long conversation after another one, the host RAM cache needs 13 KB for each token (3.4 GB for 262144 tokens). With the
   default `--cache-ram 1024`, a conversation of more than approximately 70000 tokens is read again.
 

@@ -14,8 +14,9 @@ The README tables compare `xtx` with the reference llama.cpp build (commit `63cc
 - Prefill speed is the speed of the new chunk (server timings). Decode speed is (generated tokens - 1) / generation time. The table shows the median of the 3 measured requests.
 - The token ids are real text. `xtx tokenize --add-bos` makes them once per model. Both engines get the same id list.
 - Per depth, the engines alternate: `xtx` plain, llama.cpp plain, `xtx` with drafts, llama.cpp with drafts.
+- `LONG=1` measures the long contexts: 240k tokens for Qwen4, and 128k, 256k and 480k tokens for Muse (approximately 2 hours).
 - VRAM is the peak of the device memory counter during the run, minus the value before the server starts.
-- `tools/readme_bench.sh` runs the measurement (GPU). `tools/readme_table.py DIR --update README.md` writes the tables of the measured models into the README (no GPU).
+- `tools/readme_bench.sh` runs the measurement (GPU). `tools/readme_table.py DIR... --update README.md` writes the measured rows into the README tables (no GPU). The other rows do not change.
 
 ### Common Flags
 
