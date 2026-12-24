@@ -623,6 +623,17 @@ impl ServeSpec<DenseModel> for MuseSpec {
     fn max_draft(&self) -> usize { self.d.nd }
 }
 
+/// the logits after each token of toks[from..], in verify batches of t tokens (`dense-forward --verify`)
+pub fn verify_all(m: &DenseModel, h: &Hip, toks: &[i32], from: usize, t: usize) -> Result<Vec<Vec<f32>>> {
+    let mut d = Driver::new(m, 0)?;
+    let mut out = vec![];
+    for (i, c) in toks[from..].chunks(t).enumerate() {
+        let rows: Vec<_> = c.iter().enumerate().map(|(j, &x)| (0, x, from + i * t + j)).collect();
+        d.verify(m, h, &rows)?;
+        for r in 0..c.len() { out.push(m.verify_logits(h, r)?); }
+    }
+    Ok(out)
+}
 /// `xtx generate .. --draft GGUF|none [--draft-n N]`: each prompt with the decode steps and then with speculative rounds; the
 /// tokens must be equal. `none`: no drafter; with XTX_DENSE_LOOKUP=off
 /// then random drafts from the plain text (a test of the verify batch)

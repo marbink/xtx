@@ -25,12 +25,21 @@ Prefill and decode use WMMA attention kernels (section 11.16 below). The table c
 (commit 63cce87) on the same RX 7900 XTX, with the same token ids and `tools/readme_bench.sh` (medians of 3 requests).
 Prefill is the speed of 2048 new tokens after a cached prefix of the given depth.
 
-| Depth | Prefill, xtx / llama.cpp (tok/s) | Decode, xtx / llama.cpp (tok/s) |
-| ---: | ---: | ---: |
-| 4k | 1264 / 957 (1.32x) | 50.5 / 42.2 (1.20x) |
-| 32k | 879 / 842 (1.04x) | 48.9 / 41.1 (1.19x) |
+| Depth | Prefill, xtx / llama.cpp (tok/s) | Decode, xtx / llama.cpp (tok/s) | Decode with DFlash2, xtx / llama.cpp (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 4k | 1263 / 983 (1.28x) | 50.5 / 42.4 (1.19x) | 63.3 / 55.2 (1.15x) |
+| 32k | 869 / 855 (1.02x) | 49.1 / 41.1 (1.19x) | 100.0 / 65.9 (1.52x) |
 
-The llama.cpp value at 32k is the better one of two runs (`-ub 512`: 819, `-ub 2048`: 842).
+Measured on 2026-12-24, llama.cpp with `-ub 1024` (its best value) and `--spec-draft-n-max 15`. The decode with drafts depends on the text: the
+3 requests gave 53 to 92 tok/s (xtx) and 29 to 58 tok/s (llama.cpp) at 4k, 79 to 110 and 50 to 72 at 32k.
+With the drafter, the prefill of xtx is approximately 1 % slower.
+
+| First prompt (empty cache) | xtx / llama.cpp (tok/s) | Time to read it, xtx / llama.cpp (s) |
+| ---: | ---: | ---: |
+| 4096 tokens | 1386 / 1021 | 3.0 / 4.0 |
+| 32768 tokens | 1094 / 1017 | 30.0 / 32.2 |
+
+VRAM at `-c 49152`: 14396 MiB without the drafter (llama.cpp 13790), 16454 MiB with it (llama.cpp 16605).
 
 Prefill speed by chunk size (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
 default of the server for the dense models is `-ub 1024`.
@@ -45,7 +54,7 @@ default of the server for the dense models is `-ub 1024`.
 | Item | `xtx serve` | `llama-server` |
 | --- | --- | --- |
 | Context and KV cache | `-c 49152 -ub 1024` (f16 KV cache) | `-c 49152 -ctk f16 -ctv f16` |
-| MTP2 decode | none (the model has no MTP layer) | none |
+| Decode with drafts | `-md DRAFTER`, `XTX_DENSE_LOOKUP=off` | `--spec-type draft-dflash2 -md DRAFTER -ngld 99 --spec-draft-n-max 15` |
 
 ### Dense Model Values (from the README)
 
@@ -107,6 +116,8 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
     point. The two best logits had a difference of 0.003 to 0.195 there. The same request gives the same text again.
   - `XTX_DENSE_VERIFY=exact`: batches of up to 8 tokens. The output is the same as without drafts, also for sampled requests,
     penalties, tool calls and JSON schemas.
+- Quality of the 16-token batch: KL against llama.cpp 0.00038 and the same top-1 token at 64 of 64 positions (decode steps: 0.00043
+  and 64 of 64; verify batches of 1 to 4 tokens after a batched prefill: 0.00051 and 62 of 64). `dense-forward --verify T` makes these logits.
 - The drafter (`dflash.rs`) reads the inputs of 5 target layers (2, 14, 26, 38, 50). It uses the embedding table and the LM head
   of the target. Its selector tables (207 MB) are in host RAM. The KV cache of the drafter is a part of the prompt cache
   (60 MB more for each snapshot at `-ub 1024`).

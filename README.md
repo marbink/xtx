@@ -12,18 +12,20 @@ Each cell shows `xtx / llama.cpp (ratio)`.
 Prefill is the speed for a new 2048-token chunk after a cached prefix of the given depth. Decode is the speed for 128 greedy tokens after that chunk.
 Qwen4 reads a large table (PLE) from the disk. `New text` includes these reads. `Warm` is the same text a second time, with the table rows in RAM. <!-- @model qwen4 -->
 The Decode column has no speculative decoding in the two engines. The llama.cpp version is commit `63cce87` (2026-12-22).
-MTP2 decode uses the MTP draft layer of the model with 2 draft tokens per round. The result depends on the text: at 32k, the two engines accepted almost all draft tokens.
+`Decode with drafts` uses speculative decoding. The result depends on the text.
+Qwen4 uses the MTP draft layer of the model with 2 draft tokens per round. At 32k, the two engines accepted almost all draft tokens. <!-- @model qwen4 -->
+Muse-Glimmer uses the DFlash2 drafter (a second GGUF file, `-md`) with up to 15 draft tokens per round. The VRAM column is without the drafter. <!-- @model muse -->
 VRAM is the memory of the server process at the context size of the test (Qwen4 131072, Muse-Glimmer 49152).
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) gives the protocol, the flags of both engines and more results.
 
 <!-- readme-table begin -->
-| Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |
+| Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | Decode with drafts (tok/s) | VRAM (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B UD-IQ3_XXS | 4k | 4407 / 2364 (1.86x) | 7999 / 3062 (2.61x) | 172.8 / 69.5 (2.49x) | 296.3 / 106.3 (2.79x) | 19210 / 20244 (0.95x) | <!-- @model qwen4 -->
 |  | 32k | 7668 / 2831 (2.71x) | 7681 / 2810 (2.73x) | 180.4 / 61.5 (2.93x) | 381.6 / 126.3 (3.02x) |  | <!-- @model qwen4 -->
 |  | 96k | 4839 / 2123 (2.28x) | 7340 / 2466 (2.98x) | 170.4 / 46.5 (3.66x) | 275.2 / 91.5 (3.01x) |  | <!-- @model qwen4 -->
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4k | 1264 / 957 (1.32x) | — | 50.5 / 42.2 (1.20x) | — | 15798 / 13532 (1.17x) | <!-- @model muse -->
-|  | 32k | 879 / 842 (1.04x) | — | 48.9 / 41.1 (1.19x) | — |  | <!-- @model muse -->
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS | 4k | 1263 / 983 (1.28x) | — | 50.5 / 42.4 (1.19x) | 63.3 / 55.2 (1.15x) | 14396 / 13790 (1.04x) | <!-- @model muse -->
+|  | 32k | 869 / 855 (1.02x) | — | 49.1 / 41.1 (1.19x) | 100.0 / 65.9 (1.52x) |  | <!-- @model muse -->
 <!-- readme-table end -->
 
 The Qwen4 text at 32k repeats itself. Thus its table rows are already in RAM, and `New text` is equal to `Warm`. <!-- @model qwen4 -->

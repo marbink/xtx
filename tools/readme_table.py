@@ -3,7 +3,7 @@
 
 usage: python3 tools/readme_table.py DIR [--update README.md]
   DIR       a run directory of tools/readme_bench.sh: <model>_<engine>_<depth>.json (tools/llama_depth.py output; engine xp = xtx
-            plain, xm = xtx MTP2, lp = llama.cpp plain, lm = llama.cpp MTP2) and meta.json (VRAM, -ub, revisions)
+            plain, xm = xtx with drafts, lp = llama.cpp plain, lm = llama.cpp with drafts) and meta.json (VRAM, -ub, revisions)
   --update  replace the lines between "<!-- readme-table begin -->" and "<!-- readme-table end -->" in the file
 Each cell: xtx / llama.cpp (ratio xtx / llama.cpp), medians of the measured requests. Prefill: a new 2048-token chunk after a
 cached prefix of D tokens (warm: the same chunks a second time, only for a model with a table on the disk); decode: 128 greedy tokens after it; VRAM: the peak of the server process in MiB (the device
@@ -44,7 +44,7 @@ def depth_name(d):
 def rows(d):
     meta = json.load(open(os.path.join(d, "meta.json"))) if os.path.exists(os.path.join(d, "meta.json")) else {}
     vram = meta.get("vram", {})
-    out = ["| Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | MTP2 decode (tok/s) | VRAM (MiB) |",
+    out = ["| Model | Depth | Prefill, new text (tok/s) | Prefill, warm (tok/s) | Decode (tok/s) | Decode with drafts (tok/s) | VRAM (MiB) |",
            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for model, name, mark in MODELS:
         depths = sorted({int(f.rsplit("_", 1)[1][:-5]) for f in os.listdir(d)

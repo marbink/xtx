@@ -12,12 +12,14 @@
 # Engines and flags (ctx: Qwen4 131072, Muse 49152 for both engines; -np 1):
 #   xtx serve      Qwen4: -ub 2048 -ctk f16 -ctv q8_0 --cache-ram 1024 (the defaults); plain: --spec-type none;
 #                  MTP2: --spec-type draft-mtp --spec-draft-n-max 2 --mtp-adaptive off, XTX_Q4_NGRAM=0 (MTP drafts only,
-#                  as llama.cpp draft-mtp: no prompt-lookup drafts). Muse: -ub 1024 --cache-ram 1024 (f16 KV, plain only).
+#                  as llama.cpp draft-mtp: no prompt-lookup drafts). Muse: -ub 1024 --cache-ram 1024 (f16 KV);
+#                  plain: --spec-type none; drafts: -md with the DFlash2 drafter.
 #   llama-server   /app/llama-server of the image LLAMA_BENCH_IMAGE (or $LLAMA_BIN/llama-server when it is not set), -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024
 #                  --jinja, KV = the xtx default of the model (Qwen4 -ctk f16 -ctv q8_0, Muse -ctk f16 -ctv f16),
 #                  -ub = the best of 512 / 1024 / 2048 from a short check at depth 4096 (prefill speed, 2 requests after
 #                  1 warm-up; decode does not depend on -ub), -b = max(ub, 2048). Qwen4 MTP2: --spec-type draft-mtp
-#                  --spec-draft-n-max 2 (the build supports draft-mtp for qwen4exp). Muse: plain only (no MTP layer).
+#                  --spec-draft-n-max 2 (the build supports draft-mtp for qwen4exp). Muse drafts:
+#                  --spec-type draft-dflash2 with the same drafter, --spec-draft-n-max 15 (its best mean over 6 prompts).
 # Order: per depth the engines alternate (xtx plain, llama.cpp plain, xtx MTP2, llama.cpp MTP2); one server at a time;
 # Qwen4 first, then Muse (never together).
 #
@@ -26,8 +28,8 @@
 # Qwen4 about 21 GB, Muse about 15 GB (checked before each model; exit 3 when the GPU is busy).
 # Output: out/readme_bench/<date>/ : ids_<model>.json, <model>_<engine>_<depth>.json (tools/llama_depth.py), ubcheck_*,
 #   meta.json (flags, -ub choice, VRAM, revisions), steps.log, server logs; table.md = tools/readme_table.py DIR.
-# Time: about 75 min (build 3; Qwen4 about 45: -ub check 3 servers, 3 depths x 4 servers; Muse about 25: -ub check
-# 3 servers, 2 depths x 2 servers). A GPU fault or reset in the kernel log stops the window.
+# Time: about 75 min (build 3; Qwen4 about 45: -ub check 3 servers, 3 depths x 4 servers; Muse about 35: -ub check
+# 3 servers, 2 depths x 4 servers). A GPU fault or reset in the kernel log stops the window.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
@@ -40,6 +42,7 @@ O=out/readme_bench/$(date +%Y%m%d-%H%M); mkdir -p "$O"; chmod 700 "$O"
 PX=18101; PL=18102; NX=xtx-readme-serve; NL=llama-readme-serve
 Q4M=$XTX_Q4_MODEL  # @model qwen4
 MUSEM=${XTX_MUSE_MODEL:-/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf}  # @model muse
+MUSED=${XTX_MUSE_DRAFT:-/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf}  # @model muse
 log() { echo "[$(date +%T)] $*" | tee -a "$O/steps.log"; }
 CARD=$(ls -d /sys/class/drm/card*/device 2>/dev/null | while read -r d; do [ -f "$d/mem_info_vram_used" ] && echo "$d" && break; done)
 used_mib() { echo $(( $(cat "$CARD/mem_info_vram_used") >> 20 )); }
@@ -48,7 +51,8 @@ total_mib() { echo $(( $(cat "$CARD/mem_info_vram_total") >> 20 )); }
 SAMPLER=$!
 cleanup() { kill $SAMPLER 2>/dev/null; docker rm -f $NX $NL > /dev/null 2>&1; }
 trap cleanup EXIT
-vram_peak() { awk -v from="$1" '$1 >= from { if ($2 > m) m = $2 } END { print m + 0 }' "$O/vram.samples"; }
+# (the sample of the start second can still be the value of the previous server)
+vram_peak() { awk -v from="$1" '$1 > from + 1 { if ($2 > m) m = $2 } END { print m + 0 }' "$O/vram.samples"; }
 klog() { { dmesg 2>/dev/null || journalctl -k -n 2000 --no-pager 2>/dev/null; } | grep -iE 'amdgpu|kfd|gpu reset|page fault|ring .*timeout' | tail -n 50; }
 klog > "$O/klog_start.txt" 2>/dev/null || true
 klog_check() {  # new fault / reset lines since the start -> stop the window
@@ -98,11 +102,13 @@ up() {  # ENGINE -> server on its port; sets URL, T0, BASE
   case $e in
     x*) local X="" XE=""
         [ "$MODEL" = qwen4 ] && { if [ $e = xm ]; then X="--spec-type draft-mtp --spec-draft-n-max 2 --mtp-adaptive off"; XE="-e XTX_Q4_NGRAM=0"; else X="--spec-type none"; fi; }
+        [ "$MODEL" = muse ] && { X="--spec-type none"; [ $e = xm ] && X="-md $MUSED" XE="-e XTX_DENSE_LOOKUP=off"; }  # @model muse
         log "start xtx serve ($e): $XFLAGS $X ${XE:+(env ${XE#-e })}"
         docker run -d --name $NX --user "$(id -u):$(id -g)" $XTX_GPU -e LD_LIBRARY_PATH=/opt/rocm/lib -e HOME=/tmp $XE -p 127.0.0.1:$PX:$PX -v "$PWD:/w:ro" -v "$XTX_MODELS:/models:ro" -w /w \
           "$XTX_IMAGE" ./target/release/xtx serve -m "$M" --host 0.0.0.0 --port $PX $XFLAGS $X > /dev/null
         URL=http://127.0.0.1:$PX; NAME=$NX;;
     l*) local X="--spec-type none"; [ $e = lm ] && X="--spec-type draft-mtp --spec-draft-n-max 2"
+        [ $e$MODEL = lmmuse ] && X="--spec-type draft-dflash2 -md $MUSED -ngld 99 --spec-draft-n-max 15"  # @model muse
         log "start llama-server ($e): $LFLAGS -ub $UB -b $(( UB > 2048 ? UB : 2048 )) $X"
         docker run -d --name $NL --user "$(id -u):$(id -g)" $XTX_GPU -e HOME=/tmp -p 127.0.0.1:$PL:$PL \
           -v "$XTX_MODELS:/models:ro" $LRUN -m "$M" --host 0.0.0.0 --port $PL $LFLAGS \
@@ -136,7 +142,7 @@ for MODEL in $MODELS; do
            LFLAGS="-c 131072 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0";;
     # @model qwen4 end
     # @model muse begin
-    muse)  M=$MUSEM; NEED_MB=15360; DEPTHS="4096 32768"; ENGINES="xp lp"; XUB=1024
+    muse)  M=$MUSEM; NEED_MB=19000; DEPTHS="4096 32768"; ENGINES="xp lp xm lm"; XUB=1024
            XFLAGS="-c 49152 -np 1 -ub 1024 --cache-ram 1024"
            LFLAGS="-c 49152 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv f16";;
     # @model muse end

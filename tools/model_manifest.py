@@ -243,6 +243,10 @@ def lint(root, listing):
             own = file_lines(m, f, lines)
             for i, l in enumerate(lines):
                 if i in own:
+                    # allowed in a core file: the declaration of a generic module file that only this model uses now (a path of it)
+                    d = re.match(r"\s*(?:pub(?:\([a-z]+\))? )?mod (\w+);", l)
+                    if d and os.path.join(os.path.dirname(f), d.group(1) + ".rs") in m["path"]:
+                        continue
                     if not family:
                         viol.append(f"{f}:{i + 1}: @model {name} marker in a core / generic file: {l.strip()[:120]}")
                     else:

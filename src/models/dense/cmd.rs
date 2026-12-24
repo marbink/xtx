@@ -79,7 +79,8 @@ fn layout_compare(g: &Gguf, hp: &Hp, p: &super::weights::Plan, w: &super::model:
 
 /// `xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--no-ring] [--layout-out FILE]`
 /// (--ub U: the batched prefill in chunks of U tokens instead of the decode steps; --no-ring: the window layers get ctx
-/// KV slots instead of a ring, for the ring check of the Muse-Glimmer model file, section 11.10):
+/// KV slots instead of a ring, for the ring check of the Muse-Glimmer model file, section 11.10; --verify T: the last N positions
+/// in the verify batches of speculative decoding, T tokens each, after a prefill of the positions before them):
 /// without tokens: the engine layout with fake addresses against the plan (no GPU). With tokens: load (upload and upload
 /// check), the engine layout with the real addresses, then one eager decode step per token (teacher-forced) with the
 /// logits of the last N positions -> DIR/logits.f32 [N, vocab] (tools/kl_compare.py --vocab). The guard zones of all
@@ -113,7 +114,10 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     let need = super::model::need_bytes(&hp, plan(&g, &hp)?.total_bytes(), ctx, ub, ring);
     println!("dense-forward: ctx {ctx}, ub {ub}, ring {ring}: about {} MiB of device memory needed, {} MiB free", need >> 20, free >> 20);
     if free < need { bail!("GPU busy: {} MiB free, about {} MiB needed", free >> 20, need >> 20); }
-    let m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, ring)?;
+    let mut m = DenseModel::load_ring(&h, &g, &hp, ctx, ub, ring)?;
+    let vt: usize = opt(a, "--verify").map(|v| v.parse()).transpose()?.unwrap_or(0);
+    if vt > 0 { super::muse::spec::setup(&mut m, &h, None, true, false)?; }
+    let m = m;
     let bases: Vec<usize> = m.w.blocks.iter().map(|b| b.1).collect();
     layout_compare(&g, &hp, &m.plan, &Bind::new(&g, &hp, &m.plan, &bases)?, lay_out, "device addresses")?;
     m.arena.check(&h)?;
@@ -121,7 +125,12 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     let from = toks.len() - last;
     let mut logits: Vec<Vec<f32>> = vec![];
     let t0 = std::time::Instant::now();
-    if ub > 0 {
+    if vt > 0 {
+        if ub == 0 || from == 0 { bail!("--verify: --ub and --last are necessary"); }
+        m.prefill(&h, &toks[..from], from, |_, _| Ok(()))?;
+        logits = super::muse::spec::verify_all(&m, &h, &toks, from, vt)?;
+        if logits.iter().flatten().any(|v| !v.is_finite()) { bail!("--verify: a logit is not finite"); }
+    } else if ub > 0 {
         let mut bad: Option<String> = None;
         m.prefill(&h, &toks, from, |i, l| {
             if bad.is_none() { if let Some(j) = l.iter().position(|v| !v.is_finite()) { bad = Some(format!("position {i}: logit {j} is {}", l[j])); } }
@@ -144,7 +153,7 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     }
     m.arena.check(&h)?;
     println!("dense-forward: {} tokens in {:.2} s ({}), guard zones unchanged", toks.len(), t0.elapsed().as_secs_f64(),
-             if ub > 0 { format!("batched prefill, ub {}", m.pre.as_ref().unwrap().ub) } else { "eager decode steps".into() });
+             if vt > 0 { format!("batched prefill, then verify batches of {vt}") } else if ub > 0 { format!("batched prefill, ub {}", m.pre.as_ref().unwrap().ub) } else { "eager decode steps".into() });
     // the text of the input and top-1 tokens when the tokenizer loads (a check by eye of the output)
     let tk = crate::core::tok::tokenizer::Tokenizer::from_gguf(&g).ok();
     let txt = |id: usize| tk.as_ref().map(|t| format!(" {:?}", t.decode(&[id as i32]))).unwrap_or_default();
