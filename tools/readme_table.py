@@ -13,11 +13,11 @@ the server start), the largest value of the plain runs of the model.
 """
 import json, os, statistics, sys
 
-# (result prefix, table name, manifest name): each row ends with the marker of its model, so that the removal of a model
+# (result prefix, table name, manifest name, the kind of speculative decoding): each row ends with the marker of its model, so that the removal of a model
 # (tools/model_manifest.py strip) deletes its rows
 MODELS = []
-MODELS.append(("qwen4", "Qwen4-35B-A3B (UD-IQ3_XXS)", "qwen4"))  # @model qwen4
-MODELS.append(("muse", "Muse-Glimmer-1.5-30B (UD-IQ3_XXS)", "muse"))  # @model muse
+MODELS.append(("qwen4", "Qwen4-35B-A3B (UD-IQ3_XXS)", "qwen4", "MTP"))  # @model qwen4
+MODELS.append(("muse", "Muse-Glimmer-1.5-30B (UD-IQ3_XXS)", "muse", "DFlash2"))  # @model muse
 BEGIN, END = "<!-- readme-table begin -->", "<!-- readme-table end -->"
 
 
@@ -41,14 +41,14 @@ def tables(d, full):
     """model marker -> the lines of its section"""
     meta = json.load(open(os.path.join(d, "meta.json"))) if os.path.exists(os.path.join(d, "meta.json")) else {}
     out = {}
-    for model, name, mark in MODELS:
+    for model, name, mark, spec in MODELS:
         depths = sorted({int(f.rsplit("_", 1)[1][:-5]) for f in os.listdir(d)
                          if f.startswith(model + "_") and f.endswith(".json") and f.rsplit("_", 1)[1][:-5].isdigit()} - {512, 1024, 2048})
         if not depths:
             continue
         t = [f"### {name}", "", "| Test | xtx | llama.cpp | Speedup |", "| --- | ---: | ---: | ---: |"]
         for what, x, l, key, fmt in [("Prompt", "xp", "lp", "pp", "{:.0f}"), ("Prompt, text already in RAM", "xp", "lp", "pp_warm", "{:.0f}"),
-                                     ("Decode", "xp", "lp", "tg", "{:.0f}"), ("Decode with drafts", "xm", "lm", "tg", "{:.0f}")]:
+                                     ("Decode", "xp", "lp", "tg", "{:.0f}"), (f"Decode with {spec}", "xm", "lm", "tg", "{:.0f}")]:
             if key == "pp_warm" and not full:
                 continue
             for dp in depths:

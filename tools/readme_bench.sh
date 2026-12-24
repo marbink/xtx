@@ -23,7 +23,7 @@
 # Order: per depth the engines alternate (xtx plain, llama.cpp plain, xtx MTP2, llama.cpp MTP2); one server at a time;
 # Qwen4 first, then Muse (never together).
 #
-# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
+# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), LONG=1 (the long contexts: Qwen4 240k, Muse 128k to 480k; about 2 hours), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
 # Pre-conditions: the live service is stopped by the wrapper (this script never stops or starts a service); free VRAM:
 # Qwen4 about 21 GB, Muse about 15 GB (checked before each model; exit 3 when the GPU is busy).
 # Output: out/readme_bench/<date>/ : ids_<model>.json, <model>_<engine>_<depth>.json (tools/llama_depth.py), ubcheck_*,
@@ -139,12 +139,14 @@ for MODEL in $MODELS; do
     qwen4) M=$Q4M; NEED_MB=21504; DEPTHS="4096 32768 98304"; ENGINES="xp lp xm lm"; XUB=2048
            WARM=--warm-pass; DROP=$XTX_MODELS${Q4M#/models}; DROP=${DROP/00001-of/00002-of}   # the PLE table (second shard)
            XFLAGS="-c 131072 -np 1 -ub 2048 -b 2048 -ctk f16 -ctv q8_0 --cache-ram 1024 --budget-mb 23500"
-           LFLAGS="-c 131072 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0";;
+           LFLAGS="-c 131072 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0"
+           [ -n "${LONG:-}" ] && { DEPTHS=245760; XFLAGS=${XFLAGS/131072/262144}; LFLAGS=${LFLAGS/131072/262144}; };;
     # @model qwen4 end
     # @model muse begin
     muse)  M=$MUSEM; NEED_MB=19000; DEPTHS="4096 32768"; ENGINES="xp lp xm lm"; XUB=1024
            XFLAGS="-c 49152 -np 1 -ub 1024 --cache-ram 1024"
-           LFLAGS="-c 49152 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv f16";;
+           LFLAGS="-c 49152 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv f16"
+           [ -n "${LONG:-}" ] && { DEPTHS="131072 262144 491520"; XFLAGS=${XFLAGS/49152/524288}; LFLAGS=${LFLAGS/49152/524288}; };;
     # @model muse end
     *) log "unknown model $MODEL"; exit 2;;
   esac
@@ -168,7 +170,7 @@ for MODEL in $MODELS; do
   echo "$MODEL xtx $XFLAGS" >> "$O/flags.txt"; echo "$MODEL llama $LFLAGS -ub $UB" >> "$O/flags.txt"
   for D in $DEPTHS; do
     for e in $ENGINES; do
-      up $e || { log "STOP: server $e does not start for $MODEL (see ${MODEL}_${e}_fail.log)"; exit 1; }
+      up $e || { log "SKIP: server $e does not start for $MODEL at depth $D (see ${MODEL}_${e}_fail.log)"; continue; }
       depth $e $D $REPS ${e}_$D; down $e ${e}_$D
     done
   done

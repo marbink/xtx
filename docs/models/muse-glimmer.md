@@ -817,3 +817,18 @@ the byte grid (8 KB), fewer workgroups fit in LDS (6.66 ms, not 6.31 ms). `mm16.
 | Q5_K products, mean (ms) | 0.90 | 0.71 |
 | Warm prefill, 4096 tokens (tok/s, 3 alternating rounds) | 1486 | 1496 (+0.7 %) |
 | Warm prefill, 32768 tokens (tok/s) | 1378 | 1390 (+0.9 %) |
+
+#### 11.23 Prefill products with tiles of 256 rows (done)
+
+Probes of the products (`gemm_*_m128_fd_x*`): without the loads from memory they take 2 to 6 % less time, and without the WMMAs 23 to
+30 % less. Thus the limit is the preparation of the weights and the LDS traffic, not the memory.
+
+The plain products now use the tile of 256 rows (`gemm_*_m256_fd_pl1`, already in the library): each weight is prepared one time for
+256 tokens, not 128. Alone, only IQ3_XXS is faster (-10 %). But the GPU is at its power limit (290 W), and less work gives a higher
+clock in all the kernels: with all the types the gain is larger (+1.8 %) than with IQ3_XXS only (+0.3 %). The results are bit-exact
+(identity hash `c46f6e91`).
+
+| Warm prefill, 3 alternating rounds (tok/s) | 128 rows | 256 rows |
+|---|---|---|
+| 4096 tokens | 1492 | 1520 (+1.9 %) |
+| 32768 tokens | 1386 | 1411 (+1.8 %) |

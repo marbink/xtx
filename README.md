@@ -23,9 +23,9 @@ Tokens per second on the same GPU with the same tokens. 4k, 32k and 96k are the 
 | Decode, 4k | **173** | 70 | 2.49x |
 | Decode, 32k | **180** | 62 | 2.93x |
 | Decode, 96k | **170** | 46 | 3.66x |
-| Decode with drafts, 4k | **296** | 106 | 2.79x |
-| Decode with drafts, 32k | **382** | 126 | 3.02x |
-| Decode with drafts, 96k | **275** | 92 | 3.01x |
+| Decode with MTP, 4k | **296** | 106 | 2.79x |
+| Decode with MTP, 32k | **382** | 126 | 3.02x |
+| Decode with MTP, 96k | **275** | 92 | 3.01x |
 | VRAM (GiB) | **18.8** | 19.8 | — |
 <!-- @model qwen4 end -->
 
@@ -38,13 +38,13 @@ Tokens per second on the same GPU with the same tokens. 4k, 32k and 96k are the 
 | Prompt, 32k | **1265** | 852 | 1.48x |
 | Decode, 4k | **51** | 42 | 1.22x |
 | Decode, 32k | **50** | 41 | 1.22x |
-| Decode with drafts, 4k | **94** | 55 | 1.71x |
-| Decode with drafts, 32k | **115** | 66 | 1.75x |
+| Decode with DFlash2, 4k | **94** | 55 | 1.71x |
+| Decode with DFlash2, 32k | **115** | 66 | 1.75x |
 | VRAM (GiB) | **14.1** | 13.5 | — |
 <!-- @model muse end -->
 <!-- readme-table end -->
 
-"Decode with drafts" is speculative decoding: its speed depends on the text.
+MTP (draft layers of the model) and DFlash2 (a separate draft model) are speculative decoding: their speed depends on the text.
 The test method and the flags are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Quick Start

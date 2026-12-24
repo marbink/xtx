@@ -2,7 +2,7 @@
 //! loads the attention and elementwise objects of the first model; a model that has its own attention (the dense family) loads only
 //! this. The kernel of each (type, tile rows) is the one `PK::load_cfg` selects in its default configuration (the same
 //! switches of core/opts.rs: deq_fast, gemm_pipe, gemm_pipe_types, gemm_pf; no probe kernels), and the launch is the one of
-//! `PK::gemm` / `PK::gemm_sw` for a dense call (no tile list, BM 64 or 128).
+//! `PK::gemm` / `PK::gemm_sw` for a dense call (no tile list, BM 64 or 128; here also 256 for the plain products).
 use crate::core::gguf::QType;
 use crate::core::hip::{Args, Hip, Kernel, Module};
 use crate::core::opts::opts;
@@ -35,6 +35,9 @@ impl Gemm {
                 let (g, s) = gemm_names(q, bm);
                 k.insert((q, bm), (h.kernel(&m, &g)?, h.kernel(&m, &s)?));
             }
+            // the 256-row tile for the plain products (bit-exact): each weight is prepared one time for 256 rows. Most kernels take the same
+            // time, but they need less power, so the GPU clock is higher in all the kernels: use it for all the types together
+            if gemm_names(q, 128).0.ends_with("_fd_pl1") { let g = h.kernel(&m, &gemm_names(q, 256).0)?; k.insert((q, 256), (g, g)); }
         }
         Ok(Gemm { _m: m, k })
     }
@@ -48,7 +51,7 @@ impl Gemm {
     /// y[r][n] (f32, row stride ldy) = sum_k x[r][k] w[n][k], x f16 (row stride ldx halves), rows 0..m, n < nrows
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(&self, h: &Hip, q: QType, w: *mut c_void, k: usize, nrows: usize, x: *mut c_void, ldx: usize, y: *mut c_void, ldy: usize, m: usize) -> Result<()> {
-        let bm = Self::bm_for(m);
+        let bm = if self.k.contains_key(&(q, 256)) && (m % 256 == 0 || m % 256 > 128) { 256 } else { Self::bm_for(m) };
         let kern = self.kern(q, k, nrows, bm, false)?;
         if m == 0 { return Ok(()); }
         h.run(kern, (m.div_ceil(bm as usize) as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(0).i32(k as i32)
