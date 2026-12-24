@@ -107,8 +107,8 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
 - A round has two steps. The drafter proposes 15 tokens in one pass. Then the target verifies the pending token and 1 to 15
   drafts in one batch (`src/models/dense/muse/spec.rs`). The number of drafts to verify comes from the probabilities of the
   drafter (corrected with the measured acceptance) and the measured time of each batch size (`VERIFY_MS`).
-- A batch of 4 tokens or less is bit-exact equal to the decode steps. A larger batch uses `kernels/models/dense/muse/mm16.hip`: one
-  wave multiplies 16 weight rows with the f16 activations of 16 tokens, in registers. All matrices together take 27.8 ms for 16
+- A batch of 3 tokens or less is bit-exact equal to the decode steps (8 or less in the exact mode). A larger batch uses `kernels/models/dense/muse/mm16.hip`: one
+  wave multiplies 16 weight rows with the f16 activations of 16 tokens, in registers. All matrices together take 25 ms for 16
   tokens (15.9 ms for one token with the GEMVs). A token has the same bits in each batch size of this kernel.
 - Two modes:
   - Default (fast): batches of up to 16 tokens. The f16 activations are the same method as in the prefill. The rounding is
@@ -116,7 +116,7 @@ a near tie (difference of 0.005 to 0.068 in log probability), because the prefil
     point. The two best logits had a difference of 0.003 to 0.195 there. The same request gives the same text again.
   - `XTX_DENSE_VERIFY=exact`: batches of up to 8 tokens. The output is the same as without drafts, also for sampled requests,
     penalties, tool calls and JSON schemas.
-- Quality of the 16-token batch: KL against llama.cpp 0.00038 and the same top-1 token at 64 of 64 positions (decode steps: 0.00043
+- Quality of the 16-token batch: KL against llama.cpp 0.00040 and the same top-1 token at 64 of 64 positions (decode steps: 0.00043
   and 64 of 64; verify batches of 1 to 4 tokens after a batched prefill: 0.00051 and 62 of 64). `dense-forward --verify T` makes these logits.
 - The drafter (`dflash.rs`) reads the inputs of 5 target layers (2, 14, 26, 38, 50). It uses the embedding table and the LM head
   of the target. Its selector tables (207 MB) are in host RAM. The KV cache of the drafter is a part of the prompt cache
@@ -734,3 +734,33 @@ rows from LDS with an exchange between lanes, and the same row change in the dec
 
 Quality: KL against llama.cpp 0.00038 (no change), top-1 100 %. With `expf`, the identity hash is the previous one (`c24a978c`): the
 new LDS layout is bit-exact. The faster exponential changes the rounding; the new hash is `a7051f69`.
+
+#### 11.20 Shorter rounds with drafts (done)
+
+`decode-bench --draft DRAFTER` measures the verify batches, and with `--profile` each kernel of the batch of 16 tokens and of a
+draft pass. Changes:
+
+- A batch with the 16-token products and one sequence uses the prefill attention (11.19): its tokens share the K and V reads. A
+  batch with several sequences keeps the verify attention.
+- `mm16.hip`: no register copies between steps, one f16 scale for each group of weights, fewer instructions for the exchange
+  between lanes, the IQ2_S grid in LDS.
+- The norm before the products starts all loads first (as 11.17), with an f16 result.
+- The 16-token products start at 4 tokens (before: 5), and `VERIFY_MS` and `DRAFT_MS` have the new times.
+
+| GPU time (ms) | Before | After |
+|---|---|---|
+| Verify 16 tokens, depth 4k / 32k | 35.7 / 40.8 | 30.4 / 32.4 |
+| Verify 5 tokens, depth 4k / 32k | 31.0 / 33.0 | 26.5 / 28.0 |
+| Draft pass | 5.7 | 4.9 |
+
+| Server, tokens per second | Before | After |
+|---|---|---|
+| DFlash2, 12 greedy prompts (331 to 512 tokens each) | 118.1 | 132.2 (+12 %) |
+| Text drafts only, the same prompts | 62.4 | 63.2 |
+| 3 requests at the same time, total | 168 | 189 |
+
+Checks: KL against llama.cpp 0.00039 to 0.00040 for 4, 8 and 16 tokens, top-1 100 %; exact mode equal to the plain decode in 15 of 15
+texts, and with 3 slots in 19 of 19; the fast mode gives the same text again in 15 of 15.
+
+The limit of the 16-token products is the preparation of the weights: without any memory load they still take 20 of 25 ms, and with a
+quarter of the WMMAs 23 ms. More drafts from the text (15, not 7) gave no change.

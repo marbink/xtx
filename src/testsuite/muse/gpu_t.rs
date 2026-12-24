@@ -340,7 +340,7 @@ fn gpu_dense_muse_spec_kernels() {
     g.free(dx);
 }
 
-/// The products for 1 to 16 tokens (mm16.hip) against the CPU for each weight type, and the same bits for a token in each batch
+/// The products for 1 to 16 tokens (mm16.hip) against the CPU for each weight type (one f16 scale for each group of weights: 2^-11 each), and the same bits for a token in each batch
 #[test]
 #[ignore = "GPU"]
 fn gpu_dense_muse_mm16() {
@@ -366,7 +366,7 @@ fn gpu_dense_muse_mm16() {
                 let (a, b) = (0..k).fold((0f64, 0f64), |(a, b), i| { let v = w[n * k + i] as f64 * x[z * k + i] as f64; (a + v, b + v.abs()) });
                 worst = worst.max((y[z * rows + n] as f64 - a).abs() / b.max(1e-30));
             } }
-            assert!(worst < 2e-5, "mm16 {q:?} k {k}: relative error {worst:.1e}");
+            assert!(worst < 3e-4, "mm16 {q:?} k {k}: relative error {worst:.1e}");
             for u in [1usize, 5, 11] { assert!(run(u).iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()), "mm16 {q:?} k {k}: a batch of {u} gives other bits"); }
             eprintln!("dn_mm16 {q:?} k {k}: worst rel {worst:.1e}");
             g.free(dw); g.free(dx);

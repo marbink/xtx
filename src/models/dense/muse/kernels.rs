@@ -14,7 +14,7 @@ const PRE_NW: usize = 8;
 pub const NORM_N: usize = 6656;
 
 pub struct MuseKernels { _m: Module, embed_q4_k: Kernel, softcap: Kernel, rmsnorm_heads: Kernel,
-                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel, rmsnorm: Kernel }
+                         attn_pre: Kernel, merge_pre: Kernel, attn_dec: Kernel, merge_dec: Kernel, rmsnorm: Kernel, rmsnorm_h: Kernel }
 
 impl MuseKernels {
     pub fn load(h: &Hip) -> Result<Self> {
@@ -22,7 +22,7 @@ impl MuseKernels {
         let k = |n: &str| h.kernel(&m, n);
         Ok(MuseKernels { embed_q4_k: k("dn_embed_q4_k")?, softcap: k("dn_softcap")?, rmsnorm_heads: k("dn_rmsnorm_heads")?,
                          attn_pre: k("dn_mattn_pre_d128_g16")?, merge_pre: k("dn_mattn_merge_pre_d128_gate")?,
-                         attn_dec: k("dn_mattn_dec_d128_g16")?, merge_dec: k("dn_mattn_merge_d128_gate")?, rmsnorm: k("dn_mrmsnorm_6656")?, _m: m })
+                         attn_dec: k("dn_mattn_dec_d128_g16")?, merge_dec: k("dn_mattn_merge_d128_gate")?, rmsnorm: k("dn_mrmsnorm_6656")?, rmsnorm_h: k("dn_mrmsnorm_h_6656")?, _m: m })
     }
 
     /// rows tok[0..t) of the Q4_K table w ([n_vocab][n], n % 256 == 0) -> y [t][n] f32
@@ -66,5 +66,10 @@ impl MuseKernels {
     pub fn rmsnorm(&self, h: &Hip, x: P, w: P, y: P, n: usize, rows: usize, eps: f32) -> Result<()> {
         if n != NORM_N { bail!("dn_mrmsnorm: n {n} (instantiated: {NORM_N})"); }
         h.run(&self.rmsnorm, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y).i64(fbits(eps)))
+    }
+    /// the same with f16 results (the verify batch). Not bit-exact equal to DnKernels::rmsnorm_h, which the prefill keeps: no gain there
+    pub fn rmsnorm_h(&self, h: &Hip, x: P, w: P, y16: P, n: usize, rows: usize, eps: f32) -> Result<()> {
+        if n != NORM_N { bail!("dn_mrmsnorm_h: n {n} (instantiated: {NORM_N})"); }
+        h.run(&self.rmsnorm_h, (rows as u32, 1, 1), 256, &mut Args::new().ptr(x).ptr(w).ptr(y16).i64(fbits(eps)))
     }
 }

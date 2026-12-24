@@ -2,13 +2,13 @@
 //! driver of the server and of `generate --draft`, and the speculative traits of core::engine for the dense model.
 //! The drafts come from the DFlash2 drafter (dflash.rs) or from the text (`Lookup`: the tokens that followed the same words
 //! before, core::spec::ngdraft), whichever gives more expected tokens per ms. A verify batch
-//! of 4 tokens or less is bit-exact equal to the decode steps of the same tokens (the GEMVs over several tokens and the
+//! of 3 tokens or less is bit-exact equal to the decode steps of the same tokens (the GEMVs over several tokens and the
 //! attention compute each token as the one-token kernels). A larger batch uses the 16-token products (Mm16, f16 activations as
 //! in the prefill): at a near tie of two tokens the output can be different. XTX_DENSE_VERIFY=exact: batches of 8 tokens or less,
 //! all bit-exact. Sampled requests: the device sampler samples the verify rows one after the other
 //! (its random numbers depend on the position), up to the first token that is not the draft.
 //! The host drives a round: drafts -> verify graph -> accept -> the features of the verified tokens into the drafter's cache.
-use super::super::kernels::RopeArgs;
+use super::super::kernels::{AttnArgs, RopeArgs};
 use super::super::model::{Arena, DenseModel, Mat};
 use super::dflash::Drafter;
 use super::forward::{fused, MuseRt};
@@ -28,7 +28,7 @@ pub(super) fn off(p: P, b: usize) -> P { unsafe { (p as *mut u8).add(b) as P } }
 /// most tokens of a verify batch: the pending token and 15 drafts
 pub const BMAX: usize = 16;
 /// most tokens of a verify batch with the core GEMVs (bit-exact equal to the decode steps); larger batches use Mm16
-const GEMV_MAX: usize = 4;
+const GEMV_MAX: usize = 3;
 /// the same limit in the exact mode (XTX_DENSE_VERIFY=exact): no Mm16
 const EXACT_MAX: usize = 8;
 /// splits of the verify attention: as the decode step (the partial sums must be the same)
@@ -154,7 +154,13 @@ pub struct SpecRt {
     drafted: Cell<u64>, accepted: Cell<u64>,
 }
 
-impl SpecRt { fn ms(&self) -> &'static [f64] { if self.exact { &EXACT_MS } else { &VERIFY_MS } } }
+impl SpecRt {
+    fn ms(&self) -> &'static [f64] { if self.exact { &EXACT_MS } else { &VERIFY_MS } }
+    /// a batch of t rows uses the 16-token products
+    fn mm_batch(&self, t: usize) -> bool { t > if self.exact { EXACT_MAX } else { GEMV_MAX } }
+    /// the key of a verify graph; one: the rows are consecutive tokens of one sequence (another attention kernel for a batch with Mm16)
+    fn ver_key(&self, t: usize, one: bool) -> usize { if one && self.mm_batch(t) { t + 100 } else { t } }
+}
 pub fn xq(b: (P, P), n: usize) -> Xq { Xq { q: DevBuf { ptr: b.0, bytes: n }, d: DevBuf { ptr: b.1, bytes: n / 8 }, n } }
 
 /// the buffers of speculative decoding (before the decode graph is captured: with a drafter the decode step keeps the features)
@@ -192,17 +198,18 @@ impl DenseModel {
     /// The decode step (record_muse) for t rows (sp.tok at the positions sp.pos of the sequences sp.slot): the same operations per row.
     /// Results: the capped logits of each row, the largest one of each row (host), the features for the drafter.
     /// Up to GEMV_MAX tokens the matrices use the core GEMVs with q8 activations: bit-exact equal to the decode steps. Larger
-    /// batches use Mm16 with f16 activations (as the prefill): the rounding is different, so a near tie can give another token
-    pub fn record_verify(&self, h: &Hip, t: usize) -> Result<()> {
+    /// batches use Mm16 with f16 activations (as the prefill): the rounding is different, so a near tie can give another token.
+    /// one: the rows are consecutive tokens of one sequence, so a batch with Mm16 uses the prefill attention (its tokens share the K and V reads)
+    pub fn record_verify(&self, h: &Hip, t: usize, one: bool) -> Result<()> {
         let (s, mz): (&SpecRt, &MuseRt) = (self.sp()?, self.mz.as_ref().context("muse")?);
-        let mm = t > if s.exact { EXACT_MAX } else { GEMV_MAX };
+        let mm = s.mm_batch(t);
         let hp = &self.hp;
         let (e, d, ff, nv, nkv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab, hp.layers[0].n_head_kv);
         let (qd, kd) = (hp.n_head * d, nkv * d);
         let w = qd + 2 * kd;
         // the norm before a group of products and its activations; the products of these activations
         let norm = |x: P, wt: P| -> Result<()> {
-            if mm { return self.k.rmsnorm_h(h, x, wt, s.xn, e, t, hp.eps); }
+            if mm { return mz.k.rmsnorm_h(h, x, wt, s.xn, e, t, hp.eps); }
             mz.k.rmsnorm(h, x, wt, s.xn, e, t, hp.eps)?;
             self.quant_t(h, s.xn, s.xqe, t * e)
         };
@@ -224,8 +231,13 @@ impl DenseModel {
             mz.k.rmsnorm_heads(h, s.qkv, w, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
             s.k.rope(h, &RopeArgs { q: s.qkv, q_stride: w, k: kp, v: vp, kv_stride: w, kc, vc, kv_ctx, pos: s.pos.dev, ff: std::ptr::null_mut(),
                 theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t }, false, s.slot.dev)?;
-            s.k.attn(h, &AttnT { q: s.qkv, q_stride: w, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, slot: s.slot.dev, scale: self.scale, op: s.op, ml: s.ml,
-                ns: NS, n_kv: nkv, gate: s.g, out: s.att, t }, 0, mm)?;
+            if mm && one {
+                mz.k.attn_pre(h, &AttnArgs { q: s.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, scale: self.scale, op: s.op, ml: s.ml, ns: NS, n_kv: nkv,
+                    gate: s.g, out: s.att }, w, t, s.slot.dev)?;
+            } else {
+                s.k.attn(h, &AttnT { q: s.qkv, q_stride: w, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, slot: s.slot.dev, scale: self.scale, op: s.op, ml: s.ml,
+                    ns: NS, n_kv: nkv, gate: s.g, out: s.att, t }, 0, mm)?;
+            }
             if !mm { self.quant_t(h, s.att, s.xqa, t * qd)?; }
             mul(&lw.o, s.att, s.xqa, s.t, e)?;
             mz.k.rmsnorm(h, s.t, mw.post_attn, s.t, e, t, mz.post_eps)?;
@@ -268,9 +280,9 @@ impl DenseModel {
 
 /// time of a verify batch of 1 to BMAX tokens and of the drafter (ms, graph replay at depth 4k): only the choice of the number
 /// of drafts uses it, so a wrong value costs speed and never changes the output
-const VERIFY_MS: [f64; BMAX] = [19.7, 20.8, 22.5, 27.0, 30.7, 31.0, 31.3, 31.6, 31.9, 32.3, 32.6, 32.9, 33.3, 33.7, 34.0, 34.3];
+const VERIFY_MS: [f64; BMAX] = [19.8, 20.7, 22.5, 26.1, 26.5, 26.8, 27.2, 27.5, 28.0, 28.4, 28.7, 29.1, 29.5, 29.8, 30.1, 30.4];
 const EXACT_MS: [f64; EXACT_MAX] = [19.7, 20.8, 22.5, 27.0, 32.1, 40.0, 42.3, 47.4];
-const DRAFT_MS: f64 = 5.9;
+const DRAFT_MS: f64 = 5.1;
 /// how many of the drafts with these probabilities to verify, and the expected tokens per ms of this choice (the largest)
 pub fn choose(p: &[f64], fixed_ms: f64, ms: &[f64]) -> (usize, f64) {
     let (mut best, mut rate) = (0, 1.0 / (fixed_ms + ms[0]));
@@ -412,7 +424,8 @@ impl Driver {
         s.slot.put(h, &col(|r| r.0 as i32))?;
         if rows.iter().any(|r| s.samp[r.0].get()) { s.next.put(h, &col(|r| r.2 as i32 + 1))?; }
         let g = &mut *s.graphs.borrow_mut();
-        launch(h, g.on, &mut g.ver, rows.len(), || m.record_verify(h, rows.len()))?;
+        let one = rows.windows(2).all(|r| r[1].0 == r[0].0 && r[1].2 == r[0].2 + 1);
+        launch(h, g.on, &mut g.ver, s.ver_key(rows.len(), one), || m.record_verify(h, rows.len(), one))?;
         h.stream_sync()
     }
     fn inject(&mut self, m: &DenseModel, h: &Hip, rows: &[(usize, i32, usize)]) -> Result<()> {
@@ -519,7 +532,10 @@ fn warm(m: &DenseModel, h: &Hip, t: usize, np: usize) -> Result<usize> {
     if !g.on { return Ok(0); }
     let n0 = g.ver.len() + g.inj.len() + g.dra.len();
     for t in 1..=t.min(s.ms().len()) {
-        if let std::collections::hash_map::Entry::Vacant(e) = g.ver.entry(t) { e.insert(capture(h, || m.record_verify(h, t))?); }
+        for one in [true, false] {
+            if !one && (np == 1 || !s.mm_batch(t)) { continue; }
+            if let std::collections::hash_map::Entry::Vacant(e) = g.ver.entry(s.ver_key(t, one)) { e.insert(capture(h, || m.record_verify(h, t, one))?); }
+        }
         if let (Some(d), std::collections::hash_map::Entry::Vacant(e)) = (&s.drafter, g.inj.entry(t)) { e.insert(capture(h, || d.record_inject(m, h, t))?); }
     }
     if let (Some(d), true) = (&s.drafter, s.on) {
@@ -644,7 +660,7 @@ pub fn bench(m: &DenseModel, h: &Hip, pos: usize, profiled: bool) -> Result<()> 
     s.pos.put(h, &rows.iter().map(|i| pos as i32 + i).collect::<Vec<_>>())?;
     s.slot.put(h, &[0; BMAX])?;
     let lim = s.ms().len();
-    for t in if profiled { lim..=lim } else { 1..=lim } { time(&format!("verify {t}"), &|| m.record_verify(h, t))?; }
+    for t in if profiled { lim..=lim } else { 1..=lim } { time(&format!("verify {t}"), &|| m.record_verify(h, t, true))?; }
     if let Some(d) = &s.drafter {
         d.ipos.put(h, &rows.iter().map(|i| pos as i32 + i).collect::<Vec<_>>())?;
         d.islot.put(h, &[0; BMAX])?;
