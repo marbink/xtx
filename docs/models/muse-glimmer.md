@@ -76,6 +76,24 @@ These values are from `decode-bench`: the prefill speed is the mean of the full 
 - With KV rings (see "KV Rings in the Server"), a prompt can resume only at a snapshot. An edit of an old message, or a new
   answer for an old turn after a change of conversation, can compute the full prompt again.
 
+## Long Context
+
+The training context of the model is 1048576 tokens. A token of context costs 13 KB of VRAM, because only the 13 global layers keep it.
+Without `-c`, the server uses 262144 tokens for one slot, and 131072 for each slot with `-np` 2 to 4. `-c 524288` also fits in 24 GB.
+
+Measured on 2026-12-24 (`-ub 1024`, 4 snapshots; real text and code with three sentences to find at 5 %, 50 % and 93 % of the text):
+
+| `-c` | VRAM after the load, no drafter / DFlash2 (MiB) | Prompt (tokens) | Time to read it (s) | Mean speed (tok/s) | Sentences found |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 262144 | not measured / 18906 | 128390 | 113 | 1139 | 3 of 3 |
+| 262144 | not measured / 18906 | 257896 | 284 | 907 | 3 of 3 |
+| 524288 | 20208 / 22236 | 498859 | 752 | 663 | 3 of 3 |
+
+- The next message of the conversation starts after 0.2 to 0.3 s: the text stays in the KV cache.
+- Decode without drafts at 499k tokens: 38 tok/s. With DFlash2, the server holds 524288 tokens, but we did not test it with a full context.
+- To return to a long conversation after another one, the host RAM cache needs 13 KB for each token (3.4 GB for 262144 tokens). With the
+  default `--cache-ram 1024`, a conversation of more than approximately 70000 tokens is read again.
+
 ## KV Rings in the Server
 
 - The 39 window layers read only the last 2048 positions. `xtx serve` keeps for them a ring of `2048 + ub` slots (rounded

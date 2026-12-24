@@ -194,7 +194,9 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let defaults = sampling_defaults(a, &g);
     println!("sampling defaults: temperature {}, top_k {}, top_p {}, min_p {}, repeat_penalty {} (last {}), presence {}, frequency {}",
              defaults.temp, defaults.top_k, defaults.top_p, defaults.min_p, defaults.rep, defaults.last_n, defaults.pres, defaults.freq);
-    let ctx = c.ctx.min(hp.n_ctx_train.max(1));
+    // default 262144 for one slot (a token costs 13 KB: only the global layers of Muse-Glimmer keep it), else the common default for each slot
+    let ctx = if argv(a, &["-c", "--ctx-size", "--ctx"]).is_none() && np == 1 { 262144 } else { c.ctx };
+    let ctx = ctx.min(hp.n_ctx_train.max(1));
     let sh = Arc::new(Shared { tk: OnceLock::new(), chat: OnceLock::new(), model_name: name, ctx, np, info: Mutex::new(json!({})), state: AtomicU8::new(LOADING),
         queued: AtomicUsize::new(0), active_slots: AtomicUsize::new(0), busy: AtomicBool::new(false), defaults, slots_info: Mutex::new(json!([])),
         dv: Mutex::new(json!({"enabled": false})), prof: Mutex::new(json!({"running": false})), stats: stats::Stats::new(), flags: no_flags });

@@ -4,6 +4,7 @@ A fast LLM server for one AMD Radeon RX 7900 XTX. The host is Rust, the GPU kern
 
 - OpenAI-compatible API, with the command-line flags of `llama-server`
 - Speculative decoding, tool calls, JSON schemas, prompt cache, parallel requests
+- Long context: 256k tokens by default with Muse-Glimmer, 512k tested <!-- @model muse -->
 - Live data at `/stats`
 
 ## Performance
@@ -68,4 +69,4 @@ Then send requests to `http://localhost:8080/v1/chat/completions`. The model pag
 ## Acknowledgements
 
 `vendor/ggml-common.h` and the tokenizer, chat, grammar, and quantisation rules follow [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License, see [vendor/LICENSE.ggml](vendor/LICENSE.ggml)).
-AI models wrote all code in this repository: Opus 5.5, Sonnet 5.5, and Gemini Neon.
+AI models wrote all code in this repository: Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, and Gemini Neon.
