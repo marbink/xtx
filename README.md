@@ -9,52 +9,36 @@ A fast LLM server for one AMD Radeon RX 7900 XTX. The host is Rust, the GPU kern
 
 ## Performance
 
-Tokens per second on the same GPU with the same tokens. The size (4k to 480k) is the number of tokens already in the context.
+Tokens per second on the same GPU with the same tokens. Context = the tokens already in the cache.
 
 <!-- readme-table begin -->
 <!-- @model qwen4 begin -->
 ### Qwen4-35B-A3B (UD-IQ3_XXS)
 
-| Test | xtx | llama.cpp | Speedup |
-| --- | ---: | ---: | ---: |
-| Prompt, 4k | **4407** | 2364 | 1.86x |
-| Prompt, 32k | **7668** | 2831 | 2.71x |
-| Prompt, 96k | **4839** | 2123 | 2.28x |
-| Prompt, 240k | **6243** | 2017 | 3.10x |
-| Decode, 4k | **173** | 70 | 2.49x |
-| Decode, 32k | **180** | 62 | 2.93x |
-| Decode, 96k | **170** | 46 | 3.66x |
-| Decode, 240k | **169** | 31 | 5.52x |
-| Decode with MTP, 4k | **296** | 106 | 2.79x |
-| Decode with MTP, 32k | **382** | 126 | 3.02x |
-| Decode with MTP, 96k | **275** | 92 | 3.01x |
-| Decode with MTP, 240k | **353** | 97 | 3.65x |
-| VRAM in GiB, 128k context | **18.8** | 19.8 | — |
-| VRAM in GiB, 256k context | **20.8** | 23.2 | — |
+| Context | Prompt<br>xtx | Prompt<br>llama.cpp | Decode<br>xtx | Decode<br>llama.cpp | MTP<br>xtx | MTP<br>llama.cpp |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4k | **4407** | 2364 | **173** | 70 | **296** | 106 |
+| 32k | **7668** | 2831 | **180** | 62 | **382** | 126 |
+| 96k | **4839** | 2123 | **170** | 46 | **275** | 92 |
+| 240k | **6243** | 2017 | **169** | 31 | **353** | 97 |
+
+Speedup: Prompt 1.9x to 3.1x, Decode 2.5x to 5.5x, MTP 2.8x to 3.6x.  
+VRAM: 18.8 GiB (llama.cpp 19.8) with a 128k context, 20.8 GiB (llama.cpp 23.2) with a 256k context.
 <!-- @model qwen4 end -->
 
 <!-- @model muse begin -->
 ### Muse-Glimmer-1.5-30B (UD-IQ3_XXS)
 
-| Test | xtx | llama.cpp | Speedup |
-| --- | ---: | ---: | ---: |
-| Prompt, 4k | **1477** | 983 | 1.50x |
-| Prompt, 32k | **1289** | 857 | 1.50x |
-| Prompt, 128k | **894** | 593 | 1.51x |
-| Prompt, 256k | **635** | 420 | 1.51x |
-| Prompt, 480k | **424** | 279 | 1.52x |
-| Decode, 4k | **52** | 42 | 1.22x |
-| Decode, 32k | **50** | 41 | 1.21x |
-| Decode, 128k | **46** | 37 | 1.22x |
-| Decode, 256k | **41** | 34 | 1.22x |
-| Decode, 480k | **35** | 28 | 1.25x |
-| Decode with DFlash2, 4k | **103** | 55 | 1.87x |
-| Decode with DFlash2, 32k | **115** | 66 | 1.73x |
-| Decode with DFlash2, 128k | **78** | 45 | 1.73x |
-| Decode with DFlash2, 256k | **97** | 53 | 1.83x |
-| Decode with DFlash2, 480k | **116** | 68 | 1.71x |
-| VRAM in GiB, 48k context | **14.1** | 13.5 | — |
-| VRAM in GiB, 512k context | **20.0** | 20.3 | — |
+| Context | Prompt<br>xtx | Prompt<br>llama.cpp | Decode<br>xtx | Decode<br>llama.cpp | DFlash2<br>xtx | DFlash2<br>llama.cpp |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4k | **1477** | 983 | **52** | 42 | **103** | 55 |
+| 32k | **1289** | 857 | **50** | 41 | **115** | 66 |
+| 128k | **894** | 593 | **46** | 37 | **78** | 45 |
+| 256k | **635** | 420 | **41** | 34 | **97** | 53 |
+| 480k | **424** | 279 | **35** | 28 | **116** | 68 |
+
+Speedup: Prompt 1.5x, Decode 1.2x, DFlash2 1.7x to 1.9x.  
+VRAM: 14.1 GiB (llama.cpp 13.5) with a 48k context, 20.0 GiB (llama.cpp 20.3) with a 512k context.
 <!-- @model muse end -->
 <!-- readme-table end -->
 
