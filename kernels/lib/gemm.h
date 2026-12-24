@@ -666,7 +666,7 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
     // WMV: waves along M (2: 2 x 4 waves of BM/2 x 32 outputs; 4: 4 x 2 waves of BM/4 x 64, with BM = 256 the 64 x 64 wave
     // tile: 16 WMMA per 8 fragments instead of 8 per 6). Each output's K accumulation order is the same.
     constexpr int BN = 128, WNV = 8 / WMV, TM = BM / (16 * WMV), TN = WMV;
-    static_assert(WMV == 2 || (WMV == 4 && !SW && PR == 0 && !(PL & 4)), "gemm_pl_impl: WMV 4 only plain, no probes, no PL 4");
+    static_assert(WMV == 2 || (WMV == 4 && PR == 0 && !(PL & 4)), "gemm_pl_impl: WMV 4: no probes, no PL 4");
     __shared__ __attribute__((aligned(16))) _Float16 Ws[BN * GLDK];
     __shared__ __attribute__((aligned(16))) _Float16 Xs[BM * GLDK];
     constexpr int LT = FDQ<T>::LT;
@@ -852,11 +852,13 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
 #pragma unroll
         for (int i = 0; i < TM; ++i)
 #pragma unroll
+            for (int j = 0; j < TN; j += 2)
+#pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const int t = wm * TM * 16 + i * 16 + 2 * v + (lane >> 4);
-                const int d = (int) blockIdx.y * 64 + wn * 16 + (lane & 15);
+                const int d = (int) blockIdx.y * 64 + wn * 8 * TN + j * 8 + (lane & 15);   // the outputs of a wave: 16 gate, 16 up, ...
                 if (t < nr) {
-                    const float g = acc[i][0][v], u = acc[i][1][v];
+                    const float g = acc[i][j][v], u = acc[i][j + 1][v];
                     Y16[(long long)(r0 + t) * ldy + d] = (_Float16)(silu(g) * u);
                 }
             }
@@ -894,7 +896,10 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
 #define GEMM_PL_W4(name, T, P) \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m256_fd_pl##P(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \
         gemm_pl_impl<T, 256, false, 0, P, 4>(W, es, K, X, ldx, xr, Y, ldy, M, tl, nt); }
-#define GEMM_PL_W4_ALL(name, T) GEMM_PL_W4(name, T, 1) GEMM_PL_W4(name, T, 3) GEMM_PL_W4(name, T, 11)
+#define GEMM_PL_W4_SW(name, T, P) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m256_sw_fd_pl##P(GEMM_PL_ARGS, _Float16 * Y, int ldy, int M, const int * tl, const int * nt) { \
+        gemm_pl_impl<T, 256, true, 0, P, 4>(W, es, K, X, ldx, xr, nullptr, ldy, M, tl, nt, Y); }
+#define GEMM_PL_W4_ALL(name, T) GEMM_PL_W4(name, T, 1) GEMM_PL_W4(name, T, 3) GEMM_PL_W4(name, T, 11) GEMM_PL_W4_SW(name, T, 1)
 #define XTX_FOR_PL_TYPES(X) X(q8_0, T_Q8_0) X(q6_k, T_Q6_K) X(iq3_xxs, T_IQ3_XXS) X(iq3_s, T_IQ3_S) X(iq4_xs, T_IQ4_XS) X(q4_k, T_Q4_K) \
     X(iq2_s, T_IQ2_S) X(q5_k, T_Q5_K)
 // f16 output switch: the default (PL 1) GEMMs with an f16 output (Y f16 [rows][ldy]); same WMMA chains, the f32 result rounded once

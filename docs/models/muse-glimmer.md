@@ -848,3 +848,20 @@ clock in all the kernels: with all the types the gain is larger (+1.8 %) than wi
 |---|---|---|
 | 4096 tokens | 1492 | 1520 (+1.9 %) |
 | 32768 tokens | 1386 | 1411 (+1.8 %) |
+
+#### 11.24 The FFN gate and up products with tiles of 256 rows (done)
+
+The gate and up product (SwiGLU in the epilogue) was 47 % of the prefill time at 4k and still used the tile of 128 rows. It now uses
+the 256-row tile of 11.23 (`gemm_*_m256_sw_fd_pl1`). A wave has 16 gate rows, 16 up rows, 16 gate rows and 16 up rows. The results are
+bit-exact (identity hash `c46f6e91`), and all the 2517 earlier kernels have the same code.
+
+| Warm prefill (tok/s) | 128 rows | 256 rows |
+|---|---|---|
+| 4096 tokens, 3 alternating rounds | 1520 | 1588 (+4.5 %) |
+| 32768 tokens (first prefill), 1 round | 1442 | 1487 (+3.1 %) |
+
+Two ideas for the prefill attention gave no gain, tested with real text at 32k and 128k tokens:
+
+- 1, 3, 4 or 6 splits (2 in use): at most +0.1 % in total.
+- No V products for a block of keys when all its weights are 0 in f16, also with the newest block first: the 16 heads of a wave
+  almost never all ignore a block.
