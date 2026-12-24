@@ -112,9 +112,11 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
         float * __restrict__ ml, int T, const int * __restrict__ slot_p) {
     constexpr int D = 128, G = 16, DC = D / 16, KB = 64, NT = NW * 32;
     // LDS has 32 banks of 4 bytes. The 16 rows of a WMMA fragment are read at the same time: with rows of 256 or 128 bytes they all are in
-    // the same 4 banks, and the full kernel was 3.5 times slower. 16 bytes more for each row spread them over all the banks
+    // the same 4 banks, and the full kernel was 3.5 times slower. 16 bytes more for each row spread them over all the banks. The lanes that
+    // store V write the dims 0, 8, 16 ... at the same time (8 rows = a multiple of 32 banks): 16 bytes more after each 8 rows of V
     __shared__ __attribute__((aligned(16))) uint4 ks[KB][D / 8 + 1];     // K rows of the block [key][8 dims]
-    __shared__ __attribute__((aligned(16))) uint32_t vt[D][KB / 2 + 4];  // V transposed [dim][key pair]
+    __shared__ __attribute__((aligned(16))) uint32_t vt[D * (KB / 2 + 4) + D / 2];  // V transposed [dim][key pair]
+    constexpr int VR = KB / 2 + 4, VC = 16 * VR + 8;                      // words of a V row, of 16 V rows
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, col = lane & 15, hi = lane >> 4;
     const int h = blockIdx.x, s = blockIdx.y, NS = gridDim.y, nh = gridDim.x * G;
     const int z0 = blockIdx.z * NW, z = z0 + w, pos0 = pos_p[0];
@@ -162,8 +164,8 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
             const uint32_t av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                vt[8 * e + 2 * r][kp] = (av[r] & 0xffffu) | (bv[r] << 16);
-                vt[8 * e + 2 * r + 1][kp] = (av[r] >> 16) | (bv[r] & 0xffff0000u);
+                vt[e * (8 * VR + 4) + kp + 2 * r * VR] = (av[r] & 0xffffu) | (bv[r] << 16);
+                vt[e * (8 * VR + 4) + kp + (2 * r + 1) * VR] = (av[r] >> 16) | (bv[r] & 0xffff0000u);
             }
         }
         __syncthreads();
@@ -209,7 +211,7 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
 #pragma unroll
             for (int pt = 0; pt < KB / 16; ++pt)
 #pragma unroll
-                for (int c = 0; c < DC; ++c) o[c] = wmma(frag_x16f((const _Float16 *) &vt[16 * c + col][8 * pt]), pb[pt], o[c]);
+                for (int c = 0; c < DC; ++c) o[c] = wmma(frag_x16f((const _Float16 *) (&vt[col * VR + (col >> 3) * 4] + c * VC + 8 * pt)), pb[pt], o[c]);
         }
         __syncthreads();
     }

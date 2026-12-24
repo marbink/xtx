@@ -23,7 +23,7 @@
 # Order: per depth the engines alternate (xtx plain, llama.cpp plain, xtx MTP2, llama.cpp MTP2); one server at a time;
 # Qwen4 first, then Muse (never together).
 #
-# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), LONG=1 (the long contexts: Qwen4 240k, Muse 128k to 480k; about 2 hours), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
+# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), ENGINES (xp lp xm lm; "xp xm" measures only xtx), LONG=1 (the long contexts: Qwen4 240k, Muse 128k to 480k; about 2 hours), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
 # Pre-conditions: the live service is stopped by the wrapper (this script never stops or starts a service); free VRAM:
 # Qwen4 about 21 GB, Muse about 15 GB (checked before each model; exit 3 when the GPU is busy).
 # Output: out/readme_bench/<date>/ : ids_<model>.json, <model>_<engine>_<depth>.json (tools/llama_depth.py), ubcheck_*,
@@ -37,7 +37,7 @@ need_corpus
 DEFAULT_MODELS="qwen4"  # @model qwen4
 DEFAULT_MODELS="$DEFAULT_MODELS muse"  # @model muse
 MODELS=${*:-$DEFAULT_MODELS}
-REPS=${REPS:-3}; CH=2048; GEN=128
+ENGINES_ENV=${ENGINES:-}; REPS=${REPS:-3}; CH=2048; GEN=128
 O=out/readme_bench/$(date +%Y%m%d-%H%M); mkdir -p "$O"; chmod 700 "$O"
 PX=18101; PL=18102; NX=xtx-readme-serve; NL=llama-readme-serve
 Q4M=$XTX_Q4_MODEL  # @model qwen4
@@ -153,12 +153,13 @@ for MODEL in $MODELS; do
   esac
   free=$(( $(total_mib) - $(used_mib) ))
   [ $free -lt $NEED_MB ] && { log "GPU busy for $MODEL: $free MiB free, need $NEED_MB"; exit 3; }
+  ENGINES=${ENGINES_ENV:-$ENGINES}
   dmax=${DEPTHS##* }
   mk_ids $MODEL "$M" $(( dmax + (REPS + 3) * CH )) > "$O/ids_$MODEL.log" 2>&1 || { log "ids for $MODEL FAILED: $(tail -2 "$O/ids_$MODEL.log" "$O/ids_$MODEL.err")"; exit 1; }
   log "== $MODEL: ids $(cat "$O/ids_$MODEL.log"); depths $DEPTHS; engines $ENGINES"
   # llama.cpp -ub check (prefill at depth 4096, 2 requests after 1 warm-up)
-  best=0; UBBEST=512
-  for UB in 512 1024 2048; do
+  best=0; UBBEST=0; UBS="512 1024 2048"; [[ "$ENGINES" == *l* ]] || UBS=   # (only xtx: no check)
+  for UB in $UBS; do
     up lp || { log "STOP: llama-server does not start for $MODEL (see ${MODEL}_lp_fail.log)"; exit 1; }
     timeout 1200 python3 tools/llama_depth.py --url $URL --ids "$O/ids_$MODEL.json" --depths 4096 --chunk $CH --gen 16 --reps 2 --warmup 1 \
       --label "$MODEL-ubcheck-$UB" --json "$O/ubcheck_${MODEL}_$UB.json" >> "$O/steps.log" 2>&1

@@ -860,8 +860,36 @@ bit-exact (identity hash `c46f6e91`), and all the 2517 earlier kernels have the 
 | 4096 tokens, 3 alternating rounds | 1520 | 1588 (+4.5 %) |
 | 32768 tokens (first prefill), 1 round | 1442 | 1487 (+3.1 %) |
 
-Two ideas for the prefill attention gave no gain, tested with real text at 32k and 128k tokens:
+#### 11.25 Prefill attention: V stores on different LDS banks (done)
+
+Probes of `dn_mattn_pre_d128_g16` (kernel time at a depth of 16k to 32k; the outputs of the probes are wrong):
+
+| Removed part | Remaining time |
+|---|---|
+| Exponentials, or the mask | 100 % |
+| Most WMMAs | 94 % |
+| Loads from VRAM and stores to LDS | 75 % |
+| Loads from LDS | 69 % |
+| The two groups of loads | 49 % |
+
+Thus the limit is the data transfer, not the products. One defect: 16 of the 32 lanes stored V in the same LDS bank at the same time (dims
+0, 8, 16 ...: 8 rows of 36 words are a multiple of 32 banks). Each group of 8 rows now has 16 bytes more. The address arithmetic must also
+stay below 240 VGPRs: with 243, only 5 waves (not 6) fit in a SIMD, and more than half of the gain is lost.
+
+| Prefill attention, 1024 tokens (ms) | Before | After |
+|---|---|---|
+| Depth 2k to 4k | 35.0 | 29.0 (-17 %) |
+| Depth 16k to 32k | 108.8 | 89.8 (-17 %) |
+| Depth 124k to 128k | 484 | 397 (-18 %) |
+
+A prompt of 131072 tokens: 1138 tok/s before 11.24, 1240 tok/s now (+9 %). The results are bit-exact (identity hash `c46f6e91`).
+
+These ideas for the prefill attention gave no gain, tested with real text:
 
 - 1, 3, 4 or 6 splits (2 in use): at most +0.1 % in total.
 - No V products for a block of keys when all its weights are 0 in f16, also with the newest block first: the 16 heads of a wave
   almost never all ignore a block.
+- Two waves that share two tokens (half of the LDS loads): 20 to 25 % slower, because fewer workgroups run at the same time.
+- All the tokens of a chunk on the same part of the keys at the same time (another launch order): no change in total up to 128k. With 8
+  splits the attention is 4.5 % faster at 124k, but it needs 100 MB more VRAM. If all the keys came from the cache, the gain would be 14 %.
+- The same bank change in the decode attention: no gain.
