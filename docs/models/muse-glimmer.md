@@ -709,3 +709,28 @@ The prefill path (GEMM) takes 44 to 47 ms for each chunk of 1 to 16 tokens. Thus
 the GEMVs, and a batch of 9 tokens or more must use the GEMMs. Q5_K has batch kernels since this measurement
 (`GEMVB8(q5_k ...)`, 1.5x the time of one token for 4 tokens).
 
+#### 11.19 Prefill attention: LDS rows on different banks (done)
+
+A profile of the prefill (`decode-bench --profile`, segments `prefill ub U dD`) showed that `dn_mattn_pre_d128_g16` took 39 % of
+the time of a chunk at 16k to 32k, and 18 to 23 % at 2k to 6k, at approximately 15 % of the WMMA peak.
+
+The cause was LDS, not the memory: the lanes of a wave read 16 rows of a tile at the same time, and rows of 256 bytes (K) or 128
+bytes (V) start in the same 4 of the 32 LDS banks. Each row now has 16 bytes more, so the 16 rows use all the banks.
+
+| Kernel time for 1024 tokens, 2 splits (ms) | Before | Rows on different banks | And one `v_exp` for each weight |
+|---|---|---|---|
+| Window layer | 2.12 | 0.63 | 0.60 |
+| Global layer, 8k keys | 7.95 | 2.41 | 2.28 |
+| Global layer, 24k keys | 22.57 | 6.75 | 6.36 |
+
+These changes gave no gain: loads of the next block before the products of the current one, 12 or 16 tokens in a workgroup, half
+rows from LDS with an exchange between lanes, and the same row change in the decode attention.
+
+| `decode-bench --ub 1024`, 2 alternating rounds | Before | After |
+|---|---|---|
+| 4096 tokens, cold / warm (tok/s) | 1363 / 1366 | 1483 / 1476 (+8 %) |
+| 32768 tokens, cold / warm (tok/s) | 1088 / 1086 | 1383 / 1384 (+27 %) |
+| Time to read 32768 tokens (s) | 30.1 | 23.7 |
+
+Quality: KL against llama.cpp 0.00038 (no change), top-1 100 %. With `expf`, the identity hash is the previous one (`c24a978c`): the
+new LDS layout is bit-exact. The faster exponential changes the rounding; the new hash is `a7051f69`.

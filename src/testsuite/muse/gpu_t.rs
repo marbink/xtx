@@ -146,7 +146,7 @@ fn gpu_dense_muse_attn_prefill() {
         let (dk, dv, dq, dpos, dg) = (g.up(&hb(&kc)), g.up(&hb(&vc)), g.up(&fb(&q)), g.up(&ib(&[pos0 as i32])), g.up(&fb(&gate)));
         let (op, ml, out) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8), g.buf(t * nh * d * 2));
         let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win, pos: dpos.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: out.p() };
-        k.attn_pre(&g.h, &a, qs, t).unwrap();
+        k.attn_pre(&g.h, &a, qs, t, std::ptr::null_mut()).unwrap();
         let got = g.get(&out, "muse prefill attention out");
         g.get(&op, "muse prefill attention partials"); g.get(&ml, "muse prefill attention m / l");
         let mut worst = 0f64;

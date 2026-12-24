@@ -623,6 +623,38 @@ impl ServeSpec<DenseModel> for MuseSpec {
     fn max_draft(&self) -> usize { self.d.nd }
 }
 
+/// `decode-bench --draft`: GPU time (graph replay, no readback) of the verify batches at position `pos`, of the update of the
+/// drafter's cache and of a draft pass. profiled: 20 replays of the largest batch and of the drafter with the profiler stamps
+pub fn bench(m: &DenseModel, h: &Hip, pos: usize, profiled: bool) -> Result<()> {
+    use crate::core::prof;
+    let s = m.sp()?;
+    let time = |name: &str, f: &dyn Fn() -> Result<()>| -> Result<()> {
+        let g = capture(h, || { if prof::seg_on() { prof::seg(h, name); } f() })?;
+        for _ in 0..3 { h.graph_launch(&g)?; }
+        if profiled { prof::discard(h)?; }
+        let mut v = vec![];
+        for _ in 0..5 { v.push(h.timed(|| { for _ in 0..4 { h.graph_launch(&g)?; } Ok(()) })? as f64 / 4.0); }
+        if profiled { prof::harvest(h)?; }
+        v.sort_by(f64::total_cmp);
+        println!("{name}{}: {:.2} ms", if profiled { " (profiled)" } else { "" }, v[2]);
+        h.graph_destroy(g)
+    };
+    let rows: Vec<i32> = (0..BMAX as i32).collect();
+    s.tok.put(h, &rows.iter().map(|i| 1000 + 37 * i).collect::<Vec<_>>())?;
+    s.pos.put(h, &rows.iter().map(|i| pos as i32 + i).collect::<Vec<_>>())?;
+    s.slot.put(h, &[0; BMAX])?;
+    let lim = s.ms().len();
+    for t in if profiled { lim..=lim } else { 1..=lim } { time(&format!("verify {t}"), &|| m.record_verify(h, t))?; }
+    if let Some(d) = &s.drafter {
+        d.ipos.put(h, &rows.iter().map(|i| pos as i32 + i).collect::<Vec<_>>())?;
+        d.islot.put(h, &[0; BMAX])?;
+        time(&format!("inject {lim}"), &|| d.record_inject(m, h, lim))?;
+        let b = super::dflash::block_of(1);
+        d.start(h, &[(0, 1000, pos)], b)?;
+        time("draft", &|| d.record_draft(m, h, 1, b))?;
+    }
+    Ok(())
+}
 /// the logits after each token of toks[from..], in verify batches of t tokens (`dense-forward --verify`)
 pub fn verify_all(m: &DenseModel, h: &Hip, toks: &[i32], from: usize, t: usize) -> Result<Vec<Vec<f32>>> {
     let mut d = Driver::new(m, 0)?;

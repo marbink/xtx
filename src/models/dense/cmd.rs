@@ -356,7 +356,8 @@ fn median(v: &mut [f64]) -> f64 { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v
 
 /// `xtx decode-bench <gguf> [--prompt ids | --tokens-file F | --depth D] [--n 128] [--runs 3] [--ctx C]` (dense model):
 /// per run: the prefill (decode steps through the graph), then n greedy steps as graph replays back to back (GPU-event
-/// time), then n steps with a readback per token (wall time). Prints the medians.
+/// time), then n steps with a readback per token (wall time). Prints the medians. --draft FILE|none (Muse): also the time of a
+/// verify batch of 1 to 16 tokens and of a draft pass (the tables VERIFY_MS and DRAFT_MS of muse/spec.rs).
 pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     use crate::core::engine::{Decode, Decoder};
     let g = Gguf::open(path)?;
@@ -381,7 +382,11 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
     let prof_path = prof::path_from(a);
     // (--profile F.json: one more pass of n steps plus 4 warm-up steps after the runs)
     let need = prompt.len() + 2 * n + 2 + if prof_path.is_some() { n + 8 } else { 0 };
-    let (h, m) = load_for(a, &g, &hp, need)?;
+    let (h, mut m) = load_for(a, &g, &hp, need + 32)?;
+    // --draft FILE|none: also the time of the verify batches, and of a pass of the drafter
+    let draft = opt(a, "--draft");
+    if let Some(f) = draft { super::muse::spec::setup(&mut m, &h, (f != "none").then_some(f), true, true)?; } // @model muse
+    let m = m;
     if let Some(pp) = &prof_path { prof::init(&h, pp, a)?; }
     let mut dec = Decoder::new(&m, &h, !flag(a, "--no-graph"))?;
     dec.warmup(&m, &h)?;
@@ -411,9 +416,11 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         if r == 0 { first_ids = ids; }
     }
     if prof_path.is_some() {
-        // the profiled pass: the prompt again (profiler off), then a new decoder captured with the stamps, 4 warm-up
+        // the profiled pass: the prompt again (segments "prefill ub U dD"), then a new decoder captured with the stamps, 4 warm-up
         // steps (discarded) and n back-to-back steps (segment "decode step")
+        prof::enable(true);
         prefill(&m, &h, &mut dec, &prompt)?;
+        prof::harvest(&h)?;
         let mut l = prompt.len() + 1;
         prof::enable(true);
         let mut dp = Decoder::new(&m, &h, !flag(a, "--no-graph"))?;
@@ -423,6 +430,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         prof::discard(&h)?;
         let ms = h.timed(|| { for i in 0..n { dp.step(&m, &h, &seq[..l + i])?; } Ok(()) })?;
         prof::harvest(&h)?;
+        if draft.is_some() { super::muse::spec::bench(&m, &h, prompt.len(), true)?; } // @model muse
         prof::enable(false);
         let unprof = median(&mut ev.clone());
         prof::seg_ref("decode step", unprof, "dense decode-bench median GPU-event per token (graph replay back to back), no profiler");
@@ -430,6 +438,7 @@ pub fn decode_bench(a: &[String], path: &str) -> Result<()> {
         dp.destroy(&h)?;
         prof::finish(&h)?;
     }
+    if draft.is_some() { super::muse::spec::bench(&m, &h, prompt.len(), false)?; } // @model muse
     m.arena.check(&h)?;
     dec.destroy(&h)?;
     let pp_cold = pp[0];

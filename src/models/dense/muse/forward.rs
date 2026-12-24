@@ -231,7 +231,7 @@ impl DenseModel {
                     kc, vc, kv_ctx, pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?;
                 let aa = AttnArgs { q: pr.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: pr.op,
                     ml: pr.ml, ns: PRE_SPLITS, n_kv: nkv, gate: pr.gq, out: pr.att16 };
-                mz.k.attn_pre(h, &aa, pr.qkvw, t)?;
+                mz.k.attn_pre(h, &aa, pr.qkvw, t, null())?;
                 gm.gemm(h, lw.o.q, lw.o.w, qd, e, pr.att16, qd, pr.tb, e, t)?;
                 mz.k.rmsnorm(h, pr.tb, mw.post_attn, pr.tb, e, t, mz.post_eps)?;
                 self.k.add(h, pr.xb, pr.tb, pr.xb, t * e)?;

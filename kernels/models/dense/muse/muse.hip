@@ -94,17 +94,25 @@ extern "C" __global__ void __launch_bounds__(256) dn_mrmsnorm_6656(const float *
 //   S^T (16 keys x 16 heads) = K (16 keys x 128) * Q^T, then the online softmax of each head,
 //   O^T (128 x 16 heads) += V^T (128 x 16 keys) * P^T; 8 WMMAs each for 16 keys.
 // The blocks start at multiples of 64 positions and a key outside the visible range of a token has the weight 0.
+// slot_p: the tokens are of sequence slot_p[0] (caches [slot][n_kv][kv_ctx][D]); null: the first one.
 // Rounding differs from dn::attn_dec (f16 q * scale and f16 weights; f32 sums): the Tier 1 test bounds the difference.
 #include "lib/wmma.h"
 #include "models/dense/common/attn_dense.h"
+#include "models/dense/muse/mattn_dec.h"
 
+// e^x for x <= 0 (one v_exp; the weights are rounded to f16)
+static __device__ __forceinline__ float exp_w(float x) {
+    return __builtin_amdgcn_exp2f(x * 1.44269504f);
+}
 template <int NW>
 static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, int q_stride, const _Float16 * __restrict__ kc,
         const _Float16 * __restrict__ vc, int kv_ctx, int win, const int * __restrict__ pos_p, float scale, float * __restrict__ op,
-        float * __restrict__ ml, int T) {
+        float * __restrict__ ml, int T, const int * __restrict__ slot_p) {
     constexpr int D = 128, G = 16, DC = D / 16, KB = 64, NT = NW * 32;
-    __shared__ __attribute__((aligned(16))) uint4 ks[KB][D / 8];         // K rows of the block [key][8 dims]
-    __shared__ __attribute__((aligned(16))) uint32_t vt[D][KB / 2];      // V transposed [dim][key pair]
+    // LDS has 32 banks of 4 bytes. The 16 rows of a WMMA fragment are read at the same time: with rows of 256 or 128 bytes they all are in
+    // the same 4 banks, and the full kernel was 3.5 times slower. 16 bytes more for each row spread them over all the banks
+    __shared__ __attribute__((aligned(16))) uint4 ks[KB][D / 8 + 1];     // K rows of the block [key][8 dims]
+    __shared__ __attribute__((aligned(16))) uint32_t vt[D][KB / 2 + 4];  // V transposed [dim][key pair]
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, col = lane & 15, hi = lane >> 4;
     const int h = blockIdx.x, s = blockIdx.y, NS = gridDim.y, nh = gridDim.x * G;
     const int z0 = blockIdx.z * NW, z = z0 + w, pos0 = pos_p[0];
@@ -131,22 +139,24 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
     f32x8 o[DC];
 #pragma unroll
     for (int c = 0; c < DC; ++c) o[c] = f32x8{};
-    const _Float16 * kh = kc + (size_t) h * kv_ctx * D;
-    const _Float16 * vh = vc + (size_t) h * kv_ctx * D;
+    const size_t kvh = (slot_p ? (size_t) slot_p[0] * gridDim.x : 0) + h;
+    const _Float16 * kh = kc + kvh * kv_ctx * D;
+    const _Float16 * vh = vc + kvh * kv_ctx * D;
     for (int jb = j0; jb < j1; jb += KB) {
-        const int sb = jb % kv_ctx, nk = j1 - jb;                        // keys >= nk are not stored yet: zeros
-        auto slot = [&](int i) { const int x = sb + i; return (size_t)(x >= kv_ctx ? x - kv_ctx : x) * D; };
-        const uint4 zero = {0u, 0u, 0u, 0u};
+        // the K and V rows of the block -> LDS. A key that is not stored yet (nk <= key) reads the first key of the block and becomes zero
+        const int sb = jb % kv_ctx, nk = j1 - jb;
+        auto row = [&](const _Float16 * b, int i, int e) __attribute__((always_inline)) {
+            const int x = sb + (i < nk ? i : 0);
+            const uint4 v = *(const uint4 *)(b + (size_t)(x >= kv_ctx ? x - kv_ctx : x) * D + 8 * e);
+            const uint32_t k = i < nk ? ~0u : 0u;
+            return uint4{v.x & k, v.y & k, v.z & k, v.w & k};
+        };
 #pragma unroll
-        for (int it = tid; it < KB * D / 8; it += NT) {
-            const int i = it >> 4, e = it & 15;
-            ks[i][e] = i < nk ? *(const uint4 *)(kh + slot(i) + 8 * e) : zero;
-        }
+        for (int it = tid; it < KB * D / 8; it += NT) ks[it >> 4][it & 15] = row(kh, it >> 4, it & 15);
 #pragma unroll
         for (int it = tid; it < KB / 2 * D / 8; it += NT) {
             const int kp = it >> 4, e = it & 15;
-            const uint4 a = 2 * kp < nk ? *(const uint4 *)(vh + slot(2 * kp) + 8 * e) : zero;
-            const uint4 b = 2 * kp + 1 < nk ? *(const uint4 *)(vh + slot(2 * kp + 1) + 8 * e) : zero;
+            const uint4 a = row(vh, 2 * kp, e), b = row(vh, 2 * kp + 1, e);
             const uint32_t av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -158,11 +168,11 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
         if (on && jb <= pos && jb + KB > p0) {                           // wave-uniform: some key of the block is visible
             f32x8 st[KB / 16];
 #pragma unroll
-            for (int pt = 0; pt < KB / 16; ++pt) {
-                st[pt] = f32x8{};
+            for (int pt = 0; pt < KB / 16; ++pt) st[pt] = f32x8{};
 #pragma unroll
-                for (int c = 0; c < DC; ++c) st[pt] = wmma(frag_x16f((const _Float16 *) &ks[pt * 16 + col][2 * c]), qf[c], st[pt]);
-            }
+            for (int c = 0; c < DC; ++c)
+#pragma unroll
+                for (int pt = 0; pt < KB / 16; ++pt) st[pt] = wmma(frag_x16f((const _Float16 *) &ks[pt * 16 + col][2 * c]), qf[c], st[pt]);
             // element v of tile pt: key jb + 16 pt + 2 v + hi, head col
             float mx = -INFINITY;
 #pragma unroll
@@ -170,33 +180,34 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const int j = jb + 16 * pt + 2 * v + hi;
-                    if (j > pos || j < p0) st[pt][v] = -INFINITY;
+                    if ((unsigned)(j - p0) > (unsigned)(pos - p0)) st[pt][v] = -INFINITY;
                     mx = fmaxf(mx, st[pt][v]);
                 }
             mx = fmaxf(mx, xshf<16>(mx));                                // finite: a key of the block is visible
-            const float mn = fmaxf(m, mx), corr = mn == m ? 1.f : expf(m - mn);
+            const float mn = fmaxf(m, mx), corr = mn == m ? 1.f : exp_w(m - mn);
             m = mn;
             float ls = 0.f;
+            h16x16 pb[KB / 16];
 #pragma unroll
             for (int pt = 0; pt < KB / 16; ++pt)
 #pragma unroll
-                for (int v = 0; v < 8; ++v) { const float p = expf(st[pt][v] - mn); st[pt][v] = p; ls += p; }
+                for (int v = 0; v < 4; ++v) {
+                    const float a = exp_w(st[pt][2 * v] - mn), b = exp_w(st[pt][2 * v + 1] - mn);
+                    ls += a; ls += b;
+                    // keys 4 v + hi and 4 v + 2 + hi; the partner lane has the other two
+                    const uint32_t own = (uint32_t) __builtin_bit_cast(uint16_t, (_Float16) a) | ((uint32_t) __builtin_bit_cast(uint16_t, (_Float16) b) << 16);
+                    const uint32_t oth = mx16(own), e = hi ? oth : own, f = hi ? own : oth;
+                    pb[pt][4 * v] = __builtin_bit_cast(_Float16, (uint16_t) e); pb[pt][4 * v + 1] = __builtin_bit_cast(_Float16, (uint16_t) f);
+                    pb[pt][4 * v + 2] = __builtin_bit_cast(_Float16, (uint16_t)(e >> 16)); pb[pt][4 * v + 3] = __builtin_bit_cast(_Float16, (uint16_t)(f >> 16));
+                }
             l = l * corr + ls;
             if (!__all(corr == 1.f))
 #pragma unroll
                 for (int c = 0; c < DC; ++c) o[c] *= corr;
 #pragma unroll
-            for (int pt = 0; pt < KB / 16; ++pt) {
-                h16x16 b;
+            for (int pt = 0; pt < KB / 16; ++pt)
 #pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    const float other = xshf<16>(st[pt][v]);
-                    b[2 * v] = (_Float16)(hi ? other : st[pt][v]);
-                    b[2 * v + 1] = (_Float16)(hi ? st[pt][v] : other);
-                }
-#pragma unroll
-                for (int c = 0; c < DC; ++c) o[c] = wmma(frag_x16f((const _Float16 *) &vt[16 * c + col][8 * pt]), b, o[c]);
-            }
+                for (int c = 0; c < DC; ++c) o[c] = wmma(frag_x16f((const _Float16 *) &vt[16 * c + col][8 * pt]), pb[pt], o[c]);
         }
         __syncthreads();
     }
@@ -210,13 +221,11 @@ static __device__ __forceinline__ void mattn_pre(const float * __restrict__ q, i
     if (hi == 0) { ml[2 * r] = m; ml[2 * r + 1] = l; }
 }
 extern "C" __global__ void __launch_bounds__(256) dn_mattn_pre_d128_g16(const float * q, int q_stride, const _Float16 * kc,
-        const _Float16 * vc, int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, int T) {
-    mattn_pre<8>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, T); }
+        const _Float16 * vc, int kv_ctx, int win, const int * pos_p, float scale, float * op, float * ml, int T, const int * slot_p) {
+    mattn_pre<8>(q, q_stride, kc, vc, kv_ctx, win, pos_p, scale, op, ml, T, slot_p); }
 // the gated merge of the splits (the same code as dn_attn_merge_pre_d128_gate of dense.hip)
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_merge_pre_d128_gate(const float * op, const float * ml, const float * gate, __half * out, int ns) {
     dn::attn_merge<128, true, true, __half>(op, ml, gate, out, ns); }
-
-#include "models/dense/muse/mattn_dec.h"
 
 extern "C" __global__ void __launch_bounds__(128) dn_mattn_dec_d128_g16(const float * q, const _Float16 * kc, const _Float16 * vc, int kv_ctx,
         int win, const int * pos_p, float scale, float * op, float * ml) {

@@ -147,7 +147,7 @@
 "dense_muse:dn_mattn_dec_d128_g16":[244,20,0,0,49920,0,128,320,10284,"878c91bb9548"],
 "dense_muse:dn_mattn_merge_d128_gate":[14,22,0,0,0,0,128,36,936,"2de70c967100"],
 "dense_muse:dn_mattn_merge_pre_d128_gate":[14,23,0,0,0,0,128,296,1116,"2e21bf8893ec"],
-"dense_muse:dn_mattn_pre_d128_g16":[219,47,0,0,32768,32,256,336,14384,"3515c59213b2"],
+"dense_muse:dn_mattn_pre_d128_g16":[236,37,0,0,35840,0,256,344,10180,"689229b9981d"],
 "dense_muse:dn_mrmsnorm_6656":[73,18,0,0,128,0,256,28,2452,"383f55d66742"],
 "dense_muse:dn_rmsnorm_heads":[12,18,0,0,128,0,256,44,1140,"a45fd2a40513"],
 "dense_muse:dn_softcap":[7,18,0,0,0,0,256,32,428,"ac3a72e29aea"],

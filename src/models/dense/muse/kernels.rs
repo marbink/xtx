@@ -45,13 +45,13 @@ impl MuseKernels {
             .i32(n_q as i32).i32(d as i32).i64(fbits(eps)))
     }
     /// prefill attention of t tokens, head dim 128 and 16 query heads per KV head (causal, from the device position), gated:
-    /// arguments, partials and output as DnKernels::attn_pre
-    pub fn attn_pre(&self, h: &Hip, a: &AttnArgs, q_stride: usize, t: usize) -> Result<()> {
+    /// arguments, partials and output as DnKernels::attn_pre. slot: the device int with the sequence of the tokens, or null (the first one)
+    pub fn attn_pre(&self, h: &Hip, a: &AttnArgs, q_stride: usize, t: usize, slot: P) -> Result<()> {
         if a.ns == 0 || t == 0 || a.gate.is_null() || a.kv_ctx < 64 || q_stride % 4 != 0 {
             bail!("dn_mattn_pre: {} splits, {t} tokens, kv_ctx {}, q stride {q_stride}, gate {:?}", a.ns, a.kv_ctx, a.gate);
         }
         h.run(&self.attn_pre, (a.n_kv as u32, a.ns as u32, t.div_ceil(PRE_NW) as u32), PRE_NW as u32 * 32, &mut Args::new().ptr(a.q).i32(q_stride as i32)
-            .ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml).i32(t as i32))?;
+            .ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).i32(a.win as i32).ptr(a.pos).i64(fbits(a.scale)).ptr(a.op).ptr(a.ml).i32(t as i32).ptr(slot))?;
         h.run(&self.merge_pre, ((a.n_kv * 16) as u32, t as u32, 1), 128, &mut Args::new().ptr(a.op).ptr(a.ml).ptr(a.gate).ptr(a.out).i32(a.ns as i32))
     }
     /// decode attention of one token, head dim 128 and 16 query heads per KV head, gated: arguments, partials and output as
