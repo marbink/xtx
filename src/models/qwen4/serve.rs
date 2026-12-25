@@ -56,9 +56,20 @@ impl Q4PrepCtx {
     }
 }
 
+/// the first image, video or audio part of the messages of a request
+fn media_part(b: &Value) -> Option<&'static str> {
+    b.get("messages")?.as_array()?.iter().filter_map(|m| m.get("content")?.as_array()).flatten().find_map(|p| {
+        let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        [("image", ["image", "image_url", "input_image"]), ("video", ["video", "video_url", "input_video"]), ("audio", ["audio", "audio_url", "input_audio"])]
+            .into_iter().find(|(_, k)| k.iter().any(|k| ty == *k || p.get(*k).is_some())).map(|(n, _)| n)
+    })
+}
+
 /// The Qwen4 chat format (core::chat::ChatFormat): chat.rs template + grammar.rs tool grammar + toolparse Qwen4 notation
 impl crate::core::chat::ChatFormat for Q4PrepCtx {
     fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
+        // without a vision encoder the template would put a placeholder in the prompt and the model would invent the image
+        if let Some(m) = media_part(b) { return Err(bad(format!("{m} input is not supported: this server reads text only"))); }
         // test hook (partial models never emit <tool_call>): tool_choice required (the prompt does not depend on it) and
         // the first token forced to <tool_call> (generate)
         let forced;
@@ -236,6 +247,16 @@ pub(crate) fn serve(a: &[String], path: &str, host: String, port: u16, ctx: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_parts_are_found_in_messages_only() {
+        let m = |c: Value| json!({"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": c}]});
+        assert_eq!(media_part(&m(json!([{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "data:x"}}]))), Some("image"));
+        assert_eq!(media_part(&m(json!([{"video": "x"}]))), Some("video"));
+        assert_eq!(media_part(&m(json!([{"type": "input_audio", "input_audio": {}}]))), Some("audio"));
+        assert_eq!(media_part(&m(json!([{"type": "text", "text": "image_url"}]))), None);
+        assert_eq!(media_part(&m(json!("image"))), None);
+    }
 
     #[test]
     fn cached_gbnf_and_tool_grammar_match_fresh_build() {
