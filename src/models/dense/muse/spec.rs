@@ -91,10 +91,11 @@ impl SpecKernels {
         h.run(if neox { &self.rope_neox } else { &self.rope }, ((a.n_head + a.n_kv) as u32, a.t as u32, 1), 64, &mut Args::new().ptr(a.q).i32(a.q_stride as i32).ptr(a.k).ptr(a.v)
             .i32(a.kv_stride as i32).ptr(a.kc).ptr(a.vc).i32(a.kv_ctx as i32).ptr(a.pos).i64(fbits(a.theta_scale)).i32(a.n_rot as i32).i32(a.n_head as i32).ptr(slots).ptr(store))
     }
-    /// K and V of n positions of sequence `slot` from position `from` to position `to` (to < from), in the nl layers of the table tab (kc, vc, kv_ctx)
+    /// K and V of n positions of sequence `slot` from position `from` to position `to` (to < from), in the nl layers of the table tab (kc, vc, kv_ctx).
+    /// q8: the global layers have a q8_0 V cache
     #[allow(clippy::too_many_arguments)]
-    pub fn kv_move(&self, h: &Hip, tab: P, nl: usize, n_kv: usize, slot: usize, from: usize, to: usize, n: usize) -> Result<()> {
-        h.run(&self.kv_move, (2 * nl as u32, n_kv as u32, 1), 64, &mut Args::new().ptr(tab).i32(slot as i32).i32(from as i32).i32(to as i32).i32(n as i32))
+    pub fn kv_move(&self, h: &Hip, q8: Option<&super::kvq8::KvQ8>, tab: P, nl: usize, n_kv: usize, slot: usize, from: usize, to: usize, n: usize) -> Result<()> {
+        h.run(q8.map_or(&self.kv_move, |q| &q.mv), (2 * nl as u32, n_kv as u32, 1), 64, &mut Args::new().ptr(tab).i32(slot as i32).i32(from as i32).i32(to as i32).i32(n as i32))
     }
 }
 /// matrix products for 1 to 16 tokens (kernels/models/dense/muse/mm16.hip): f16 activations, the same bits per token in each batch
@@ -204,7 +205,7 @@ pub fn setup(m: &mut DenseModel, h: &Hip, draft: Option<&str>, on: bool, graphs:
     let (xqe, xqa, xqf) = (xq2(e, "ver_xqe")?, xq2(qd, "ver_xqa")?, xq2(ff, "ver_xqf")?);
     let stok = ar.alloc(h, 4, "ver_stok")?;
     let kvtab = ar.alloc(h, hp.n_layer * 24, "ver_kvtab")?;
-    h.h2d_ptr(kvtab, &m.kv.iter().zip(&m.kvc).flat_map(|(k, &c)| [k.0 as u64, k.1 as u64, c as u64]).flat_map(u64::to_le_bytes).collect::<Vec<u8>>())?;
+    h.h2d_ptr(kvtab, &m.kv.iter().zip(&m.kvc).zip(&hp.layers).flat_map(|((k, &c), l)| [k.0 as u64, k.1 as u64, c as u64 | if l.window.is_none() { super::kvq8::tab_bits(&hp) } else { 0 }]).flat_map(u64::to_le_bytes).collect::<Vec<u8>>())?;
     let tree = !exact && drafter.is_some() && std::env::var("XTX_DENSE_TREE").as_deref() != Ok("off");
     m.sp = Some(SpecRt { k, mm, exact, on, graphs: RefCell::new(Graphs { on: graphs, ..Default::default() }), tok, pos, slot, next, store, anc, kvtab, path: RefCell::new(vec![]), tree, x, xn, qkv, g, op, ml, att, t, gu, act, logits, xqe, xqa, xqf, top: h.host_alloc(topk_bytes(nv, 1, BMAX))?,
         stok, hstok: h.host_alloc(64)?, drafter, samp: vec![Cell::new(false); m.np], hist_dirty: vec![Cell::new(false); m.np], drafted: Cell::new(0), accepted: Cell::new(0) });
@@ -264,14 +265,18 @@ impl DenseModel {
                 mul(&mw.gate, s.xn, s.xqe, s.g, qd)?;
             }
             mz.k.rmsnorm_heads(h, s.qkv, w, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
-            s.k.rope(h, &RopeArgs { q: s.qkv, q_stride: w, k: kp, v: vp, kv_stride: w, kc, vc, kv_ctx, pos: s.pos.dev, ff: std::ptr::null_mut(),
-                theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t }, false, s.slot.dev, if tree { s.store.dev } else { std::ptr::null_mut() })?;
+            let (q8, to) = (mz.q8_of(lh), if tree { s.store.dev } else { std::ptr::null_mut() });
+            if let Some(q) = q8 { q.store(h, &super::kvq8::Store { q: s.qkv, q_stride: w, n_head: hp.n_head, k: kp, v: vp, stride: w, kc, vc, kv_ctx, pos: s.pos.dev, slots: s.slot.dev, to, n_kv: nkv, t })?; }
+            else { s.k.rope(h, &RopeArgs { q: s.qkv, q_stride: w, k: kp, v: vp, kv_stride: w, kc, vc, kv_ctx, pos: s.pos.dev, ff: std::ptr::null_mut(),
+                theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t }, false, s.slot.dev, to)?; }
             if mm && one {
-                mz.k.attn_rows(h, &AttnArgs { q: s.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: if tree { s.store.dev } else { s.pos.dev }, scale: self.scale, op: s.op, ml: s.ml,
-                    ns: NS / t.div_ceil(super::kernels::PRE_NW), n_kv: nkv, gate: s.g, out: s.att }, w, t, s.slot.dev, tree.then_some((s.pos.dev, s.anc.dev)))?;
+                let (a, tr) = (AttnArgs { q: s.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: if tree { s.store.dev } else { s.pos.dev }, scale: self.scale, op: s.op, ml: s.ml,
+                    ns: NS / t.div_ceil(super::kernels::PRE_NW), n_kv: nkv, gate: s.g, out: s.att }, tree.then_some((s.pos.dev, s.anc.dev)));
+                match q8 { Some(q) => q.attn_rows(h, &a, w, t, s.slot.dev, tr)?, None => mz.k.attn_rows(h, &a, w, t, s.slot.dev, tr)? }
             } else {
-                s.k.attn(h, &AttnT { q: s.qkv, q_stride: w, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, slot: s.slot.dev, scale: self.scale, op: s.op, ml: s.ml,
-                    ns: NS, n_kv: nkv, gate: s.g, out: s.att, t }, 0, mm)?;
+                let a = AttnT { q: s.qkv, q_stride: w, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: s.pos.dev, slot: s.slot.dev, scale: self.scale, op: s.op, ml: s.ml,
+                    ns: NS, n_kv: nkv, gate: s.g, out: s.att, t };
+                match q8 { Some(q) => q.attn_ver(h, &a, mm)?, None => s.k.attn(h, &a, 0, mm)? }
             }
             if !mm { self.quant_t(h, s.att, s.xqa, t * qd)?; }
             mul(&lw.o, s.att, s.xqa, s.t, e)?;
@@ -644,7 +649,7 @@ impl Driver {
         };
         // the accepted rows follow each other in the cache: only a branch moves
         let k = path.iter().enumerate().take_while(|(i, x)| i == *x).count();
-        if k < path.len() { s.k.kv_move(h, s.kvtab, m.hp.n_layer, m.hp.layers[0].n_head_kv, r.slot, pos + path[k], pos + k, path.len() - k)?; }
+        if k < path.len() { s.k.kv_move(h, m.mz.as_ref().and_then(|z| z.q8.as_ref()), s.kvtab, m.hp.n_layer, m.hp.layers[0].n_head_kv, r.slot, pos + path[k], pos + k, path.len() - k)?; }
         self.calib[r.slot].observe(&p[..t.main], k - 1);
         // the features of the other rows go to later positions, where the next tokens replace them
         let mut at: Vec<_> = rows.clone();

@@ -28,7 +28,7 @@ fn dense_kv_slots() {
     assert_eq!(kv_slots(None, 8192, 512, true), 8192);
 }
 
-/// C4: the KV format default of the dense model is f16 / f16 (no option needed); a quantised type is refused
+/// C4: the KV format default of the dense model is f16 / f16 (no option needed); V can be q8_0 (rotated); another quantised type is refused
 #[test]
 fn dense_kv_format_default() {
     use crate::models::dense::model::kv_check;
@@ -36,7 +36,10 @@ fn dense_kv_format_default() {
     assert!(kv_check(&a(&["xtx", "generate", "m.gguf"])).is_ok());
     assert!(kv_check(&a(&["xtx", "generate", "m.gguf", "--kv-type", "f16"])).is_ok());
     assert!(kv_check(&a(&["xtx", "generate", "m.gguf", "-ctk", "f16", "-ctv", "f16", "--kv-rot", "on"])).is_ok());
-    for bad in [&["-ctv", "q8_0"][..], &["--kv-type", "q8_0"], &["-ctk", "q8_0"], &["-ctv", "q4_0"]] {
+    assert_eq!(kv_check(&a(&["xtx", "generate", "m.gguf"])).unwrap(), (false, false));
+    assert_eq!(kv_check(&a(&["xtx", "generate", "m.gguf", "-ctv", "q8_0"])).unwrap(), (false, true));
+    assert_eq!(kv_check(&a(&["xtx", "generate", "m.gguf", "--kv-type", "q8_0"])).unwrap(), (true, true));
+    for bad in [&["-ctv", "q8_0", "--kv-rot", "off"][..], &["-ctk", "q8_0"], &["-ctv", "q4_0"]] {
         let mut v = a(&["xtx", "generate", "m.gguf"]);
         v.extend(a(bad));
         let e = kv_check(&v).unwrap_err().to_string();

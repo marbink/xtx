@@ -20,5 +20,6 @@ prof|kernels/core/prof.hip|
 dense|kernels/models/dense/common/dense.hip|
 dense_muse|kernels/models/dense/muse/muse.hip|
 dense_muse_spec|kernels/models/dense/muse/spec.hip|
+dense_muse_kvq8|kernels/models/dense/muse/kvq8.hip|
 dense_muse_mm|kernels/models/dense/muse/mm16.hip|-mllvm -amdgpu-use-amdgpu-trackers
 dense_muse_gemv2|kernels/models/dense/muse/gemv2.hip|

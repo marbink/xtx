@@ -7,6 +7,7 @@ pub mod dflash;
 pub mod forward;
 pub mod hparams;
 pub mod kernels;
+pub mod kvq8;
 pub mod spec;
 pub mod tools;
 

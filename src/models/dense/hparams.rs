@@ -53,6 +53,17 @@ pub struct Hp {
     pub tied: bool,
     pub layers: Vec<LayerHp>,
     pub variant: Variant,
+    /// the V cache of the layers without a window is q8_0 (-ctv q8_0; Muse-Glimmer only), else f16. Not from the GGUF: a load option
+    pub vq8: bool,
+    /// also the K cache of these layers (-ctk q8_0 -ctv q8_0)
+    pub kq8: bool,
+}
+impl Hp {
+    /// bytes of K and of V for one key and KV head of layer l
+    pub fn kv_row(&self, l: &LayerHp) -> (usize, usize) {
+        let row = |q8: bool| if q8 && l.window.is_none() { self.head_dim / 32 * 34 } else { self.head_dim * 2 };
+        (row(self.kq8), row(self.vq8))
+    }
 }
 
 /// the shape without trailing 1s (some GGUF writers store 4 dims for every tensor; llama.cpp ignores the trailing 1s)
@@ -107,7 +118,7 @@ impl Hp {
             n_ctx_train: u("context_length")?,
             tied: g.tensor("output.weight").is_err(),
             layers: kv.iter().map(|&n_head_kv| LayerHp { n_head_kv, window: None, rope: true }).collect(),
-            variant: Variant::Plain,
+            vq8: false, kq8: false, variant: Variant::Plain,
             arch,
         };
         let hp = if hp.arch == "muse-glimmer" { super::muse::hparams::apply(hp, g)? } else { hp }; // @model muse

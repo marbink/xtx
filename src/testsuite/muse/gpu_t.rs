@@ -176,12 +176,124 @@ fn gpu_dense_muse_attn_tree() {
         let n = p.iter().enumerate().take_while(|(i, x)| i == *x).count();
         if p[n..].windows(2).all(|x| x[1] == x[0] + 1) && n < p.len() {
             let tab = g.up(&[dk.p() as u64, dv.p() as u64, kv_ctx as u64].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
-            SpecKernels::load(&g.h).unwrap().kv_move(&g.h, tab.p(), 1, nkv, 0, pos0 + p[n], pos0 + n, p.len() - n).unwrap();
+            SpecKernels::load(&g.h).unwrap().kv_move(&g.h, None, tab.p(), 1, nkv, 0, pos0 + p[n], pos0 + n, p.len() - n).unwrap();
             assert!(g.get(&dk, "K") == hb(&pack(&kc, p)) && g.get(&dv, "V") == hb(&pack(&vc, p)), "kv_move: another cache");
         }
         eprintln!("dn_mattn_tree kv_ctx {kv_ctx} win {win} pos {pos0} rows {t} splits {ns}: worst rel {worst:.1e}");
         for b in [op, ml, out] { g.free(b); }
         for b in [dk, dv, dq, dpos, dg, dt, da] { g.free(b); }
+    }
+}
+
+/// the q8_0 V cache of the global layers (kvq8.hip): the store and the decode attention against the CPU with the same rounding; the batch, verify and
+/// tree attention against the decode attention; the move of a branch
+#[test]
+#[ignore = "GPU"]
+fn gpu_dense_muse_kvq8() {
+    use crate::models::dense::muse::kvq8::{KvQ8, Store, ROW};
+    use crate::models::dense::muse::spec::AttnT;
+    let _l = LOCK.lock().unwrap();
+    let g = Dg::new();
+    let mut r = Rng::new(76);
+    let (nkv, d, gq) = (2usize, 128usize, 16usize);
+    let (nh, qs) = (nkv * gq, nkv * gq * d + 2 * nkv * d);
+    let (kd, scale, null) = (nkv * d, 1.0 / (d as f32).sqrt(), std::ptr::null_mut());
+    for kq8 in [false, true] { let k = KvQ8::load(&g.h, kq8).unwrap(); for &(kv_ctx, n, ns) in &[(256usize, 1usize, 1usize), (256, 16, 3), (512, 77, 2), (4096, 1000, 48), (4096, 4096, 48)] {
+        // n keys; the values of a head have different sizes, as in the model
+        let ks: Vec<f32> = (0..n * kd).map(|_| r.f32()).collect();
+        let vs: Vec<f32> = (0..n * kd).map(|i| r.f32() * if i % 37 == 5 { 6.0 } else { 1.0 }).collect();
+        let to16 = |x: &[f32]| -> Vec<u16> { let mut c = vec![0u16; nkv * kv_ctx * d]; for p in 0..n { for h in 0..nkv { for i in 0..d { c[(h * kv_ctx + p) * d + i] = f32_to_f16(x[(p * nkv + h) * d + i]); } } } c };
+        // V as the cache keeps it: H_128, rounding to 127 steps of a f16 scale for each 32 values, H_128 again
+        let wht = |x: &mut [f64]| {
+            let mut s = 1;
+            while s < 128 { for i in 0..128 { if i & s == 0 { let (a, b) = (x[i], x[i | s]); x[i] = a + b; x[i | s] = a - b; } } s *= 2; }
+            x.iter_mut().for_each(|v| *v /= 128f64.sqrt());
+        };
+        let q8 = |x: &[f32]| -> Vec<f32> { x.chunks_exact(d).flat_map(|row| {
+            let mut x: Vec<f64> = row.iter().map(|&v| v as f64).collect();
+            wht(&mut x);
+            for b in x.chunks_exact_mut(32) {
+                let s = f16_to_f32(f32_to_f16((b.iter().fold(0f64, |m, v| m.max(v.abs())) / 127.0) as f32)) as f64;
+                b.iter_mut().for_each(|v| *v = (*v / s).round().clamp(-127.0, 127.0) * s);
+            }
+            wht(&mut x);
+            x.into_iter().map(|v| v as f32).collect::<Vec<f32>>()
+        }).collect() };
+        let (kc, vc) = (to16(&if kq8 { q8(&ks) } else { ks.clone() }), to16(&q8(&vs)));
+        // an unused slot has NaN scales: no result may depend on it
+        let (dks, dvs, dk, dv) = (g.up(&fb(&ks)), g.up(&fb(&vs)), g.up(&vec![0xffu8; nkv * kv_ctx * if kq8 { ROW } else { d * 2 }]), g.up(&vec![0xffu8; nkv * kv_ctx * ROW]));
+        let t = n.min(16);
+        let q: Vec<f32> = (0..t * qs).map(|_| r.f32() * 8.0).collect();
+        let gate: Vec<f32> = (0..t * nh * d).map(|_| r.f32() * 4.0).collect();
+        let pos: Vec<i32> = (0..t).map(|z| (n - t + z) as i32).collect();
+        let (dq, dg, dp, ds) = (g.up(&fb(&q)), g.up(&fb(&gate)), g.up(&ib(&pos)), g.up(&ib(&vec![0; t])));
+        let part = |from: usize, rows: usize, q_heads: usize| {
+            let p = g.up(&ib(&[from as i32]));
+            let at = |b: *mut std::ffi::c_void, x: usize| unsafe { (b as *mut u8).add(x * 4) as *mut std::ffi::c_void };
+            k.store(&g.h, &Store { q: dq.p(), q_stride: qs, n_head: q_heads, k: at(dks.p(), from * kd), v: at(dvs.p(), from * kd), stride: kd, kc: dk.p(), vc: dv.p(), kv_ctx, pos: p.p(), slots: null, to: null, n_kv: nkv, t: rows }).unwrap();
+            g.free(p);
+        };
+        if n > t { part(0, n - t, 0); }
+        part(n - t, t, nh);
+        let (op, ml) = (g.buf(t * nh * ns * d * 4), g.buf(t * nh * ns * 8));
+        let mut dec = vec![];
+        let mut worst = 0f64;
+        for z in 0..t {
+            let (dz, o) = (g.up(&ib(&pos[z..z + 1])), g.buf(nh * d * 4));
+            let at = |b: *mut std::ffi::c_void, n: usize| unsafe { (b as *mut u8).add(n * 4) as *mut std::ffi::c_void };
+            k.attn_dec(&g.h, &AttnArgs { q: at(dq.p(), z * qs), kc: dk.p(), vc: dv.p(), kv_ctx, win: 0, pos: dz.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: at(dg.p(), z * nh * d), out: o.p() }).unwrap();
+            let got = g.f32s(&o, "kvq8 decode out");
+            for hq in 0..nh {
+                let want = cpu_attn(&q[z * qs + hq * d..z * qs + (hq + 1) * d], scale, &kc, &vc, hq / gq, kv_ctx, d, 0, pos[z] as usize);
+                for i in 0..d {
+                    let sg = 1.0 / (1.0 + (-(gate[(z * nh + hq) * d + i] as f64)).exp());
+                    let e = (got[hq * d + i] as f64 - want[i].0 * sg).abs() / (want[i].1 * sg).max(1e-1);
+                    worst = worst.max(e);
+                    assert!(e <= 1e-2, "kvq8 decode n {n} row {z} head {hq} dim {i}: gpu {} cpu {} rel {e:.2e}", got[hq * d + i], want[i].0 * sg);
+                }
+            }
+            dec.extend(got);
+            g.free(dz); g.free(o);
+        }
+        let near = |what: &str, got: &[f32]| {
+            let e = got.iter().zip(&dec).map(|(a, b)| (a - b).abs()).fold(0f32, |m, x| if x.is_nan() { f32::INFINITY } else { m.max(x) });
+            assert!(e < 1e-2, "{what} n {n}: {e} from the decode attention");
+            e
+        };
+        let h16 = |b: &[u8]| -> Vec<f32> { b.chunks_exact(2).map(|x| f16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect() };
+        let (o, o16) = (g.buf(t * nh * d * 4), g.buf(t * nh * d * 2));
+        k.attn_ver(&g.h, &AttnT { q: dq.p(), q_stride: qs, kc: dk.p(), vc: dv.p(), kv_ctx, win: 0, pos: dp.p(), slot: ds.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: o.p(), t }, false).unwrap();
+        assert!(g.f32s(&o, "kvq8 verify out").iter().zip(&dec).all(|(a, b)| a.to_bits() == b.to_bits()), "kvq8: the verify attention is not bit-exact with the decode attention");
+        let a = AttnArgs { q: dq.p(), kc: dk.p(), vc: dv.p(), kv_ctx, win: 0, pos: dp.p(), scale, op: op.p(), ml: ml.p(), ns, n_kv: nkv, gate: dg.p(), out: o16.p() };
+        k.attn_rows(&g.h, &a, qs, t, null, None).unwrap();
+        let e1 = near("kvq8 batch attention", &h16(&g.get(&o16, "kvq8 batch out")));
+        // a chain as a tree
+        let anc: Vec<i32> = (0..t).map(|z| ((1u32 << (z + 1)) - 1) as i32).collect();
+        let da = g.up(&ib(&anc));
+        k.attn_rows(&g.h, &a, qs, t, ds.p(), Some((dp.p(), da.p()))).unwrap();
+        let e2 = near("kvq8 tree attention", &h16(&g.get(&o16, "kvq8 tree out")));
+        if n > 8 {
+            // the last 3 keys move 4 positions to the left: the K rows, the V rows and the scales
+            let tab = g.up(&[dk.p() as u64, dv.p() as u64, kv_ctx as u64 | 1 << 62 | (kq8 as u64) << 61].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            let (mut wk, mut wv) = (g.get(&dk, "K"), g.get(&dv, "V"));
+            for h in 0..nkv {
+                let (bk, bv) = (h * kv_ctx * d * 2, h * kv_ctx * ROW);
+                for i in n - 3..n {
+                    if !kq8 { wk.copy_within(bk + i * 256..bk + (i + 1) * 256, bk + (i - 4) * 256); }
+                    for c in if kq8 { vec![&mut wk, &mut wv] } else { vec![&mut wv] } {
+                        c.copy_within(bv + i * 128..bv + (i + 1) * 128, bv + (i - 4) * 128);
+                        let s = bv + kv_ctx * 128;
+                        c.copy_within(s + i * 8..s + (i + 1) * 8, s + (i - 4) * 8);
+                    }
+                }
+            }
+            SpecKernels::load(&g.h).unwrap().kv_move(&g.h, Some(&k), tab.p(), 1, nkv, 0, n - 3, n - 7, 3).unwrap();
+            assert!(g.get(&dk, "K") == wk && g.get(&dv, "V") == wv, "dn_kvq8_move: another cache");
+            g.free(tab);
+        }
+        eprintln!("kvq8 K q8 {kq8} ctx {kv_ctx} keys {n} splits {ns}: decode against the CPU worst rel {worst:.1e}, batch {e1:.1e} and tree {e2:.1e} against decode");
+        for b in [dks, dvs, dk, dv, dq, dg, dp, ds, op, ml, o, o16, da] { g.free(b); }
+    }
     }
 }
 

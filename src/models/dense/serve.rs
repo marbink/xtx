@@ -46,9 +46,14 @@ impl SlotState for DenseModel {
     fn kv_regions_slot(&self, slot: usize, pos: usize) -> Vec<(*mut c_void, usize)> {
         let (d, nkv) = (self.hp.head_dim, self.hp.layers[0].n_head_kv);
         let mut r = vec![];
-        for ((kc, vc), n) in (0..self.kv.len()).map(|l| (self.kv_at(l, slot), self.kvc[l])).filter(|x| x.1 == self.ctx) {
-            for c in [kc, vc] {
-                for kh in 0..nkv { r.push((off(c, kh * n * d * 2), pos.min(n) * d * 2)); }
+        for (l, ((kc, vc), n)) in (0..self.kv.len()).map(|l| (l, (self.kv_at(l, slot), self.kvc[l]))).filter(|x| x.1.1 == self.ctx) {
+            let (kr, vr) = self.hp.kv_row(&self.hp.layers[l]);
+            for (c, row) in [(kc, kr), (vc, vr)] {
+                for c in (0..nkv).map(|kh| off(c, kh * n * row)) {
+                    if row == d * 2 { r.push((c, pos.min(n) * row)); continue; }
+                    // q8_0: the values, then the scales
+                    r.push((c, pos.min(n) * d)); r.push((off(c, n * d), pos.min(n) * (row - d)));
+                }
             }
         }
         r.extend(self.draft_kv(slot, false, pos)); // @model muse
@@ -183,10 +188,11 @@ fn no_flags() -> Vec<(&'static str, String, &'static str)> { vec![] }
 /// `xtx serve` of the registry entry (core::engine::ModelEntry::serve)
 pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let np = c.np;
-    super::model::kv_check(a)?;
+    let (kq8, vq8) = super::model::kv_check(a)?;
     let path = c.path.as_str();
     let g = crate::core::gguf::Gguf::open(path)?;
-    let hp = super::hparams::Hp::from_gguf(&g)?;
+    let mut hp = super::hparams::Hp::from_gguf(&g)?;
+    (hp.kq8, hp.vq8) = (kq8, vq8);
     DenseModel::supported(&g, &hp)?;
     let tk = Tokenizer::from_gguf(&g)?;
     let name = argv(a, &["-a", "--alias"]).or_else(|| std::env::var("LLAMA_ARG_ALIAS").ok().filter(|s| !s.is_empty()))
@@ -221,7 +227,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let need_of = |ub: usize| -> Result<usize> {
         let ring = ring_of(ub);
         let need = super::model::need_bytes(&hp, plan, ctx, ub, ring)
-            + (np - 1) * hp.layers.iter().map(|l| 4 * l.n_head_kv * hp.head_dim * super::model::kv_slots(l.window, ctx, ub, ring)).sum::<usize>()
+            + (np - 1) * super::model::kv_bytes(&hp, ctx, ub, ring)
             + if ring { want_snap * window_kv(&hp, ctx, ub, true) } else { 0 };
         let need = need + match &draft { Some(f) => super::muse::dflash::need_bytes(f, ctx, ub, ring)?, None => 0 }; // @model muse
         Ok(need)
@@ -252,6 +258,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
         Some((b, bs))
     } else { None };
     let plan_mb = m.arena.bytes() >> 20;
+    let kv_name = if kq8 { "K q8_0 V q8_0 (Hadamard rotation H128)" } else if vq8 { "K f16 V q8_0 (Hadamard rotation V H128)" } else { "K f16 V f16" };
     // with rings a prompt resumes only at a snapshot: also take one at the end of the first message (the system prompt)
     let head = if ring { (chat.msg_start)(&tk) } else { None };
     let (mut pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, want_snap, c.cache_ram, c.ac, head, c.log,
@@ -266,7 +273,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     *sh.info.lock().unwrap() = json!({"model": super::FAMILY, "arch": hp.arch, "vram_before_load_mb": (total - free0) >> 20, "vram_after_load_mb": used_load >> 20,
         "xtx_vram_after_load_mb": (used_load - (total - free0)) >> 20, "mtp": if use_spec { nd } else { 0 }, "draft": draft, "ctx": ctx, "np": np, "kv_pool": np * ctx, "ub": ub, "snapshots": nsnap,
         "snapshot_mb": (snap_mb * 10.0).round() / 10.0, "cache_ram_mb": c.cache_ram, "kv_kb_per_token": (kv_tok / 102.4).round() / 10.0,
-        "kv": "K f16 V f16", "kv_ring": ring,
+        "kv": kv_name, "kv_ring": ring,
         "sampling": "llama.cpp chain (penalties, top_k, top_p, min_p, temperature); greedy path at temperature 0"});
     let prep = Arc::new(DensePrep { gv, chat });
     let _ = sh.chat.set(prep.clone());
@@ -274,7 +281,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     e.rss_base = rss_anon_mb();
     sh.info.lock().unwrap()["rss_anon_after_load_mb"] = json!(e.rss_base);
     unsafe { signal(15, on_signal); signal(2, on_signal); }
-    *sh.stats.cfg.lock().unwrap() = json!({"arch": hp.arch, "ctx": ctx, "np": np, "kv_pool": np * ctx, "ub": ub, "mtp": if use_spec { nd } else { 0 }, "kv": "K f16 V f16",
+    *sh.stats.cfg.lock().unwrap() = json!({"arch": hp.arch, "ctx": ctx, "np": np, "kv_pool": np * ctx, "ub": ub, "mtp": if use_spec { nd } else { 0 }, "kv": kv_name,
         "cache_ram_mb": c.cache_ram, "snapshots": nsnap, "anchors": e.pc.ac.on, "host_page_mb": HPAGE >> 20});
     sh.stats.loaded();
     sh.state.store(READY, Ordering::SeqCst);

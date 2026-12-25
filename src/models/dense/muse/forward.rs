@@ -9,6 +9,7 @@ use crate::core::gguf::QType;
 use crate::core::gemm::Gemm;
 use crate::core::hip::{Args, Hip};
 use crate::core::prof;
+use super::kvq8::Store;
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
 
@@ -24,10 +25,15 @@ pub struct MuseW { pub q_norm: P, pub k_norm: P, pub gate: Mat, pub post_attn: P
 /// weight of the embedding RMSNorm, which has none: x * 1.0 is exact), the LM head scale and cap, the eps of the post norms
 /// and the kernels of the code object dense_muse; the outputs of the fused decode GEMVs: qkv [(n_head + 2 n_kv) * d] f32
 /// (Q, K, V of one token) and gu [2 * n_ff] f32 (gate, up)
-pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels,
+pub struct MuseRt { pub g: P, pub ones: P, pub logit_scale: f32, pub softcap: Option<f32>, pub post_eps: f32, pub k: MuseKernels, /** the kernels of the q8_0 V cache (global layers), when it is on */ pub q8: Option<super::kvq8::KvQ8>,
                     pub qkv: P, pub gu: P,
                     /// partials of the decode attention: [n_head][DEC_SPLITS][head dim] and [n_head][DEC_SPLITS][2] f32
                     pub op: P, pub ml: P }
+
+impl MuseRt {
+    /// the kernels for a layer with a q8_0 V cache; None: f16
+    pub(super) fn q8_of(&self, l: &super::super::hparams::LayerHp) -> Option<&super::kvq8::KvQ8> { self.q8.as_ref().filter(|_| l.window.is_none()) }
+}
 
 /// splits (workgroups per KV head) of the decode attention: 2 KV heads * 48 = 96 workgroups, one for each CU (32 and 64 are slower at 128k tokens)
 pub(super) const DEC_SPLITS: usize = 48;
@@ -80,7 +86,7 @@ pub fn runtime(h: &Hip, ar: &mut Arena, hp: &Hp) -> Result<Option<MuseRt>> {
             let (qkv, gu) = (ar.alloc(h, qkvn * 4, "muse_qkv")?, ar.alloc(h, 2 * hp.n_ff * 4, "muse_gate_up")?);
             h.memset_ptr(qkv, 0, qkvn * 4)?; h.memset_ptr(gu, 0, 2 * hp.n_ff * 4)?;
             let (op, ml) = (ar.alloc(h, hp.n_head * DEC_SPLITS * hp.head_dim * 4, "muse_att_op")?, ar.alloc(h, hp.n_head * DEC_SPLITS * 8, "muse_att_ml")?);
-            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, qkv, gu, op, ml })
+            Some(MuseRt { g: gb, ones, logit_scale: mh.logit_scale, softcap: mh.softcap, post_eps: mh.post_norm_eps, k: MuseKernels::load(h)?, q8: if hp.vq8 { Some(super::kvq8::KvQ8::load(h, hp.kq8)?) } else { None }, qkv, gu, op, ml })
         }
     })
 }
@@ -128,6 +134,7 @@ impl DenseModel {
             let lh = &hp.layers[l];
             let _ly = prof::layer(l as i32, if lh.window.is_some() { "local" } else { "global" });
             let ((kc, vc), kv_ctx) = (self.kv[l], self.kvc[l]);
+            let q8 = mz.q8_of(lh);
             if let Some((s, d)) = self.drafter() { d.tap(h, &s.k, l, self.x, 1)?; }
             { let _o = prof::op(|| eop("norm", 12 * e)); mz.k.rmsnorm(h, self.x, lw.attn_norm, self.xn, e, 1, hp.eps)?; }
             { let _o = prof::op(|| eop("quant", 4 * e + e * 9 / 8)); self.quant(h, self.xn, &self.xq_e)?; }
@@ -162,14 +169,16 @@ impl DenseModel {
             }
             {
                 let _o = prof::op(|| eop("rope_kv", 8 * hp.n_head * d + 12 * nkv * d));
-                self.k.rope_kv(h, d, &RopeArgs { q: qp, q_stride: hp.n_head * d, k: kp, v: vp, kv_stride: nkv * d, kc, vc, kv_ctx,
-                    pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?;
+                if let Some(q) = q8 { q.store(h, &Store { q: qp, q_stride: hp.n_head * d, n_head: hp.n_head, k: kp, v: vp, stride: nkv * d, kc, vc, kv_ctx, pos: self.pos, slots: null(), to: null(), n_kv: nkv, t: 1 })?; }
+                else { self.k.rope_kv(h, d, &RopeArgs { q: qp, q_stride: hp.n_head * d, k: kp, v: vp, kv_stride: nkv * d, kc, vc, kv_ctx,
+                    pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t: 1 })?; }
             }
             {
                 // (the KV bytes depend on the depth and the window: the report computes them, tools/prof_dense.py)
                 let _o = prof::op(|| prof::Op::new(if lh.window.is_some() { "attn_local" } else { "attn_global" }));
-                mz.k.attn_dec(h, &AttnArgs { q: qp, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: mz.op,
-                    ml: mz.ml, ns: DEC_SPLITS, n_kv: nkv, gate: mz.g, out: self.att })?;
+                let a = AttnArgs { q: qp, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: mz.op,
+                    ml: mz.ml, ns: DEC_SPLITS, n_kv: nkv, gate: mz.g, out: self.att };
+                match q8 { Some(q) => q.attn_dec(h, &a)?, None => mz.k.attn_dec(h, &a)? }
             }
             { let _o = prof::op(|| eop("quant", 4 * hp.n_head * d + hp.n_head * d * 9 / 8)); self.quant(h, self.att, &self.xq_a)?; }
             { let _o = prof::op(|| wop("attn_out", &lw.o)); self.mv_muse(h, mz, &lw.o, &self.xq_a, self.t)?; }
@@ -232,6 +241,7 @@ impl DenseModel {
                 let mw = lw.mx.as_ref().context("muse layer without its tensors")?;
                 let lh = &hp.layers[l];
                 let ((kc, vc), kv_ctx) = (self.kv_at(l, self.pslot.get()), self.kvc[l]);
+                let q8 = mz.q8_of(lh);
                 if let Some((s, d)) = self.drafter() { d.tap_prefill(h, &s.k, l, pr.xb, t)?; }
                 if l == 0 { self.k.rmsnorm_h(h, pr.xb, lw.attn_norm, pr.xh, e, t, hp.eps)?; }
                 if pr.qkv_fused {
@@ -241,11 +251,13 @@ impl DenseModel {
                 }
                 gm.gemm(h, mw.gate.q, mw.gate.w, e, qd, pr.xh, e, pr.gq, qd, t)?;
                 mz.k.rmsnorm_heads(h, pr.qkv, pr.qkvw, qd, mw.q_norm, mw.k_norm, hp.n_head, nkv, d, t, hp.eps)?;
-                self.k.rope_kv(h, d, &RopeArgs { q: pr.qkv, q_stride: pr.qkvw, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), kv_stride: pr.qkvw,
-                    kc, vc, kv_ctx, pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?;
+                if let Some(q) = q8 {
+                    q.store(h, &Store { q: pr.qkv, q_stride: pr.qkvw, n_head: hp.n_head, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), stride: pr.qkvw, kc, vc, kv_ctx, pos: self.pos, slots: null(), to: null(), n_kv: nkv, t })?;
+                } else { self.k.rope_kv(h, d, &RopeArgs { q: pr.qkv, q_stride: pr.qkvw, k: off(pr.qkv, qd * 4), v: off(pr.qkv, (qd + kd) * 4), kv_stride: pr.qkvw,
+                    kc, vc, kv_ctx, pos: self.pos, ff: null(), theta_scale: self.ts, n_rot: if lh.rope { hp.n_rot } else { 0 }, n_head: hp.n_head, n_kv: nkv, t })?; }
                 let aa = AttnArgs { q: pr.qkv, kc, vc, kv_ctx, win: lh.window.unwrap_or(0), pos: self.pos, scale: self.scale, op: pr.op,
                     ml: pr.ml, ns: PRE_SPLITS, n_kv: nkv, gate: pr.gq, out: pr.att16 };
-                mz.k.attn_pre(h, &aa, pr.qkvw, t, null())?;
+                match q8 { Some(q) => q.attn_rows(h, &aa, pr.qkvw, t, null(), None)?, None => mz.k.attn_pre(h, &aa, pr.qkvw, t, null())? }
                 gm.gemm(h, lw.o.q, lw.o.w, qd, e, pr.att16, qd, pr.tb, e, t)?;
                 mz.k.next(h, pr.xb, pr.tb, mw.post_attn, lw.ffn_norm, pr.xh, t, mz.post_eps, hp.eps)?;
                 gm.gemm_sw(h, lw.gate.q, lw.gate.w, e, 2 * ff, pr.xh, e, pr.act16, ff, t)?;

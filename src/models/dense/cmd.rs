@@ -88,9 +88,11 @@ fn layout_compare(g: &Gguf, hp: &Hp, p: &super::weights::Plan, w: &super::model:
 pub fn forward(a: &[String], path: &str) -> Result<()> {
     use super::model::{kv_check, Bind, DenseModel};
     if path.is_empty() { bail!("usage: xtx dense-forward <gguf> [--tokens ids | --tokens-file F] [--last N] [--dump DIR] [--ctx C] [--ub U] [--no-ring] [--layout-out FILE]"); }
-    kv_check(a)?;
+    let kv8 = kv_check(a)?;
     let g = Gguf::open(path)?;
-    let hp = Hp::from_gguf(&g)?;
+    let mut hp = Hp::from_gguf(&g)?;
+    (hp.kq8, hp.vq8) = kv8;
+    let hp = hp;
     let mut toks = crate::tokens_arg(a, "--tokens");
     if let Some(f) = opt(a, "--tokens-file") {
         toks = std::fs::read_to_string(f)?.split_whitespace().map(|v| v.parse::<i32>()).collect::<Result<_, _>>()?;
@@ -229,7 +231,9 @@ fn gen_one(m: &super::model::DenseModel, h: &crate::core::hip::Hip, dec: &mut cr
 
 /// load for generate / decode-bench: ctx from --ctx or the need, rounded up to 256
 fn load_for(a: &[String], g: &Gguf, hp: &Hp, need: usize) -> Result<(crate::core::hip::Hip, super::model::DenseModel)> {
-    super::model::kv_check(a)?;
+    let mut hp = hp.clone();
+    (hp.kq8, hp.vq8) = super::model::kv_check(a)?;
+    let hp = &hp;
     let ctx: usize = match opt(a, "--ctx") { Some(v) => v.parse()?, None => need.div_ceil(256).max(1) * 256 };
     if need > ctx { bail!("{need} positions needed > ctx {ctx}"); }
     let h = crate::core::hip::Hip::new()?;

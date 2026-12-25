@@ -33,7 +33,7 @@ def filler(n):  # identical to src/gen.rs filler(): ids 200 .. 150199 (no specia
     return v
 
 
-def post(path, body, timeout=7200):
+def post(path, body, timeout=14400):
     req = urllib.request.Request(a.url + path, json.dumps(body).encode(), {'Content-Type': 'application/json'})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())

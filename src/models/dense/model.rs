@@ -217,13 +217,18 @@ pub fn kv_slots(window: Option<usize>, ctx: usize, ub: usize, ring: bool) -> usi
     match window { Some(w) if ring => ((w + ub).div_ceil(256) * 256).min(ctx), _ => ctx }
 }
 
+/// bytes of the KV caches of one sequence
+pub fn kv_bytes(hp: &Hp, ctx: usize, ub: usize, ring: bool) -> usize {
+    hp.layers.iter().map(|l| { let (k, v) = hp.kv_row(l); (k + v) * l.n_head_kv * kv_slots(l.window, ctx, ub, ring) }).sum()
+}
+
 /// The device memory a load needs (bytes): the weights of the plan, the KV caches, the activations (also of the batched
 /// prefill when ub > 0), the guard zones and 512 MiB for the HIP context, the code objects and a margin
 pub fn need_bytes(hp: &Hp, plan_bytes: usize, ctx: usize, ub: usize, ring: bool) -> usize {
     let nkv = hp.layers[0].n_head_kv;
     let (e, d, ff, nv) = (hp.n_embd, hp.head_dim, hp.n_ff, hp.n_vocab);
     let (qd, kd) = (hp.n_head * d, nkv * d);
-    let kv: usize = hp.layers.iter().map(|l| 2 * l.n_head_kv * kv_slots(l.window, ctx, ub, ring) * d * 2).sum();
+    let kv: usize = kv_bytes(hp, ctx, ub, ring);
     let act = 4 * (4 * e + 3 * qd + 2 * kd + 3 * ff + nv + hp.n_head * ATT_SPLITS * (d + 2) + 2600) + (e + qd + ff) * 9 / 8;
     let pre = if ub == 0 { 0 } else {
         let qkvw = qd + 2 * kd;
@@ -232,15 +237,15 @@ pub fn need_bytes(hp: &Hp, plan_bytes: usize, ctx: usize, ub: usize, ring: bool)
     plan_bytes + kv + act + pre + (4 * hp.n_layer + 64) * 2 * GUARD + (512 << 20)
 }
 
-/// the KV format of a dense model (C4): the model default is K f16 + V f16; another type is refused (--kv-rot has no
-/// effect on an f16 cache, as for every model)
-pub fn kv_check(a: &[String]) -> Result<()> {
-    // the model default of the KV format (C4): K f16, V f16, no rotation; the dense kernels support only this format
+/// the KV format of a dense model (C4): the model default is K f16 + V f16. -ctv q8_0 (with the rotation): the V cache of the global layers of
+/// Muse-Glimmer is q8_0; with -ctk q8_0 also the K cache. The result is for Hp::kq8 and Hp::vq8. Another type is refused
+pub fn kv_check(a: &[String]) -> Result<(bool, bool)> {
     let f = crate::core::prefill::KvFmt::from_args_def(a, false, false)?;
+    if f.vq8 && f.vrot { return Ok((f.kq8, true)); }
     if f.tag() != "hh" || f.krot || f.vrot {
-        bail!("dense model: KV cache {} is not supported (the dense kernels use an f16 K and V cache; the default of this model)", f.describe());
+        bail!("dense model: KV cache {} is not supported (the dense kernels have f16, V q8_0, and K and V q8_0 with the rotation)", f.describe());
     }
-    Ok(())
+    Ok((false, false))
 }
 
 impl DenseModel {
@@ -274,6 +279,7 @@ impl DenseModel {
     /// `load_ring` with KV caches for np sequences of ctx tokens
     pub fn load_np(h: &Hip, g: &Gguf, hp: &Hp, ctx: usize, ub: usize, ring: bool, np: usize) -> Result<Self> {
         Self::supported(g, hp)?;
+        if hp.vq8 && hp.layers.iter().all(|l| l.window.is_none()) { bail!("architecture {}: no q8_0 V cache", hp.arch); }
         if ctx == 0 || ctx > hp.n_ctx_train { bail!("ctx {ctx}: 1 to {} (training context)", hp.n_ctx_train); }
         let p = plan(g, hp)?;
         let mut ar = Arena::default();
@@ -317,11 +323,12 @@ impl DenseModel {
         let mut kv = vec![];
         let mut kv_bytes = 0;
         for (l, &slots) in kvc.iter().enumerate() {
-            let kvb = np * nkv * slots * hp.head_dim * 2;
-            let (kc, vc) = (ar.alloc(h, kvb, &format!("k_cache_{l}"))?, ar.alloc(h, kvb, &format!("v_cache_{l}"))?);
-            h.memset_ptr(kc, 0, kvb)?; h.memset_ptr(vc, 0, kvb)?;
+            let (kr, vr) = hp.kv_row(&hp.layers[l]);
+            let (kb, vb) = (np * nkv * slots * kr, np * nkv * slots * vr);
+            let (kc, vc) = (ar.alloc(h, kb, &format!("k_cache_{l}"))?, ar.alloc(h, vb, &format!("v_cache_{l}"))?);
+            h.memset_ptr(kc, 0, kb)?; h.memset_ptr(vc, 0, vb)?;
             kv.push((kc, vc));
-            kv_bytes += 2 * kvb;
+            kv_bytes += kb + vb;
         }
         let mz = super::muse::forward::runtime(h, &mut ar, hp)?; // @model muse
         for (pp, n) in [(tok, 4), (pos, 4), (cnt, 64), (part, 2048)] { h.memset_ptr(pp, 0, n)?; }
@@ -360,7 +367,7 @@ impl DenseModel {
         let sm = h.load_module(&std::fs::read("kernels/sample.hsaco").context("kernels/sample.hsaco (run ./build.sh)")?)?;
         let argmax = h.kernel(&sm, "q4_argmax_mb_h")?;
         let rings = kvc.iter().filter(|&&c| c != ctx).count();
-        println!("dense: ctx {ctx}, KV cache {:.1} MiB (f16{}), device memory {:.1} MiB", kv_bytes as f64 / 1048576.0,
+        println!("dense: ctx {ctx}, KV cache {:.1} MiB ({}{}), device memory {:.1} MiB", kv_bytes as f64 / 1048576.0, if hp.kq8 { "q8_0" } else if hp.vq8 { "K f16, V q8_0" } else { "f16" },
                  if rings > 0 { format!(", {rings} window layers with a ring of {} slots", kvc.iter().min().unwrap()) } else { String::new() }, ar.bytes() as f64 / 1048576.0);
         Ok(DenseModel {
             k: DnKernels::load(h)?, qk: QKernels::load(h)?, _sm: sm, argmax,
@@ -374,8 +381,8 @@ impl DenseModel {
 
     /// the K and V cache of layer l for sequence `slot`
     pub(in crate::models::dense) fn kv_at(&self, l: usize, slot: usize) -> (P, P) {
-        let o = slot * self.hp.layers[l].n_head_kv * self.kvc[l] * self.hp.head_dim * 2;
-        (off(self.kv[l].0, o), off(self.kv[l].1, o))
+        let (o, (kr, vr)) = (slot * self.hp.layers[l].n_head_kv * self.kvc[l], self.hp.kv_row(&self.hp.layers[l]));
+        (off(self.kv[l].0, o * kr), off(self.kv[l].1, o * vr))
     }
     pub(in crate::models::dense) fn mv(&self, h: &Hip, m: &Mat, xq: &Xq, y: P) -> Result<()> {
         let a = GemvArgs { w: m.w, k: m.k, nrows: m.rows, expert_stride: 0, ids: null(), nslots: 1, x_stride: 0 };

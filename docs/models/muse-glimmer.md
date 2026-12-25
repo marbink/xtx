@@ -113,6 +113,39 @@ Measured on 2026-12-24 before 11.24 (`-ub 1024`, 4 snapshots; the prefill is fas
 - To return to a long conversation after another one, the host RAM cache needs 13 KB for each token (3.4 GB for 262144 tokens). With the
   default `--cache-ram 1024`, a conversation of more than approximately 70000 tokens is read again.
 
+### 8-bit KV cache
+
+`-ctv q8_0` stores V of the 13 global layers in 8 bits, and `-ctk q8_0 -ctv q8_0` (or `--kv-type q8_0`) stores K and V. The default is f16.
+The rings of the window layers and the cache of the drafter stay f16. Design and measurements: 11.28.
+
+| KV cache | VRAM for each token | Largest tested context without a drafter | With DFlash2 |
+| --- | ---: | ---: | ---: |
+| f16 (default) | 13 KB | 512k | 512k |
+| V q8_0 | 10 KB | 1M | 768k |
+| K and V q8_0 | 7 KB | 1M | 1M |
+
+Use f16 when the context fits. For 1M tokens with DFlash2:
+
+```sh
+xtx serve -m MODEL -md DRAFTER -c 1048576 -ctk q8_0 -ctv q8_0 --budget-mb 24300
+```
+
+With V q8_0 only, 1M tokens also need `-ub 1024 --snapshots 2` and no drafter.
+
+### Different questions about one long text
+
+The server can continue only from a snapshot. After the first question, the snapshot includes the question. Thus, a new chat with the same text
+and a different question reads the full text again, one time. After that, the server has a snapshot at the end of the shared text.
+
+To prevent this, use `--anchor-interval 8192`. The server then also takes a snapshot each 8192 tokens, and keeps the last ones. Measured with a
+text of 128k tokens, DFlash2 and 4 snapshots, f16:
+
+| `--anchor-interval` | First question (s) | First different question (s) | Subsequent different question (s) |
+| ---: | ---: | ---: | ---: |
+| 0 (default) | 101.4 | 102.1 | 0.1 |
+| 16384 | 101.7 | 13.3 | 0.1 |
+| 8192 | 101.8 | 5.5 | 0.1 |
+
 ## KV Rings in the Server
 
 - The 39 window layers read only the last 2048 positions. `xtx serve` keeps for them a ring of `2048 + ub` slots (rounded
@@ -258,6 +291,7 @@ are equal to those of a server with one slot.
 | `gpu_dense_muse_attn_prefill` | dense (Muse): WMMA prefill attention `dn_mattn_pre_d128_g16` and its gated f16 merge, global and window layers, a ring that wraps, 1 to 100 tokens; slots without a stored key hold NaN | 4e-3 relative to the mean of p \|V\| (f16 queries and weights) | 2.2e-3 |
 | `gpu_dense_muse_rmsnorm` | dense (Muse): RMSNorm `dn_mrmsnorm_6656`, 1 to 512 rows, values of all sizes, in place | bit-exact against `dn_rmsnorm` | bit-exact |
 | `gpu_dense_muse_attn_decode` | dense (Muse): WMMA decode attention `dn_mattn_dec_d128_g16` and its gated merge, the same layer types, 1 to 64 splits | 4e-3 relative to the mean of p \|V\| | 1.1e-3 |
+| `gpu_dense_muse_kvq8` | dense (Muse): the 8-bit KV cache with V or K and V in q8_0: store, decode, batch and tree attention, 1 to 4096 keys, 1 to 48 splits | decode 1e-2 against the CPU with the same rotation and rounding | 5.5e-3 |
 | `gpu_dense_muse_spec_kernels` | dense (Muse): the kernels of speculative decoding: verify attention against the decode attention, block attention of the drafter, convolution, RoPE "neox", top-1 and top-16 | verify attention and top-k bit-exact; block attention 4e-3; convolution 1e-5; RoPE 2e-3 (f16) | pass |
 | `gpu_dense_muse_mm16` | dense (Muse): the products for 1 to 16 tokens, each weight type of the model, K 256 to 6656 | 2e-5 relative to the sum of \|w x\|; same bits for a token in each batch size | pass |
 
@@ -599,7 +633,7 @@ The engine runs Muse-Glimmer correctly (11.13), but these limits stay. The order
    resumes at each position).
 7. DFlash drafter: done on 2026-12-23 (see "Speculative Decoding (DFlash2)").
 8. Vision. The GGUF has image and video tokens, but the vision tower is not in the file. Vision is out of scope.
-9. A KV format other than f16 (q8_0 KV) and the C11 "keep the embedding on the host" placement are optional.
+9. The q8_0 KV: done on 2026-12-25 (11.28). The C11 "keep the embedding on the host" placement is optional.
 
 
 #### 11.15 Muse decode optimisation (plan, phase A measurement, phase B results)
@@ -942,3 +976,36 @@ against the CPU (`gpu_dense_muse_attn_tree`).
 
 These ideas gave no gain in a simulation with the recorded drafts: the verify times of the real depth in the choice of the number of drafts
 (at most +0.3 %), and a smaller vocabulary for the drafter (2 to 10 % slower).
+
+#### 11.28 KV cache in q8_0 for the global layers (done)
+
+Only the 13 global layers keep all tokens, so only their cache is in 8 bits (`kvq8.rs`, `kvq8.hip`, `vq8.h`). A row of V or K has 128 int8 and
+4 f16 scales: 136 bytes, and 256 in f16. A Walsh-Hadamard rotation H_128 before the rounding spreads large values over the row. For V, the
+attention output gets the same rotation again. For K, the queries get the rotation, so the products with K do not change.
+
+The kernels are new names. The code of all kernels that existed before is the same (`kernel_resources.py check --code`).
+
+Quality on 64 positions (KL divergence, lower is better):
+
+| Reference | f16 | V q8_0 | K and V q8_0 |
+| --- | ---: | ---: | ---: |
+| llama.cpp f16, 512 tokens, decode | 0.00042 | 0.00045 | 0.00055 |
+| llama.cpp f16, 512 tokens, prefill | not measured | 0.00038 | 0.00042 |
+| xtx f16, 32k tokens | - | 0.00017 | 0.00041 |
+
+The most probable token is the same in 98 to 100 % of the positions.
+
+Speed in tokens per second:
+
+| Measurement | f16 | V q8_0 | K and V q8_0 |
+| --- | ---: | ---: | ---: |
+| Decode at 4k | 51.3 | 50.9 | 50.7 |
+| Decode at 32k | 50.2 | 49.8 | 49.9 |
+| Decode at 128k | 46.3 | 47.0 | 47.4 |
+| Decode at 480k | 36.4 | 39.3 | not measured |
+| Decode at 960k | no memory | 32.0 | 33.5 |
+| DFlash2 at 960k | no memory | no memory | 75 (48 to 159) |
+
+In a text of 962391 tokens, the model found 3 of 3 sentences with V q8_0 and with K and V q8_0. The text takes 33 minutes to read, and the next
+message starts after 0.5 s. Without `--anchor-interval`, the first different question in a new chat reads the text again (1949 s). The subsequent
+one starts after 0.5 s.

@@ -23,7 +23,7 @@
 # Order: per depth the engines alternate (xtx plain, llama.cpp plain, xtx MTP2, llama.cpp MTP2); one server at a time;
 # Qwen4 first, then Muse (never together).
 #
-# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), ENGINES (xp lp xm lm; "xp xm" measures only xtx), LONG=1 (the long contexts: Qwen4 240k, Muse 128k to 480k; about 2 hours), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
+# Usage: tools/readme_bench.sh [qwen4] [muse]     (default: both)     env: REPS (3), ENGINES (xp lp xm lm; "xp xm" measures only xtx), LONG=1 (the long contexts: Qwen4 240k, Muse 128k to 480k; about 2 hours) or LONG=1m (Muse 960k of 1048576 tokens, without drafts, V cache q8_0; about 2.5 hours), LLAMA_BENCH_IMAGE, CORPUS (tools/env.sh)
 # Pre-conditions: the live service is stopped by the wrapper (this script never stops or starts a service); free VRAM:
 # Qwen4 about 21 GB, Muse about 15 GB (checked before each model; exit 3 when the GPU is busy).
 # Output: out/readme_bench/<date>/ : ids_<model>.json, <model>_<engine>_<depth>.json (tools/llama_depth.py), ubcheck_*,
@@ -80,7 +80,7 @@ log "llama.cpp reference: ${LLAMA_BENCH_IMAGE:-LLAMA_BIN} $LVER"
 mk_ids() {  # NAME MODEL NEED
   local f="$O/ids_$1"
   docker run --rm --user "$(id -u):$(id -g)" $CORPUS_VOLS -v "$PWD:/w" -v "$XTX_MODELS:/models:ro" -w /w "$XTX_IMAGE" \
-    sh -c "cat ${FILLER//,/ } | head -c 2000000 > /tmp/c.txt && ./target/release/xtx tokenize $2 --file /tmp/c.txt --add-bos" > "$f.txt" 2> "$f.err" || return 1
+    sh -c "cat ${FILLER//,/ } | head -c $(( $3 > 520000 ? 4500000 : 2000000 )) > /tmp/c.txt && ./target/release/xtx tokenize $2 --file /tmp/c.txt --add-bos" > "$f.txt" 2> "$f.err" || return 1
   python3 - "$f.txt" "$f.json" "$3" <<'PY'
 import json, sys
 v = [int(x) for x in open(sys.argv[1]).read().split()]
@@ -127,14 +127,14 @@ down() {  # ENGINE TAG: logs, stop, VRAM peak -> meta lines
   klog_check "$MODEL $2"
 }
 depth() {  # ENGINE DEPTH REPS TAG
-  timeout --kill-after=20 3600 python3 tools/llama_depth.py --url $URL --ids "$O/ids_$MODEL.json" --depths $2 --chunk $CH --gen $GEN \
+  timeout --kill-after=20 14400 python3 tools/llama_depth.py --url $URL --ids "$O/ids_$MODEL.json" --depths $2 --chunk $CH --gen $GEN \
     --reps $3 --warmup 1 $WARM --label "$MODEL-$1" --json "$O/${MODEL}_$4.json" >> "$O/steps.log" 2>&1 || log "  llama_depth $4 FAILED (rc $?)"
   grep "RESULT $MODEL-$1 depth $2:" "$O/steps.log" | tail -1 | sed 's/^/  /'
   if [ -n "$WARM" ]; then grep "WARM $MODEL-$1 depth $2:" "$O/steps.log" | tail -1 | sed 's/^/  /'; fi
 }
 
 for MODEL in $MODELS; do
-  WARM= DROP=
+  WARM= DROP= UBS=
   case $MODEL in
     # @model qwen4 begin
     qwen4) M=$Q4M; NEED_MB=21504; DEPTHS="4096 32768 98304"; ENGINES="xp lp xm lm"; XUB=2048
@@ -147,7 +147,14 @@ for MODEL in $MODELS; do
     muse)  M=$MUSEM; NEED_MB=19000; DEPTHS="4096 32768"; ENGINES="xp lp xm lm"; XUB=2048
            XFLAGS="-c 49152 -np 1 --cache-ram 1024"
            LFLAGS="-c 49152 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv f16"
-           [ -n "${LONG:-}" ] && { DEPTHS="131072 262144 491520"; XFLAGS=${XFLAGS/49152/524288}; LFLAGS=${LFLAGS/49152/524288}; };;
+           [ -n "${LONG:-}" ] && { DEPTHS="131072 262144 491520"; XFLAGS=${XFLAGS/49152/524288}; LFLAGS=${LFLAGS/49152/524288}; }
+           # 1048576 tokens fit only with a q8_0 V cache and no drafter; llama.cpp only with -ub 512
+           [ "${LONG:-}" = 1m ] && { DEPTHS=983040; ENGINES="xp lp"; UBS=512; XFLAGS="-c 1048576 -np 1 --cache-ram 1024 -ctv q8_0 -ub 1024 --snapshots 2 --budget-mb 24300"
+             LFLAGS="-c 1048576 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0"; }
+           [ "${LONG:-}" = 768k ] && { DEPTHS=737280; UBS=512; XFLAGS="-c 786432 -np 1 --cache-ram 1024 -ctv q8_0 -ub 1024 --snapshots 2 --budget-mb 24300"
+             LFLAGS="-c 786432 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk f16 -ctv q8_0"; }
+           [ "${LONG:-}" = 1mq ] && { DEPTHS=983040; UBS=512; XFLAGS="-c 1048576 -np 1 --cache-ram 1024 -ctk q8_0 -ctv q8_0 -ub 1024 --snapshots 2 --budget-mb 24300"
+             LFLAGS="-c 1048576 -np 1 -ngl 99 -fa on -t 4 -lm dio --cache-ram 1024 --jinja -ctk q8_0 -ctv q8_0"; };;
     # @model muse end
     *) log "unknown model $MODEL"; exit 2;;
   esac
@@ -158,7 +165,7 @@ for MODEL in $MODELS; do
   mk_ids $MODEL "$M" $(( dmax + (REPS + 3) * CH )) > "$O/ids_$MODEL.log" 2>&1 || { log "ids for $MODEL FAILED: $(tail -2 "$O/ids_$MODEL.log" "$O/ids_$MODEL.err")"; exit 1; }
   log "== $MODEL: ids $(cat "$O/ids_$MODEL.log"); depths $DEPTHS; engines $ENGINES"
   # llama.cpp -ub check (prefill at depth 4096, 2 requests after 1 warm-up)
-  best=0; UBBEST=0; UBS="512 1024 2048"; [[ "$ENGINES" == *l* ]] || UBS=   # (only xtx: no check)
+  best=0; UBBEST=0; UBS=${UBS:-512 1024 2048}; [[ "$ENGINES" == *l* ]] || UBS=   # (only xtx: no check)
   for UB in $UBS; do
     up lp || { log "STOP: llama-server does not start for $MODEL (see ${MODEL}_lp_fail.log)"; exit 1; }
     timeout 1200 python3 tools/llama_depth.py --url $URL --ids "$O/ids_$MODEL.json" --depths 4096 --chunk $CH --gen 16 --reps 2 --warmup 1 \

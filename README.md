@@ -4,7 +4,7 @@ A fast LLM server for one AMD Radeon RX 7900 XTX. The host is Rust, the GPU kern
 
 - OpenAI-compatible API, with the command-line flags of `llama-server`
 - Speculative decoding, tool calls, JSON schemas, prompt cache, parallel requests
-- Long context: 256k tokens by default with Muse-Glimmer, 512k tested <!-- @model muse -->
+- Long context: 256k tokens by default with Muse-Glimmer, 1M with an 8-bit KV cache <!-- @model muse -->
 - Live data at `/stats`
 
 ## Performance
@@ -36,11 +36,15 @@ VRAM: 18.8 GiB (llama.cpp 19.8) with a 128k context, 20.8 GiB (llama.cpp 23.2) w
 | 128k | **997** | 593 | **46** | 37 | **89** | 47 |
 | 256k | **720** | 420 | **42** | 34 | **109** | 65 |
 | 480k | **486** | 279 | **36** | 28 | **133** | 69 |
+| 720k | **359** | 176 | **35** | 13 | **95** | 32 |
+| 960k | **282** | 139 | **33** | 18 | **75** | 21 |
 
-Speedup: Prompt 1.6x to 1.7x, Decode 1.2x to 1.3x, DFlash2 1.7x to 1.9x.  
-VRAM: 14.5 GiB (llama.cpp 13.5) with a 48k context, 20.4 GiB (llama.cpp 20.3) with a 512k context.
+Speedup: Prompt 1.6x to 2.0x, Decode 1.2x to 2.7x, DFlash2 1.7x to 3.7x.  
+VRAM: 14.5 GiB (llama.cpp 13.5) with a 48k context, 20.4 GiB (llama.cpp 20.3) with a 512k context, 20.2 GiB (llama.cpp 21.3) with a 1024k context.
 <!-- @model muse end -->
 <!-- readme-table end -->
+
+Muse-Glimmer at 720k uses `-ctv q8_0`, and at 960k `-ctk q8_0 -ctv q8_0`, in the two engines. The other rows use f16. <!-- @model muse -->
 
 MTP (draft layers of the model) and DFlash2 (a separate draft model) are speculative decoding: their speed depends on the text.
 The test method and the flags are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
