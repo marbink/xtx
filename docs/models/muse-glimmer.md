@@ -22,39 +22,42 @@ Muse-Glimmer adds window attention (window 2048 on 39 of 52 layers, with a KV ri
 ## Performance
 
 Prefill and decode use WMMA attention kernels (section 11.16 below). The table compares `xtx serve` with llama.cpp
-(commit 63cce87) on the same RX 7900 XTX, with the same token ids and `tools/readme_bench.sh` (medians of 3 requests).
+(commit 63cce87) on the same RX 7900 XTX, with the same token ids and `tools/readme_bench.sh` (medians of 10 requests;
+3 for llama.cpp without the drafter).
 Prefill is the speed of 2048 new tokens after a cached prefix of the given depth.
 
 | Tokens per second | xtx | llama.cpp | Speedup |
 | --- | ---: | ---: | ---: |
-| Prefill, 4k | 1477 | 983 | 1.50x |
-| Prefill, 32k | 1289 | 857 | 1.50x |
-| Prefill, 128k | 894 | 593 | 1.51x |
-| Prefill, 256k | 635 | 420 | 1.51x |
-| Prefill, 480k | 424 | 279 | 1.52x |
-| Decode, 4k | 51.5 | 42.3 | 1.22x |
-| Decode, 32k | 50.0 | 41.2 | 1.21x |
-| Decode, 128k | 45.6 | 37.4 | 1.22x |
-| Decode, 256k | 41.1 | 33.6 | 1.22x |
-| Decode, 480k | 34.7 | 27.7 | 1.25x |
-| Decode with DFlash2, 4k | 103.3 | 55.2 | 1.87x |
-| Decode with DFlash2, 32k | 114.6 | 66.0 | 1.73x |
-| Decode with DFlash2, 128k | 77.7 | 44.9 | 1.73x |
-| Decode with DFlash2, 256k | 97.0 | 52.9 | 1.83x |
-| Decode with DFlash2, 480k | 115.9 | 67.8 | 1.71x |
+| Prefill, 4k | 1593 | 983 | 1.62x |
+| Prefill, 32k | 1409 | 857 | 1.64x |
+| Prefill, 128k | 997 | 593 | 1.68x |
+| Prefill, 256k | 720 | 420 | 1.71x |
+| Prefill, 480k | 486 | 279 | 1.74x |
+| Decode, 4k | 51.1 | 42.3 | 1.21x |
+| Decode, 32k | 49.8 | 41.2 | 1.21x |
+| Decode, 128k | 46.0 | 37.4 | 1.23x |
+| Decode, 256k | 41.8 | 33.6 | 1.24x |
+| Decode, 480k | 36.4 | 27.7 | 1.31x |
+| Decode with DFlash2, 4k | 100.4 | 55.9 | 1.80x |
+| Decode with DFlash2, 32k | 122.3 | 66.2 | 1.85x |
+| Decode with DFlash2, 128k | 89.0 | 47.0 | 1.89x |
+| Decode with DFlash2, 256k | 108.6 | 64.5 | 1.68x |
+| Decode with DFlash2, 480k | 132.8 | 69.4 | 1.91x |
 
 Measured on 2026-12-24, llama.cpp with `-ub 1024` (its best value) and `--spec-draft-n-max 15`. The decode with drafts depends on the text: the
-3 requests gave 65 to 117 tok/s (xtx) and 29 to 58 tok/s (llama.cpp) at 4k, 94 to 132 and 51 to 72 at 32k, 65 to 84 and 37 to 46 at
-128k, 40 to 98 and 21 to 73 at 256k, 90 to 171 and 57 to 102 at 480k. Thus a higher value at a larger depth comes from the text.
+10 requests gave 62 to 134 tok/s (xtx) and 29 to 65 tok/s (llama.cpp) at 4k, 76 to 339 and 39 to 166 at 32k, 61 to 116 and 32 to 66 at
+128k, 36 to 163 and 21 to 100 at 256k, 97 to 227 and 48 to 120 at 480k. Thus a higher value at a larger depth comes from the text.
 With the drafter, the prefill of xtx is approximately 1 % slower.
+
+The first prompt, measured before 11.24 (the prefill of xtx is faster now):
 
 | First prompt (empty cache) | xtx | llama.cpp |
 | --- | ---: | ---: |
 | 4096 tokens | 1486 tok/s, 2.8 s | 1021 tok/s, 4.0 s |
 | 32768 tokens | 1386 tok/s, 23.6 s | 1017 tok/s, 32.2 s |
 
-VRAM at `-c 49152`: 14394 MiB without the drafter (llama.cpp 13790), 16452 MiB with it (llama.cpp 16605).
-VRAM at `-c 524288` (the rows from 128k): 20430 MiB without the drafter (llama.cpp 20750), 22488 MiB with it (llama.cpp 23179).
+VRAM at `-c 49152`: 14884 MiB without the drafter (llama.cpp 13790), 17118 MiB with it (llama.cpp 16605).
+VRAM at `-c 524288` (the rows from 128k): 20920 MiB without the drafter (llama.cpp 20750), 22492 MiB with it (llama.cpp 23179).
 
 Prefill speed by chunk size, before 11.19 (`decode-bench`, mean of the full prompt, median of 3 warm runs, 2 rounds, tokens per second). The
 default of the server is now `-ub 2048` (11.26).
@@ -97,7 +100,7 @@ The fast verification of the drafts accepts the weight types Q4_K, Q5_K, IQ2_S, 
 The training context of the model is 1048576 tokens. A token of context costs 13 KB of VRAM, because only the 13 global layers keep it.
 Without `-c`, the server uses 262144 tokens for one slot, and 131072 for each slot with `-np` 2 to 4. `-c 524288` also fits in 24 GB.
 
-Measured on 2026-12-24 (`-ub 1024`, 4 snapshots; real text and code with three sentences to find at 5 %, 50 % and 93 % of the text):
+Measured on 2026-12-24 before 11.24 (`-ub 1024`, 4 snapshots; the prefill is faster now; real text and code with three sentences to find at 5 %, 50 % and 93 % of the text):
 
 | `-c` | VRAM after the load, no drafter / DFlash2 (MiB) | Prompt (tokens) | Time to read it (s) | Mean speed (tok/s) | Sentences found |
 | ---: | ---: | ---: | ---: | ---: | --- |

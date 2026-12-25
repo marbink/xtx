@@ -46,7 +46,7 @@ def measure(d, model, full):
                 cells.setdefault(int(m[2]) // 1024, {})[i] = f"{v:.0f}"
     v = [max([r["server"] / 1024 for k, r in meta.get("vram", {}).get(model, {}).items() if k.startswith(e)], default=None) for e in ("xp_", "lp_")]
     c = re.search(r"-c (\d+)", meta.get("flags", {}).get(model, {}).get("xtx", ""))
-    return cells, {int(c[1]) // 1024: tuple(f"{x:.1f}" for x in v)} if c and None not in v else {}
+    return cells, {int(c[1]) // 1024: tuple(x and f"{x:.1f}" for x in v)} if c else {}
 
 
 def parse(lines):
@@ -102,7 +102,9 @@ def main():
         for c, v in new:
             for dp, r in c.items():
                 cells.setdefault(dp, {}).update(r)
-            vram.update(v)
+            for k, q in v.items():  # an engine without a new measurement keeps its value
+                vram[k] = tuple(n or o for n, o in zip(q, vram.get(k, (None, None))))
+        vram = {k: v for k, v in vram.items() if None not in v}
         t = "\n".join(section(name, spec, cells, vram)) + "\n"
         if upd:
             s = s[:i] + "\n" + t + s[j:]

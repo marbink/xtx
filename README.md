@@ -31,14 +31,14 @@ VRAM: 18.8 GiB (llama.cpp 19.8) with a 128k context, 20.8 GiB (llama.cpp 23.2) w
 
 | Context | Prompt<br>xtx | Prompt<br>llama.cpp | Decode<br>xtx | Decode<br>llama.cpp | DFlash2<br>xtx | DFlash2<br>llama.cpp |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4k | **1477** | 983 | **52** | 42 | **103** | 55 |
-| 32k | **1289** | 857 | **50** | 41 | **115** | 66 |
-| 128k | **894** | 593 | **46** | 37 | **78** | 45 |
-| 256k | **635** | 420 | **41** | 34 | **97** | 53 |
-| 480k | **424** | 279 | **35** | 28 | **116** | 68 |
+| 4k | **1593** | 983 | **51** | 42 | **100** | 56 |
+| 32k | **1409** | 857 | **50** | 41 | **122** | 66 |
+| 128k | **997** | 593 | **46** | 37 | **89** | 47 |
+| 256k | **720** | 420 | **42** | 34 | **109** | 65 |
+| 480k | **486** | 279 | **36** | 28 | **133** | 69 |
 
-Speedup: Prompt 1.5x, Decode 1.2x, DFlash2 1.7x to 1.9x.  
-VRAM: 14.1 GiB (llama.cpp 13.5) with a 48k context, 20.0 GiB (llama.cpp 20.3) with a 512k context.
+Speedup: Prompt 1.6x to 1.7x, Decode 1.2x to 1.3x, DFlash2 1.7x to 1.9x.  
+VRAM: 14.5 GiB (llama.cpp 13.5) with a 48k context, 20.4 GiB (llama.cpp 20.3) with a 512k context.
 <!-- @model muse end -->
 <!-- readme-table end -->
 
