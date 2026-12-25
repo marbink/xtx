@@ -833,7 +833,7 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               before its end is kept in host RAM (--cache-ram) first. Stats: /slots, /health prompt_cache
   --anchor-head-min N         smallest first message worth an anchor (default 512 tokens)
   --anchor-branch-min N       smallest distance from the resume point for a divergence anchor (default 512)
-  --anchor-interval N         anchors every N absolute positions (default 0 = off)
+  --anchor-interval N         anchors every N absolute positions (0 = off; the default depends on the model)
   --anchor-save-min N         tokens past the divergence that make the left sequence worth a host save (default 2048)
   --budget-mb MB              VRAM guard for the model + buffers (default 22000): load fails above it
   --vram-limit-mb MB          refuse to start if the whole device uses more than MB after load (default 0 = off)

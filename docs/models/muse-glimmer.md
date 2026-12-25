@@ -135,16 +135,18 @@ With V q8_0 only, 1M tokens also need `-ub 1024 --snapshots 2` and no drafter.
 ### Different questions about one long text
 
 The server can continue only from a snapshot. After the first question, the snapshot includes the question. Thus, a new chat with the same text
-and a different question reads the full text again, one time. After that, the server has a snapshot at the end of the shared text.
+and a different question would read the full text again, one time. After that, the server has a snapshot at the end of the shared text.
 
-To prevent this, use `--anchor-interval 8192`. The server then also takes a snapshot each 8192 tokens, and keeps the last ones. Measured with a
+To prevent this, the server also takes a snapshot each 8192 tokens and keeps the last ones (`--anchor-interval N`, 0 = off). Measured with a
 text of 128k tokens, DFlash2 and 4 snapshots, f16:
 
 | `--anchor-interval` | First question (s) | First different question (s) | Subsequent different question (s) |
 | ---: | ---: | ---: | ---: |
-| 0 (default) | 101.4 | 102.1 | 0.1 |
+| 0 | 101.4 | 102.1 | 0.1 |
 | 16384 | 101.7 | 13.3 | 0.1 |
-| 8192 | 101.8 | 5.5 | 0.1 |
+| 8192 (default) | 101.8 | 5.5 | 0.1 |
+
+With a text of 962k tokens and K and V q8_0, the first different question starts after 13.9 s. Without these snapshots, it is 1949 s.
 
 ## KV Rings in the Server
 
@@ -1007,5 +1009,5 @@ Speed in tokens per second:
 | DFlash2 at 960k | no memory | no memory | 75 (48 to 159) |
 
 In a text of 962391 tokens, the model found 3 of 3 sentences with V q8_0 and with K and V q8_0. The text takes 33 minutes to read, and the next
-message starts after 0.5 s. Without `--anchor-interval`, the first different question in a new chat reads the text again (1949 s). The subsequent
-one starts after 0.5 s.
+message starts after 0.5 s.
+For different questions about one text, see "Different questions about one long text".

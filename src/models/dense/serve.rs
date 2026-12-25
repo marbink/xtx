@@ -262,7 +262,11 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let kv_name = if kq8 { "K q8_0 V q8_0 (Hadamard rotation H128)" } else if vq8 { "K f16 V q8_0 (Hadamard rotation V H128)" } else { "K f16 V f16" };
     // with rings a prompt resumes only at a snapshot: also take one at the end of the first message (the system prompt)
     let head = if ring { (chat.msg_start)(&tk) } else { None };
-    let (mut pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, want_snap, c.cache_ram, c.ac, head, c.log,
+    // and one each 8192 tokens (a prefill chunk at ub 2048, no measurable cost): a different question about the same long text then reads
+    // 8192 tokens at most, and not the full text
+    let mut ac = c.ac;
+    if ring && argv(a, &["--anchor-interval"]).is_none() { ac.interval = 8192; }
+    let (mut pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, want_snap, c.cache_ram, ac, head, c.log,
         if ring { "KV rings of the window layers" } else { "position only" }, "KV")?;
     if ring && nsnap == 0 { bail!("no room for a snapshot of the KV rings in --budget-mb {}", c.budget); }
     if np > 1 { pc.held = Some(vec![vec![]; np]); }

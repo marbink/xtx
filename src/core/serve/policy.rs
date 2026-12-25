@@ -342,6 +342,27 @@ mod tests {
         assert_eq!(pick_end_slot(&one, &other, SMALL_END_MIN, SMALL_END_MIN), (1, false, 0));
     }
 
+    /// the Interval snapshots of one long prompt cost a full pool of live Ends one slot at most, and the last one stays with the End
+    #[test]
+    fn interval_snapshots_take_one_slot_of_a_full_pool() {
+        let doc: Vec<i32> = (0..50000).collect();
+        let ends: Vec<Vec<i32>> = (0..4).map(|k| vec![100_000 + k; 9000]).collect();
+        let run = |mut pool: Vec<(Vec<i32>, SnapKind)>| {
+            for (n, kind) in [(7000, SnapKind::Interval), (14000, SnapKind::Interval), (21000, SnapKind::Interval), (50000, SnapKind::End)] {
+                let m: Vec<SnapMeta<'_>> = pool.iter().enumerate()
+                    .map(|(i, (t, k))| SnapMeta { pos: t.len(), valid: !t.is_empty(), live: !t.is_empty(), toks: t, used: i as u64, kind: *k }).collect();
+                let i = if kind == SnapKind::End { pick_end_slot(&m, &doc[..n], SMALL_END_MIN, SMALL_END_MIN).0 } else { pick_snap_slot(&m, kind, SMALL_END_MIN).0 };
+                pool[i] = (doc[..n].to_vec(), kind);
+            }
+            let mut v: Vec<usize> = pool.iter().map(|(t, _)| t.len()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(run(ends.iter().map(|t| (t.clone(), SnapKind::End)).collect()), [9000, 9000, 9000, 50000]);
+        assert_eq!(run(vec![(vec![], SnapKind::End); 2]), [21000, 50000]);
+        assert_eq!(run(vec![(vec![], SnapKind::End); 4]), [7000, 14000, 21000, 50000]);
+    }
+
     #[test]
     fn host_eviction_plan_reclaims_superseded_protects_target_and_respects_lru() {
         // Entry 0: old turn of incoming conversation (superseded, 80p)
