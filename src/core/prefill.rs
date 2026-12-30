@@ -165,14 +165,12 @@ pub fn gemm_bm256() -> bool {
 
 /// XTX_Q4_Q8I8 (default off; NOT bit-identical): prefill Q8_0 GEMMs on the int8 WMMA (v_wmma_i32_16x16x16_iu8) with the
 /// activation quantised per (token, 32-block) by q8x_quant (Q8_1-like, f32 scale). Value: "all" or a bit mask of sites:
-/// 1 attn_qkv, 2 attn_output, 4 ssm_out, 8 shared expert gate/up, 16 shared expert down, 32 hc down / inject (K 8192).
+/// 4 ssm_out, 8 shared expert gate/up, 16 shared expert down, 32 hc down / inject (K 8192).
 /// Unset or 0 = off. Only Q8_0 weights are affected (other types keep the f16 path).
 pub fn q8i8_mask() -> u32 {
     opts().q8i8
 }
 /// XTX_Q4_Q8I8 site bits
-pub const I8_QKV: u32 = 1;
-pub const I8_WO: u32 = 2;
 pub const I8_SSM_OUT: u32 = 4;
 pub const I8_SH_GU: u32 = 8;
 pub const I8_SH_DOWN: u32 = 16;

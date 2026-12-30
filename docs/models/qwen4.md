@@ -14,6 +14,12 @@ The default is `-np 1`.
 
 - Model file: `XTX_Q4_MODEL` (path inside the container; default in `tools/env.sh`: the `UD-IQ3_XXS` file). Keep both
   GGUF shards in the same directory: the second shard contains the PLE table (10.7 GiB, read from the SSD).
+- File version: the Unsloth Dynamic v3.5 release of `UD-IQ3_XXS` (2026-12-28, first shard 17,301,864,544 bytes). The file before
+  that date (17,214,963,808 bytes) does not load: its `token_embd` is IQ4_NL, and `xtx` has only the types of the current file
+  (`token_embd` in Q5_K; in the attention layers Q and the output in Q6_K, K and V in Q8_0).
+  The performance values in this file and in the README come from the file before that date, if the text does not say differently.
+- Compare two model files: `xtx q4-nll <gguf> --files ids1.txt,ids2.txt [--from 256] [--out F]` gives the mean negative
+  log-likelihood of the next token for each file of token ids. A lower value is better. Use the same ids for the two models.
 - Code: Qwen4: `mod.rs` (`ENTRY`, model command usage), `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/engine.rs` (the `Model`/`Decode` impls), `model/spec.rs`, `model/batch.rs` and `model/weights.rs` (forward, speculative decode, batching, the pure weight plan), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (chat setup and load sequence of `xtx serve`), `serve_impl.rs` (the `ServeModel`, `PromptKv`, `ServeSpec`, `ServePrep`, `DraftVocab` impls for the generic engine)
 - Kernels: `kernels/models/qwen4/` (code objects `q4`, `big4`, `paged`, `attn_q4`, `prefill_q4`; headers `model.h`, `gdn.h`).
   The core GEMV, GEMM and dequantisation kernels are in `kernels/core/`.
@@ -519,7 +525,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_GEMM_PIPE_TYPES` | `all` | the quant types that use `XTX_Q4_GEMM_PIPE` |
 | `XTX_Q4_GEMM_BM256` | off | the dense plain GEMMs with BM 128 run the BM 256 pipelined kernel (`1` = on) |
 | `XTX_Q4_MOEFUSE` | on | routed and shared experts in one launch (`0` = separate launches) |
-| `XTX_Q4_Q8I8` | off | prefill Q8_0 GEMMs on the int8 WMMA (not bit-identical) |
+| `XTX_Q4_Q8I8` | off | prefill Q8_0 GEMMs on the int8 WMMA (not bit-identical); not for the attention projections |
 | `XTX_Q4_NGRAM_D` | `7` with SuffixDecoding, else `4` | n-gram draft length |
 | `XTX_Q4_NGRAM_K` | `4` | n-gram match length (back-off down to `XTX_Q4_NGRAM_KMIN`) |
 | `XTX_Q4_NGRAM_KMIN` | `2` | smallest n-gram match length |

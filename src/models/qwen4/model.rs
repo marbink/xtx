@@ -6,8 +6,8 @@
 //! with the decode kernels, XTX_Q4_PREFILL=layer, was removed in P1.)
 //!
 //! Weights stay in the GGUF layout; a layer block holds: hc mixers (down_inject Q8_0 [8192 -> 260], up Q8_0 [256 ->
-//! 8192], F32 norms), GDN (attn_qkv_gate Q6_K 12288 rows, ssm_beta_alpha Q8_0 64 rows, conv / dt / A / norm, ssm_out) or
-//! attention (attn_q|k|v concatenated, 9216 rows, q/k norms, attn_output), MoE (router + shared gate F32 257 rows,
+//! 8192], F32 norms), GDN (attn_qkv_gate Q5_K 12288 rows, ssm_beta_alpha Q8_0 64 rows, conv / dt / A / norm, ssm_out) or
+//! attention (attn_q, then attn_k|v, 9216 rows, q/k norms, attn_output), MoE (router + shared gate F32 257 rows,
 //! routed gate/up interleaved per expert, down, shared gate|up, shared down) and in layer 1 the PLE weights (ple_key |
 //! ple_value BF16 10240 rows, norms, F16 conv).
 use crate::core::gguf::{Gguf, QType, PLE_TABLE};
@@ -126,11 +126,16 @@ struct Layer {
     // GDN
     qkvz: Mat, ab: Mat, ab_pf: Mat, convw: usize, dt: usize, ssm_a: usize, ssm_norm: usize, ssm_out: Mat,
     // attention (+ QSA lightning indexer: k_proj | q_proj BF16 [2048 -> 128 + 512], k_norm, q_norm)
-    qkv: Mat, qn: usize, kn: usize, wo: Mat, idx: Mat, ikn: usize, iqn: usize,
+    // kv: the K | V rows (the last rows of the projection) when their type differs from Q (Dynamic v3.5); qkv.nrows counts them
+    qkv: Mat, kv: Option<Mat>, qn: usize, kn: usize, wo: Mat, idx: Mat, ikn: usize, iqn: usize,
     // MoE
     router: Mat, gu: Mat, down: Mat, gu_sh: Mat, down_sh: Mat,
     ple: Option<Ple>,
     kv_idx: usize, gdn_idx: usize,
+}
+impl Layer {
+    /// the Q | K | V projection as its launches: one matrix, or Q and [K | V] when the types differ
+    fn qkv_parts(&self) -> (Mat, Option<Mat>) { (Mat { nrows: self.qkv.nrows - self.kv.map_or(0, |m| m.nrows), ..self.qkv }, self.kv) }
 }
 
 struct K {
@@ -1188,7 +1193,7 @@ impl<'g> Q4<'g> {
         d(format!("hc_mixed_attn-{il}"), b.mf.ptr, D)?;
         if ly.attn {
             let _o = prof::op(|| wop("attn_qkv", &ly.qkv));
-            self.gemv(h, base, &ly.qkv, b.mq.ptr, b.md.ptr, b.proj.ptr)?;
+            self.proj_qkv(h, base, ly, b.mq.ptr, b.md.ptr, b.proj.ptr, 1)?;
             let kvl = ly.kv_idx;
             let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
             let theta_scale = (self.hp.rope_base as f32).powf(-2.0 / self.hp.n_rot as f32);
@@ -1678,10 +1683,9 @@ impl<'g> Q4<'g> {
                 d(&format!("hc_mixed_attn-{il}"), x.mf, D)?;
                 if ly.attn {
                     let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(u));
-                    if i8on(crate::core::prefill::I8_QKV, &ly.qkv) {
-                        q8x(x.m16, D, ly.qkv.k)?;
-                        gemm8(base, &ly.qkv, ly.qkv.nrows, x.proj, ly.qkv.nrows, bm, false)?;
-                    } else { gemm(base, &ly.qkv, ly.qkv.nrows, x.m16, D, x.proj, ly.qkv.nrows)?; }
+                    let (mq, kv) = ly.qkv_parts();
+                    gemm(base, &mq, mq.nrows, x.m16, D, x.proj, ly.qkv.nrows)?;
+                    if let Some(kv) = kv { gemm(base, &kv, kv.nrows, x.m16, D, p(x.proj, sz(mq.nrows)), ly.qkv.nrows)?; }
                     let kvl = ly.kv_idx;
                     let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
                     let _o = prof::op(|| Op::new("attn_prep").tok(u));
@@ -1845,10 +1849,7 @@ impl<'g> Q4<'g> {
                         .ptr(x.proj).i32(ly.qkv.nrows as i32).ptr(null()).ptr(x.o16).ptr(null()).ptr(null()).i32(self.kv.vrot as i32))?;
                     }
                     let _o = prof::op(|| wop("attn_out", &ly.wo).tok(u));
-                    if i8on(crate::core::prefill::I8_WO, &ly.wo) {
-                        q8x(x.o16, ly.wo.k, ly.wo.k)?;
-                        gemm8(base, &ly.wo, ly.wo.nrows, x.y, D, bm, false)?;
-                    } else { gemm(base, &ly.wo, ly.wo.nrows, x.o16, ly.wo.k, x.y, D)?; }
+                    gemm(base, &ly.wo, ly.wo.nrows, x.o16, ly.wo.k, x.y, D)?;
                     d(&format!("attn_output-{il}"), x.y, D)?;
                 } else {
                     let _o = prof::op(|| wop("gdn_qkvz", &ly.qkvz).tok(u));

@@ -301,7 +301,18 @@ GEMVB8(q4_k_x4, T_Q4_K_X4, 16, 4, 1)
 GEMVB8(q4_k_x4, T_Q4_K_X4, 4, 4, 1)
 GEMVB8(iq4_nl, T_IQ4_NL, 16, 4, 2)
 GEMVB8(iq4_nl, T_IQ4_NL, 32, 4, 2)
-GEMVB8(q5_k, T_Q5_K, 32, 4, 2)
+GEMVB8(q5_k, T_Q5_K, 32, 4, 1)
+
+// two dense matrices of different types with the same input in one launch (Q in Q6_K, K | V in Q8_0): workgroups 0 .. ga - 1 do A,
+// the next ones do B, whose output rows follow those of A. The arithmetic is that of the two single launches (their default configurations)
+#define GEMVB2_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, NB) \
+    extern "C" __global__ void __launch_bounds__(NW * 32) gemv2b##NB##_##nA##__##nB(const uint8_t * WA, const uint8_t * WB, \
+        const int8_t * xq, const float * xd, float * y, int K, int nrowsA, int nrowsB, int xtok, int ytok) { \
+        const int ga = nrowsA / (NW * (32 / TPRA)), bx = blockIdx.x; \
+        if (bx < ga) gemvb_core<TA, TPRA, NW, UNRA, NB>(WA, xq, xd, y, K, nrowsA, xtok, ytok, bx); \
+        else gemvb_core<TB, TPRB, NW, UNRB, NB>(WB, xq, xd, y + nrowsA, K, nrowsB, xtok, ytok, bx - ga); }
+#define GEMVB2(NB) GEMVB2_ONE(q6_k, T_Q6_K, 32, 2, q8_0, T_Q8_0, 32, 2, 4, NB)
+GEMVB2(1) GEMVB2(2) GEMVB2(3) GEMVB2(4) GEMVB2(5) GEMVB2(6) GEMVB2(7) GEMVB2(8)
 
 // ---------------------------------------------------------------- MoE slots + dense GEMV in one launch (Opt 1)
 // The routed-expert GEMV (type TA, nslots expert slots = blockIdx.y < nslots) and the shared-expert dense GEMV over NB

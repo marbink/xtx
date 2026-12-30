@@ -237,7 +237,7 @@ pub(super) struct WeightPlan {
 pub(super) fn plan(g: &Gguf, hp: &Hp, cfg: &PlanCfg) -> Result<WeightPlan> {
     let nl = hp.n_layer();
     let ple_layer = hp.ple_layers.first().copied().unwrap_or(usize::MAX);
-    if g.tensor("token_embd.weight")?.qtype != QType::IQ4NL { bail!("token_embd must be IQ4_NL"); }
+    if g.tensor("token_embd.weight")?.qtype != QType::Q5K { bail!("token_embd must be Q5_K (the Unsloth Dynamic v3.5 file)"); }
     let mixer = |pl: &mut Plan, norm: &str, down: &[String], up: &str| -> Result<Mixer> {
         let (norm, dm) = (pl.raw(g, norm)?, pl.rows(g, down)?);
         // the prefill GEMM computes the down rows padded to a multiple of 128 (260 -> 384): reserve the padding rows
@@ -273,11 +273,19 @@ pub(super) fn plan(g: &Gguf, hp: &Hp, cfg: &PlanCfg) -> Result<WeightPlan> {
         let mix_f = if q8 { mixer_q8(&mut pl, &n("hc_ffn_norm.weight"), &n("hc_ffn_down_inject.weight"), &n("hc_ffn_up.weight"))? }
                     else { mixer(&mut pl, &n("hc_ffn_norm.weight"), &[n("hc_ffn_down_inject.weight")], &n("hc_ffn_up.weight"))? };
         let mut ly = Layer { attn, mix_a, mix_f, qkvz: Mat::default(), ab: Mat::default(), ab_pf: Mat::default(), convw: 0, dt: 0, ssm_a: 0, ssm_norm: 0,
-            ssm_out: Mat::default(), qkv: Mat::default(), qn: 0, kn: 0, wo: Mat::default(), idx: Mat::default(), ikn: 0, iqn: 0,
+            ssm_out: Mat::default(), qkv: Mat::default(), kv: None, qn: 0, kn: 0, wo: Mat::default(), idx: Mat::default(), ikn: 0, iqn: 0,
             router: Mat::default(), gu: Mat::default(),
             down: Mat::default(), gu_sh: Mat::default(), down_sh: Mat::default(), ple: None, kv_idx: nkv, gdn_idx: ngdn };
         if attn {
-            ly.qkv = pl.rows(g, &[n("attn_q.weight"), n("attn_k.weight"), n("attn_v.weight")])?;
+            if g.tensor(&n("attn_q.weight"))?.qtype == g.tensor(&n("attn_k.weight"))?.qtype {
+                ly.qkv = pl.rows(g, &[n("attn_q.weight"), n("attn_k.weight"), n("attn_v.weight")])?;
+            } else {
+                // Dynamic v3.5: Q in Q6_K, K and V in Q8_0. qkv.nrows stays the row count of the whole projection
+                ly.qkv = pl.rows(g, &[n("attn_q.weight")])?;
+                let kv = pl.rows(g, &[n("attn_k.weight"), n("attn_v.weight")])?;
+                ly.qkv.nrows += kv.nrows;
+                ly.kv = Some(kv);
+            }
             ly.qn = pl.raw(g, &n("attn_q_norm.weight"))?;
             ly.kn = pl.raw(g, &n("attn_k_norm.weight"))?;
             ly.wo = pl.rows(g, &[n("attn_output.weight")])?;

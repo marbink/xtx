@@ -119,6 +119,41 @@ pub fn forward(a: &[String], path: &str) -> Result<()> {
     Ok(())
 }
 
+/// next-token NLL of token files (quality comparison of two GGUF files of the model): `--files a,b,..` (ids), `--from P` first
+/// scored position; `--out F`: one line per file with the NLL of each scored position
+pub fn nll(a: &[String], path: &str) -> Result<()> {
+    let g = open(a, path)?;
+    let (layers, ctx, budget) = crate::model_opts(a);
+    let h = Hip::new()?;
+    let m = Q4::new(&h, &g, path, layers, ctx, false, budget, 2048, ple_mode(a)?, false)?;
+    let from: usize = opt(a, "--from").map(|v| v.parse()).transpose()?.unwrap_or(256);
+    let mut out = String::new();
+    for f in opt(a, "--files").context("--files a,b,..")?.split(',') {
+        let toks: Vec<i32> = std::fs::read_to_string(f)?.split_whitespace().map(|v| v.parse()).collect::<Result<_, _>>()?;
+        m.reset(&h)?;
+        m.logits_from.set(from);
+        let (mut sum, mut hit, mut n, mut at) = (0f64, 0usize, 0usize, from);
+        out += f;
+        let mut onl = |_i: usize, l: &[f32]| -> Result<()> {
+            if let Some(&t) = toks.get(at + 1) {
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let z: f64 = l.iter().map(|&v| ((v - mx) as f64).exp()).sum();
+                let x = z.ln() - (l[t as usize] - mx) as f64;
+                sum += x; n += 1; hit += (l[t as usize] == mx) as usize;
+                out += &format!(" {x:.5}");
+            }
+            at += 1;
+            Ok(())
+        };
+        m.prefill(&h, &[], &toks, None, Some(&mut onl))?;
+        h.sync()?;
+        out += "\n";
+        println!("{f}: {n} positions, NLL {:.5}, top-1 {:.3} %", sum / n as f64, 100.0 * hit as f64 / n as f64);
+    }
+    if let Some(o) = opt(a, "--out") { std::fs::write(o, out)?; }
+    Ok(())
+}
+
 fn pct(v: &[f64], q: f64) -> f64 {
     if v.is_empty() { return 0.0; }
     let mut s = v.to_vec();

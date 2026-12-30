@@ -184,6 +184,22 @@ impl<'g> Q4<'g> {
         Ok(())
     }
 
+    /// the Q | K | V projection of nb tokens (vb.mq / md -> vb.proj)
+    pub(super) fn gemvb_qkv(&self, h: &Hip, base: *mut c_void, ly: &Layer, nb: usize) -> Result<()> {
+        let vb = self.vb();
+        self.proj_qkv(h, base, ly, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb)
+    }
+    pub(super) fn proj_qkv(&self, h: &Hip, base: *mut c_void, ly: &Layer, xq: *mut c_void, xd: *mut c_void, y: *mut c_void, nb: usize) -> Result<()> {
+        let (q, kv) = ly.qkv_parts();
+        let part = |m: &Mat| (m.q.unwrap(), p(base, m.off), m.nrows);
+        let n = match kv {
+            Some(kv) => self.ks.gemvb2_raw(h, part(&q), part(&kv), q.k, xq, xd, y, nb, D, ly.qkv.nrows)?,
+            None => self.ks.gemvb_raw(h, q.q.unwrap(), p(base, q.off), q.k, q.nrows, xq, xd, y, nb, D, ly.qkv.nrows)?,
+        };
+        self.launches.set(self.launches.get() + n);
+        Ok(())
+    }
+
     /// fused mixer over nb tokens (residual rows r + t * 8192): combine of the pending output (na = 9: routed rows
     /// ya + t * ytok + MoE shared row ysh + t * 2048 with wts; na = 1: ya + t * ytok; scatter weights li_prev + 264 t),
     /// grouped norm, down(+inject) -> li + 264 t, up + gated mean -> vb.mf / mq / md rows
@@ -284,7 +300,7 @@ impl<'g> Q4<'g> {
             }
             if ly.attn {
                 let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(nb));
-                self.gemvb(h, base, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
+                self.gemvb_qkv(h, base, ly, nb)?;
                 let kvl = ly.kv_idx;
                 let (kcl, vcl) = (p(b.kc.ptr, kvl * self.hp.n_head_kv * self.kv.hsk(self.kv_ctx)), p(b.vc.ptr, kvl * self.hp.n_head_kv * self.kv.hsv(self.kv_ctx)));
                 let qsa_v = vb.va.is_some() && self.qsa && self.pk.dec_attn == "fdx";

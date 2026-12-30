@@ -378,7 +378,7 @@ impl<'g> Q4<'g> {
             }
             if ly.attn {
                 let _o = prof::op(|| wop("attn_qkv", &ly.qkv).tok(nb));
-                self.gemvb(h, base, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
+                self.gemvb_qkv(h, base, ly, nb)?;
                 self.batch_attn_ms(h, base, ly, nb, meta.pos_of_ptr(), meta.slot_of_ptr(), theta_scale)?;
                 let _o = prof::op(|| wop("attn_out", &ly.wo).tok(nb));
                 self.gemvb(h, base, &ly.wo, vb.oq.ptr, vb.od.ptr, vb.ya.ptr, nb, ly.wo.k)?;

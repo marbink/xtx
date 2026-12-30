@@ -2,6 +2,7 @@
 // Page geometry: PAGE_TOKENS = 64 (= 16 QSA 4-key pools = 4 x 16-key KV tiles).
 // Bit-for-bit identical arithmetic to kernels/prefill.hip, kernels/q4.hip, and kernels/big4.hip.
 #include "lib/qtypes.h"
+#include "models/qwen4/embd.h"
 
 #define IDX_D 128
 #define IDX_H 4
@@ -1650,9 +1651,9 @@ extern "C" __global__ void __launch_bounds__(64) q4_embed_ms(
         const uint8_t * __restrict__ W, const int * __restrict__ tok, float * __restrict__ R,
         int nv, unsigned * err) {
     const int tk = blockIdx.x, g = threadIdx.x;
-    const uint8_t * row = W + (long long) q4_tok_pg(tok[tk], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = embd_row(W, q4_tok_pg(tok[tk], nv, err));
     float o[32];
-    T_IQ4_NL::deq(row + g * T_IQ4_NL::BYTES, 0, o);
+    embd_deq(row, g, o);
     float * Rt = R + (long long) tk * HC_D;
 #pragma unroll
     for (int s = 0; s < HC; ++s)
@@ -2375,10 +2376,10 @@ extern "C" __global__ void __launch_bounds__(256) q4_mtp_in_draft_ms(
     const long long base = ((long long) t * HC + s) * 2 * D_EMBD + half * D_EMBD;
     if (half == 0) {
         const int token = use_hrows ? dtok[t] : tok_base[tok_off[t]];
-        const uint8_t * row = W + (long long) q4_tok_pg(token, nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+        const uint8_t * row = embd_row(W, q4_tok_pg(token, nv, err));
         if (tid < 64) {
             float o[32];
-            T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+            embd_deq(row, tid, o);
 #pragma unroll
             for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
         }
@@ -2445,10 +2446,10 @@ extern "C" __global__ void __launch_bounds__(256) q4_mtp_in_ingest_ms(
     const int tk = blockIdx.x, tid = threadIdx.x, s = blockIdx.y >> 1, half = blockIdx.y & 1;
     const long long base = ((long long) tk * HC + s) * 2 * D_EMBD + half * D_EMBD;
     if (half == 0) {
-        const uint8_t * row = W + (long long) q4_tok_pg(tok[tk], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+        const uint8_t * row = embd_row(W, q4_tok_pg(tok[tk], nv, err));
         if (tid < 64) {
             float o[32];
-            T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+            embd_deq(row, tid, o);
 #pragma unroll
             for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
         }

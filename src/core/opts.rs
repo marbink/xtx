@@ -35,7 +35,7 @@ pub struct Opts {
     pub gemm_pipe_types: String,
     /// XTX_Q4_GEMM_BM256=1 (default off)
     pub gemm_bm256: bool,
-    /// XTX_Q4_Q8I8 (default 0; "all" = 63, else a site mask & 63)
+    /// XTX_Q4_Q8I8 (default 0; "all" = 60, else a site mask & 60)
     pub q8i8: u32,
     /// XTX_Q4_F16EPI (default "all" = 7; "0" = 0, else a mask & 7)
     pub f16epi: u32,
@@ -101,8 +101,8 @@ impl Opts {
             gemm_bm256: one("XTX_Q4_GEMM_BM256"),
             q8i8: match std::env::var("XTX_Q4_Q8I8").unwrap_or_default().trim() {
                 "" | "0" => 0,
-                "all" => 63,
-                v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_Q8I8={v}: use all or a site bit mask (1..63)"); 0 }) & 63,
+                "all" => 60,
+                v => v.parse::<u32>().unwrap_or_else(|_| { eprintln!("XTX_Q4_Q8I8={v}: use all or a site bit mask (4..60)"); 0 }) & 60,
             },
             f16epi: match std::env::var("XTX_Q4_F16EPI").unwrap_or_default().trim() {
                 "0" => 0,

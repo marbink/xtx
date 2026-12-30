@@ -27,6 +27,7 @@ pub static ENTRY: ModelEntry = ModelEntry {
         ("q4-check", |a| hparams::check_cmd(a, crate::positional(a)[2])),
         ("ple-rows", |a| hparams::rows_cmd(a, crate::positional(a)[2])),
         ("ple-bench", |a| hparams::bench_cmd(a, crate::positional(a)[2])),
+        ("q4-nll", |a| cmd::nll(a, crate::positional(a)[2])),
         ("q4-forward", |a| cmd::forward(a, crate::positional(a)[2])),
         ("q4-sample-test", |a| cmd::sample_test(a, crate::positional(a)[2])),
         ("spec-tf", |a| cmd::spec_tf(a, &a[2])),
@@ -42,6 +43,7 @@ pub static ENTRY: ModelEntry = ModelEntry {
 };
 const USAGE: &str = "  xtx q4-check <gguf> [--ple SHARD]                 (Qwen4 / qwen4exp: hparams + tensor map check)
   xtx ple-rows <gguf> --tokens a,b,.. [--out E.f32] (Qwen4 PLE n-gram hash rows per token; --out: gathered f32 embedding)
+  xtx q4-nll <gguf> --files a,b,.. [--from 256] [--out F] (mean next-token NLL and top-1 per file of token ids: compare two model files)
   xtx ple-bench <gguf> [--n 4096] [--threads 1,4,16] [--no-mmap]   (PLE row gather latency: O_DIRECT reads, mmap)
   xtx q4-sample-test <gguf> [--samples N] [--mtp N] [--temp T --top-k K ...] [model opts]   (Qwen4 sampled-serving distribution check)
   xtx spec-tf <gguf> --tokens-file F (--depths D1,D2,.. | --prompt-len P) [--n 256] [--mtp 2[,a3,..]] [--runs 3] [--no-plain] [--make-text OUT]

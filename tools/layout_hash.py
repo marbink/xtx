@@ -255,7 +255,9 @@ def build(m, cfg):
         mix(n("hc_attn_norm.weight"), n("hc_attn_down_inject.weight"), n("hc_attn_up.weight"))
         mix(n("hc_ffn_norm.weight"), n("hc_ffn_down_inject.weight"), n("hc_ffn_up.weight"))
         if attn:
-            pl.rows([n("attn_q.weight"), n("attn_k.weight"), n("attn_v.weight")])
+            q, kv = n("attn_q.weight"), [n("attn_k.weight"), n("attn_v.weight")]
+            if m.t[q][1] == m.t[kv[0]][1]: pl.rows([q] + kv)
+            else: pl.rows([q]); pl.rows(kv)      # Q has another type (Q6_K) than K and V (Q8_0)
             pl.raw(n("attn_q_norm.weight")); pl.raw(n("attn_k_norm.weight"))
             pl.rows([n("attn_output.weight")])
             if cfg["qsa"]:

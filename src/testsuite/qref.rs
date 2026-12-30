@@ -222,7 +222,7 @@ fn block(q: QType, b: &[u8], y: &mut Vec<f32>) {
 pub const KERNEL_TYPES: [QType; 14] = [QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q2K, QType::Q3K, QType::Q4K, QType::Q6K,
                                        QType::IQ2S, QType::IQ3XXS, QType::IQ3S, QType::IQ4NL, QType::IQ4XS, QType::Q5K];
 /// types present in the Qwen4-35B-A3B UD-IQ3_XXS GGUF (xtx info)
-pub const MODEL_TYPES: [QType; 10] = [QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q4K, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4NL, QType::IQ4XS];
+pub const MODEL_TYPES: [QType; 11] = [QType::F32, QType::F16, QType::BF16, QType::Q8_0, QType::Q4K, QType::Q5K, QType::Q6K, QType::IQ3XXS, QType::IQ3S, QType::IQ4NL, QType::IQ4XS];
 
 /// offsets of the f16 scale fields in a block (random blocks get finite scales there)
 pub fn f16_fields(q: QType) -> &'static [usize] {

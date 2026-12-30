@@ -6,6 +6,7 @@
 //   - XTX_Q4_GDN_PRE8H:   Balanced 8-token/WG FP16 GDN pre-conv + L2-norm
 //   - XTX_Q4_MOE_LPT:     LPT descending-size persistent MoE tile scan
 #include "lib/qtypes.h"
+#include "models/qwen4/embd.h"
 
 #define B4_D 2048
 #define B4_HC 4
@@ -92,9 +93,9 @@ static __device__ __forceinline__ void st_f8(float * p, const float in[8]) {
 extern "C" __global__ void __launch_bounds__(64) q4b_embed_rh(const uint8_t * __restrict__ W, const int * __restrict__ tok,
         _Float16 * __restrict__ R, int nv, unsigned * err) {
     const int g = threadIdx.x, t = blockIdx.x;
-    const uint8_t * row = W + (long long) b4_tok(tok[t], nv, err) * (B4_D / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = embd_row(W, b4_tok(tok[t], nv, err));
     float o[32];
-    T_IQ4_NL::deq(row + g * T_IQ4_NL::BYTES, 0, o);
+    embd_deq(row, g, o);
     uint4 p0, p1, p2, p3;
     p0 = make_uint4(hu(h2v{sat_h(o[0]), sat_h(o[1])}), hu(h2v{sat_h(o[2]), sat_h(o[3])}),
                     hu(h2v{sat_h(o[4]), sat_h(o[5])}), hu(h2v{sat_h(o[6]), sat_h(o[7])}));
@@ -336,10 +337,10 @@ extern "C" __global__ void __launch_bounds__(256) q4b_mtp_in_rh(const uint8_t * 
     __shared__ float e[B4_D];
     const int t = blockIdx.x, tid = threadIdx.x;
     const _Float16 * hr16 = t > 0 ? R + (long long)(t - 1) * B4_HD : nullptr;
-    const uint8_t * row = W + (long long) b4_tok(tok[t], nv, err) * (B4_D / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = embd_row(W, b4_tok(tok[t], nv, err));
     if (tid < 64) {
         float o[32];
-        T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+        embd_deq(row, tid, o);
 #pragma unroll
         for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
     }

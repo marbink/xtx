@@ -55,7 +55,7 @@ step() {  # step NAME CMD...: run, record the time and the verdict, stop on fail
 }
 summary() { echo; echo "===== summary ====="; printf '%s\n' "${RESULTS[@]}"; }
 # cargo in the dev container; CARGO_TARGET_DIR out/test keeps the test build apart from target/
-CARGO_RUN="docker run --rm --user $(id -u):$(id -g) -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin -e CARGO_TARGET_DIR=/w/out/test -v $PWD/rust-home:/rh -v $PWD:/w -w /w"
+CARGO_RUN="docker run --rm --user $(id -u):$(id -g) -e HOME=/rh -e CARGO_HOME=/rh/cargo -e RUSTUP_HOME=/rh/rustup -e PATH=/rh/cargo/bin:/usr/bin:/bin -e CARGO_TARGET_DIR=/w/out/test -e XTX_Q4_MODEL="$XTX_Q4_MODEL" -v $PWD/rust-home:/rh -v $PWD:/w -w /w"
 tier0() {
   local mv=""; [ $MODEL -eq 1 ] && mv="-v $XTX_MODELS:/models:ro"
   $CARGO_RUN $mv "$XTX_IMAGE" cargo test --release --offline 2>&1 | tee out/test/tier0.log | grep -E "^test result|FAILED|panicked|SKIPPED|^error" ; return "${PIPESTATUS[0]}"

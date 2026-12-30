@@ -106,6 +106,7 @@ impl QKernels {
             (QType::IQ3XXS, _) => (16, 4, 201),                       // 64-weight units, as IQ3_S K=2048
             (QType::Q4K, ..=1024) => (4, 4, 101),                      // 128-weight units
             (QType::Q4K, _) => (16, 4, 101),
+            (QType::Q5K, _) => (32, 4, 1), // 17 % (1 token) and 21 % (3 tokens) faster than (32, 4, 2)
             (QType::IQ4NL, ..=1024) => (16, 4, 2),
             (QType::IQ4NL, _) => (32, 4, 2),
             _ => {
@@ -223,6 +224,25 @@ impl QKernels {
             b0 += n;
         }
         Ok(launches)
+    }
+    /// Two dense matrices (`a` then `b`: type, weights, rows) with the same K and input over `nb` tokens; the rows of `b` follow those of
+    /// `a` in the output. One launch when a kernel exists for the pair (kernels/core/gemv.hip gemv2b*) and nb <= 8, else one for each
+    /// matrix; bit-identical either way. Returns the number of launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemvb2_raw(&self, h: &Hip, a: (QType, *mut c_void, usize), b: (QType, *mut c_void, usize), k: usize, xq: *mut c_void, xd: *mut c_void,
+                      y: *mut c_void, nb: usize, xtok: usize, ytok: usize) -> Result<usize> {
+        let (ca, cb) = (Self::default_cfg(a.0, k), Self::default_cfg(b.0, k));
+        let (ra, rb) = (Self::rows_per_wg(ca), Self::rows_per_wg(cb));
+        if nb <= 8 && ca.1 == cb.1 && a.2 % ra == 0 {
+            let name = format!("gemv2b{nb}_{}__{}", a.0.kname().unwrap(), b.0.kname().unwrap());
+            if let Some(kern) = self.gemv_kernel(h, &name) {
+                h.run(&kern, ((a.2 / ra + b.2.div_ceil(rb)) as u32, 1, 1), ca.1 * 32, &mut Args::new().ptr(a.1).ptr(b.1).ptr(xq).ptr(xd).ptr(y)
+                    .i32(k as i32).i32(a.2 as i32).i32(b.2 as i32).i32(xtok as i32).i32(ytok as i32))?;
+                return Ok(1);
+            }
+        }
+        let yb = unsafe { (y as *mut u8).add(a.2 * 4) as *mut c_void };
+        Ok(self.gemvb_raw(h, a.0, a.1, k, a.2, xq, xd, y, nb, xtok, ytok)? + self.gemvb_raw(h, b.0, b.1, k, b.2, xq, xd, yb, nb, xtok, ytok)?)
     }
     /// Routed-expert GEMV (expert slots, `a.ids`) and the shared-expert dense GEMV over `nb` tokens (`qb`, wb: kb x nrowsb,
     /// token b: xqb + b*xtok, yb + b*ytok) in ONE launch when a fused kernel exists for the pair of default configurations

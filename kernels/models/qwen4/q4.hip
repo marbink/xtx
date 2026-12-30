@@ -4,6 +4,7 @@
 // ggml authors), see docs/QWEN4.md section 2. One token per launch (the layer-major prefill calls these per token too).
 // Layouts: residual R = [4 streams][2048] f32; norm weights [4][2048] (gamma already folded to 1 + w by the converter).
 #include "model.h"
+#include "embd.h"
 
 #define HC 4
 #define HC_D (HC * D_EMBD)
@@ -19,9 +20,9 @@ static __device__ __forceinline__ int q4_tok(int tok, int nv, unsigned * err) {
 extern "C" __global__ void __launch_bounds__(64) q4_embed(const uint8_t * __restrict__ W, const int * __restrict__ tok,
         float * __restrict__ R, int nv, unsigned * err) {
     const int g = threadIdx.x;
-    const uint8_t * row = W + (long long) q4_tok(tok[0], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = embd_row(W, q4_tok(tok[0], nv, err));
     float o[32];
-    T_IQ4_NL::deq(row + g * T_IQ4_NL::BYTES, 0, o);
+    embd_deq(row, g, o);
 #pragma unroll
     for (int s = 0; s < HC; ++s)
 #pragma unroll
@@ -1874,9 +1875,9 @@ extern "C" __global__ void q4_copy_i32(const int * __restrict__ src, int * __res
 extern "C" __global__ void __launch_bounds__(64) q4b_embed(const uint8_t * __restrict__ W, const int * __restrict__ tok,
         float * __restrict__ R, int nv, unsigned * err) {
     const int g = threadIdx.x, t = blockIdx.x;
-    const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = embd_row(W, q4_tok(tok[t], nv, err));
     float o[32];
-    T_IQ4_NL::deq(row + g * T_IQ4_NL::BYTES, 0, o);
+    embd_deq(row, g, o);
     float * Rt = R + (long long) t * HC_D;
 #pragma unroll
     for (int s = 0; s < HC; ++s)
@@ -2361,10 +2362,10 @@ extern "C" __global__ void __launch_bounds__(256) q4_mtp_in(const uint8_t * __re
     const int t = blockIdx.x, tid = threadIdx.x, s = blockIdx.y >> 1, half = blockIdx.y & 1;
     const long long base = ((long long) t * HC + s) * 2 * D_EMBD + half * D_EMBD;
     if (half == 0) {
-        const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+        const uint8_t * row = embd_row(W, q4_tok(tok[t], nv, err));
         if (tid < 64) {
             float o[32];
-            T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+            embd_deq(row, tid, o);
 #pragma unroll
             for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
         }
@@ -2391,10 +2392,10 @@ extern "C" __global__ void __launch_bounds__(256) q4b_mtp_in(const uint8_t * __r
     __shared__ float e[D_EMBD];
     const int t = blockIdx.x, tid = threadIdx.x;
     const float * hr = t == 0 ? h0 : R + (long long)(t - 1) * HC_D;
-    const uint8_t * row = W + (long long) q4_tok(tok[t], nv, err) * (D_EMBD / 32) * T_IQ4_NL::BYTES;
+    const uint8_t * row = embd_row(W, q4_tok(tok[t], nv, err));
     if (tid < 64) {
         float o[32];
-        T_IQ4_NL::deq(row + tid * T_IQ4_NL::BYTES, 0, o);
+        embd_deq(row, tid, o);
 #pragma unroll
         for (int i = 0; i < 32; ++i) e[tid * 32 + i] = o[i];
     }

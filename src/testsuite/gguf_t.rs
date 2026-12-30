@@ -136,7 +136,7 @@ fn val_json(v: &Val) -> Value {
 }
 fn qname(q: QType) -> String { format!("{q:?}") }
 fn qtype_id(s: &str) -> u32 {
-    match s { "F32" => 0, "F16" => 1, "BF16" => 30, "Q8_0" => 8, "Q4K" => 12, "Q6K" => 14, "IQ3XXS" => 18, "IQ3S" => 21, "IQ4NL" => 20, "IQ4XS" => 23, "Q2K" => 10, "Q3K" => 11, "IQ2S" => 22, _ => panic!("type {s}") }
+    match s { "F32" => 0, "F16" => 1, "BF16" => 30, "Q8_0" => 8, "Q4K" => 12, "Q5K" => 13, "Q6K" => 14, "IQ3XXS" => 18, "IQ3S" => 21, "IQ4NL" => 20, "IQ4XS" => 23, "Q2K" => 10, "Q3K" => 11, "IQ2S" => 22, _ => panic!("type {s}") }
 }
 
 /// the description the engine derives from a GGUF: hparams (Debug), expected tensor map, PLE rows of PLE_TOKENS
