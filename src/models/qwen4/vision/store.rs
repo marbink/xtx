@@ -156,11 +156,16 @@ fn clean(v: &Value) -> Value {
         // also as JSON escapes: the arguments of tool calls are parsed later
         Value::String(s) if s.contains([OPEN, CLOSE]) || s.contains("\\u") => {
             let mut t = s.replace([OPEN, CLOSE], "");
+            // again until nothing changes: a removed escape can join the halves of another one
+            loop {
+            let n = t.len();
             for e in ["\\uf8e0", "\\uF8E0", "\\uF8e0", "\\uf8E0", "\\uf8e1", "\\uF8E1", "\\uF8e1", "\\uf8E1"] { t = t.replace(e, ""); }
+            if t.len() == n { break; }
+            }
             json!(t)
         }
         Value::Array(a) => Value::Array(a.iter().map(clean).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), clean(v))).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (clean(&json!(k)).as_str().unwrap_or("").to_string(), clean(v))).collect()),
         v => v.clone(),
     }
 }
@@ -247,5 +252,6 @@ mod tests {
         let s = split_marks(&p).unwrap();
         assert_eq!(s, vec![("a".into(), Some(0)), (format!("b{MARK_OPEN}c{MARK_CLOSE}"), Some(1)), (format!("{MARK_OPEN}d{MARK_CLOSE}e"), None)]);
         assert_eq!(clean(&json!({"a": [format!("x{OPEN}9{CLOSE}")]})), json!({"a": ["x9"]}));
+        assert_eq!(clean(&json!({format!("k{OPEN}0{CLOSE}"): "\\u\\uf8e0f8e0"})), json!({"k0": ""}));
     }
 }

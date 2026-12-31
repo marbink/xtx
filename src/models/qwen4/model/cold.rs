@@ -108,7 +108,7 @@ impl Q4<'_> {
     /// The device side of a pool call, in stream order: page copies, slot copies that became stale, page-table entries.
     pub(crate) fn apply_plan(&self, h: &Hip, slot: usize, pl: &TierPlan) -> Result<()> {
         let (pg, c) = (self.paged.as_ref().unwrap(), self.cold.as_ref().unwrap());
-        if !pl.moves.is_empty() || !pl.cold_new.is_empty() || pl.reset_slots {
+        if !pl.moves.is_empty() || !pl.cold_new.is_empty() || !pl.dirty.is_empty() || pl.reset_slots {
             // pending launches read the old pages, and pending uploads the staging copy of the page table
             h.sync()?;
             self.move_pages(h, &pl.moves)?;

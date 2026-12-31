@@ -443,3 +443,38 @@ fn copies_give_way_to_pages_and_conversations() {
     let m = s.attach(0, 1, &c);
     assert!(m < 60);
 }
+
+/// Several long conversations, then two larger ones that fit the pool: how many prompts are read again from zero.
+fn reread(hot: usize, cold: usize, area: usize, idle: usize, first: &[usize], then: &[usize]) -> usize {
+    let mut p = KvPool::new_tiered(hot, cold, area, 4096, 3).unwrap();
+    let mut lost = 0;
+    let mut round = |p: &mut KvPool, base: i32, len: &[usize], turn: usize| {
+        let n: Vec<usize> = len.iter().map(|l| l + 4 * turn).collect();
+        let t: Vec<Vec<i32>> = n.iter().enumerate().map(|(i, &n)| toks(base + i as i32, n + 4)).collect();
+        let mut from = vec![0; n.len()];
+        for s in 0..n.len() {
+            let old = if turn == 0 { 0 } else { n[s] - 4 };
+            if old > 0 && p.has_prefix(&t[s][..old * PT]) { from[s] = p.match_prefix_tiered(s, &t[s][..old * PT]).unwrap().0 / PT; p.page_in_tail(s).unwrap(); }
+            if turn > 0 && from[s] == 0 { lost += 1; }
+        }
+        for s in 0..n.len() {
+            let mut k = from[s];
+            while k < n[s] { k = (k + 8).min(n[s]); p.ensure_slot_pages_tiered(s, k * PT).unwrap(); }
+            p.register_full_pages(s, &t[s][..n[s] * PT]);
+            for k in 1..=4 { p.ensure_slot_pages_tiered(s, (n[s] + k) * PT).unwrap(); }
+            p.register_full_pages(s, &t[s]); p.release_slot(s);
+        }
+        for _ in 0..idle { p.copy_idle(32); }
+    };
+    for turn in 0..3 { if !first.is_empty() { round(&mut p, 1, first, turn); } }
+    for turn in 0..4 { round(&mut p, 11, then, turn); }
+    lost
+}
+/// Two conversations that fit the pool are not read again because older ones fill the RAM pages.
+#[test]
+fn recent_conversations_stay() {
+    for idle in [0, 5, 100] {
+        assert_eq!(reread(4096, 4096, 512, idle, &[], &[3650, 3650]), 0);
+        assert_eq!(reread(4096, 4096, 512, idle, &[1880, 1870, 1920], &[3650, 3650]), 0);
+    }
+}

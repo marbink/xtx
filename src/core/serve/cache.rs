@@ -479,6 +479,8 @@ impl PromptCache {
             let pos = self.hs.get(k).toks.len();
             let full = full_tokens(pos);
             let got = if full > 0 { m.match_prefix(h, slot, &prompt[..full])? } else { 0 };
+            // the pages are cached but the active conversations leave no room for them now: the snapshot stays good
+            if got < full && m.has_prefix(&prompt[..full]) { m.reset_slot(h, slot)?; return Ok(None); }
             if !self.hs.attached(k, got) { m.reset_slot(h, slot)?; continue; }
             if pos > full && m.available_pages() < 1 { m.reset_slot(h, slot)?; return Ok(None); }
             let mut regions = m.state_regions_slot(slot);

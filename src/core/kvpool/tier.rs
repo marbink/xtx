@@ -202,6 +202,16 @@ impl KvPool {
         Some(p as u32)
     }
 
+    /// a cold page for the idle VRAM page `p`: one that costs nothing, else that of an idle page which leaves before `p`
+    fn cold_for_idle(&mut self, p: usize) -> Option<u32> {
+        self.free_cold().or_else(|| {
+            let c = self.oldest_idle_cold()?;
+            if self.evict_key(c) >= self.evict_key(p) { return None; }
+            self.evict(c);
+            Some(c as u32)
+        })
+    }
+
     /// Move page `src` with its references, hash and prefix entry to `dst`. A VRAM `src` is then unowned and the caller places
     /// it; a cold `src` stays as the copy of its new VRAM page.
     fn move_page(&mut self, src: u32, dst: u32, plan: &mut TierPlan) {
@@ -264,13 +274,7 @@ impl KvPool {
         v.truncate(DEMOTE_BATCH);
         for &(_, _, _, p) in &v {
             if self.leave_for_copy(p as u32, plan) { self.free_pages.push(p as u32); continue; }
-            let dst = self.free_cold().or_else(|| {
-                let c = self.oldest_idle_cold()?;
-                if self.evict_key(c) >= self.evict_key(p) { return None; }
-                self.evict(c);
-                Some(c as u32)
-            });
-            match dst { Some(d) => self.move_page(p as u32, d, plan), None => self.evict(p) }
+            match self.cold_for_idle(p) { Some(d) => self.move_page(p as u32, d, plan), None => self.evict(p) }
             self.free_pages.push(p as u32);
         }
         !v.is_empty()
@@ -321,7 +325,7 @@ impl KvPool {
         // idle pages first: the active ones may need the room
         for p in lo..hi {
             if !self.idle(p) || self.leave_for_copy(p as u32, plan) { continue; }
-            match self.free_cold() { Some(d) => self.move_page(p as u32, d, plan), None => self.evict(p) }
+            match self.cold_for_idle(p) { Some(d) => self.move_page(p as u32, d, plan), None => self.evict(p) }
         }
         for p in lo..hi {
             if self.refcnt[p] == 0 { continue; }

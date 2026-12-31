@@ -97,7 +97,7 @@ fn read_req(st: &mut TcpStream) -> Result<(String, String, Vec<u8>)> {
             r.read_line(&mut l)?;
             let n = usize::from_str_radix(l.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
             if n == 0 { let mut e = String::new(); let _ = r.read_line(&mut e); break; }
-            if body.len() + n > MAX_BODY { bail!("request body too large"); }
+            if n > MAX_BODY - body.len() { bail!("request body too large"); }
             let o = body.len(); body.resize(o + n, 0); r.read_exact(&mut body[o..])?;
             let mut crlf = [0u8; 2]; r.read_exact(&mut crlf)?;
         }
@@ -933,8 +933,8 @@ pub fn serve_cfg(a: &[String]) -> Result<Option<ServeCfg>> {
     let cold_group = num(&["--kv-cold-group"], 128)?;
     if ac.host_snaps > 0 && (cold == 0 || np < 2 || nsnap == 0) { bail!("--snapshots-host needs --kv-cold-tokens, -np >= 2 and --snapshots >= 1"); }
     if cold > 0 { crate::core::kvpool::tier::set_cfg(crate::core::kvpool::tier::ColdCfg { tokens: cold, slots: cold_slots, group: cold_group }); }
-    if kv_pool % 64 != 0 || (np >= 2 && kv_pool + cold < ctx) {
-        bail!("--kv-pool-tokens ({kv_pool}) must be a multiple of 64 and >= ctx ({ctx}) when -np >= 2");
+    if kv_pool % 64 != 0 || (np >= 2 && kv_pool + cold < ctx + if cold > 0 { cold_slots * 4 } else { 0 }) {
+        bail!("--kv-pool-tokens ({kv_pool}) must be a multiple of 64 and, with -np >= 2, >= ctx ({ctx}); with --kv-cold-tokens, the sum of both >= ctx + 4 * --kv-cold-slots");
     }
     let prefill_chunk = num(&["--prefill-chunk"], 1024)?.clamp(64, ub.max(64));
     if let Some(t) = argv(a, &["--spec-type"]) { if t != "draft-mtp" && t != "none" { bail!("--spec-type {t}: only draft-mtp (MTP head) is supported"); } }
