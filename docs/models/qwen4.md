@@ -135,7 +135,8 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 
 ### K/V Tier in Host Memory (`kernels/models/qwen4/cold.hip`, `src/core/kvpool/tier.rs`, `src/models/qwen4/model/cold.rs`)
 
-- `--kv-cold-tokens N` continues the page pool in pinned host memory. Old pages of a conversation go there; the sparse attention promotes or reads only the selected pools. It needs `-ctk q8_0 -ctv q8_0` and QSA attention. Default 0 (off).
+- `--kv-cold-tokens N` continues the page pool in pinned host memory. Old pages of a conversation go there; the sparse attention promotes or reads only the selected pools. It needs `-ctk q8_0 -ctv q8_0` and QSA attention. Default 0 (off). The environment variable `XTX_KV_COLD_TOKENS` gives the default of the flag.
+- When all pages are full, the pages of the least recently used conversation go first. A page that an active request computed again goes before them.
 - `--kv-cold-slots N` (default 8192) VRAM copies of cold 4-key pools per layer, `--kv-cold-group N` (default 128) (even) size of a copy group.
 - `--snapshots-host N` keeps N prompt snapshots in host memory. It needs `--kv-cold-tokens`.
 
@@ -143,7 +144,7 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 
 - `--mmproj FILE` turns it on, `--image-max-tokens N` (default 1024) limits one image. It needs the paged pool (`-np 2` or more). Without the flag, image input stays an error 400.
 - PNG, JPEG, WebP and GIF as base64 data URLs. Remote URLs give an error 400.
-- The weights stay in pinned host memory (0.9 GB). The tower runs in the prefill scratch, so the permanent VRAM is a few MB.
+- The weights stay in pinned host memory (0.9 GB). The tower runs in the prefill scratch, so the permanent VRAM is a few MB. A second stream uploads the weights of the next product during the current one. If the scratch has no room for this, the uploads and the products take turns.
 - Each image cell has its own token id (`1 << 30 | image << 12 | cell`), so prompt cache, page hashes and snapshots tell images apart. The 2D rotary positions lie in front of the page table of each slot. Text keeps its positions.
 - `xtx vit-test` encodes image files without the language model.
 - Test: `tools/vision/gate.sh` ([tools/vision](../../tools/vision/README.md)). README table: `-c 65536 -np 2 -ub 2048 -ctk f16 -ctv q8_0`, MTP with 2 drafts,
@@ -474,6 +475,8 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_SCOREP` | on | paged indexer score with packed wave sums |
 | `XTX_PLE_RAM` | off | `1` = the whole PLE table in host memory (11.5 GB), so no gather waits for the disk |
 | `XTX_VERIFY_LOAD` | off | `1` = read the weights back from the device after the load and compare them with the file |
+| `XTX_KV_COLD_TOKENS` | `0` | default of `--kv-cold-tokens` (`0` = K/V tier off) |
+| `XTX_VIT_NOAHEAD` | off | set = the weights of the vision tower are uploaded between the products, not during them (for tests) |
 | `XTX_PLE_ROWS_MB` | `640` | host cache of PLE table rows in MB (`0` = off) |
 | `XTX_Q4_PROMOTE` | on | copy the selected cold pools to VRAM before the sparse attention (`0` = read them in host memory) |
 | `XTX_Q4_PROMOTE_PF` | on | the same in the prefill |

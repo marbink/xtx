@@ -860,7 +860,7 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               XTX_ARG_DRAFT_VOCAB_STATE (the Docker image sets /state/draft_vocab.counts)
   -np, --parallel N            concurrent slots in 1..=4 (default 1)
   --kv-pool-tokens N          paged KV pool capacity in tokens (multiple of 64; default ctx for -np 1, 163840 for -np >= 2 at ctx 131072)
-  --kv-cold-tokens N          K/V pages behind the pool in pinned host RAM (default 0 = off; multiple of 8192, both <= 524288)
+  --kv-cold-tokens N          K/V pages behind the pool in pinned host RAM (default XTX_KV_COLD_TOKENS, else 0 = off; multiple of 8192, both <= 524288)
   --kv-cold-slots N           VRAM copies of cold 4-key pools per layer, taken from the pool while a live conversation has cold pages (default 8192)
   --kv-cold-group N           prompt rows per promote round (default 128)
   --prefill-chunk N           prefill chunk size while decode slots wait (default 1024, clamped 64..=ub)
@@ -928,7 +928,8 @@ pub fn serve_cfg(a: &[String]) -> Result<Option<ServeCfg>> {
     if !(1..=4).contains(&np) { bail!("-np / --parallel must be in 1..=4 (got {np})"); }
     let default_pool = if np == 1 { ctx } else if ctx >= 131072 { 163840.max(ctx) } else { (ctx * np).min(163840).div_ceil(64) * 64 };
     let kv_pool = num(&["--kv-pool-tokens"], default_pool)?;
-    let cold = num(&["--kv-cold-tokens"], 0)?;
+    let cold_env = std::env::var("XTX_KV_COLD_TOKENS").ok().filter(|v| !v.is_empty()).map(|v| v.parse()).transpose().context("XTX_KV_COLD_TOKENS")?;
+    let cold = num(&["--kv-cold-tokens"], cold_env.unwrap_or(0))?;
     let cold_slots = num(&["--kv-cold-slots"], 8192)?;
     let cold_group = num(&["--kv-cold-group"], 128)?;
     if ac.host_snaps > 0 && (cold == 0 || np < 2 || nsnap == 0) { bail!("--snapshots-host needs --kv-cold-tokens, -np >= 2 and --snapshots >= 1"); }
