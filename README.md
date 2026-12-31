@@ -57,12 +57,12 @@ Milliseconds to the first token. A lower value is better.
 
 | Image | Tokens | New image<br>xtx | New image<br>llama.cpp | Next question<br>xtx | Next question<br>llama.cpp |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Icon | 25 | **149** | 290 | **48** | 253 |
-| Shapes | 300 | **212** | 442 | **82** | 373 |
-| Chart | 494 | **255** | 498 | **129** | 448 |
-| Table | 704 | **300** | 577 | **146** | 523 |
-| Photo | 980 | **445** | 884 | **178** | 785 |
-| Page of text | 988 | **416** | 846 | **177** | 736 |
+| Icon | 25 | **143** | 293 | **49** | 249 |
+| Shapes | 300 | **182** | 427 | **84** | 381 |
+| Chart | 494 | **205** | 512 | **130** | 448 |
+| Table | 704 | **228** | 575 | **148** | 522 |
+| Photo | 980 | **332** | 891 | **179** | 768 |
+| Page of text | 988 | **314** | 801 | **178** | 748 |
 
 "Next question" is a different question about the same image. The images and the test are in [tools/vision](tools/vision/README.md).
 <!-- @model qwen4 end -->
