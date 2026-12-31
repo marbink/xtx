@@ -18,13 +18,13 @@ Tokens per second on the same GPU with the same tokens. Context = the tokens alr
 
 | Context | Prompt<br>xtx | Prompt<br>llama.cpp | Decode<br>xtx | Decode<br>llama.cpp | MTP<br>xtx | MTP<br>llama.cpp |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4k | **4407** | 2364 | **173** | 70 | **296** | 106 |
-| 32k | **7668** | 2831 | **180** | 62 | **382** | 126 |
-| 96k | **4839** | 2123 | **170** | 46 | **275** | 92 |
-| 240k | **6243** | 2017 | **169** | 31 | **353** | 97 |
+| 4k | **4255** | 2323 | **174** | 71 | **272** | 108 |
+| 32k | **7614** | 2817 | **184** | 62 | **385** | 130 |
+| 96k | **4925** | 2115 | **170** | 47 | **259** | 88 |
+| 240k | **6266** | 2029 | **170** | 31 | **331** | 97 |
 
-Speedup: Prompt 1.9x to 3.1x, Decode 2.5x to 5.5x, MTP 2.8x to 3.6x.  
-VRAM: 18.8 GiB (llama.cpp 19.8) with a 128k context, 20.8 GiB (llama.cpp 23.2) with a 256k context.
+Speedup: Prompt 1.8x to 3.1x, Decode 2.5x to 5.5x, MTP 2.5x to 3.4x.  
+VRAM: 18.9 GiB (llama.cpp 19.8) with a 128k context, 20.9 GiB (llama.cpp 23.2) with a 256k context.
 <!-- @model qwen4 end -->
 
 <!-- @model muse begin -->

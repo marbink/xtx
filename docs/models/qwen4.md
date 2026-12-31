@@ -17,7 +17,8 @@ The default is `-np 1`.
 - File version: the Unsloth Dynamic v3.5 release of `UD-IQ3_XXS` (2026-12-28, first shard 17,301,864,544 bytes). The file before
   that date (17,214,963,808 bytes) does not load: its `token_embd` is IQ4_NL, and `xtx` has only the types of the current file
   (`token_embd` in Q5_K; in the attention layers Q and the output in Q6_K, K and V in Q8_0).
-  The performance values in this file and in the README come from the file before that date, if the text does not say differently.
+  The README table and the README Table Notes below come from the v3.5 file (2026-12-31). The other performance values in this file come
+  from the file before that date, if the text does not say differently.
 - Compare two model files: `xtx q4-nll <gguf> --files ids1.txt,ids2.txt [--from 256] [--out F]` gives the mean negative
   log-likelihood of the next token for each file of token ids. A lower value is better. Use the same ids for the two models.
 - Code: Qwen4: `mod.rs` (`ENTRY`, model command usage), `hparams.rs`, `consts.rs` (compile-time shapes), `opts.rs` (`XTX_Q4_*` switches), `model.rs` with `model/engine.rs` (the `Model`/`Decode` impls), `model/spec.rs`, `model/batch.rs` and `model/weights.rs` (forward, speculative decode, batching, the pure weight plan), `ple.rs`, `big4.rs`, `cmd.rs`, `chat.rs`, `grammar.rs`, `serve.rs` (chat setup and load sequence of `xtx serve`), `serve_impl.rs` (the `ServeModel`, `PromptKv`, `ServeSpec`, `ServePrep`, `DraftVocab` impls for the generic engine)
@@ -62,17 +63,18 @@ itself, so its table rows are already in RAM. This is also true for most of the 
 
 | Depth | xtx | llama.cpp | Speedup |
 | ---: | ---: | ---: | ---: |
-| 4k | 7999 | 3062 | 2.61x |
-| 32k | 7681 | 2810 | 2.73x |
-| 96k | 7340 | 2466 | 2.98x |
-| 240k | 6764 | 2070 | 3.27x |
+| 4k | 7957 | 3047 | 2.61x |
+| 32k | 7670 | 2802 | 2.74x |
+| 96k | 7324 | 2453 | 2.99x |
+| 240k | 6780 | 2037 | 3.33x |
 
 The drafts come from the MTP layer of the model, 2 for each round in the two engines. At 32k, the two engines accepted almost all drafts.
 The context size of the server is 131072 (128k), and 262144 (256k) for the 240k rows.
 
-At 240k, the two engines accepted 99 % of the drafts (median), because the text repeats itself. Text with fewer accepted drafts is slower.
+At 240k, `xtx` accepted 90 % of the drafts and llama.cpp 99 % (medians), because the text repeats itself. At 4k the values are 58 % and 69 %, at 96k
+55 % and 59 %. Each median is from only 3 requests. Text with fewer accepted drafts is slower.
 llama.cpp with MTP does not fit in the VRAM at `-c 262144` with `-ub 2048`, its best value: it stops at the first long prompt. Thus its
-MTP row at 240k uses `-ub 1024`. The other llama.cpp rows use `-ub 2048`. With MTP, `xtx` uses 22302 MiB at this context size.
+MTP row at 240k uses `-ub 1024`. The other llama.cpp rows use `-ub 2048`. With MTP, `xtx` uses 22418 MiB at this context size.
 
 ### Concurrent Serving (`-np 3`, Batched MTP, `160k` KV Pool)
 
