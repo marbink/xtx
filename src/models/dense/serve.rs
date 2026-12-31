@@ -123,6 +123,7 @@ impl DeviceSampling for DenseModel {
 pub struct DensePrep { gv: GVocab, chat: &'static super::chat::DenseChat }
 impl ChatFormat for DensePrep {
     fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> { self.chat.fmt.chat_setup(tk, b) }
+    fn efforts(&self) -> &'static [&'static str] { self.chat.fmt.efforts() }
 }
 impl ServePrep for DensePrep {
     fn gv(&self) -> &GVocab { &self.gv }

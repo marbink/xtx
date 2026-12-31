@@ -228,6 +228,7 @@ impl ChatFormat for MuseChat {
     fn chat_setup(&self, tk: &Tokenizer, b: &Value) -> Result<(ChatSetup, bool)> {
         setup(tk, b).map(|cs| (cs, false)).map_err(|e| bad(format!("{e:#}")))
     }
+    fn efforts(&self) -> &'static [&'static str] { const E: [&str; 4] = [EFFORTS[0].0, EFFORTS[1].0, EFFORTS[2].0, EFFORTS[3].0]; &E }
 }
 
 fn setup(tk: &Tokenizer, b: &Value) -> Result<ChatSetup> {

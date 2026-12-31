@@ -224,7 +224,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
         ("POST", "/v1/messages/count_tokens") => {
             let mut fail = |code: u16, body: &str| { let (c, b) = anthropic::error(code, body); respond(&mut st, c, &b) };
             let (Some(tk), Some(prep)) = (sh.tk.get(), sh.chat.get()) else { return fail(503, &err_of(503, "Loading model")) };
-            let b = match parse().and_then(|b| anthropic::to_chat(&b)) { Ok(b) => b, Err(e) => return fail(400, &err_of(400, &e)) };
+            let b = match parse().and_then(|b| anthropic::to_chat(&b, prep.efforts())) { Ok(b) => b, Err(e) => return fail(400, &err_of(400, &e)) };
             match prep.chat_setup(tk, &b) {
                 Ok((cs, _)) => respond(&mut st, 200, &json!({"input_tokens": cs.prompt.len()}).to_string()),
                 Err(e) => { let (c, b) = error_response(&e); fail(c, &b) }
@@ -239,7 +239,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
             if state == LOADING { return respond(&mut st, 503, &err_json(503, "Loading model", "unavailable_error")); }
             if state == FATAL { return respond(&mut st, 500, &err_json(500, "GPU error: the server must be restarted", "server_error")); }
             let t_in = Instant::now();
-            let b = match parse().and_then(|b| if anth { anthropic::to_chat(&b) } else { Ok(b) }) { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
+            let b = match parse().and_then(|b| if anth { anthropic::to_chat(&b, sh.chat.get().map_or(&[][..], |c| c.efforts())) } else { Ok(b) }) { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
             let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let kind = if anth || path.contains("chat") { Kind::Chat } else if path == "/v1/completions" || path == "/completions" { Kind::OaiText } else { Kind::Native };
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();

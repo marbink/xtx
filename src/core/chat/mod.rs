@@ -276,4 +276,6 @@ pub fn unmark(s: &str) -> String { s.replace([MARK_OPEN, MARK_CLOSE], "") }
 /// forced to a tool call (a test hook). Per request, behind `dyn` (the HTTP boundary; not in the per-token path).
 pub trait ChatFormat: Send + Sync {
     fn chat_setup(&self, tk: &crate::core::tok::tokenizer::Tokenizer, b: &serde_json::Value) -> anyhow::Result<(crate::core::serve::http::ChatSetup, bool)>;
+    /// the `reasoning_effort` levels of the chat template
+    fn efforts(&self) -> &'static [&'static str] { &["low", "high", "xhigh"] }
 }

@@ -111,7 +111,7 @@ fn push_msg(m: &Value, out: &mut Vec<Value>) -> Result<(), String> {
 }
 
 /// the chat-completions body of a Messages request (Err: the message of a 400)
-pub(crate) fn to_chat(r: &Value) -> Result<Value, String> {
+pub(crate) fn to_chat(r: &Value, efforts: &[&str]) -> Result<Value, String> {
     let list = r.get("messages").and_then(|m| m.as_array()).ok_or("messages: Field required")?;
     if list.is_empty() { return Err("messages: at least one message is required".into()); }
     let mut msgs = vec![];
@@ -146,8 +146,8 @@ pub(crate) fn to_chat(r: &Value) -> Result<Value, String> {
     }
     if o["chat_template_kwargs"]["enable_thinking"] != false {
         let e = r.get("reasoning_effort").or_else(|| r.pointer("/output_config/effort")).and_then(|e| e.as_str());
-        // the template knows low, high and xhigh
-        if let Some(e) = e { o["reasoning_effort"] = json!(match e { "minimal" => "low", "medium" => "high", "max" => "xhigh", e => e }); }
+        // a level that the template does not have: the nearest one (medium: the next higher)
+        if let Some(e) = e { o["reasoning_effort"] = json!(match e { e if efforts.contains(&e) => e, "minimal" => "low", "medium" => "high", "max" => "xhigh", e => e }); }
     }
     if o["chat_template_kwargs"].is_null() { o.as_object_mut().unwrap().remove("chat_template_kwargs"); }
     Ok(o)
@@ -278,6 +278,8 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const E3: &[&str] = &["low", "high", "xhigh"];
+    fn chat3(r: &Value) -> Result<Value, String> { to_chat(r, E3) }
     fn evs(t: &str) -> Vec<Value> { t.split("\n\n").filter(|x| !x.is_empty()).map(|x| serde_json::from_str(x.split_once("data: ").unwrap().1).unwrap()).collect() }
 
     #[test]
@@ -289,7 +291,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"},
                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "T", "signature": ""}, {"type": "text", "text": "ok"}, {"type": "tool_use", "id": "c1", "name": "f", "input": {"b": 1, "a": 2}}]},
                 {"role": "user", "content": [{"type": "text", "text": "next"}, {"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "R"}, {"type": "image"}]}]}]});
-        let o = to_chat(&r).unwrap();
+        let o = chat3(&r).unwrap();
         assert_eq!(o["messages"], json!([{"role": "system", "content": "A\n\nB"}, {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "ok", "reasoning_content": "T", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": {"b": 1, "a": 2}}}]},
             {"role": "tool", "tool_call_id": "c1", "content": "R\n[image omitted: this model cannot see images]"}, {"role": "user", "content": "next"}]));
@@ -300,11 +302,20 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_effort_uses_the_levels_of_the_model() {
+        let run = |e: &str, l: &[&str]| to_chat(&json!({"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": e}}), l).unwrap()["reasoning_effort"].clone();
+        let e4 = &["low", "medium", "high", "xhigh"];
+        for (e, a, b) in [("minimal", "low", "low"), ("low", "low", "low"), ("medium", "high", "medium"), ("high", "high", "high"), ("max", "xhigh", "xhigh")] {
+            assert_eq!((run(e, E3), run(e, e4)), (json!(a), json!(b)), "{e}");
+        }
+    }
+
+    #[test]
     fn anthropic_failed_tool_result_says_so() {
         let run = |e: Value| {
             let mut b = json!({"type": "tool_result", "tool_use_id": "c1", "content": "no such file"});
             if !e.is_null() { b["is_error"] = e; }
-            to_chat(&json!({"messages": [{"role": "user", "content": [b]}]})).unwrap()["messages"][0].clone()
+            chat3(&json!({"messages": [{"role": "user", "content": [b]}]})).unwrap()["messages"][0].clone()
         };
         assert_eq!(run(json!(true)), json!({"role": "tool", "tool_call_id": "c1", "content": "[The tool call failed]\nno such file"}));
         for e in [json!(false), Value::Null] { assert_eq!(run(e)["content"], "no such file"); }
@@ -312,10 +323,10 @@ mod tests {
 
     #[test]
     fn anthropic_request_errors_and_thinking_off() {
-        assert!(to_chat(&json!({})).is_err() && to_chat(&json!({"messages": []})).is_err());
-        assert!(to_chat(&json!({"messages": [{"role": "robot", "content": "x"}]})).is_err());
-        assert!(to_chat(&json!({"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "web_search_20250305", "name": "w"}]})).is_err());
-        let o = to_chat(&json!({"messages": [{"role": "user", "content": "x"}], "thinking": {"type": "disabled"}, "output_config": {"effort": "max"}})).unwrap();
+        assert!(chat3(&json!({})).is_err() && chat3(&json!({"messages": []})).is_err());
+        assert!(chat3(&json!({"messages": [{"role": "robot", "content": "x"}]})).is_err());
+        assert!(chat3(&json!({"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "web_search_20250305", "name": "w"}]})).is_err());
+        let o = chat3(&json!({"messages": [{"role": "user", "content": "x"}], "thinking": {"type": "disabled"}, "output_config": {"effort": "max"}})).unwrap();
         assert_eq!(o["chat_template_kwargs"], json!({"enable_thinking": false}));
         assert!(o.get("reasoning_effort").is_none());
         let (c, b) = error(400, r#"{"error":{"type":"exceed_context_size_error","message":"m","n_prompt_tokens":9,"n_ctx":8}}"#);
