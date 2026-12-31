@@ -104,6 +104,20 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 | **Hybrid K f16 + V q8_0 (default)** | `-ctk f16 -ctv q8_0` | **2156 MB** *(-660 MB)* | 7212 / **7094** tok/s | **299.6** / **261.8** tok/s | **7.5399** *(-0.046)* | 0.0116 | 96.5% |
 | **Full Q8_0 (Hadamard)** | `-ctk q8_0 -ctv q8_0` | **1496 MB** *(-1320 MB)* | 7119 / 6887 tok/s | 259.8 / 257.2 tok/s | **7.5419** *(-0.044)* | **0.0102** | **97.3%** |
 
+A larger test on the v3.5 file (2026-12-31) compares `-ctk q8_0 -ctv q8_0` with the default. It finds no loss of quality. The NLL
+difference is q8_0 minus the default (95 % interval, blocks of 128 tokens).
+
+| Test | Default (K f16, V q8_0) | K q8_0, V q8_0 | Difference |
+| --- | ---: | ---: | ---: |
+| NLL, 25 texts of 8k (198,375 positions) | 1.3316 | 1.3320 | +0.0003 (-0.0002 to +0.0009) |
+| NLL, 5 texts, positions 32k to 49k (81,915) | 1.1222 | 1.1222 | 0.0000 (-0.0007 to +0.0008) |
+| NLL, 1 text, positions 98k to 127k (28,671) | 0.5094 | 0.5090 | -0.0004 (-0.0018 to +0.0009) |
+| Tasks with a known answer (code, mathematics, Italian questions) | 342 of 384 | 344 of 384 | 12 lost, 14 won (p = 0.85) |
+| Prompt, warm, 4k / 35k / 127k (tok/s) | 8136 / 7820 / 7501 | 8049 / 7760 / 7435 | -1.1 / -0.8 / -0.9 % |
+| Decode, 4k / 35k / 127k (tok/s) | 184 / 183 / 177 | 183 / 182 / 176 | less than 1 % |
+| MTP (2 drafts), 4k / 35k / 127k (tok/s) | 296 / 390 / 372 | 300 / 390 / 372 | +1.3 / -0.1 / 0.0 % |
+| Server VRAM after load, pool of 294,912 tokens | 23,474 MB | 21,980 MB | -1,494 MB |
+
 ## Design Notes
 
 ### Decode (`kernels/core/gemv.hip`, `kernels/models/qwen4/q4.hip`)
