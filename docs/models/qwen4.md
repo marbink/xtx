@@ -140,6 +140,8 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 - The weights stay in pinned host memory (0.9 GB). The tower runs in the prefill scratch, so the permanent VRAM is a few MB.
 - Each image cell has its own token id (`1 << 30 | image << 12 | cell`), so prompt cache, page hashes and snapshots tell images apart. The 2D rotary positions lie in front of the page table of each slot. Text keeps its positions.
 - `xtx vit-test` encodes image files without the language model.
+- Test: `tools/vision/gate.sh` ([tools/vision](../../tools/vision/README.md)). README table: `-c 65536 -np 2 -ub 2048 -ctk f16 -ctv q8_0`, MTP with 2 drafts,
+  `--image-max-tokens 1024` and the same `mmproj-BF16.gguf` in the two engines, the llama.cpp build of [docs/PERFORMANCE.md](../PERFORMANCE.md).
 
 ## Docker
 

@@ -8,6 +8,7 @@ names    (?i)qwen|q4exp
 lint     none
 path     src/models/qwen4/
 path     kernels/models/qwen4/
+path     tools/vision/
 path     tests/ref/qwen4_model.json
 path     tests/ref/chat4_cases.json
 # the model file (docs; its links in shared docs end with "<!-- @model qwen4 -->")

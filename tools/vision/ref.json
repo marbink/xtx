@@ -1,0 +1,38 @@
+{
+ "icon": {
+  "tokens": 25,
+  "sha256": "95c1f1cec69e0691"
+ },
+ "shapes": {
+  "tokens": 300,
+  "sha256": "f13c33fc79d4ada2"
+ },
+ "chart": {
+  "tokens": 494,
+  "sha256": "05fae1bde6a828fe"
+ },
+ "lines": {
+  "tokens": 494,
+  "sha256": "c803b1adcd7dd435"
+ },
+ "earth": {
+  "tokens": 625,
+  "sha256": "6670a1b526df80d9"
+ },
+ "table": {
+  "tokens": 704,
+  "sha256": "cac0f1cc31bcc5ce"
+ },
+ "invoice": {
+  "tokens": 972,
+  "sha256": "6cbc5a0481871e8d"
+ },
+ "tetons": {
+  "tokens": 980,
+  "sha256": "a19540b8c547f965"
+ },
+ "page": {
+  "tokens": 988,
+  "sha256": "fc93ff79f722c817"
+ }
+}

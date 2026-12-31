@@ -4,6 +4,7 @@ A fast LLM server for one AMD Radeon RX 7900 XTX. The host is Rust, the GPU kern
 
 - OpenAI-compatible API, with the command-line flags of `llama-server`
 - Speculative decoding, tool calls, JSON schemas, prompt cache, parallel requests
+- Image input with Qwen4 (`--mmproj`) <!-- @model qwen4 -->
 - Long context: 256k tokens by default with Muse-Glimmer, 1M with an 8-bit KV cache <!-- @model muse -->
 - Live data at `/stats`
 
@@ -48,6 +49,23 @@ Muse-Glimmer at 720k uses `-ctv q8_0`, and at 960k `-ctk q8_0 -ctv q8_0`, in the
 
 MTP (draft layers of the model) and DFlash2 (a separate draft model) are speculative decoding: their speed depends on the text.
 The test method and the flags are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+<!-- @model qwen4 begin -->
+### Images (Qwen4-35B-A3B)
+
+Milliseconds to the first token. A lower value is better.
+
+| Image | Tokens | New image<br>xtx | New image<br>llama.cpp | Next question<br>xtx | Next question<br>llama.cpp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Icon | 25 | **149** | 290 | **48** | 253 |
+| Shapes | 300 | **212** | 442 | **82** | 373 |
+| Chart | 494 | **255** | 498 | **129** | 448 |
+| Table | 704 | **300** | 577 | **146** | 523 |
+| Photo | 980 | **445** | 884 | **178** | 785 |
+| Page of text | 988 | **416** | 846 | **177** | 736 |
+
+"Next question" is a different question about the same image. The images and the test are in [tools/vision](tools/vision/README.md).
+<!-- @model qwen4 end -->
 
 ## Quick Start
 

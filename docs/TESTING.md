@@ -33,6 +33,8 @@ Exit codes of all tools:
 - 2: the run did not complete (for example, no binary or a crash).
 - 3: the GPU is busy. This is not an engine error.
 
+The image input has its own test: [tools/vision](../tools/vision/README.md). <!-- @model qwen4 -->
+
 ## Before you merge a change
 
 | Change | Tiers that must pass |
