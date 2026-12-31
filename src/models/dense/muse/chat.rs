@@ -244,7 +244,7 @@ fn setup(tk: &Tokenizer, b: &Value) -> Result<ChatSetup> {
         }
     };
     let out = tools::MuseOut::new(&r.gen_prompt, &tools, &choice, tools::response_schema(b)?.is_some())?;
-    Ok(ChatSetup { prompt: tk.encode_prompt(&r.prompt), thinking: false, info: None, grammar, q4_prefix: None, out: Some(Box::new(out)) })
+    Ok(ChatSetup { prompt: tk.encode_prompt(&r.prompt), held: vec![], thinking: false, info: None, grammar, q4_prefix: None, out: Some(Box::new(out)) })
 }
 
 /// today as "%Y-%m-%d" (the Muse template's strftime_now format; XTX_CHAT_DATE wins, see chat::today_fmt)

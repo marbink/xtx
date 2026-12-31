@@ -7,6 +7,7 @@
 use crate::core::engine::{Decode, SlotState};
 use crate::core::hip::{DevBuf, Hip};
 use crate::core::kvpool::{KvPoolStats, PAGE_TOKENS};
+use crate::core::serve::hsnap::{full_tokens, HostSnaps};
 use crate::core::serve::http::{lcp, AnchorCfg, CacheStats, SnapKind};
 use crate::core::serve::policy::{branch_lcp, is_snap_dominated, pick_end_slot, pick_snap_slot, plan_host_eviction, should_skip_small_end, HostMeta, SnapMeta};
 use anyhow::{bail, Context, Result};
@@ -20,6 +21,14 @@ use std::time::Instant;
 pub trait PromptKv: SlotState + Decode {
     /// the model uses the paged KV pool (the prefix cache then works on pages)
     fn paged(&self) -> bool;
+    /// `slot` gets a sequence that starts with `prompt`: a model with image input sets the positions of the images
+    fn set_layout(&self, _h: &Hip, _slot: usize, _prompt: &[i32]) -> Result<()> { Ok(()) }
+    /// the K/V regions may lie in pinned host memory (`--kv-cold-tokens`)
+    fn tiered(&self) -> bool { false }
+    /// state of the K/V tiers for the request log
+    fn tier_line(&self, _h: &Hip) -> Result<Option<String>> { Ok(None) }
+    /// one short step of background work while there is no request (false: nothing to do)
+    fn idle_work(&self, _h: &Hip) -> Result<bool> { Ok(false) }
     /// context length of one slot
     fn ctx(&self) -> usize;
     fn total_pages(&self) -> usize;
@@ -34,8 +43,11 @@ pub trait PromptKv: SlotState + Decode {
     fn slot_pages_snapshot(&self, slot: usize) -> Vec<u32>;
     fn has_prefix(&self, tokens: &[i32]) -> bool;
     fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>>;
+    fn active_prefix_pages(&self, tokens: &[i32]) -> usize;
     fn register_full_pages(&self, slot: usize, tokens: &[i32]);
     fn match_prefix(&self, h: &Hip, slot: usize, tokens: &[i32]) -> Result<usize>;
+    /// the regions of page `pg`
+    fn page_regions(&self, _pg: u32) -> Vec<(*mut c_void, usize)> { vec![] }
     /// copy the contents of page `pg` (all its regions) to or from `buf`
     fn copy_page_buf(&self, h: &Hip, pg: u32, buf: *mut c_void, save: bool) -> Result<()>;
     /// the regions of the full pages `full_pages` and, when given, of a partial tail page held in `tail_buf`
@@ -79,6 +91,8 @@ pub(crate) struct PromptCache {
     /// several slots without a paged pool: each slot has its own caches, and held[s] = the tokens whose caches are in slot s (a
     /// finished request leaves them there). None: one slot (`cur`) or a paged pool
     pub(crate) held: Option<Vec<Vec<i32>>>,
+    /// snapshots in host RAM (--snapshots-host). When on, sequences with their K/V are not saved to `host`
+    pub(crate) hs: HostSnaps,
     /// with `held`: the slot whose caches belong to snapshot i (else 0)
     owner: Vec<usize>,
 }
@@ -87,7 +101,7 @@ impl PromptCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(snaps: Vec<Snap>, hpages: Vec<DevBuf>, host_pages_max: usize, host_budget: usize, ac: AnchorCfg, im_start: Option<i32>, snap_mb: f64, log: bool) -> Self {
         let owner = vec![0; snaps.len()];
-        PromptCache { held: None, owner, cur: vec![], snaps, clock: 0, host: vec![], host_budget, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, ac, im_start,
+        PromptCache { hs: HostSnaps::default(), held: None, owner, cur: vec![], snaps, clock: 0, host: vec![], host_budget, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, ac, im_start,
                       cs: CacheStats::default(), snap_mb, log }
     }
     pub(crate) fn live<M: PromptKv>(&self, m: &M, i: usize) -> bool {
@@ -158,7 +172,7 @@ impl PromptCache {
         }) else {
             return Ok(());
         };
-        if spill_victim { let _ = self.save_snap_to_host(m, h, i, None, true); }
+        if self.hs.on() { if was_live { self.snap_to_hs(m, h, i)?; } } else if spill_victim { let _ = self.save_snap_to_host(m, h, i, None, true); }
         if was_live { self.cs.evicted_live += 1; }
         if m.paged() && pos > 0 {
             m.register_full_pages(slot, toks_src);
@@ -242,7 +256,7 @@ impl PromptCache {
     }
     /// keep a snapshot `si` (or longest live snapshot in `-np 1`) in host RAM within --cache-ram
     pub(crate) fn save_snap_to_host<M: PromptKv>(&mut self, m: &M, h: &Hip, si: usize, protect_toks: Option<&[i32]>, respect_lru: bool) -> Result<()> {
-        if self.host_pages_max == 0 { return Ok(()); }
+        if self.host_pages_max == 0 || self.hs.on() { return Ok(()); }
         let pos = self.snaps[si].pos;
         if pos < 512 || !self.live(m, si) || self.host.iter().any(|e| e.toks.len() == pos && e.toks[..] == self.snaps[si].toks[..]) {
             return Ok(());
@@ -283,7 +297,7 @@ impl PromptCache {
         regions.push((sb_ptr, sb_bytes));
         let e = HostE { toks: self.snaps[si].toks.clone(), pages, kv, state: sb_bytes, used: si_used, kind: si_kind };
         let r = (|| -> Result<()> {
-            for (dp, hp, n) in self.entry_pieces(&e, &regions)? { h.d2h_async(hp, dp, n)?; }
+            for (dp, hp, n) in self.entry_pieces(&e, &regions)? { if m.tiered() { h.copy_auto_async(hp, dp, n)?; } else { h.d2h_async(hp, dp, n)?; } }
             h.stream_sync()
         })();
         if let Err(x) = r { self.hfree.extend(e.pages); return Err(x); }
@@ -322,6 +336,7 @@ impl PromptCache {
             .max_by_key(|&i| self.snaps[i].pos)
             .map(|i| (i, self.snaps[i].pos));
         let dpos = dev.map(|d| d.1).unwrap_or(0);
+        if self.hs.on() { if let Some(pos) = self.resume_from_hs(m, h, slot, prompt, dpos)? { return Ok(pos); } }
         let hostc = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max();
         let restore_hpos = hostc
             .filter(|&hp| hp > dpos + 256)
@@ -377,7 +392,7 @@ impl PromptCache {
                         bail!("host entry {} + {} bytes != {kvb} + {}", e.kv, e.state, self.snaps[si].buf.bytes);
                     }
                     regions.push((self.snaps[si].buf.ptr, e.state));
-                    for (dp, hp, n) in self.entry_pieces(e, &regions)? { h.h2d_async(dp, hp, n)?; }
+                    for (dp, hp, n) in self.entry_pieces(e, &regions)? { if m.tiered() { h.copy_auto_async(dp, hp, n)?; } else { h.h2d_async(dp, hp, n)?; } }
                     h.stream_sync()?;
                     self.snap_copy_slot(m, h, si, slot, false)?;
                     m.register_full_pages(slot, &prompt[..hpos]);
@@ -427,7 +442,65 @@ impl PromptCache {
             return Ok(pos);
         }
         self.cs.miss += 1;
+        if self.log && p >= 2048 {
+            let (mut lo, mut hi) = (0, (p - 1) / PAGE_TOKENS);
+            while lo < hi { let k = (lo + hi).div_ceil(2); if m.has_prefix(&prompt[..k * PAGE_TOKENS]) { lo = k } else { hi = k - 1 } }
+            println!("prompt cache: slot {slot} found no snapshot for {p} tokens; K/V pages of the first {} are cached", lo * PAGE_TOKENS);
+        }
         Ok(0)
+    }
+    /// Device snapshot `i`, whose pages are cached, is about to be overwritten: keep it in host RAM. Waits for the copy.
+    fn snap_to_hs<M: PromptKv>(&mut self, m: &M, h: &Hip, i: usize) -> Result<()> {
+        let s = &self.snaps[i];
+        if s.kind == SnapKind::End && (s.pos < self.ac.save_min || is_snap_dominated(&self.snap_metas(m), i)) { return Ok(()); }
+        let t0 = Instant::now();
+        let device: Vec<&[i32]> = (0..self.snaps.len()).filter(|&j| j != i && self.live(m, j)).map(|j| self.snaps[j].toks.as_slice()).collect();
+        let k = self.hs.victim(&s.toks, &device, |t| m.has_prefix(t));
+        self.hs.begin(k);
+        let s = &self.snaps[i];
+        let dst = self.hs.get(k).buf.ptr;
+        h.d2h_async(dst, s.buf.ptr, s.buf.bytes)?;
+        if !s.pos.is_multiple_of(PAGE_TOKENS) {
+            let t = s.tail_kv.as_ref().context("missing snapshot tail buffer")?;
+            h.d2h_async(pa(dst, s.buf.bytes), t.ptr, t.bytes)?;
+        }
+        h.stream_sync()?;
+        self.hs.commit(k, &s.toks, s.kind, s.used);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.hs.saves += 1; self.hs.save_ms += ms;
+        if self.log { println!("prompt cache: snapshot of {} tokens to host RAM ({} of {} used) in {ms:.1} ms", s.pos, self.hs.in_use(), self.hs.len()); }
+        Ok(())
+    }
+    /// Resume `slot` (freshly reset) from the longest host snapshot of a prefix of `prompt` that is longer than `dpos`, what the
+    /// device pool has. None: there is none, the slot is empty again.
+    fn resume_from_hs<M: PromptKv>(&mut self, m: &M, h: &Hip, slot: usize, prompt: &[i32], dpos: usize) -> Result<Option<usize>> {
+        while let Some(k) = self.hs.find(prompt, dpos, |t| m.has_prefix(t)) {
+            let t0 = Instant::now();
+            let pos = self.hs.get(k).toks.len();
+            let full = full_tokens(pos);
+            let got = if full > 0 { m.match_prefix(h, slot, &prompt[..full])? } else { 0 };
+            if !self.hs.attached(k, got) { m.reset_slot(h, slot)?; continue; }
+            if pos > full && m.available_pages() < 1 { m.reset_slot(h, slot)?; return Ok(None); }
+            let mut regions = m.state_regions_slot(slot);
+            let state: usize = regions.iter().map(|r| r.1).sum();
+            if state != self.snaps[0].buf.bytes { bail!("host snapshot: {state} bytes of state != {}", self.snaps[0].buf.bytes); }
+            if pos > full {
+                m.ensure_pages(h, slot, pos)?;
+                regions.extend(m.page_regions(*m.slot_pages_snapshot(slot).get(full / PAGE_TOKENS).context("host snapshot: missing tail page")?));
+            }
+            let src = self.hs.get(k).buf.ptr;
+            let mut off = 0;
+            for (ptr, len) in regions { h.copy_auto_async(ptr, pa(src, off), len)?; off += len; }
+            h.stream_sync()?;
+            self.clock += 1;
+            self.hs.touch(k, self.clock);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            self.hs.hits += 1; self.hs.restore_ms += ms;
+            if self.hs.get(k).kind == SnapKind::End { self.cs.hit_end += 1; } else { self.cs.hit_anchor += 1; self.cs.anchor_tokens += pos as u64; }
+            if self.log { println!("prompt cache: slot {slot} resumed from a host snapshot ({}), {pos} tokens in {ms:.1} ms", self.hs.get(k).kind.name()); }
+            return Ok(Some(pos));
+        }
+        Ok(None)
     }
     /// `prepare_slot` for slots with their own caches (`held`): the longest prefix of `prompt` that a slot or the host RAM has. From
     /// another slot, the caches are copied on the device (that slot can be active: it only appends). A model with a state resumes at
@@ -511,6 +584,8 @@ impl PromptCache {
             "reuse_rate": if c.prompt_tokens > 0 { c.cache_tokens as f64 / c.prompt_tokens as f64 } else { 0.0 },
             "hits": {"end": c.hit_end, "anchor": c.hit_anchor, "host": c.hit_host, "miss": c.miss}, "anchor_hit_tokens": c.anchor_tokens,
             "anchors_taken": {"head": c.taken[3], "branch": c.taken[2], "interval": c.taken[1]},
+            "host_snapshots": {"slots": self.hs.len(), "used": self.hs.in_use(), "pinned_mb": self.hs.bytes() >> 20, "saves": self.hs.saves, "hits": self.hs.hits,
+                "save_ms": self.hs.save_ms.round(), "restore_ms": self.hs.restore_ms.round()},
             "host_saves": c.host_saves, "host_restores": c.host_restores, "host_entries": self.host.len(), "host_mb": self.host_bytes() >> 20,
             "host_budget_mb": self.host_budget >> 20, "host_pinned_mb": self.hpages.len() * HPAGE >> 20, "evicted_live": c.evicted_live, "snapshot_ms": (c.snap_ms * 10.0).round() / 10.0,
             "host_save_ms": c.save_ms.round(), "host_restore_ms": c.restore_ms.round(), "pool": pool})
@@ -555,7 +630,7 @@ impl PromptCache {
                     if kvb != e.kv || e.state != self.snaps[si].buf.bytes { bail!("host entry {} + {} bytes != {kvb} + {}", e.kv, e.state, self.snaps[si].buf.bytes); }
                     regions.push((self.snaps[si].buf.ptr, e.state));
                     // pinned pages -> device (KV in place, the state into pool slot si), then the slot into the live state
-                    for (dp, hp, n) in self.entry_pieces(e, &regions)? { h.h2d_async(dp, hp, n)?; }
+                    for (dp, hp, n) in self.entry_pieces(e, &regions)? { if m.tiered() { h.copy_auto_async(dp, hp, n)?; } else { h.h2d_async(dp, hp, n)?; } }
                     h.stream_sync()?;
                     self.snap_copy(m, h, si, false)?;
                     m.set_pos(h, hpos)?;
@@ -602,9 +677,11 @@ impl PromptCache {
                 sp > 0 && sp < p && prompt[..sp] == self.snaps[i].toks[..] && self.live(m, i)
             })
             .map(|i| self.snaps[i].pos)
+            .chain(self.hs.token_lists().filter(|t| t.len() < p && prompt[..t.len()] == **t && m.has_prefix(&t[..full_tokens(t.len())])).map(|t| t.len()))
             .max()
             .unwrap_or(0);
-        best / PAGE_TOKENS
+        // only pages an active slot holds: cached pages without a holder are already in available_pages()
+        m.active_prefix_pages(&prompt[..best / PAGE_TOKENS * PAGE_TOKENS])
     }
 
     pub(crate) fn restore_prefix_recompute<M: PromptKv>(&mut self, m: &M, h: &Hip, slot: usize, seq: &[i32]) -> Result<usize> {

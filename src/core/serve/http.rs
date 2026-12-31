@@ -2,7 +2,7 @@
 //! the MTP engine.
 //! Endpoints: POST /v1/chat/completions (stream / non-stream, tools -> tool_calls with the llama-server tool-call grammar,
 //! reasoning_content, logprobs), POST /completion (llama-server native), POST /v1/completions (OpenAI text), POST
-//! /tokenize, /detokenize, /apply-template, GET /health (503 while loading), /v1/models, /props, /slots.
+//! /v1/messages, /v1/messages/count_tokens (Anthropic, anthropic.rs), /tokenize, /detokenize, /apply-template, GET /health (503 while loading), /v1/models, /props, /slots.
 //! Threads: one per connection (HTTP/1.1, Connection: close); the model runs on the main thread and serves jobs in
 //! arrival order (a single slot, like -np 1: later requests wait). A request whose client disconnects is cancelled
 //! (between prefill pieces / speculative rounds, or before it starts).
@@ -14,7 +14,7 @@
 //! Opt 10: anchor snapshots (end of the system/tools message, divergence points, optional intervals) taken during the
 //! prefill, so that a request sharing only a prefix with the device sequence resumes from the longest live snapshot at or
 //! before the divergence; snapshots are keyed by their token prefix (live while the device KV holds it).
-use super::stats;
+use super::{anthropic, stats};
 use crate::core::chat;
 use crate::core::gguf::{Gguf, Val};
 use crate::core::chat::grammar::ToolGrammar;
@@ -155,7 +155,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                 "min_p": d.min_p, "repeat_penalty": d.rep, "repeat_last_n": d.last_n,
                 "presence_penalty": d.pres, "frequency_penalty": d.freq}}, "total_slots": sh.np, "model_alias": sh.model_name,
                 "chat_template_caps": {"supports_parallel_tool_calls": true, "supports_tool_calls": true, "supports_tools": true, "supports_preserve_reasoning": true},
-                "is_sleeping": false, "build_info": "xtx"}).to_string())
+                "modalities": {"vision": crate::core::serve::media::on(), "audio": false}, "is_sleeping": false, "build_info": "xtx"}).to_string())
         }
         ("GET", "/slots") => {
             let cached = sh.slots_info.lock().unwrap().clone();
@@ -221,15 +221,31 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                 _ => match chat::render(&b, true) { Ok(p) => respond(&mut st, 200, &json!({"prompt": p}).to_string()), Err(e) => respond(&mut st, 400, &err_of(400, &format!("{e}"))) },
             }
         }
-        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") | ("POST", "/completion") | ("POST", "/completions") | ("POST", "/v1/completions") => {
+        ("POST", "/v1/messages/count_tokens") => {
+            let mut fail = |code: u16, body: &str| { let (c, b) = anthropic::error(code, body); respond(&mut st, c, &b) };
+            let (Some(tk), Some(prep)) = (sh.tk.get(), sh.chat.get()) else { return fail(503, &err_of(503, "Loading model")) };
+            let b = match parse().and_then(|b| anthropic::to_chat(&b)) { Ok(b) => b, Err(e) => return fail(400, &err_of(400, &e)) };
+            match prep.chat_setup(tk, &b) {
+                Ok((cs, _)) => respond(&mut st, 200, &json!({"input_tokens": cs.prompt.len()}).to_string()),
+                Err(e) => { let (c, b) = error_response(&e); fail(c, &b) }
+            }
+        }
+        ("POST", "/v1/messages") | ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") | ("POST", "/completion") | ("POST", "/completions") | ("POST", "/v1/completions") => {
+            let anth = path == "/v1/messages";
+            // errors in the shape of the API that was asked
+            let respond = |st: &mut TcpStream, code: u16, body: &str| -> Result<()> {
+                if anth && code != 200 { let (c, b) = anthropic::error(code, body); respond(st, c, &b) } else { respond(st, code, body) }
+            };
             if state == LOADING { return respond(&mut st, 503, &err_json(503, "Loading model", "unavailable_error")); }
             if state == FATAL { return respond(&mut st, 500, &err_json(500, "GPU error: the server must be restarted", "server_error")); }
             let t_in = Instant::now();
-            let b = match parse() { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
+            let b = match parse().and_then(|b| if anth { anthropic::to_chat(&b) } else { Ok(b) }) { Ok(b) => b, Err(e) => return respond(&mut st, 400, &err_of(400, &e)) };
             let stream = b.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-            let kind = if path.contains("chat") { Kind::Chat } else if path == "/v1/completions" || path == "/completions" { Kind::OaiText } else { Kind::Native };
+            let kind = if anth || path.contains("chat") { Kind::Chat } else if path == "/v1/completions" || path == "/completions" { Kind::OaiText } else { Kind::Native };
             let (otx, orx): (Sender<Out>, Receiver<Out>) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
+            let mut skip = if anth { anthropic::Skip::of(&b) } else { Default::default() };
+            let mut n_prompt = 0;
             let job = if let (Some(tk), Some(prep_ctx)) = (sh.tk.get(), sh.chat.get()) {
                 let mut force_tc = false;
                 let prep = SlotResponder::prepare(kind, &b, &sh, tk, otx.clone(), &mut |v| {
@@ -247,6 +263,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                     }
                 };
                 let p = resp.req.prompt.len();
+                n_prompt = p;
                 if p == 0 {
                     let ms = t_in.elapsed().as_secs_f64() * 1e3;
                     sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
@@ -259,7 +276,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                     sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
                     return respond(&mut st, 400, &v.to_string());
                 }
-                if let Some(&bad_id) = resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= tk.n_vocab()) {
+                if let Some(bad_id) = crate::core::serve::media::bad_id(&resp.req.prompt, &resp.req.held, tk.n_vocab()) {
                     let ms = t_in.elapsed().as_secs_f64() * 1e3;
                     sh.stats.push(stats::Rec::new(kind_name(kind), 400, false, ms, ms, "", stats::GenRec::default()));
                     return respond(&mut st, 400, &err_of(400, &format!("invalid token id {bad_id} in prompt")));
@@ -278,6 +295,29 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                 sh.queued.fetch_sub(1, Ordering::SeqCst);
                 return respond(&mut st, 503, &err_of(503, "server is shutting down"));
             }
+            if anth && stream {
+                // message_start goes out at once and pings follow while the prompt is read, so clients do not time out
+                let mut ev = anthropic::Events::new(skip);
+                let mut idle = 0;
+                let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+                    anthropic::Events::start(&rand_id(24), &sh.model_name, n_prompt));
+                loop {
+                    if !out.is_empty() {
+                        if st.write_all(out.as_bytes()).and_then(|_| st.flush()).is_err() { cancel.store(true, Ordering::SeqCst); return Ok(()); }
+                        idle = 0;
+                    }
+                    out = match orx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(Out::Chunk(c)) => ev.chunk(&c),
+                        Ok(Out::Done(code, body)) => { let _ = st.write_all(ev.done(code, &body).as_bytes()); let _ = st.flush(); return Ok(()); }
+                        Err(RecvTimeoutError::Timeout) => {
+                            if client_gone(&st) { cancel.store(true, Ordering::SeqCst); return Ok(()); }
+                            idle += 1;
+                            if idle >= 40 { anthropic::Events::ping() } else { String::new() }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => { let _ = st.write_all(ev.done(500, &err_of(500, "the engine stopped")).as_bytes()); return Ok(()); }
+                    };
+                }
+            }
             let mut started = false;
             loop {
                 match orx.recv_timeout(Duration::from_millis(250)) {
@@ -292,6 +332,7 @@ pub(crate) fn handle_conn(mut st: TcpStream, tx: Sender<Job>, sh: Arc<Shared>) -
                     }
                     Ok(Out::Done(code, body)) => {
                         if started { if code == 200 && stream { let _ = st.write_all(b"data: [DONE]\n\n"); } else if code != 200 { let _ = st.write_all(format!("error: {body}\n\n").as_bytes()); } let _ = st.flush(); }
+                        else if anth && code == 200 { respond(&mut st, code, &anthropic::from_chat(&body, std::mem::take(&mut skip)))?; }
                         else { respond(&mut st, code, &body)?; }
                         return Ok(());
                     }
@@ -319,7 +360,9 @@ impl SnapKind {
 /// holds (pos tokens); it is usable while the device KV holds that prefix, i.e. while toks is a prefix of `cur` (live)
 /// Opt 10 anchor policy (--anchors, --anchor-*)
 #[derive(Clone, Copy)]
-pub(crate) struct AnchorCfg { pub(crate) on: bool, pub(crate) head_min: usize, pub(crate) branch_min: usize, pub(crate) interval: usize, pub(crate) save_min: usize }
+pub(crate) struct AnchorCfg { pub(crate) on: bool, pub(crate) head_min: usize, pub(crate) branch_min: usize, pub(crate) interval: usize, pub(crate) save_min: usize,
+    /// recurrent-state snapshots in pinned host RAM (--snapshots-host)
+    pub(crate) host_snaps: usize }
 /// Opt 10 prompt-cache counters (GET /slots, /health "prompt_cache")
 #[derive(Default)]
 pub(crate) struct CacheStats {
@@ -362,12 +405,12 @@ impl std::error::Error for ReqError {}
 pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error { anyhow::Error::new(ReqError { code: 400, ty: "invalid_request_error", msg: msg.into(), extra: json!({}) }) }
 
 /// q4text: the text keeps the special-token delimiters in the notation of the model's parser (ServePrep::push_text; chat only)
-pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
+pub(crate) struct GenReq { pub(crate) prompt: Vec<i32>, pub(crate) held: Vec<crate::core::serve::media::Held>, pub(crate) samp: Sampling, pub(crate) max_new: usize, pub(crate) stops: Vec<String>, pub(crate) ignore_eos: bool, pub(crate) n_probs: usize, pub(crate) test_delay_ms: u64, pub(crate) learn: bool, pub(crate) q4text: bool }
 
 /// what a chat request becomes before generation (model specific: Qwen3.6 = chat.rs + the lazy grammar, Qwen4 =
 /// chat4.rs + the non-lazy upstream grammar, already prefilled)
 /// out: the model's own output parser (None: the parsers below)
-pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String>, pub(crate) out: Option<Box<dyn OutParser>> }
+pub(crate) struct ChatSetup { pub(crate) prompt: Vec<i32>, pub(crate) held: Vec<crate::core::serve::media::Held>, pub(crate) thinking: bool, pub(crate) info: Option<ToolsInfo>, pub(crate) grammar: Option<ToolGrammar>, pub(crate) q4_prefix: Option<String>, pub(crate) out: Option<Box<dyn OutParser>> }
 /// The output parser of a chat format: the generated text (ServePrep::push_text with `special`) -> the message. `partial`:
 /// the text can continue (streaming).
 pub trait OutParser: Send { fn parse(&self, text: &str, partial: bool) -> Msg; }
@@ -559,7 +602,7 @@ impl SlotResponder {
             let max_new = max_new_of(b, &["max_completion_tokens", "max_tokens", "n_predict"]);
             let n_probs = n_probs_of(b, true)?;
             let req = GenReq {
-                prompt: std::mem::take(&mut cs.prompt), samp, max_new, stops, ignore_eos, n_probs, test_delay_ms, learn,
+                prompt: std::mem::take(&mut cs.prompt), held: std::mem::take(&mut cs.held), samp, max_new, stops, ignore_eos, n_probs, test_delay_ms, learn,
                 q4text: cs.q4_prefix.is_some() || cs.out.is_some(),
             };
             let include_usage = b.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -571,7 +614,7 @@ impl SlotResponder {
             let prompt = prompt_of_tk(tk, b)?;
             let max_new = max_new_of(b, &["n_predict", "max_tokens"]);
             let req = GenReq {
-                prompt, samp, max_new, stops, ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms, learn, q4text: false,
+                prompt, held: vec![], samp, max_new, stops, ignore_eos, n_probs: n_probs_of(b, false)?, test_delay_ms, learn, q4text: false,
             };
             let oai = kind == Kind::OaiText;
             Ok(SlotResponder {
@@ -637,6 +680,7 @@ impl SlotResponder {
                         last = json!({"choices": [], "created": self.created, "id": self.id, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion.chunk", "usage": usage});
                     }
                     last["timings"] = res.t.json();
+                    if !res.stop_word.is_empty() { last["stop_word"] = json!(res.stop_word); }
                     self.tx.send(Out::Chunk(last.to_string())).ok();
                     self.tx.send(Out::Done(200, String::new())).ok();
                 } else {
@@ -647,7 +691,8 @@ impl SlotResponder {
                     }
                     let mut choice = json!({"finish_reason": finish, "index": 0, "message": m});
                     if !res.probs.is_empty() { choice["logprobs"] = json!({"content": probs_json(tk, &res.probs)}); }
-                    let v = json!({"choices": [choice], "created": self.created, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion", "usage": usage, "id": self.id, "timings": res.t.json()});
+                    let mut v = json!({"choices": [choice], "created": self.created, "model": self.model, "system_fingerprint": "xtx", "object": "chat.completion", "usage": usage, "id": self.id, "timings": res.t.json()});
+                    if !res.stop_word.is_empty() { v["stop_word"] = json!(res.stop_word); }
                     self.tx.send(Out::Done(200, v.to_string())).ok();
                 }
             }
@@ -689,10 +734,11 @@ pub(crate) fn error_response(err: &anyhow::Error) -> (u16, String) {
 
 pub(crate) fn run_prepared_job<'a>(e: &mut dyn Eng<'a>, mut resp: SlotResponder, cancel: &AtomicBool) -> Result<()> {
     let tk = e.tk();
-    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], held: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let grammar = resp.grammar.take();
     let res = e.gen(&req, grammar, cancel, &mut |s| resp.on_step(tk, 0, s))?;
     resp.req.prompt = req.prompt;
+    resp.req.held = req.held;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     resp.on_finish(tk, 0, &res);
     Ok(())
@@ -702,10 +748,11 @@ pub(crate) fn chat_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out>, can
     let sh = e.sh().clone();
     let tk = e.tk();
     let mut resp = SlotResponder::prepare(Kind::Chat, b, &sh, tk, tx.clone(), &mut |v| e.chat_setup(v))?;
-    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], held: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let grammar = resp.grammar.take();
     let res = e.gen(&req, grammar, cancel, &mut |s| resp.on_step(tk, 0, s))?;
     resp.req.prompt = req.prompt;
+    resp.req.held = req.held;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     resp.on_finish(tk, 0, &res);
     Ok(())
@@ -741,9 +788,10 @@ pub(crate) fn completion_job<'a>(e: &mut dyn Eng<'a>, b: &Value, tx: &Sender<Out
     let tk = e.tk();
     let kind = if oai { Kind::OaiText } else { Kind::Native };
     let mut resp = SlotResponder::prepare(kind, b, &sh, tk, tx.clone(), &mut |_| bail!("unused"))?;
-    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
+    let req = std::mem::replace(&mut resp.req, GenReq { prompt: vec![], held: vec![], samp: Sampling::default(), max_new: 0, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: false });
     let res = e.gen(&req, None, cancel, &mut |s| resp.on_step(tk, 0, s))?;
     resp.req.prompt = req.prompt;
+    resp.req.held = req.held;
     if res.finish == "cancelled" { e.count_cancel(); return Ok(()); }
     resp.on_finish(tk, 0, &res);
     Ok(())
@@ -776,6 +824,8 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
   --cache-ram MB              host RAM for the prompt cache (default 1024; 0 = off; Qwen4: pinned at load)
   --snapshots N               device prompt-cache snapshots (default 4, ~71 MB each on the full model, allocated at load,
                               counted in --budget-mb)
+  --snapshots-host N          snapshots in pinned host RAM (default 0; ~76 MB each; needs --kv-cold-tokens): a snapshot that
+                              leaves the device while its pages are cached goes there instead of into --cache-ram with K/V
   --anchors on|off            Opt 10 anchor snapshots (default on): the prefill also stops for a snapshot of the recurrent
                               state at the end of the first message (system + tools), at the point where the request left
                               the previous sequence, and every --anchor-interval tokens; a later request that shares the
@@ -810,6 +860,9 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               XTX_ARG_DRAFT_VOCAB_STATE (the Docker image sets /state/draft_vocab.counts)
   -np, --parallel N            concurrent slots in 1..=4 (default 1)
   --kv-pool-tokens N          paged KV pool capacity in tokens (multiple of 64; default ctx for -np 1, 163840 for -np >= 2 at ctx 131072)
+  --kv-cold-tokens N          K/V pages behind the pool in pinned host RAM (default 0 = off; multiple of 8192, both <= 524288)
+  --kv-cold-slots N           VRAM copies of cold 4-key pools per layer, taken from the pool while a live conversation has cold pages (default 8192)
+  --kv-cold-group N           prompt rows per promote round (default 128)
   --prefill-chunk N           prefill chunk size while decode slots wait (default 1024, clamped 64..=ub)
   --kv-type f16|q8_0          KV cache type for both K and V (default hybrid: -ctk f16 -ctv q8_0); q8_0 = llama.cpp
                               q8_0 blocks (32 dims, f16 scale). -ctk/--cache-type-k and -ctv/--cache-type-v set K and V separately
@@ -822,7 +875,7 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               runtime (file under --profile-dir, default the directory of --profile or .); GET /profile = status
   --temp, --top-k, --top-p, --min-p, --repeat-penalty, --repeat-last-n, --presence-penalty, --frequency-penalty
                               sampling defaults (else GGUF general.sampling.*, else llama.cpp defaults; Qwen3.6 and Qwen4)
-Endpoints: /v1/chat/completions, /completion, /v1/completions, /tokenize, /detokenize, /apply-template, /health, /v1/models, /props, /slots,
+Endpoints: /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, /completion, /v1/completions, /tokenize, /detokenize, /apply-template, /health, /v1/models, /props, /slots,
   GET /draft-vocab (adaptive draft vocabulary aggregates: n, coverage of the last 4096 generated tokens, rebuilds, last/max
   rebuild ms, half-life, counts), POST /draft-vocab/reload {\"file\": PATH} (ranked u32 id list as the new seed, re-rank now),
   POST /draft-vocab/reset (forget the counts, re-rank from the seed). Request field \"xtx_draft_learn\": false = not counted.";
@@ -868,14 +921,19 @@ pub fn serve_cfg(a: &[String]) -> Result<Option<ServeCfg>> {
     let nsnap = num(&["--snapshots"], 4)?;
     let onoff = |n: &str, d: bool| -> Result<bool> { match argv(a, &[n]).as_deref() { None => Ok(d), Some("on") => Ok(true), Some("off") => Ok(false), Some(x) => bail!("{n} {x}: on|off") } };
     let ac = AnchorCfg { on: onoff("--anchors", true)?, head_min: num(&["--anchor-head-min"], 512)?, branch_min: num(&["--anchor-branch-min"], 512)?,
-                         interval: num(&["--anchor-interval"], 0)?, save_min: num(&["--anchor-save-min"], 2048)? };
+                         interval: num(&["--anchor-interval"], 0)?, save_min: num(&["--anchor-save-min"], 2048)?, host_snaps: num(&["--snapshots-host"], 0)? };
     let budget = num(&["--budget-mb"], 22000)?;
     let vram_limit = num(&["--vram-limit-mb"], 0)?;
     let np = num(&["-np", "--parallel"], 1)?;
     if !(1..=4).contains(&np) { bail!("-np / --parallel must be in 1..=4 (got {np})"); }
     let default_pool = if np == 1 { ctx } else if ctx >= 131072 { 163840.max(ctx) } else { (ctx * np).min(163840).div_ceil(64) * 64 };
     let kv_pool = num(&["--kv-pool-tokens"], default_pool)?;
-    if kv_pool % 64 != 0 || (np >= 2 && kv_pool < ctx) {
+    let cold = num(&["--kv-cold-tokens"], 0)?;
+    let cold_slots = num(&["--kv-cold-slots"], 8192)?;
+    let cold_group = num(&["--kv-cold-group"], 128)?;
+    if ac.host_snaps > 0 && (cold == 0 || np < 2 || nsnap == 0) { bail!("--snapshots-host needs --kv-cold-tokens, -np >= 2 and --snapshots >= 1"); }
+    if cold > 0 { crate::core::kvpool::tier::set_cfg(crate::core::kvpool::tier::ColdCfg { tokens: cold, slots: cold_slots, group: cold_group }); }
+    if kv_pool % 64 != 0 || (np >= 2 && kv_pool + cold < ctx) {
         bail!("--kv-pool-tokens ({kv_pool}) must be a multiple of 64 and >= ctx ({ctx}) when -np >= 2");
     }
     let prefill_chunk = num(&["--prefill-chunk"], 1024)?.clamp(64, ub.max(64));

@@ -108,14 +108,14 @@ fn streaming_diffs_rebuild_the_final_message() {
 }
 
 fn tok() -> &'static Tokenizer { crate::testsuite::tok_t::synth_static() }
-fn req(_stream: bool) -> GenReq { GenReq { prompt: vec![1; 12], samp: defaults(), max_new: 64, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: true } }
+fn req(_stream: bool) -> GenReq { GenReq { prompt: vec![1; 12], held: vec![], samp: defaults(), max_new: 64, stops: vec![], ignore_eos: false, n_probs: 0, test_delay_ms: 0, learn: true, q4text: true } }
 fn out(toks: usize, text: &str, finish: &'static str, probs: Vec<TokProb>) -> GenOut {
     GenOut { toks: vec![5; toks], text: text.into(), finish, stop_word: String::new(), probs,
              t: Timing { prompt_n: 8, cache_n: 4, prompt_ms: 10.0, gen_n: toks, gen_ms: 20.0, draft_n: 0, draft_acc: 0 } }
 }
 fn chat_resp(stream: bool, include_usage: bool, tools: bool, tx: Sender<Out>) -> SlotResponder {
     let info = if tools { ToolsInfo::from_request_q4(&json!({"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]})) } else { None };
-    let cs = ChatSetup { prompt: vec![], thinking: true, info, grammar: None, q4_prefix: Some(String::new()), out: None };
+    let cs = ChatSetup { prompt: vec![], held: vec![], thinking: true, info, grammar: None, q4_prefix: Some(String::new()), out: None };
     SlotResponder { stream, tx, req: req(stream), grammar: None, id: "chatcmpl-test".into(), created: 1700000000, model: "m".into(),
                     mode: RespMode::Chat { cs, include_usage, prev: Msg::default(), ids: vec![], first: true } }
 }

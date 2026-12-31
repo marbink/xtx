@@ -3,6 +3,7 @@
 //! its load sequence where the old inline code was, so the order of the allocations is unchanged.
 use crate::core::hip::{DevBuf, Hip};
 use crate::core::serve::cache::{PromptCache, PromptKv, Snap, HPAGE};
+use crate::core::serve::hsnap::{HostSnaps, STAMP};
 use crate::core::serve::http::{handle_conn, AnchorCfg, Job, Shared, SnapKind};
 use anyhow::{Context, Result};
 use std::net::TcpListener;
@@ -50,5 +51,15 @@ pub(crate) fn alloc_prompt_cache<M: PromptKv>(m: &M, h: &Hip, page_b: usize, pla
     let t = Instant::now();
     let hpages: Vec<DevBuf> = (0..host_pages_max).map(|_| h.host_pinned(HPAGE)).collect::<Result<_>>()?;
     if host_pages_max > 0 { println!("prompt cache: {} MB of pinned host RAM ({host_pages_max} pages) in {:.0} ms", host_pages_max * HPAGE >> 20, t.elapsed().as_secs_f64() * 1e3); }
-    Ok((PromptCache::new(snaps, hpages, host_pages_max, cache_ram << 20, ac, im_start, snap_mb, log), nsnap, snap_mb, kv_tok))
+    let mut hs = HostSnaps::default();
+    if ac.host_snaps > 0 {
+        if !(m.tiered() && m.paged()) { anyhow::bail!("--snapshots-host: this model has no K/V tiers"); }
+        let t = Instant::now();
+        let bufs: Vec<DevBuf> = (0..ac.host_snaps).map(|_| h.host_pinned(snap_total_bytes + STAMP)).collect::<Result<_>>()?;
+        hs = HostSnaps::new(bufs, snap_total_bytes);
+        println!("prompt cache: {} host snapshots, {} MB of pinned host RAM in {:.0} ms", hs.len(), hs.bytes() >> 20, t.elapsed().as_secs_f64() * 1e3);
+    }
+    let mut pc = PromptCache::new(snaps, hpages, host_pages_max, cache_ram << 20, ac, im_start, snap_mb, log);
+    pc.hs = hs;
+    Ok((pc, nsnap, snap_mb, kv_tok))
 }

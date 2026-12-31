@@ -19,3 +19,4 @@ pub mod shared;
 pub mod spec;
 pub mod tok;
 pub mod trace;
+pub mod upload;

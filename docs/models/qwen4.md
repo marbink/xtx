@@ -127,6 +127,20 @@ We measured quality at 32k over 256 tokens with `xtx q4-forward`.
 - Dedicated multi-slot HIP kernels in `kernels/models/qwen4/paged.hip` execute parallel GDN state scans `(32, S)` and replays, per-slot PLE rings, per-slot sampling/penalty histories, and batched MTP draft/ingest steps.
 - An iteration-level scheduler in `src/models/qwen4/serve.rs` interleaves `--prefill-chunk` prefill steps with active decode steps, and evicts idle or victim slot state to pinned host RAM (`--cache-ram`) or recomputes on demand when VRAM pages are exhausted.
 
+### K/V Tier in Host Memory (`kernels/models/qwen4/cold.hip`, `src/core/kvpool/tier.rs`, `src/models/qwen4/model/cold.rs`)
+
+- `--kv-cold-tokens N` continues the page pool in pinned host memory. Old pages of a conversation go there; the sparse attention promotes or reads only the selected pools. It needs `-ctk q8_0 -ctv q8_0` and QSA attention. Default 0 (off).
+- `--kv-cold-slots N` (default 8192) VRAM copies of cold 4-key pools per layer, `--kv-cold-group N` (default 128) (even) size of a copy group.
+- `--snapshots-host N` keeps N prompt snapshots in host memory. It needs `--kv-cold-tokens`.
+
+### Image Input (`kernels/models/qwen4/vit.hip`, `img.hip`, `src/models/qwen4/vision/`, `src/core/serve/media.rs`)
+
+- `--mmproj FILE` turns it on, `--image-max-tokens N` (default 1024) limits one image. It needs the paged pool (`-np 2` or more). Without the flag, image input stays an error 400.
+- PNG, JPEG, WebP and GIF as base64 data URLs. Remote URLs give an error 400.
+- The weights stay in pinned host memory (0.9 GB). The tower runs in the prefill scratch, so the permanent VRAM is a few MB.
+- Each image cell has its own token id (`1 << 30 | image << 12 | cell`), so prompt cache, page hashes and snapshots tell images apart. The 2D rotary positions lie in front of the page table of each slot. Text keeps its positions.
+- `xtx vit-test` encodes image files without the language model.
+
 ## Docker
 
 The [Dockerfile](Dockerfile) compiles all HIP kernels (`gfx1100`, ROCm 10.2.0) and the Rust release binary.
@@ -154,6 +168,7 @@ The [Dockerfile](Dockerfile) compiles all HIP kernels (`gfx1100`, ROCm 10.2.0) a
 
 ## Limitations
 
+- A server run accepts 262,144 different images. An error in the image encoder ends the server.
 - The server supports up to 4 concurrent slots for Qwen4 (`-np 1..=4`, default `-np 1`). The dense models support one slot.
 - The server handles `tool_choice: required` as `auto` and does not support `response_format` JSON-schema output.
 - At `ctx 131072` with default hybrid KV, Qwen4 uses `19,756 MiB` of VRAM at `-np 1` (`20,602 MiB` at `-np 3` with a `160k` KV pool) and `10.7 GiB` of SSD storage for the PLE shard.
@@ -448,6 +463,15 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_SEL3` | on | 3-pass radix select for the rows above 8192 pools (needs `XTX_Q4_SEL2`) |
 | `XTX_Q4_MIXV_VGPR` | off | `q4_mixer_vs` mixer variant |
 | `XTX_Q4_MIXV` | on | `q4_mixer_v` (`0` = `q4_mixer`) |
+| `XTX_Q4_SCOREP` | on | paged indexer score with packed wave sums |
+| `XTX_PLE_RAM` | off | `1` = the whole PLE table in host memory (11.5 GB), so no gather waits for the disk |
+| `XTX_VERIFY_LOAD` | off | `1` = read the weights back from the device after the load and compare them with the file |
+| `XTX_PLE_ROWS_MB` | `640` | host cache of PLE table rows in MB (`0` = off) |
+| `XTX_Q4_PROMOTE` | on | copy the selected cold pools to VRAM before the sparse attention (`0` = read them in host memory) |
+| `XTX_Q4_PROMOTE_PF` | on | the same in the prefill |
+| `XTX_Q4_COLD_AGE` | `0` | replace first the VRAM copies that were not used for this many rounds (`0` = off) |
+| `XTX_Q4_COLD_IDLE` | `32` | pages copied to host memory per step while the server has no work (`0` = off) |
+| `XTX_Q4_COLD_STALE` | `60` | seconds after which the pages of an idle conversation count as stale |
 | `XTX_Q4_IC` | on | the `XTX_IC` cache policy on the Qwen4 decode and MTP paths |
 | `XTX_Q4_HCFUSE` | `3` | hyper-connection launches: `0` three launches, `1` `hc_pre_down` + `up_mix`, `2` `q4_mixer`, `3` `q4_mixer` + router |
 | `XTX_Q4_QSASPLIT` | `9` (QSA_SCR / 256; 1 to 64) | splits of the QSA decode / verify attention |

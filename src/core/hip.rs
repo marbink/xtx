@@ -1,6 +1,6 @@
 //! Thin runtime binding to libamdhip64 (dlopen): no link-time ROCm dependency, kernels are loaded as code objects.
 #![allow(unused_unsafe)]
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use libloading::{Library, Symbol};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::null_mut;
@@ -47,6 +47,13 @@ impl Args {
     }
 }
 
+/// `f` in a thread of its own: its result, or false when it takes longer than `max`
+fn finishes_within(max: std::time::Duration, f: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(f()); });
+    rx.recv_timeout(max).unwrap_or(false)
+}
+
 impl Hip {
     pub fn new() -> Result<Self> {
         let lib = unsafe { Library::new("libamdhip64.so").or_else(|_| Library::new("libamdhip64.so.7"))? };
@@ -85,6 +92,39 @@ impl Hip {
         self.check(unsafe { (sym!(self, b"hipMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize) -> Err))(&mut p, bytes.max(4)) }, "hipMalloc")?;
         Ok(DevBuf { ptr: p, bytes })
     }
+    /// One address range of `areas` equal areas; each area is a list of (bytes in VRAM, bytes in pinned host memory) that follow
+    /// each other. Kernels and copies use it like one buffer. Mapped once, never unmapped (HIP virtual memory).
+    pub fn alloc_split(&self, areas: usize, parts: &[(usize, usize)]) -> Result<DevBuf> {
+        #[repr(C)] #[derive(Clone, Copy)] struct Loc { kind: c_int, id: c_int }
+        // hipMemAllocationProp (hip_runtime_api.h): type, requestedHandleType, location, win32HandleMetaData, compress, gdr, usage, reserved
+        #[repr(C)] struct Prop { ty: c_int, handle: c_int, loc: Loc, win: *mut c_void, compress: u8, gdr: u8, usage: u16, reserved: [u8; 4] }
+        #[repr(C)] struct Acc { loc: Loc, flags: c_int }
+        let area: usize = parts.iter().map(|x| x.0 + x.1).sum();
+        let mut va = null_mut();
+        self.check(unsafe { (sym!(self, b"hipMemAddressReserve\0", unsafe extern "C" fn(*mut *mut c_void, usize, usize, *mut c_void, u64) -> Err))(&mut va, area * areas, 0, null_mut(), 0) }, "hipMemAddressReserve")?;
+        let map = |at: *mut c_void, n: usize, host: bool| -> Result<()> {
+            if n == 0 { return Ok(()); }
+            let pr = Prop { ty: 1, handle: 0, loc: Loc { kind: if host { 2 } else { 1 }, id: 0 }, win: null_mut(), compress: 0, gdr: 0, usage: 0, reserved: [0; 4] };
+            let ac = Acc { loc: Loc { kind: 1, id: 0 }, flags: 3 };
+            let mut hd: *mut c_void = null_mut();
+            self.check(unsafe { (sym!(self, b"hipMemCreate\0", unsafe extern "C" fn(*mut *mut c_void, usize, *const Prop, u64) -> Err))(&mut hd, n, &pr, 0) }, "hipMemCreate")?;
+            self.check(unsafe { (sym!(self, b"hipMemMap\0", unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void, u64) -> Err))(at, n, 0, hd, 0) }, "hipMemMap")?;
+            self.check(unsafe { (sym!(self, b"hipMemSetAccess\0", unsafe extern "C" fn(*mut c_void, usize, *const Acc, usize) -> Err))(at, n, &ac, 1) }, "hipMemSetAccess")
+        };
+        let mut o = 0;
+        for _ in 0..areas { for &(v, c) in parts {
+            map(unsafe { (va as *mut u8).add(o) as _ }, v, false)?;
+            map(unsafe { (va as *mut u8).add(o + v) as _ }, c, true).with_context(|| format!("pinning {} MB of host RAM for the cold K/V tier failed; \
+                lower --kv-cold-tokens or free host memory", (areas * parts.iter().map(|x| x.1).sum::<usize>()).div_ceil(1_000_000)))?;
+            o += v + c;
+        } }
+        Ok(DevBuf { ptr: va, bytes: area * areas })
+    }
+    /// asynchronous copy on the stream; the runtime finds out where both sides are (ranges of `alloc_split`)
+    pub fn copy_auto_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        if crate::core::trace::on() { crate::core::trace::mem("autoa", bytes); }
+        self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 4, self.stream) }, "memcpy auto async")
+    }
     /// host-pinned, device-mapped, coherent memory (hipHostMalloc Mapped | Coherent): kernels write it directly (same
     /// address on host and device), the host reads it after a stream synchronisation without a copy (Opt 8)
     pub fn host_alloc(&self, bytes: usize) -> Result<DevBuf> {
@@ -98,6 +138,7 @@ impl Hip {
         self.check(unsafe { (sym!(self, b"hipHostMalloc\0", unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Err))(&mut p, bytes.max(4), 0) }, "hipHostMalloc")?;
         Ok(DevBuf { ptr: p, bytes })
     }
+    pub fn host_free(&self, b: DevBuf) -> Result<()> { self.check(unsafe { (sym!(self, b"hipHostFree\0", unsafe extern "C" fn(*mut c_void) -> Err))(b.ptr) }, "hipHostFree") }
     pub fn stream_sync(&self) -> Result<()> {
         if crate::core::trace::on() { crate::core::trace::sync("stream"); }
         self.check(unsafe { (sym!(self, b"hipStreamSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(self.stream) }, "hipStreamSynchronize")
@@ -178,6 +219,13 @@ impl Hip {
     pub fn sync(&self) -> Result<()> {
         if crate::core::trace::on() { crate::core::trace::sync("device"); }
         self.check(unsafe { (sym!(self, b"hipDeviceSynchronize\0", unsafe extern "C" fn() -> Err))() }, "sync")
+    }
+    /// Wait for the device before the process exits (launched work may still read pinned host memory), at most `max`: a failed
+    /// device may never answer, so the wait runs in a thread that the exit abandons. true: the device is idle.
+    pub fn drain(&self, max: std::time::Duration) -> bool {
+        let f = || -> Result<unsafe extern "C" fn() -> Err> { Ok(sym!(self, b"hipDeviceSynchronize\0", unsafe extern "C" fn() -> Err)) };
+        let Ok(f) = f() else { return false };
+        finishes_within(max, move || unsafe { f() } == 0)
     }
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         let (mut free, mut total) = (0usize, 0usize);
@@ -326,5 +374,19 @@ impl Hip {
         let (a, b) = (self.event()?, self.event()?);
         self.record(&a)?; f()?; self.record(&b)?;
         self.elapsed(&a, &b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finishes_within;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn exit_wait_is_bounded() {
+        let t = Instant::now();
+        assert!(finishes_within(Duration::from_secs(5), || true));
+        assert!(!finishes_within(Duration::from_secs(5), || false));
+        assert!(!finishes_within(Duration::from_millis(50), || { std::thread::sleep(Duration::from_secs(30)); true }));
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 }

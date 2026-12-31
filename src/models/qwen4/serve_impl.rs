@@ -22,14 +22,22 @@ impl PromptKv for Q4<'_> {
     #[inline] fn slot_page_counts(&self, slot: usize) -> (usize, usize) { Q4::slot_page_counts(self, slot) }
     #[inline] fn slot_reclaimable_pages(&self, slot: usize) -> usize { Q4::slot_reclaimable_pages(self, slot) }
     #[inline] fn reset_all(&self, h: &Hip) -> Result<()> { Q4::reset(self, h) }
+    fn tier_line(&self, h: &Hip) -> Result<Option<String>> { self.cold_line(h) }
+    fn idle_work(&self, h: &Hip) -> Result<bool> { self.tier_idle(h) }
+    fn set_layout(&self, h: &Hip, slot: usize, prompt: &[i32]) -> Result<()> {
+        match &self.paged { Some(pg) => pg.set_rope(h, slot, prompt, &crate::models::qwen4::vision::store::grid_of), None => Ok(()) }
+    }
+    #[inline] fn tiered(&self) -> bool { self.cold.is_some() }
     #[inline] fn ensure_pages(&self, h: &Hip, slot: usize, up_to_tokens: usize) -> Result<()> { Q4::ensure_pages(self, h, slot, up_to_tokens) }
     #[inline] fn available_pages(&self) -> usize { Q4::available_pages(self) }
     #[inline] fn paged_stats(&self) -> Option<crate::core::kvpool::KvPoolStats> { Q4::paged_stats(self) }
     #[inline] fn slot_pages_snapshot(&self, slot: usize) -> Vec<u32> { Q4::slot_pages_snapshot(self, slot) }
     #[inline] fn has_prefix(&self, tokens: &[i32]) -> bool { Q4::has_prefix(self, tokens) }
     #[inline] fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>> { Q4::lookup_prefix(self, tokens) }
+    #[inline] fn active_prefix_pages(&self, tokens: &[i32]) -> usize { Q4::active_prefix_pages(self, tokens) }
     #[inline] fn register_full_pages(&self, slot: usize, tokens: &[i32]) { Q4::register_full_pages(self, slot, tokens) }
     #[inline] fn match_prefix(&self, h: &Hip, slot: usize, tokens: &[i32]) -> Result<usize> { Q4::match_prefix(self, h, slot, tokens) }
+    #[inline] fn page_regions(&self, pg: u32) -> Vec<(*mut c_void, usize)> { Q4::page_regions(self, pg) }
     #[inline] fn copy_page_buf(&self, h: &Hip, pg: u32, buf: *mut c_void, save: bool) -> Result<()> { Q4::copy_page_buf(self, h, pg, buf, save) }
     #[inline] fn kv_regions_with_tail(&self, full_pages: &[u32], tail_buf: Option<*mut c_void>) -> Vec<(*mut c_void, usize)> { Q4::kv_regions_with_tail(self, full_pages, tail_buf) }
 }

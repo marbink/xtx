@@ -4,6 +4,7 @@
 //! cache or by recompute, per-slot grammar fix-up, stop strings, telemetry for /slots and /stats. The drivers of the
 //! batched graphs are the model's (`BatchStep`, `BatchRound`); everything else is here and generic over the model.
 use crate::core::chat::ChatFormat;
+use crate::core::hip::Hip;
 use crate::core::engine::{BatchRound, BatchStep, SlotReq, SpecReq, SpecRound};
 use crate::core::serve::engine::{masked_argmax, rss_anon_mb, Engine, ServeModel, ServePrep, ServeSpec};
 use crate::core::serve::cache::HPAGE;
@@ -137,7 +138,10 @@ pub(crate) fn process_emitted<P: ServePrep>(slot: &mut ActiveSlot, new_toks: &[i
     None
 }
 
-pub(crate) fn check_stop_sig(dv: &mut Option<crate::core::spec::adapt::Adapt>) {
+/// longest wait for the GPU before the process exits
+pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(3);
+
+pub(crate) fn check_stop_sig(h: &Hip, dv: &mut Option<crate::core::spec::adapt::Adapt>) {
     if STOP.load(Ordering::SeqCst) {
         if let Some(dv) = dv.as_mut() {
             if dv.cfg.state.is_some() {
@@ -145,6 +149,7 @@ pub(crate) fn check_stop_sig(dv: &mut Option<crate::core::spec::adapt::Adapt>) {
             }
         }
         println!("xtx serve: stopping (signal)");
+        if !h.drain(EXIT_WAIT) { println!("xtx serve: the GPU did not become idle"); }
         std::process::exit(0);
     }
 }
@@ -273,6 +278,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                 dv.observe_gen(&slot.out, slot.resp.req.learn);
             }
             if self.log {
+                if let Ok(Some(l)) = self.m.tier_line(self.h) { println!("{l}"); }
                 println!("request(slot {s}): prompt {p} tokens (reused {}), generated {} tokens, finish {finish}, drafted {} accepted {}, grammar {}, {}; \
                           prompt {:.1} ms (save {:.1}, restore {:.1}; snapshots {:.1})",
                          slot.reused, slot.out.len(), slot.draft_n, slot.draft_acc,
@@ -306,6 +312,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                 .filter(|&(oi, _)| oi != s)
                 .filter_map(|(_, o)| o.as_ref().map(|os| os.resp.req.prompt.as_slice()))
                 .chain(self.pc.snaps.iter().filter(|sn| sn.valid).map(|sn| sn.toks.as_slice()))
+                .chain(self.pc.hs.token_lists())
                 .chain(self.pc.host.iter().map(|e| e.toks.as_slice())),
         );
         let hits0 = self.pc.cs.hits();
@@ -313,6 +320,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
         if crate::core::trace::on() { crate::core::trace::request(s); }
         let t_req = Instant::now();
         let reused = self.pc.prepare_slot(self.m, self.h, s, &prompt, l0)?;
+        self.m.set_layout(self.h, s, &prompt)?;
         self.pc.cs.requests += 1;
         self.pc.cs.prompt_tokens += p as u64;
         self.pc.cs.cache_tokens += reused as u64;
@@ -403,7 +411,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
             regions.extend(state_regions);
             let copy_res = (|| -> Result<()> {
                 for (dp, hp, n) in self.pc.pages_pieces(&pages, &regions)? {
-                    self.h.d2h_async(hp, dp, n)?;
+                    if self.m.tiered() { self.h.copy_auto_async(hp, dp, n)?; } else { self.h.d2h_async(hp, dp, n)?; }
                 }
                 self.h.stream_sync()
             })();
@@ -462,6 +470,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
             _ => return Ok(()),
         };
         let seq_len = seq.len();
+        self.m.set_layout(self.h, s, &slots[s].as_ref().unwrap().resp.req.prompt)?;
         match backing {
             SwapBacking::HostRam { pages, kv_bytes, state_bytes, mtp_valid } => {
                 let t0 = Instant::now();
@@ -479,7 +488,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                     }
                     regions.extend(sregs);
                     for (dp, hp, n) in self.pc.pages_pieces(&pages, &regions)? {
-                        self.h.h2d_async(dp, hp, n)?;
+                        if self.m.tiered() { self.h.copy_auto_async(dp, hp, n)?; } else { self.h.h2d_async(dp, hp, n)?; }
                     }
                     self.h.stream_sync()
                 })();
@@ -541,9 +550,10 @@ impl<'a, M: ServeModel> Engine<'a, M> {
         publish_telemetry(self, &slots, slot0_in_spec, swap_out_count, swap_in_count, recompute_count, &batch_hist);
 
         loop {
-            check_stop_sig(&mut self.dv);
+            check_stop_sig(self.h, &mut self.dv);
             let idle = slots.iter().all(|s| s.is_none()) && pending.is_empty();
-            if idle {
+            // a request that arrives during a step of idle work is taken right after it
+            if idle && !self.m.idle_work(self.h)? {
                 match jrx.recv_timeout(Duration::from_millis(250)) {
                     Ok(j) => pending.push_back(j),
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -650,7 +660,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                         let msg = format!("request ({p} tokens) exceeds the available context size ({} tokens), try increasing it", self.m.ctx());
                         let v = json!({"error": {"code": 400, "message": msg, "type": "exceed_context_size_error", "n_prompt_tokens": p, "n_ctx": self.m.ctx()}});
                         Some((400, v.to_string()))
-                    } else if let Some(&bad_id) = pending[i].prepared.as_ref().unwrap().resp.req.prompt.iter().find(|&&t| t < 0 || t as usize >= self.tk.n_vocab()) {
+                    } else if let Some(bad_id) = pending[i].prepared.as_ref().map(|j| &j.resp.req).and_then(|r| crate::core::serve::media::bad_id(&r.prompt, &r.held, self.tk.n_vocab())) {
                         Some((400, err_of(400, &format!("invalid token id {bad_id} in prompt"))))
                     } else if (p + 1).div_ceil(crate::core::kvpool::PAGE_TOKENS) > self.m.total_pages() {
                         Some((503, err_of(503, "insufficient KV pool capacity")))
@@ -1466,6 +1476,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
                 self.sh.state.store(FATAL, Ordering::SeqCst);
                 println!("xtx serve: GPU unusable after the error, exiting (restart the container)");
                 std::thread::sleep(Duration::from_millis(500));
+                self.h.drain(EXIT_WAIT);
                 std::process::exit(3);
             }
 

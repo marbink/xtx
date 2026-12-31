@@ -252,7 +252,7 @@ impl<'g> Q4<'g> {
                     .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj)
                     .ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64).ptr(pool)
                     .buf(&vb.qidx).i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32)
-                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
+                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)).ptr(slot_ptr).i32(pg.bt_stride() as i32))?;
             } else {
                 let _o = prof::op(|| Op::new("attn_prep").tok(nb));
                 self.launches.set(self.launches.get() + 1);
@@ -261,12 +261,12 @@ impl<'g> Q4<'g> {
                     .ptr(pos_ptr).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                    .buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
+                    .ptr(pg.bt_slot_ptr(0)).ptr(slot_ptr).i32(pg.bt_stride() as i32))?;
                 let _o = prof::op(|| Op::new("idx_prep").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_prep_ms, (u, 1, 1), 512, &mut Args::new()
                     .buf(&vb.iproj).ptr(p(base, ly.ikn)).ptr(p(base, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64)
                     .ptr(pool).ptr(pos_ptr).ptr(slot_ptr).buf(&vb.qidx).i64(fb(self.eps))
-                    .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))?;
             }
             let topk = self.hp.idx_top_k / self.hp.kpool;
             let score_gx = (spec::vscore_g() / u).max(96);
@@ -274,14 +274,15 @@ impl<'g> Q4<'g> {
                 let _o = prof::op(|| Op::new("idx_score").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_score_ms, (score_gx, u, 1), 256, &mut Args::new()
                     .ptr(pool).buf(&vb.qidx).ptr(pos_ptr).ptr(slot_ptr)
-                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .buf(&va.scores).i32(va.lds as i32).i32(topk as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))?;
             }
             {
                 let _o = prof::op(|| Op::new("idx_select").lt("qsa").tok(nb));
                 self.run(h, &pg.k.q4_idx_select3_ms, (u, 1, 1), 1024, &mut Args::new()
                     .buf(&va.scores).i32(va.lds as i32).ptr(pos_ptr).ptr(slot_ptr)
-                    .i32(topk as i32).buf(&va.sel).i32(QSA_SEL_ROW as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))?;
+                    .i32(topk as i32).buf(&va.sel).i32(QSA_SEL_ROW as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))?;
             }
+            self.promote(h, va.sel.ptr, nb, ly.kv_idx, kcl, vcl, false)?;
             let nsp = qsa_nsp();
             let selp = p(va.sel.ptr, 4);
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
@@ -303,14 +304,14 @@ impl<'g> Q4<'g> {
                 .ptr(pos_ptr).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                 .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                 .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                .buf(&pg.bt_dev).ptr(slot_ptr).i32(pg.max_pages as i32))?;
+                .ptr(pg.bt_slot_ptr(0)).ptr(slot_ptr).i32(pg.bt_stride() as i32))?;
             let pf = att_pf(base, &ly.wo, self.nsplit);
             let per_key = (self.hp.n_head_kv * (self.kv.hsk(1) + self.kv.hsv(1))) as u64;
             let _o = prof::op(|| Op::new("attn").kv(per_key, nb, crate::core::shared::ATT_FPK, pos_ptr));
             self.run(h, &pg.k.fdx_ms[self.kv.tag()], (u + pf.2, 2, self.nsplit as u32), 128, &mut Args::new()
                 .buf(&vb.q16).ptr(kcl).ptr(vcl).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
-                .i32(self.kv_ctx as i32).i32(nb as i32).ptr(pos_ptr).ptr(slot_ptr).i32(pg.max_pages as i32)
-                .i32(self.nsplit as i32).buf(&va.po).buf(&va.pml).ptr(pf.0).i64(pf.1).buf(&pg.bt_dev))?;
+                .i32(self.kv_ctx as i32).i32(nb as i32).ptr(pos_ptr).ptr(slot_ptr).i32(pg.bt_stride() as i32)
+                .i32(self.nsplit as i32).buf(&va.po).buf(&va.pml).ptr(pf.0).i64(pf.1).ptr(pg.bt_slot_ptr(0)))?;
             let _o = prof::op(|| Op::new("attn_merge").tok(nb));
             self.run(h, &self.pk.merge_bs, (16, u, 1), 256, &mut Args::new()
                 .buf(&va.po).buf(&va.pml).i32(self.nsplit as i32).ptr(pos_ptr).i32(1)
@@ -559,7 +560,7 @@ impl<'g> Q4<'g> {
                     .ptr(meta.pos_of_ptr()).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                    .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32));
+                    .ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32));
             }
             let idx = Mat { nrows: spec::IDX_KR, ..ly.idx };
             {
@@ -577,7 +578,7 @@ impl<'g> Q4<'g> {
                     .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj)
                     .ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64).ptr(pool)
                     .buf(&vb.qidx).i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32)
-                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32));
+                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32));
             }
             self.launches.set(self.launches.get() + 1);
             self.run(h, &pg.k.attn_prep_ms, (18, u, 1), 256, &mut Args::new()
@@ -585,11 +586,11 @@ impl<'g> Q4<'g> {
                 .ptr(meta.pos_of_ptr()).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                 .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                 .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32))?;
+                .ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32))?;
             self.run(h, &pg.k.q4_idx_prep_ms, (u, 1, 1), 512, &mut Args::new()
                 .buf(&vb.iproj).ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64)
                 .ptr(pool).ptr(meta.pos_of_ptr()).ptr(meta.slot_of_ptr()).buf(&vb.qidx).i64(fb(self.eps))
-                .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).buf(&pg.bt_dev).i32(pg.max_pages as i32))
+                .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).ptr(pg.bt_slot_ptr(0)).i32(pg.bt_stride() as i32))
         } else {
             self.gemvb(h, mb, &ly.qkv, vb.mq.ptr, vb.md.ptr, vb.proj.ptr, nb, D)?;
             self.launches.set(self.launches.get() + 1);
@@ -604,14 +605,14 @@ impl<'g> Q4<'g> {
                     .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).buf(&vb.iproj)
                     .ptr(p(mb, ly.ikn)).ptr(p(mb, ly.iqn)).ptr(raw_base).i64(self.idxr_slot_elems() as i64).ptr(pool)
                     .buf(&vb.qidx).i32(self.kv_ctx as i32).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32)
-                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32))
+                    .i32(self.kv.krot as i32).i32(self.kv.vrot as i32).ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32))
             } else {
                 self.run(h, &pg.k.attn_prep_ms, (18, u, 1), 256, &mut Args::new()
                     .buf(&vb.proj).i32(ly.qkv.nrows as i32).ptr(p(mb, ly.qn)).ptr(p(mb, ly.kn)).ptr(kcl).ptr(vcl)
                     .ptr(meta.pos_of_ptr()).i32(self.kv_ctx as i32).buf(&vb.q16).i64(fb(qscale)).i64(fb(self.eps))
                     .i64(fb(theta_scale)).i32(self.hp.n_rot as i32).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
                     .i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(self.kv.krot as i32).i32(self.kv.vrot as i32)
-                    .buf(&pg.bt_dev).ptr(meta.slot_of_ptr()).i32(pg.max_pages as i32))
+                    .ptr(pg.bt_slot_ptr(0)).ptr(meta.slot_of_ptr()).i32(pg.bt_stride() as i32))
             }
         }
     }
@@ -637,10 +638,10 @@ impl BatchDecoder {
             Ok(g)
         };
         if m.ple_on() {
-            if !self.ga.contains_key(&nb) { self.ga.insert(nb, cap(1)?); }
-            if !self.gb.contains_key(&(nb, sampled, ingest_mtp)) { self.gb.insert((nb, sampled, ingest_mtp), cap(2)?); }
-        } else if !self.gb.contains_key(&(nb, sampled, ingest_mtp)) {
-            self.gb.insert((nb, sampled, ingest_mtp), cap(0)?);
+            if !self.ga.contains_key(&m.gk(nb)) { self.ga.insert(m.gk(nb), cap(1)?); }
+            if !self.gb.contains_key(&(m.gk(nb), sampled, ingest_mtp)) { self.gb.insert((m.gk(nb), sampled, ingest_mtp), cap(2)?); }
+        } else if !self.gb.contains_key(&(m.gk(nb), sampled, ingest_mtp)) {
+            self.gb.insert((m.gk(nb), sampled, ingest_mtp), cap(0)?);
         }
         Ok(())
     }
@@ -681,12 +682,12 @@ impl BatchSpec {
     fn ensure(&mut self, m: &Q4, h: &Hip, ns: usize, nd: usize, sampled: bool, dh: Option<&spec::DHead>) -> Result<()> {
         if !self.graphs { return Ok(()); }
         let nb = ns * (1 + nd);
-        if !self.gd.contains_key(&(ns, nd)) {
+        if !self.gd.contains_key(&(m.gk(ns), nd)) {
             h.begin_capture()?;
             let r = Self::draft_part(m, h, &self.meta, ns, nd, dh);
             let g = h.end_capture()?;
             if let Err(e) = r { let _ = h.graph_destroy(g); return Err(e); }
-            self.gd.insert((ns, nd), g);
+            self.gd.insert((m.gk(ns), nd), g);
         }
         let cap_v = |part: u32| -> Result<Graph> {
             h.begin_capture()?;
@@ -696,10 +697,10 @@ impl BatchSpec {
             Ok(g)
         };
         if m.ple_on() {
-            if !self.gva.contains_key(&(ns, nd)) { self.gva.insert((ns, nd), cap_v(1)?); }
-            if !self.gvb.contains_key(&(ns, nd, sampled)) { self.gvb.insert((ns, nd, sampled), cap_v(2)?); }
-        } else if !self.gvb.contains_key(&(ns, nd, sampled)) {
-            self.gvb.insert((ns, nd, sampled), cap_v(0)?);
+            if !self.gva.contains_key(&(m.gk(ns), nd)) { self.gva.insert((m.gk(ns), nd), cap_v(1)?); }
+            if !self.gvb.contains_key(&(m.gk(ns), nd, sampled)) { self.gvb.insert((m.gk(ns), nd, sampled), cap_v(2)?); }
+        } else if !self.gvb.contains_key(&(m.gk(ns), nd, sampled)) {
+            self.gvb.insert((m.gk(ns), nd, sampled), cap_v(0)?);
         }
         Ok(())
     }
@@ -892,11 +893,11 @@ impl<'g> BatchStep<Q4<'g>> for BatchDecoder {
         for nb in 1..=m.max_slots {
             for &sampled in &[false, true] {
                 for &ingest_mtp in ingests {
-                    let had_a = self.ga.contains_key(&nb);
-                    let had_b = self.gb.contains_key(&(nb, sampled, ingest_mtp));
+                    let had_a = self.ga.contains_key(&m.gk(nb));
+                    let had_b = self.gb.contains_key(&(m.gk(nb), sampled, ingest_mtp));
                     self.ensure(m, h, nb, sampled, ingest_mtp)?;
-                    if m.ple_on() && !had_a && self.ga.contains_key(&nb) { n += 1; }
-                    if !had_b && self.gb.contains_key(&(nb, sampled, ingest_mtp)) { n += 1; }
+                    if m.ple_on() && !had_a && self.ga.contains_key(&m.gk(nb)) { n += 1; }
+                    if !had_b && self.gb.contains_key(&(m.gk(nb), sampled, ingest_mtp)) { n += 1; }
                 }
             }
         }
@@ -917,19 +918,19 @@ impl<'g> BatchStep<Q4<'g>> for BatchDecoder {
         self.ensure(m, h, nb, sampled, ingest)?;
         self.meta.upload_async(h, &bm)?;
         if !m.ple_on() {
-            match self.gb.get(&(nb, sampled, ingest)) {
+            match self.gb.get(&(m.gk(nb), sampled, ingest)) {
                 Some(g) => h.graph_launch(g)?,
                 None => m.batch_verify_part(h, &self.meta, nb, nb, 0, sampled, false, ingest)?,
             }
         } else {
-            match self.ga.get(&nb) {
+            match self.ga.get(&m.gk(nb)) {
                 Some(g) => h.graph_launch(g)?,
                 None => m.batch_verify_part(h, &self.meta, nb, nb, 1, false, false, false)?,
             }
             let seqs: Vec<&[i32]> = reqs.iter().map(|r| r.seq).collect();
             let dst = unsafe { std::slice::from_raw_parts_mut(m.vb().hrows.ptr as *mut u8, nb * 16 * PLE_ROW) };
             m.ple.as_ref().unwrap().gather_batch(&m.hp, &seqs, dst)?;
-            match self.gb.get(&(nb, sampled, ingest)) {
+            match self.gb.get(&(m.gk(nb), sampled, ingest)) {
                 Some(g) => h.graph_launch(g)?,
                 None => m.batch_verify_part(h, &self.meta, nb, nb, 2, sampled, false, ingest)?,
             }
@@ -984,13 +985,13 @@ impl<'g> BatchRound<Q4<'g>> for BatchSpec {
             for nd in 1..=2 {
                 if ns * (1 + nd) > BMAX { continue; }
                 for &sampled in &[false, true] {
-                    let had_d = self.gd.contains_key(&(ns, nd));
-                    let had_a = self.gva.contains_key(&(ns, nd));
-                    let had_b = self.gvb.contains_key(&(ns, nd, sampled));
+                    let had_d = self.gd.contains_key(&(m.gk(ns), nd));
+                    let had_a = self.gva.contains_key(&(m.gk(ns), nd));
+                    let had_b = self.gvb.contains_key(&(m.gk(ns), nd, sampled));
                     self.ensure(m, h, ns, nd, sampled, dh)?;
-                    if !had_d && self.gd.contains_key(&(ns, nd)) { n += 1; }
-                    if m.ple_on() && !had_a && self.gva.contains_key(&(ns, nd)) { n += 1; }
-                    if !had_b && self.gvb.contains_key(&(ns, nd, sampled)) { n += 1; }
+                    if !had_d && self.gd.contains_key(&(m.gk(ns), nd)) { n += 1; }
+                    if m.ple_on() && !had_a && self.gva.contains_key(&(m.gk(ns), nd)) { n += 1; }
+                    if !had_b && self.gvb.contains_key(&(m.gk(ns), nd, sampled)) { n += 1; }
                 }
             }
         }
@@ -1006,13 +1007,13 @@ impl<'g> BatchRound<Q4<'g>> for BatchSpec {
         let sampled = reqs.iter().any(|r| r.sampled);
         self.ensure(m, h, ns, nd, sampled, dh)?;
         self.meta.upload_async(h, &bm)?;
-        match self.gd.get(&(ns, nd)) {
+        match self.gd.get(&(m.gk(ns), nd)) {
             Some(g) => h.graph_launch(g)?,
             None => Self::draft_part(m, h, &self.meta, ns, nd, dh)?,
         }
         let vt = if m.ple_on() {
             h.record(&self.ev)?;
-            match self.gva.get(&(ns, nd)) {
+            match self.gva.get(&(m.gk(ns), nd)) {
                 Some(g) => h.graph_launch(g)?,
                 None => m.batch_verify_part(h, &self.meta, ns, nb, 1, false, true, false)?,
             }
@@ -1034,14 +1035,14 @@ impl<'g> BatchRound<Q4<'g>> for BatchSpec {
                 sb[tail.len()..tail.len() + per_slot].copy_from_slice(&vt[off..off + per_slot]);
                 ple.gather_many(&m.hp, &sb[..tail.len() + per_slot], tail.len(), per_slot, &mut dst[off * per..(off + per_slot) * per])?;
             }
-            match self.gvb.get(&(ns, nd, sampled)) {
+            match self.gvb.get(&(m.gk(ns), nd, sampled)) {
                 Some(g) => h.graph_launch(g)?,
                 None => m.batch_verify_part(h, &self.meta, ns, nb, 2, sampled, true, false)?,
             }
             h.stream_sync()?;
             vt
         } else {
-            match self.gvb.get(&(ns, nd, sampled)) {
+            match self.gvb.get(&(m.gk(ns), nd, sampled)) {
                 Some(g) => h.graph_launch(g)?,
                 None => m.batch_verify_part(h, &self.meta, ns, nb, 0, sampled, true, false)?,
             }

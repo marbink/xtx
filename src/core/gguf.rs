@@ -236,6 +236,19 @@ impl Gguf {
         let s = ds + t.offset as usize;
         &m[s..s + t.n_bytes() as usize]
     }
+    /// Open files for `read_tensor`, one per split (index = TensorInfo::file).
+    pub fn open_files(&self, first: &str) -> Result<Vec<File>> {
+        std::iter::once(first).chain(self.extra.iter().map(|e| e.0.as_str())).map(|p| File::open(p).with_context(|| format!("open {p}"))).collect()
+    }
+    /// The same bytes as `bytes(t)[from..from + buf.len()]`, read from the file instead of through the mapping: on ZFS every
+    /// mapped page stays in the page cache on top of the ARC, so a load through the mapping fills the host memory with the
+    /// whole weight file and makes the kernel reclaim memory while other processes use the GPU.
+    pub fn read_tensor(&self, files: &[File], t: &TensorInfo, from: usize, buf: &mut [u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        if from.checked_add(buf.len()).is_none_or(|e| e > t.n_bytes() as usize) { bail!("read past the end of tensor {}", t.name); }
+        let ds = if t.file == 0 { self.data_start } else { self.extra[t.file - 1].2 };
+        files[t.file].read_exact_at(buf, (ds + t.offset as usize + from) as u64).with_context(|| format!("read tensor {}", t.name))
+    }
     /// Give the page-cache copy of the weights back to the OS after the upload to the device: every file except the one
     /// with the PLE table (its rows are read at run time). The mappings stay valid: a later access reads the file again.
     /// `first`: the path of file 0. Returns the number of released files.
@@ -267,4 +280,31 @@ impl Gguf {
     }
     pub fn get_u(&self, k: &str) -> Option<u64> { match self.kv.get(k) { Some(Val::U(x)) => Some(*x), Some(Val::I(x)) => Some(*x as u64), _ => None } }
     pub fn get_s(&self, k: &str) -> Option<&str> { match self.kv.get(k) { Some(Val::S(s)) => Some(s), _ => None } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn weights_read_equals_the_mapping() {
+        let mk = |tag: &str, n: usize| {
+            let p = std::env::temp_dir().join(format!("xtx-read-tensor-{}-{tag}", std::process::id()));
+            std::fs::write(&p, (0..n).map(|i| (i * 31 % 251) as u8 ^ tag.len() as u8).collect::<Vec<u8>>()).unwrap();
+            let m = unsafe { Mmap::map(&File::open(&p).unwrap()).unwrap() };
+            (p.to_str().unwrap().to_string(), m)
+        };
+        let ((p0, m0), (p1, m1)) = (mk("a", 9000), mk("bb", 7000));
+        let t = |offset, file| TensorInfo { name: "t".into(), dims: vec![1000], qtype: QType::from_id(0).unwrap(), offset, file };
+        let g = Gguf { mmap: m0, kv: HashMap::new(), tensors: vec![t(64, 0), t(32, 1)], index: HashMap::new(), data_start: 96, extra: vec![(p1.clone(), m1, 128)], missing: vec![] };
+        let f = g.open_files(&p0).unwrap();
+        for t in &g.tensors {
+            for (o, n) in [(0, 4000), (1, 17), (3999, 1), (1234, 2000)] {
+                let mut b = vec![0u8; n];
+                g.read_tensor(&f, t, o, &mut b).unwrap();
+                assert_eq!(b, g.bytes(t)[o..o + n]);
+            }
+            assert!(g.read_tensor(&f, t, 3999, &mut [0u8; 2]).is_err());
+        }
+        for p in [p0, p1] { std::fs::remove_file(p).unwrap(); }
+    }
 }

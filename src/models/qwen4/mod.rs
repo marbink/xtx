@@ -14,6 +14,7 @@ pub mod opts;
 pub mod ple;
 pub mod serve;
 pub mod serve_impl;
+pub mod vision;
 
 use crate::core::engine::ModelEntry;
 /// The registry entry of Qwen4 (src/models/mod.rs). The command names and flags are those of the tools and of the
@@ -34,6 +35,7 @@ pub static ENTRY: ModelEntry = ModelEntry {
         ("generate", |a| cmd::generate(a, &a[2])),
         ("chat4", chat::cmd),
         ("ngram-probe", ngram::cmd),
+        ("vit-test", vision::vit::test_cmd),
         ("parse-stream", chat::parse_stream_cmd),
     ],
     serve: serve::serve_entry,

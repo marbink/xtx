@@ -89,6 +89,7 @@ impl PromptKv for DenseModel {
     fn slot_pages_snapshot(&self, _slot: usize) -> Vec<u32> { vec![] }
     fn has_prefix(&self, _tokens: &[i32]) -> bool { false }
     fn lookup_prefix(&self, _tokens: &[i32]) -> Option<Vec<u32>> { None }
+    fn active_prefix_pages(&self, _tokens: &[i32]) -> usize { 0 }
     fn register_full_pages(&self, _slot: usize, _tokens: &[i32]) {}
     fn match_prefix(&self, _h: &Hip, _slot: usize, _tokens: &[i32]) -> Result<usize> { Ok(0) }
     fn copy_page_buf(&self, _h: &Hip, _pg: u32, _buf: *mut c_void, _save: bool) -> Result<()> { bail!("dense model: no KV pages") }

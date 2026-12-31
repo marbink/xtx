@@ -467,6 +467,7 @@ impl<'g> Q4<'g> {
             }
         }
         }
+        self.promote(h, va.sel.ptr, nb, ly.kv_idx, kcl, vcl, false)?;
         let selatt = selatt_on();
         if !selatt {
             let _o = prof::op(|| Op::new("kv_gather").lt("qsa").tok(nb));
@@ -1129,7 +1130,7 @@ impl Spec {
 
     fn launch(&mut self, m: &Q4, h: &Hip, nd: usize, short: bool, part: u32) -> Result<()> {
         if !self.graphs { return Self::part(m, h, nd, part, self.dh.as_ref(), self.tf); }
-        let key = (nd, short, part, m.smp_on.get());
+        let key = (m.gk(nd), short, part, m.smp_on.get());
         if !self.g.contains_key(&key) {
             h.begin_capture()?;
             let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
@@ -1142,7 +1143,7 @@ impl Spec {
     fn launch_draft_step(&mut self, m: &Q4, h: &Hip, i: usize, short: bool) -> Result<()> {
         let part = 10 + i as u32;
         if !self.graphs { return Self::part(m, h, 0, part, self.dh.as_ref(), self.tf); }
-        let key = (0, short, part, false);
+        let key = (m.gk(0), short, part, false);
         if !self.g.contains_key(&key) {
             h.begin_capture()?;
             let r = Self::part(m, h, 0, part, self.dh.as_ref(), self.tf);
@@ -1499,7 +1500,7 @@ impl<'g> SpecRound<Q4<'g>> for Spec {
                 m.qsa_short.set(short);
                 for &nd in &nds {
                     for &part in parts {
-                        let key = (nd, short, part, smp);
+                        let key = (m.gk(nd), short, part, smp);
                         if !self.g.contains_key(&key) {
                             h.begin_capture()?;
                             let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);
@@ -1513,7 +1514,7 @@ impl<'g> SpecRound<Q4<'g>> for Spec {
                 if m.ple_on() && ple_pipe_on() && !smp {
                     let max_nd = nds.iter().copied().max().unwrap_or(0);
                     for i in 0..max_nd {
-                        let key = (0, short, 10 + i as u32, false);
+                        let key = (m.gk(0), short, 10 + i as u32, false);
                         if !self.g.contains_key(&key) {
                             h.begin_capture()?;
                             let r = Self::part(m, h, 0, 10 + i as u32, self.dh.as_ref(), self.tf);
@@ -1527,7 +1528,7 @@ impl<'g> SpecRound<Q4<'g>> for Spec {
                 if ng_d > 0 {
                     for nd in 1..=ng_d {
                         for &part in vparts {
-                            let key = (nd, short, part, smp);
+                            let key = (m.gk(nd), short, part, smp);
                             if !self.g.contains_key(&key) {
                                 h.begin_capture()?;
                                 let r = Self::part(m, h, nd, part, self.dh.as_ref(), self.tf);

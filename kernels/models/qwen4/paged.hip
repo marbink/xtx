@@ -25,6 +25,14 @@ static __device__ __forceinline__ int pg_pool(const int * __restrict__ bt, int p
     return (bt[p >> 4] << 4) | (p & 15);
 }
 
+// rotary position of pair i of the token at `pos`: the words below the page table (kvpool.rs, `rope_word`): t | dy << 18 | dx << 25.
+// Text has dy = dx = 0 and t = its text position; the pairs take t, y, x in turn (interleaved M-RoPE, sections 11 / 11 / 10).
+static __device__ __forceinline__ int pg_rope(const int * __restrict__ bt, int pos, int i) {
+    const unsigned w = (unsigned) bt[-1 - pos];
+    const int a = i % 3;
+    return (int)(w & 0x3ffffu) + (a == 1 ? (int)((w >> 18) & 127u) : a == 2 ? (int)(w >> 25) : 0);
+}
+
 static __device__ __forceinline__ long long k_off(int j, int d) {
     return ((long long)(j >> 2) << 10) + ((d >> 4) << 6) + ((j & 3) << 4) + (d & 15);
 }
@@ -73,14 +81,14 @@ static __device__ __forceinline__ float group128_sum(float v, float * red) {
     __syncthreads();
     return red[0] + red[1] + red[2] + red[3];
 }
-static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int pos, float theta_scale, int n_rot) {
+static __device__ __forceinline__ float idx_rope(float y, float * sx, int d, int pos, float theta_scale, int n_rot, const int * __restrict__ bt) {
     sx[d] = y;
     __syncthreads();
     float r = y;
     const int half = n_rot / 2;
     if (d < n_rot) {
         const int i = d % half;
-        float theta = (float) pos;
+        float theta = (float) pg_rope(bt, pos, i);
         for (int j = 0; j < i; ++j) theta *= theta_scale;
         const float c = cosf(theta), s = sinf(theta);
         r = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
@@ -221,7 +229,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b_paged(
     const int half = n_rot / 2;
     if (t < n_rot) {
         const int i = t % half;
-        float theta = (float) pos;
+        float theta = (float) pg_rope(bt, pos, i);
         for (int j = 0; j < i; ++j) theta *= theta_scale;
         const float c = cosf(theta), s = sinf(theta);
         r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;
@@ -263,8 +271,23 @@ extern "C" __global__ void __launch_bounds__(128) q4b_idx_pool_paged(
     m *= 0.25f;
     const float ps = group128_sum(m * m, red);
     const float py = m / sqrtf(ps / IDX_D + eps) * kn[d];
-    const float pr = idx_rope(py, sx, d, pos - 3, theta_scale, n_rot);
+    const float pr = idx_rope(py, sx, d, pos - 3, theta_scale, n_rot, bt);
     pool[(long long) pg_pool(bt, pos >> 2) * IDX_D + d] = (_Float16) pr;
+}
+
+// q4b_idx_raw with the rotary positions of the page table (indexer queries of the batched prefill)
+extern "C" __global__ void __launch_bounds__(512) q4b_idx_raw_paged(const float * __restrict__ proj, int ld, const float * __restrict__ qn,
+        _Float16 * __restrict__ raw, const int * __restrict__ posp, float * __restrict__ qout, float eps, float theta_scale, int n_rot, const int * __restrict__ bt) {
+    __shared__ float red[IDX_H][4];
+    __shared__ float sx[IDX_H][IDX_D];
+    const int t = blockIdx.x, tid = threadIdx.x, h = tid >> 7, d = tid & 127;
+    const int pos0 = posp[0], pos = pos0 + t, tail0 = (pos0 + (int) gridDim.x) & ~3;
+    const float * pr = proj + (long long) t * ld;
+    if (h == 0 && pos >= tail0) raw[(long long)(pos & IDXR_MASK) * IDX_D + d] = (_Float16) pr[d];
+    const float x = pr[IDX_D + tid];
+    const float ss = group128_sum(x * x, red[h]);
+    const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
+    qout[(long long) t * 512 + tid] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot, bt);
 }
 
 template <bool V>
@@ -281,7 +304,7 @@ static __device__ __forceinline__ void idx_prep_paged_impl(
     const float x = proj[IDX_D + t];
     const float ss = group128_sum(x * x, red[h]);
     const float y = x / sqrtf(ss / IDX_D + eps) * qn[d];
-    qout[t] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot);
+    qout[t] = idx_rope(y, sx[h], d, pos, theta_scale, n_rot, bt);
     if ((pos & 3) != 3) return;
     __syncthreads();
     auto cell = [&](int i) -> float {
@@ -297,7 +320,7 @@ static __device__ __forceinline__ void idx_prep_paged_impl(
     const float ps = group128_sum(m * m, red[h]);
     const float py = m / sqrtf(ps / IDX_D + eps) * kn[d];
     __syncthreads();
-    const float pr = idx_rope(py, sx[h], d, pos - 3, theta_scale, n_rot);
+    const float pr = idx_rope(py, sx[h], d, pos - 3, theta_scale, n_rot, bt);
     if (h == 0) pool[(long long) pg_pool(bt, pos >> 2) * IDX_D + d] = (_Float16) pr;
 }
 
@@ -344,7 +367,7 @@ static __device__ __forceinline__ void attn_idx_prep_paged_impl(
         const int half = n_rot / 2;
         if (t < n_rot) {
             const int i = t % half;
-            float theta = (float) pos;
+            float theta = (float) pg_rope(bt, pos, i);
             for (int j = 0; j < i; ++j) theta *= theta_scale;
             const float c = cosf(theta), s = sinf(theta);
             r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;
@@ -543,6 +566,90 @@ extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_b##B##_paged( \
 
 SCORE_B_PAGED(1) SCORE_B_PAGED(2) SCORE_B_PAGED(3) SCORE_B_PAGED(4)
 SCORE_B_PAGED(5) SCORE_B_PAGED(6) SCORE_B_PAGED(7) SCORE_B_PAGED(8)
+
+// ---------------------------------------------------------------- q4v_idx_score_p<B>_paged (XTX_Q4_SCOREP, default on)
+// The scores of q4v_idx_score_b<B>_paged with about a third less arithmetic. A wave-wide butterfly sum leaves the same partial sum in
+// lanes i and i ^ O after step O, so half of every register is redundant. pk_sum packs two values into one register before each step
+// (lanes with bit O clear continue value a, the others value b) and does one exchange + add for both: 4 B sums end in one register, one
+// value per lane group. Every addition has the operands of warp_sum (IEEE addition commutes), so the scores are bit-identical.
+// Value n = 4 t + hh ends in the lanes with bit (4 - s) = (n >> s) & 1. The keys of the next two pools are loaded before the
+// current two are scored (the wave no longer waits for the page table and the pool memory in every step).
+template <int O> static __device__ __forceinline__ float pk_step(float a, float b) {
+    const bool hi = (threadIdx.x & O) != 0;
+    const float own = hi ? b : a, snd = hi ? a : b;
+    return own + xshf<O>(snd);
+}
+template <int N, int O> static __device__ __forceinline__ float pk_sum(const float (&v)[N]) {
+    constexpr int M = (N + 1) / 2;
+    float r[M];
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) r[i] = pk_step<O>(v[2 * i], v[2 * i + 1]);
+    if constexpr (N & 1) r[M - 1] = v[N - 1] + xshf<O>(v[N - 1]);
+    if constexpr (O == 1) return r[0];
+    else return pk_sum<M, O / 2>(r);
+}
+// The contraction the compiler chose for the four-term dot product of q4v_idx_score_b<B>_paged / q4_idx_score_ms: the product that
+// is rounded on its own is x k0 for even heads and y k1 for odd ones. Written out, so the scores keep their bits.
+static __device__ __forceinline__ float idx_dot4(const int odd, const float4 q, float k0, float k1, float k2, float k3) {
+#pragma clang fp contract(off)
+    const float a = odd ? __builtin_fmaf(q.x, k0, q.y * k1) : __builtin_fmaf(q.y, k1, q.x * k0);
+    return __builtin_fmaf(q.w, k3, __builtin_fmaf(q.z, k2, a));
+}
+template <int B>
+static __device__ __forceinline__ void idx_score_p_paged_impl(
+        const _Float16 * __restrict__ pool, const float * __restrict__ q, const int pos0,
+        float * __restrict__ scores, const int lds, const int * __restrict__ bt) {
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const int nvis_max = (pos0 + B) >> 2;
+    const float w = 1.f / sqrtf((float) IDX_D);
+    float4 qv[B][IDX_H];
+#pragma unroll
+    for (int t = 0; t < B; ++t)
+#pragma unroll
+        for (int hh = 0; hh < IDX_H; ++hh) qv[t][hh] = *(const float4 *)(q + (long long) t * 512 + hh * IDX_D + lane * 4);
+    const int stride = gridDim.x * 8;
+    // lanes 0..7 write: lane l holds token (l >> 2 & 1) | (l & 2) | (l & 1) << 2
+    const int tl = ((lane >> 2) & 1) | (lane & 2) | ((lane & 1) << 2);
+    const bool wr = lane < 8 && tl < B;
+    const int vis = (pos0 + tl + 1) >> 2;
+    auto key = [&](int j) -> uint2 {   // j past the end: pool 0 is read and the result not used
+        return *(const uint2 *)(pool + (long long) pg_pool(bt, j < nvis_max ? j : 0) * IDX_D + lane * 4);
+    };
+    int j = blockIdx.x * 8 + wv;
+    if (j >= nvis_max) return;
+    uint2 ka = key(j), kb = key(j + stride);
+    while (j < nvis_max) {
+        const int jn = j + 2 * stride;
+        const uint2 na = key(jn), nb = key(jn + stride);
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const uint2 kw = u ? kb : ka;
+            const int jj = j + u * stride;
+            const _Float16 * kh = (const _Float16 *) &kw;
+            const float k0 = (float) kh[0], k1 = (float) kh[1], k2 = (float) kh[2], k3 = (float) kh[3];
+            float v[4 * B];
+#pragma unroll
+            for (int t = 0; t < B; ++t)
+#pragma unroll
+                for (int hh = 0; hh < IDX_H; ++hh)
+                    v[4 * t + hh] = idx_dot4(hh & 1, qv[t][hh], k0, k1, k2, k3);
+            const float m0 = fmaxf(pk_sum<4 * B, 16>(v), 0.f);
+            const float m1 = xshf<16>(m0), m2 = xshf<8>(m0), m3 = xshf<8>(m1);
+            float sc = 0.f;
+            sc += m0 * w; sc += m1 * w; sc += m2 * w; sc += m3 * w;
+            if (wr && jj < vis) scores[(long long) tl * lds + jj] = sc;
+        }
+        ka = na; kb = nb; j = jn;
+    }
+}
+#define SCORE_P_PAGED(B) \
+extern "C" __global__ void __launch_bounds__(256) q4v_idx_score_p##B##_paged( \
+        const _Float16 * __restrict__ pool, const float * __restrict__ q, const int * __restrict__ posp, \
+        float * __restrict__ scores, int lds, int ntok, const int * __restrict__ bt) { \
+    (void) ntok; idx_score_p_paged_impl<B>(pool, q, posp[0], scores, lds, bt); }
+
+SCORE_P_PAGED(1) SCORE_P_PAGED(2) SCORE_P_PAGED(3) SCORE_P_PAGED(4)
+SCORE_P_PAGED(5) SCORE_P_PAGED(6) SCORE_P_PAGED(7) SCORE_P_PAGED(8)
 
 static __device__ __forceinline__ int blk_excl_scan(int v, int * wt, int * total) {
     const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
@@ -1867,7 +1974,7 @@ static __device__ __forceinline__ void attn_prep_head_paged(
     const int half = n_rot / 2;
     if (t < n_rot) {
         const int i = t % half;
-        float theta = (float) pos;
+        float theta = (float) pg_rope(bt, pos, i);
         for (int j = 0; j < i; ++j) theta *= theta_scale;
         const float c = cosf(theta), s = sinf(theta);
         r = t < half ? sx[t] * c - sx[t + half] * s : sx[t - half] * s + sx[t] * c;
@@ -1966,6 +2073,18 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_score_ms(
         }
         if (lane == 0) scores[(long long) tk * lds + j] = sc;
     }
+}
+
+// q4_idx_score_ms with the packed sums of idx_score_p_paged_impl (XTX_Q4_SCOREP); bit-identical
+extern "C" __global__ void __launch_bounds__(256) q4_idx_score_p_ms(
+        const _Float16 * __restrict__ pool, const float * __restrict__ q,
+        const int * __restrict__ pos_of, const int * __restrict__ slot_of,
+        float * __restrict__ scores, int lds, int topk,
+        const int * __restrict__ bt_base, int max_pages) {
+    const int tk = blockIdx.y;
+    const int pos = pos_of[tk];
+    if (((pos + 1) >> 2) <= topk) return;
+    idx_score_p_paged_impl<1>(pool, q + (long long) tk * 512, pos, scores + (long long) tk * lds, lds, bt_base + (long long) slot_of[tk] * max_pages);
 }
 
 extern "C" __global__ void __launch_bounds__(1024) q4_idx_select3_ms(

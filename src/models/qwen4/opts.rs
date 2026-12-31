@@ -57,6 +57,8 @@ pub struct Opts {
     pub mixv_vgpr: bool,
     /// XTX_Q4_MIXV (default on): q4_mixer_v; 0 = q4_mixer
     pub mixv: bool,
+    /// XTX_Q4_SCOREP (default on): the paged indexer score with packed wave sums (q4v_idx_score_p<B>_paged, q4_idx_score_p_ms)
+    pub scorep: bool,
     /// XTX_Q4_IC (default on): the XTX_IC cache policy on the Qwen4 decode / MTP paths
     pub ic: bool,
     /// XTX_Q4_HCFUSE (default 3): 0 three launches, 1 hc_pre_down + up_mix, 2 q4_mixer, 3 q4_mixer + router
@@ -186,6 +188,7 @@ impl Opts {
             qsafuse: on("XTX_Q4_QSAFUSE", true),
             mixv_vgpr: on("XTX_Q4_MIXV_VGPR", false),
             mixv: on("XTX_Q4_MIXV", true),
+            scorep: on("XTX_Q4_SCOREP", true),
             ic: on("XTX_Q4_IC", true),
             hcfuse: num::<u8>("XTX_Q4_HCFUSE").unwrap_or(3),
             qsasplit: num::<usize>("XTX_Q4_QSASPLIT").filter(|&v| (1..=64).contains(&v)).unwrap_or(super::consts::QSA_SCR / 256),
@@ -307,7 +310,7 @@ mod tests {
         "Opts { layout_dump: None, qsa: true, mtp_q8: true, test_vocab: None, router_bf16: None, ",
         "router_bf16_log: false, gdnpf: 96, attpf: 96, scsel: false, scsel_g: 48, copyfold: true, ",
         "gdnout_fuse: false, selatt_dec: true, sel2: true, sel3: true, qsafuse: true, mixv_vgpr: false, ",
-        "mixv: true, ic: true, hcfuse: 3, qsasplit: 9, pfsel: 2048, no_short: false, moebm: None, ",
+        "mixv: true, scorep: true, ic: true, hcfuse: 3, qsasplit: 9, pfsel: 2048, no_short: false, moebm: None, ",
         "moe_tight: false, swiglu_epi: true, wmmaf: 2, wmmaf_mask: 7, hcpf_upmix_fused: false, hcdefer: false, ",
         "hcpre_lds: false, mix4v: false, idxs5: true, gdnpre8: false, maskstat: false, hc_f16: true, ",
         "moe_persist: true, fdxfuse: true, gdn_pre8h: true, moe_lpt: true, gdn_wy: true, moe_wgs: 192, ",

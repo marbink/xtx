@@ -9,6 +9,7 @@ anyhow = "1"
 memmap2 = "0.9"
 libloading = "0.8"
 serde_json = { version = "1", features = ["preserve_order"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [profile.release]
 opt-level = 3
