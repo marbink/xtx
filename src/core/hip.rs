@@ -54,6 +54,9 @@ fn finishes_within(max: std::time::Duration, f: impl FnOnce() -> bool + Send + '
     rx.recv_timeout(max).unwrap_or(false)
 }
 
+/// a second stream (`Hip::side`); it lives as long as the process
+pub struct Side(*mut c_void);
+
 impl Hip {
     pub fn new() -> Result<Self> {
         let lib = unsafe { Library::new("libamdhip64.so").or_else(|_| Library::new("libamdhip64.so.7"))? };
@@ -188,6 +191,25 @@ impl Hip {
     pub fn h2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
         if crate::core::trace::on() { crate::core::trace::mem("h2da", bytes); }
         self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 1, self.stream) }, "memcpy h2d async")
+    }
+    /// a second stream, for uploads that overlap the work of the main one; order between the two only through events
+    pub fn side(&self) -> Result<Side> {
+        let mut st = null_mut();
+        self.check(unsafe { (sym!(self, b"hipStreamCreate\0", unsafe extern "C" fn(*mut *mut c_void) -> Err))(&mut st) }, "hipStreamCreate")?;
+        Ok(Side(st))
+    }
+    pub fn side_h2d(&self, s: &Side, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {
+        if crate::core::trace::on() { crate::core::trace::mem("h2ds", bytes); }
+        self.check(unsafe { (sym!(self, b"hipMemcpyAsync\0", unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> Err))(dst, src, bytes, 1, s.0) }, "memcpy h2d side")
+    }
+    pub fn side_sync(&self, s: &Side) -> Result<()> {
+        self.check(unsafe { (sym!(self, b"hipStreamSynchronize\0", unsafe extern "C" fn(*mut c_void) -> Err))(s.0) }, "hipStreamSynchronize")
+    }
+    /// `to` goes on only after all the work that `from` holds now; `e` carries the mark (None: the main stream)
+    pub fn hand_over(&self, from: Option<&Side>, to: Option<&Side>, e: &Event) -> Result<()> {
+        let st = |s: Option<&Side>| s.map_or(self.stream, |s| s.0);
+        self.check(unsafe { (sym!(self, b"hipEventRecord\0", unsafe extern "C" fn(*mut c_void, *mut c_void) -> Err))(e.0, st(from)) }, "hipEventRecord")?;
+        self.check(unsafe { (sym!(self, b"hipStreamWaitEvent\0", unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> Err))(st(to), e.0, 0) }, "hipStreamWaitEvent")
     }
     /// asynchronous device -> device copy on the stream
     pub fn d2d_async(&self, dst: *mut c_void, src: *mut c_void, bytes: usize) -> Result<()> {

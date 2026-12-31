@@ -297,25 +297,31 @@ fn clip8(v: i32) -> u8 {
     (v >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
+/// `f(first row, rows)` on bands of the rows of `out`, each `row` values wide, on up to 8 threads. Small images stay on this thread.
+fn bands<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let nt = if out.len() < 1 << 18 { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) };
+    let c = (out.len() / row.max(1)).div_ceil(nt).max(1);
+    if nt == 1 { return f(0, out); }
+    std::thread::scope(|s| for (i, o) in out.chunks_mut(c * row).enumerate() {
+        let f = &f;
+        s.spawn(move || f(i * c, o));
+    });
+}
+
 fn horizontal(src: &[u8], w: usize, h: usize, wo: usize) -> Vec<u8> {
     let t = taps(w, wo);
     let mut out = vec![0u8; wo * h * 3];
-    for (row, orow) in src.chunks_exact(w * 3).zip(out.chunks_exact_mut(wo * 3)) {
+    bands(&mut out, wo * 3, |y0, o| for (row, orow) in src[y0 * w * 3..].chunks_exact(w * 3).zip(o.chunks_exact_mut(wo * 3)) {
         for (xx, o) in orow.chunks_exact_mut(3).enumerate() {
             let (xmin, n) = t.bounds[xx];
             let k = &t.weights[xx * t.ksize..][..n];
             let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
             for (p, &kw) in row[xmin * 3..].chunks_exact(3).zip(k) {
-                for c in 0..3 {
-                    ss[c] = ss[c].wrapping_add(p[c] as i32 * kw);
-                }
+                for c in 0..3 { ss[c] = ss[c].wrapping_add(p[c] as i32 * kw); }
             }
-            for c in 0..3 {
-                o[c] = clip8(ss[c]);
-            }
+            for c in 0..3 { o[c] = clip8(ss[c]); }
         }
-    }
-    debug_assert_eq!(out.len() / (wo * 3), h);
+    });
     out
 }
 
@@ -323,19 +329,18 @@ fn vertical(src: &[u8], w: usize, h: usize, ho: usize) -> Vec<u8> {
     let t = taps(h, ho);
     let row = w * 3;
     let mut out = vec![0u8; row * ho];
-    let mut acc = vec![0i32; row];
-    for (yy, orow) in out.chunks_exact_mut(row).enumerate() {
-        let (ymin, n) = t.bounds[yy];
-        acc.fill(1 << (PRECISION_BITS - 1));
-        for (y, &kw) in t.weights[yy * t.ksize..][..n].iter().enumerate() {
-            for (a, &s) in acc.iter_mut().zip(&src[(ymin + y) * row..][..row]) {
-                *a = a.wrapping_add(s as i32 * kw);
+    bands(&mut out, row, |y0, o| {
+        let mut acc = vec![0i32; row];
+        for (i, orow) in o.chunks_exact_mut(row).enumerate() {
+            let yy = y0 + i;
+            let (ymin, n) = t.bounds[yy];
+            acc.fill(1 << (PRECISION_BITS - 1));
+            for (y, &kw) in t.weights[yy * t.ksize..][..n].iter().enumerate() {
+                for (a, &s) in acc.iter_mut().zip(&src[(ymin + y) * row..][..row]) { *a = a.wrapping_add(s as i32 * kw); }
             }
+            for (o, &a) in orow.iter_mut().zip(&acc) { *o = clip8(a); }
         }
-        for (o, &a) in orow.iter_mut().zip(&acc) {
-            *o = clip8(a);
-        }
-    }
+    });
     out
 }
 
@@ -379,9 +384,10 @@ pub fn preprocess(cfg: &Config, rgb: &[u8], w: u32, h: u32, max_tokens: u32) -> 
     let (wo, ho) = grid_target_size(w, h, align, MIN_TOKENS, max_tokens);
     let r = resize(rgb, w as usize, h as usize, wo as usize, ho as usize);
     let mut data = vec![0f32; r.len()];
-    for (o, p) in data.chunks_exact_mut(3).zip(r.chunks_exact(3)) {
+    let row = wo as usize * 3;
+    bands(&mut data, row, |y0, d| for (o, p) in d.chunks_exact_mut(3).zip(r[y0 * row..].chunks_exact(3)) {
         for c in 0..3 { o[c] = (p[c] as f32 / 255.0 - cfg.mean[c]) / cfg.std[c]; }
-    }
+    });
     Ok(Pixels { grid: Grid { nx: wo / align, ny: ho / align }, w: wo as usize, h: ho as usize, data })
 }
 

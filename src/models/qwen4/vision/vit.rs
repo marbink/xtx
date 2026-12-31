@@ -3,11 +3,12 @@
 //!
 //! Memory: the weights (0.9 GB, f16) stay in pinned host memory and each matrix is copied to the card right before its product;
 //! `keep_on_card` can hold the first matrices on the card instead. The scratch is lent by the caller for each call, in one or
-//! more device regions (beside the language model: the prefill scratch). Permanent device memory: the LayerNorm weights, the
+//! more device regions (beside the language model: the prefill scratch). Where it has room for two sets of weights, a second
+//! stream uploads the next matrices during the products. Permanent device memory: the LayerNorm weights, the
 //! biases and the RoPE table (< 2 MB). The wide products run in slices of patches.
 use super::prep::{patch_yx, rope_2d, Config, Pixels, PosTable};
 use crate::core::gguf::{Gguf, QType};
-use crate::core::hip::{Args, DevBuf, Hip, Kernel, Module};
+use crate::core::hip::{Args, DevBuf, Event, Hip, Kernel, Module, Side};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::c_void;
 
@@ -37,12 +38,15 @@ pub struct Vit {
     /// weights (host, pinned), parameters f32 (device), RoPE table (device), input / output staging (host, pinned)
     host: DevBuf, par: DevBuf, rope: DevBuf, io: DevBuf, card: Option<DevBuf>,
     pos_table: Vec<f32>, patch_bias: Vec<f32>,
+    /// upload stream and its events: 4 per block, 4 for the merger
+    side: Side, ev: Vec<Event>,
     k_gemm: Kernel, k_ln: Kernel, k_qkv: Kernel, k_attn: Kernel,
     _m: Module,
 }
 
-/// the sub-buffers of one call: residual f32, activations f16, attention operands + weights, slice output
-struct Lay { x: *mut c_void, x16: *mut c_void, bw: *mut c_void, tmp: *mut c_void }
+/// the sub-buffers of one call: residual f32, activations f16, attention operands + weights, slice output, FFN weights (only when
+/// the uploads overlap the products)
+struct Lay { x: *mut c_void, x16: *mut c_void, bw: *mut c_void, tmp: *mut c_void, fw: Option<*mut c_void> }
 
 fn at(b: *mut c_void, off: usize) -> *mut c_void { unsafe { (b as *mut u8).add(off) as *mut c_void } }
 fn pad64(n: usize) -> usize { n.next_multiple_of(64) }
@@ -72,22 +76,23 @@ fn floats(g: &Gguf, name: &str, want: usize) -> Result<Vec<f32>> {
     Ok(v)
 }
 
-/// sizes of the four sub-buffers for `np` patches
-fn sizes(np: usize) -> [usize; 4] {
+/// sizes of the sub-buffers for `np` patches; `ahead`: with room to upload the next weights during the products
+fn sizes(np: usize, ahead: bool) -> [usize; 5] {
     let n = pad64(np);
     let s = n.min(SLICE);
     let ops = (n * 48 * 160).next_multiple_of(ALIGN);
     [(n * W * 4).max(n / 4 * PROJ * 4), n * W * 2,
-     (ops + 3 * W * W * 2).max((2 * FF * W * 2).max(MRG * MRG * 2)),
-     (s * 3 * W * 4).max(s * FF * 2).max(n / 4 * MRG * 2)].map(|b| b.next_multiple_of(ALIGN))
+     (ops + (3 + ahead as usize) * W * W * 2).max((2 * FF * W * 2).max(MRG * MRG * 2)),
+     (s * 3 * W * 4).max(s * FF * 2).max(n / 4 * MRG * 2),
+     if ahead { 2 * FF * W * 2 } else { 0 }].map(|b| b.next_multiple_of(ALIGN))
 }
 
 /// first-fit of the sub-buffers (largest first) into the regions: (region, offset) of each
-fn place(np: usize, regions: &[usize]) -> Option<[(usize, usize); 4]> {
-    let sz = sizes(np);
+fn place(np: usize, ahead: bool, regions: &[usize]) -> Option<[(usize, usize); 5]> {
+    let sz = sizes(np, ahead);
     let mut used = vec![0usize; regions.len()];
-    let mut out = [(0, 0); 4];
-    let mut ord = [0, 1, 2, 3];
+    let mut out = [(0, 0); 5];
+    let mut ord = [0, 1, 2, 3, 4];
     ord.sort_by_key(|&i| std::cmp::Reverse(sz[i]));
     for i in ord {
         let r = (0..regions.len()).find(|&r| used[r] + sz[i] <= regions[r])?;
@@ -174,12 +179,13 @@ impl Vit {
         let m = h.load_module(&std::fs::read("kernels/vit.hsaco").context("kernels/vit.hsaco")?)?;
         let k = |n: &str| h.kernel(&m, n);
         Ok(Vit { k_gemm: k("vit_gemm")?, k_ln: k("vit_ln")?, k_qkv: k("vit_qkv")?, k_attn: k("vit_attn")?, _m: m,
+            side: h.side()?, ev: (0..4 * (cfg.layers + 1)).map(|_| h.event()).collect::<Result<_>>()?,
             pos_table: floats(&g, "v.position_embd.weight", cfg.pos_side * cfg.pos_side * W)?, patch_bias: floats(&g, "v.patch_embd.bias", W)?,
             cfg, max_tokens, mats, blocks, patch, mm0, mm2, post_ln, b0, b2, bzero, host, par: pb, rope, io, card: None })
     }
 
     /// true when an image of `max_tokens` embeddings can be encoded with scratch regions of these sizes
-    pub fn fits(max_tokens: u32, regions: &[usize]) -> bool { place(4 * max_tokens as usize, regions).is_some() }
+    pub fn fits(max_tokens: u32, regions: &[usize]) -> bool { place(4 * max_tokens as usize, false, regions).is_some() }
 
     /// Bytes held: (device, pinned host).
     pub fn bytes(&self) -> (usize, usize) {
@@ -213,6 +219,20 @@ impl Vit {
         h.h2d_async(slot, at(self.host.ptr, m.off), m.bytes())?;
         Ok(slot)
     }
+    /// Queues the upload of the matrices `ms`, one after the other, to `slot` on the second stream, behind all the work that the
+    /// main stream holds now (`e`); before their first use the main stream must wait for it (`hand_over`).
+    fn upload_ahead(&self, h: &Hip, ms: &[usize], slot: *mut c_void, e: &Event) -> Result<Vec<*mut c_void>> {
+        h.hand_over(None, Some(&self.side), e)?;
+        let mut to = slot;
+        ms.iter().map(|&i| {
+            let m = &self.mats[i];
+            if let (Some(c), Some(o)) = (&self.card, m.card) { return Ok(at(c.ptr, o)); }
+            let at_ = to;
+            h.side_h2d(&self.side, at_, at(self.host.ptr, m.off), m.bytes())?;
+            to = at(to, m.bytes());
+            Ok(at_)
+        }).collect()
+    }
     fn p(&self, o: usize) -> *mut c_void { at(self.par.ptr, 4 * o) }
 
     /// mode 0: store f32, 1: add to the f32 of `y`, 2: GELU, store f16
@@ -235,14 +255,19 @@ impl Vit {
         ensure!(px.w / 16 <= 256 && px.h / 16 <= 256, "image side over 256 patches");
         let n = 4 * cells;
         let sz: Vec<usize> = scratch.iter().map(|r| r.1 - (r.0.align_offset(ALIGN)).min(r.1)).collect();
-        let Some(pl) = place(n, &sz) else { bail!("image of {cells} tokens: the scratch ({sz:?} bytes) is too small for {:?}", sizes(n)) };
+        let (pl, ahead) = match (place(n, true, &sz), place(n, false, &sz)) {
+            (Some(p), _) if std::env::var("XTX_VIT_NOAHEAD").is_err() => (p, true),
+            (_, Some(p)) => (p, false),
+            _ => bail!("image of {cells} tokens: the scratch ({sz:?} bytes) is too small for {:?}", sizes(n, false)),
+        };
         let q = |i: usize| { let r = scratch[pl[i].0].0; at(r, r.align_offset(ALIGN) + pl[i].1) };
-        let l = Lay { x: q(0), x16: q(1), bw: q(2), tmp: q(3) };
+        let l = Lay { x: q(0), x16: q(1), bw: q(2), tmp: q(3), fw: ahead.then(|| q(4)) };
         let r = self.run(h, px, n, &l);
         // also after an error: nothing may still use the scratch or the staging memory
-        let s = h.stream_sync();
+        let s = (h.side_sync(&self.side), h.stream_sync());
         r?;
-        s?;
+        s.0?;
+        s.1?;
         Ok(unsafe { std::slice::from_raw_parts(self.io.ptr as *const f32, cells * PROJ) }.to_vec())
     }
 
@@ -276,37 +301,63 @@ impl Vit {
         let w = self.weights(h, self.patch, l.bw)?;
         self.gemm(h, self.patch, w, l.x16, n, self.bzero, l.x, 1)?;
         let qw = at(l.bw, (np * 48 * 160).next_multiple_of(ALIGN));   // behind the attention operands
-        for b in &self.blocks {
+        // with `fw`: qkv and out of a block arrive during the FFN before it, its FFN matrices during its attention
+        let mut next = match l.fw { Some(_) => self.upload_ahead(h, &[self.blocks[0].qkv, self.blocks[0].out], qw, &self.ev[0])?, None => vec![] };
+        for (i, b) in self.blocks.iter().enumerate() {
+            let e = &self.ev[4 * i..][..4];
             self.ln(h, l.x, b.ln1, l.x16, n)?;
-            let w = self.weights(h, b.qkv, qw)?;
+            let mut ffn = vec![];
+            let w = match l.fw {
+                Some(fw) => {
+                    h.hand_over(Some(&self.side), None, &e[1])?;
+                    ffn = self.upload_ahead(h, &[b.up, b.down], fw, &e[2])?;
+                    next[0]
+                }
+                None => self.weights(h, b.qkv, qw)?,
+            };
             for t0 in (0..np).step_by(SLICE) {
                 let m = SLICE.min(np - t0);
                 if t0 < n { self.gemm(h, b.qkv, w, at(l.x16, t0 * W * 2), m.min(n - t0), b.bqkv, l.tmp, 0)?; }
                 h.run(&self.k_qkv, (m as u32, 1, 1), 256, &mut Args::new().ptr(l.tmp).buf(&self.rope).ptr(l.bw).i32(t0 as i32).i32(n as i32).i32(np as i32).i32(pw as i32))?;
             }
-            h.run(&self.k_attn, (n.div_ceil(32) as u32, 16, 1), 32, &mut Args::new().ptr(l.bw).ptr(l.x16).i32(n as i32).i32(np as i32))?;
-            let w = self.weights(h, b.out, qw)?;
+            h.run(&self.k_attn, (n.div_ceil(128) as u32, 16, 1), 256, &mut Args::new().ptr(l.bw).ptr(l.x16).i32(n as i32).i32(np as i32))?;
+            let w = if l.fw.is_some() { next[1] } else { self.weights(h, b.out, qw)? };
             self.gemm(h, b.out, w, l.x16, n, b.bout, l.x, 1)?;
             self.ln(h, l.x, b.ln2, l.x16, n)?;
-            let up = self.weights(h, b.up, l.bw)?;
-            let down = self.weights(h, b.down, at(l.bw, FF * W * 2))?;
+            if l.fw.is_some() {
+                h.hand_over(Some(&self.side), None, &e[3])?;
+                next = match self.blocks.get(i + 1) {
+                    Some(c) => self.upload_ahead(h, &[c.qkv, c.out], qw, &self.ev[4 * (i + 1)])?,
+                    None => self.upload_ahead(h, &[self.mm0], l.bw, &self.ev[4 * (i + 1)])?,
+                };
+            } else {
+                ffn = vec![self.weights(h, b.up, l.bw)?, self.weights(h, b.down, at(l.bw, FF * W * 2))?];
+            }
             for t0 in (0..n).step_by(SLICE) {
                 let m = SLICE.min(n - t0);
-                self.gemm(h, b.up, up, at(l.x16, t0 * W * 2), m, b.bup, l.tmp, 2)?;
-                self.gemm(h, b.down, down, l.tmp, m, b.bdown, at(l.x, t0 * W * 4), 1)?;
+                self.gemm(h, b.up, ffn[0], at(l.x16, t0 * W * 2), m, b.bup, l.tmp, 2)?;
+                self.gemm(h, b.down, ffn[1], l.tmp, m, b.bdown, at(l.x, t0 * W * 4), 1)?;
             }
         }
         // merger: four consecutive patches are one row
         self.ln(h, l.x, self.post_ln, l.x16, n)?;
-        let w = self.weights(h, self.mm0, l.bw)?;
+        let w = match l.fw {
+            Some(fw) => {
+                let k = &self.ev[4 * self.blocks.len() + 1..];
+                h.hand_over(Some(&self.side), None, &k[0])?;
+                next.extend(self.upload_ahead(h, &[self.mm2], fw, &k[1])?);
+                next[0]
+            }
+            None => self.weights(h, self.mm0, l.bw)?,
+        };
         self.gemm(h, self.mm0, w, l.x16, n / 4, self.b0, l.tmp, 2)?;
-        let w = self.weights(h, self.mm2, l.bw)?;
+        let w = if l.fw.is_some() { h.hand_over(Some(&self.side), None, &self.ev[4 * self.blocks.len() + 3])?; next[1] } else { self.weights(h, self.mm2, l.bw)? };
         self.gemm(h, self.mm2, w, l.tmp, n / 4, self.b2, l.x, 0)?;
         h.d2h_async(self.io.ptr, l.x, n / 4 * PROJ * 4)
     }
 }
 
-/// xtx vit-test --mmproj F --image I[,I2,..] --out PREFIX [--max-tokens 1024] [--card-mb 0] [--runs 3]: encodes each image; writes PREFIX<i>.rows (f32),
+/// xtx vit-test --mmproj F --image I[,I2,..] --out PREFIX [--max-tokens 1024] [--card-mb 0] [--runs 3] [--regions BYTES,BYTES]: encodes each image; writes PREFIX<i>.rows (f32),
 /// PREFIX<i>.rgb (the decoded image) and prints one line "i w h nx ny ms.." each
 pub fn test_cmd(a: &[String]) -> Result<()> {
     let o = |k: &str| crate::opt(a, k);
@@ -320,9 +371,9 @@ pub fn test_cmd(a: &[String]) -> Result<()> {
     let card = v.keep_on_card(&h, num("--card-mb", 0)? << 20)?;
     let used = free0 - h.mem_info()?.0;
     println!("tower loaded in {:.2} s, {:?} bytes (device, host), {card} of weights on the card, device memory used {:.1} MB", t.elapsed().as_secs_f64(), v.bytes(), used as f64 / 1e6);
-    // the two regions of the language model's prefill scratch (ub 1024, ctx 262144)
-    let reg = [97_200_000, 50_300_000];
-    println!("sub-buffers {:?}, fits {:?}: {}", sizes(4 * max as usize), reg, Vit::fits(max, &reg));
+    // the two regions of the language model's prefill scratch (default: ub 1024, ctx 262144)
+    let reg: Vec<usize> = o("--regions").unwrap_or("97200000,50300000").split(',').map(|x| x.parse()).collect::<Result<_, _>>()?;
+    println!("sub-buffers {:?}, fits {:?}: {}, with uploads ahead: {}", sizes(4 * max as usize, true), reg, Vit::fits(max, &reg), place(4 * max as usize, true, &reg).is_some());
     let bufs: Vec<DevBuf> = reg.iter().map(|&b| h.alloc(b)).collect::<Result<_>>()?;
     let sc: Vec<_> = bufs.iter().map(|b| (b.ptr, b.bytes)).collect();
     for (i, p) in img.split(',').enumerate() {

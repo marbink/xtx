@@ -128,62 +128,73 @@ extern "C" __global__ void __launch_bounds__(256) vit_qkv(const float * __restri
 }
 
 // Full self-attention of one head: o[q] = sum_k softmax_k(Q[q] . K[k]) V[k], keys 0 .. n - 1.
-// A wave has 32 queries (2 tiles); lane l works for query l % 16 of each tile. The transposed products keep everything of a
+// A workgroup has 128 queries, one tile of 16 per wave; its 8 waves share each block of 64 keys and values in LDS, and the loads
+// of the next block overlap the products. Lane l works for query l % 16. The transposed products keep everything of a
 // query in its two lanes: S' = K Q' (lane: keys 2 v + l / 16 of a key tile), O' = V' P' (lane: dims 2 v + l / 16), so the online
-// softmax (running maximum m, sum l, rescale of the output by exp(m_old - m)) needs no LDS. p * 1024 as f16.
-// grid ceil(n / 32) x 16 heads, 32 threads
-extern "C" __global__ void __launch_bounds__(32) vit_attn(const _Float16 * __restrict__ qkv, _Float16 * __restrict__ out, int n, int n_pad) {
-    constexpr int QT = 2, G = 5, KT = 4;
-    const int l = threadIdx.x, col = l & 15, hi = l >> 4, head = blockIdx.y, q0 = blockIdx.x * 32;
+// softmax (running maximum m, sum ls, rescale of the output by exp(m_old - m)) stays in the wave. p * 1024 as f16.
+// The LDS rows have 16 bytes more than their data: the 16 rows of a fragment then use all the banks.
+// grid ceil(n / 128) x 16 heads, 256 threads
+extern "C" __global__ void __launch_bounds__(256) vit_attn(const _Float16 * __restrict__ qkv, _Float16 * __restrict__ out, int n, int n_pad) {
+    constexpr int G = 5, KT = 4, KB = 16 * KT, NU = KT * G * 32, L = 2 * NU / 256;   // NU: uint4 of a key block
+    __shared__ __attribute__((aligned(16))) uint4 ks[KB][2 * G + 1];          // [key][dims]
+    __shared__ __attribute__((aligned(16))) uint4 vs[G * 16][2 * KT + 1];     // [dim][keys]
+    const int tid = threadIdx.x, l = tid & 31, col = l & 15, hi = l >> 4, head = blockIdx.y, q0 = blockIdx.x * 128 + (tid >> 5) * 16;
+    const bool on = q0 < n;                                                   // the same for the whole wave
     const size_t plane = (size_t) n_pad * 80;
-    const _Float16 * Q = qkv + head * plane, * Kp = qkv + (16 + head) * plane, * V = qkv + (32 + head) * plane;
-    h16x16 q[QT][G];
-    f32x8 o[QT][G];
-    float m[QT], ls[QT];
+    const uint4 * Kp = (const uint4 *)(qkv + (16 + head) * plane), * V = (const uint4 *)(qkv + (32 + head) * plane);
+    h16x16 q[G];
+    f32x8 o[G];
+    float m = -INFINITY, ls = 0.f;
 #pragma unroll
-    for (int i = 0; i < QT; ++i) {
-        m[i] = -INFINITY; ls[i] = 0.f;
-#pragma unroll
-        for (int g = 0; g < G; ++g) {
-            q[i][g] = frag_x16f(Q + (size_t)(((q0 >> 4) + i) * G + g) * 256 + col * 16);
-            o[i][g] = f32x8{};
-        }
+    for (int g = 0; g < G; ++g) {
+        q[g] = frag_x16f(qkv + head * plane + (size_t)(((on ? q0 : 0) >> 4) * G + g) * 256 + col * 16);
+        o[g] = f32x8{};
     }
-    for (int k0 = 0; k0 < n; k0 += 16 * KT) {
-        f32x8 s[QT][KT];
+    // element it of a block: tile, g, row, half as in memory; the keys first, then the values
+    uint4 b[L];
+    auto load = [&](int k0) __attribute__((always_inline)) {
 #pragma unroll
-        for (int j = 0; j < KT; ++j) {
-#pragma unroll
-            for (int i = 0; i < QT; ++i) s[i][j] = f32x8{};
-#pragma unroll
-            for (int g = 0; g < G; ++g) {
-                const h16x16 k = frag_x16f(Kp + (size_t)(((k0 >> 4) + j) * G + g) * 256 + col * 16);
-#pragma unroll
-                for (int i = 0; i < QT; ++i) s[i][j] = wmma(k, q[i][g], s[i][j]);
-            }
+        for (int i = 0; i < L; ++i) {
+            const int it = tid + i * 256;
+            b[i] = (it < NU ? Kp : V)[(size_t)(k0 >> 4) * G * 32 + (it < NU ? it : it - NU)];
         }
-        h16x16 p[QT][KT];
+    };
+    load(0);
+    for (int k0 = 0; k0 < n; k0 += KB) {
 #pragma unroll
-        for (int i = 0; i < QT; ++i) {
-            float mc = m[i];
+        for (int i = 0; i < L; ++i) {
+            const int it = tid + i * 256, e = it < NU ? it : it - NU, j = e / (G * 32), g = (e >> 5) % G, row = (e >> 1) & 15;
+            if (it < NU) ks[j * 16 + row][2 * g + (e & 1)] = b[i]; else vs[g * 16 + row][2 * j + (e & 1)] = b[i];
+        }
+        if (k0 + KB < n) load(k0 + KB);
+        __syncthreads();
+        if (on) {
+            f32x8 s[KT];
+#pragma unroll
+            for (int j = 0; j < KT; ++j) {
+                s[j] = f32x8{};
+#pragma unroll
+                for (int g = 0; g < G; ++g) s[j] = wmma(frag_x16f((const _Float16 *) &ks[j * 16 + col][2 * g]), q[g], s[j]);
+            }
+            float mc = m;
 #pragma unroll
             for (int j = 0; j < KT; ++j)
 #pragma unroll
-                for (int v = 0; v < 8; ++v) if (k0 + 16 * j + 2 * v + hi < n) mc = fmaxf(mc, s[i][j][v]);
+                for (int v = 0; v < 8; ++v) if (k0 + 16 * j + 2 * v + hi < n) mc = fmaxf(mc, s[j][v]);
             mc = fmaxf(mc, xshf<16>(mc));
-            const float r = expf(m[i] - mc);      // the first chunk: exp(-inf) = 0
-            m[i] = mc;
+            const float r = expf(m - mc);             // the first block: exp(-inf) = 0
+            m = mc;
             float sum = 0.f;
+            h16x16 p[KT];
 #pragma unroll
             for (int j = 0; j < KT; ++j) {
                 uint32_t own[4];
 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
-                    const float e = k0 + 16 * j + 2 * v + hi < n ? expf(s[i][j][v] - mc) : 0.f;
+                    const float e = k0 + 16 * j + 2 * v + hi < n ? expf(s[j][v] - mc) : 0.f;
                     sum += e;
-                    const _Float16 e16 = (_Float16)(e * 1024.f);
-                    const uint32_t b = __builtin_bit_cast(uint16_t, e16);
-                    if (v & 1) own[v >> 1] |= b << 16; else own[v >> 1] = b;
+                    const uint32_t h = __builtin_bit_cast(uint16_t, (_Float16)(e * 1024.f));
+                    if (v & 1) own[v >> 1] |= h << 16; else own[v >> 1] = h;
                 }
                 // interleave the even keys (lanes 0 .. 15) with the odd keys (lanes 16 .. 31)
                 struct U { uint32_t w[8]; } f;
@@ -194,32 +205,26 @@ extern "C" __global__ void __launch_bounds__(32) vit_attn(const _Float16 * __res
                     f.w[2 * v] = (ev & 0xFFFFu) | (od << 16);
                     f.w[2 * v + 1] = (ev >> 16) | (od & 0xFFFF0000u);
                 }
-                p[i][j] = __builtin_bit_cast(h16x16, f);
+                p[j] = __builtin_bit_cast(h16x16, f);
             }
-            ls[i] = ls[i] * r + sum + xshf<16>(sum);
+            ls = ls * r + sum + xshf<16>(sum);
 #pragma unroll
-            for (int g = 0; g < G; ++g) o[i][g] *= r;
+            for (int g = 0; g < G; ++g) o[g] *= r;
+#pragma unroll
+            for (int j = 0; j < KT; ++j)
+#pragma unroll
+                for (int g = 0; g < G; ++g) o[g] = wmma(frag_x16f((const _Float16 *) &vs[g * 16 + col][2 * j]), p[j], o[g]);
         }
-#pragma unroll
-        for (int j = 0; j < KT; ++j)
-#pragma unroll
-            for (int g = 0; g < G; ++g) {
-                const h16x16 v = frag_x16f(V + (size_t)(((k0 >> 4) + j) * G + g) * 256 + col * 16);
-#pragma unroll
-                for (int i = 0; i < QT; ++i) o[i][g] = wmma(v, p[i][j], o[i][g]);
-            }
+        __syncthreads();
     }
+    const int t = q0 + col;
+    if (t >= n) return;
+    const float k = 1.f / (1024.f * ls);
 #pragma unroll
-    for (int i = 0; i < QT; ++i) {
-        const int t = q0 + 16 * i + col;
-        if (t >= n) continue;
-        const float k = 1.f / (1024.f * ls[i]);
+    for (int g = 0; g < G; ++g)
 #pragma unroll
-        for (int g = 0; g < G; ++g)
-#pragma unroll
-            for (int v = 0; v < 8; ++v) {
-                const int d = 16 * g + 2 * v + hi;
-                if (d < 72) out[(size_t) t * 1152 + head * 72 + d] = sat16(o[i][g][v] * k);
-            }
-    }
+        for (int v = 0; v < 8; ++v) {
+            const int d = 16 * g + 2 * v + hi;
+            if (d < 72) out[(size_t) t * 1152 + head * 72 + d] = sat16(o[g][v] * k);
+        }
 }
