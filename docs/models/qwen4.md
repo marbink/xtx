@@ -151,7 +151,10 @@ difference is q8_0 minus the default (95 % interval, blocks of 128 tokens).
 
 ### K/V Tier in Host Memory (`kernels/models/qwen4/cold.hip`, `src/core/kvpool/tier.rs`, `src/models/qwen4/model/cold.rs`)
 
-- `--kv-cold-tokens N` continues the page pool in pinned host memory. Old pages of a conversation go there; the sparse attention promotes or reads only the selected pools. It needs `-ctk q8_0 -ctv q8_0` and QSA attention. Default 0 (off). The environment variable `XTX_KV_COLD_TOKENS` gives the default of the flag.
+- `--kv-cold-tokens N` continues the page pool in pinned host memory. Old pages of a conversation go there; the sparse attention promotes or reads only the selected pools. It needs QSA attention. It works with each K/V format: `-ctk` and `-ctv` are independent, `f16` or `q8_0`. A token uses 12.7 KB with `q8_0` for K and V, 18 KB with `-ctk f16 -ctv q8_0` (the default), and 23 KB with `f16` for K and V. Default 0 (off). The environment variable `XTX_KV_COLD_TOKENS` gives the default of the flag.
+- The tier does not change the output: two conversations of 88k tokens gave the same text with and without it, for `f16`/`f16`, `f16`/`q8_0` and `q8_0`/`q8_0`. With `-ctk q8_0 -ctv f16` the prompt rows run in other groups, so the rounding can be different.
+- Speed with 262,144 tokens in VRAM and 262,144 in RAM (follow-up turns, MTP, mean of 2 runs): `-ctk f16 -ctv q8_0` 264 tok/s with 3 conversations of 125k and 201 tok/s with 2 of 230k; `-ctk q8_0 -ctv q8_0` 267 and 207 tok/s. The first uses 1.3 GB more VRAM and 1.3 GB more RAM.
+- The VRAM copies (`--kv-cold-slots`) take their space from the pool. Keep this space free when you calculate how many conversations fit.
 - When all pages are full, the pages of the least recently used conversation go first. A page that an active request computed again goes before them.
 - `--kv-cold-slots N` (default 8192) VRAM copies of cold 4-key pools per layer, `--kv-cold-group N` (default 128) (even) size of a copy group.
 - `--snapshots-host N` keeps N prompt snapshots in host memory. It needs `--kv-cold-tokens`.
@@ -228,6 +231,7 @@ references.
 | `gpu_moe_route_top8` | MoE router top-8 and weights | exact ids | exact |
 | `gpu_qsa_topk_select` | QSA indexer top-k selection, decode and batched | exact rule | exact |
 | `gpu_attn_prep_norm_rope_kv_store` | Q/K RMSNorm, partial RoPE (64 of 256), KV store f16 and q8_0 | f16 storage rounding | 4.9e-4 |
+| `gpu_kv_tier_copies_each_format` | K/V tier page and pool copies, each pair of K and V formats | exact | exact |
 | `gpu_gdn_scan_matches_recurrence` | GDN scan, sequential and chunked | 2e-6 / 5e-3 | 1.4e-7 / 5.5e-4 |
 
 ### Tier 2 and Tier 3 Reference Values

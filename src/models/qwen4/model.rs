@@ -515,7 +515,7 @@ impl<'g> Q4<'g> {
             }
         }
         let cc = cold::cfg();
-        let tier_area = if cc.tokens > 0 { if !paged_on { bail!("--kv-cold-tokens needs the paged K/V pool"); } cold::check(cc, kv_pool, kv.kq8 && kv.vq8, qsa)? } else { 0 };
+        let tier_area = if cc.tokens > 0 { if !paged_on { bail!("--kv-cold-tokens needs the paged K/V pool"); } cold::check(cc, kv_pool, qsa)? } else { 0 };
         // kv_ctx: the pages of both tiers (strides, page ids); the K/V in VRAM is only kv_pool of them
         let kv_ctx = if paged_on { kv_pool + cc.tokens } else { ctx };
         let kv_vram = if cc.tokens > 0 { kv_pool } else { kv_ctx };
@@ -603,8 +603,8 @@ impl<'g> Q4<'g> {
             logits: a(sz(hp.n_vocab))?,
             tok: a(4)?, pos: a(4)?, zero: a(4)?, amx: a(AMX_BYTES)?, err: a(16)?,
             conv: a(max_slots * n_gdn.max(1) * sz(RING * GDN_CONV_CH))?, state: a(max_slots * n_gdn.max(1) * sz(gstride))?,
-            kc: if cc.tokens > 0 { h.alloc_split(n_attn.max(1) * hp.n_head_kv, &[(kv_pool * 256, cc.tokens * 256), (kv_pool * 16, cc.tokens * 16)])? } else { a(n_attn.max(1) * hp.n_head_kv * kv.hsk(kv_ctx))? },
-            vc: if cc.tokens > 0 { h.alloc_split(n_attn.max(1) * hp.n_head_kv, &[(kv_pool * 256, cc.tokens * 256), (kv_pool * 16, cc.tokens * 16)])? } else { a(n_attn.max(1) * hp.n_head_kv * kv.hsv(kv_ctx))? },
+            kc: if cc.tokens > 0 { h.alloc_split(n_attn.max(1) * hp.n_head_kv, &cold::parts(kv.kq8, kv_pool, cc.tokens))? } else { a(n_attn.max(1) * hp.n_head_kv * kv.hsk(kv_ctx))? },
+            vc: if cc.tokens > 0 { h.alloc_split(n_attn.max(1) * hp.n_head_kv, &cold::parts(kv.vq8, kv_pool, cc.tokens))? } else { a(n_attn.max(1) * hp.n_head_kv * kv.hsv(kv_ctx))? },
             e: a(sz(D))?, pkv: a(sz(HD + D))?, pring: a(max_slots * sz(PRING * HD))?, pdbg: a(sz(4 + 2 * HD))?,
             hrows: h.host_alloc(16 * PLE_ROW)?, htok: h.host_alloc(64)?, cnt: a(64)?, bar: a(128)?, part: a(sz(256))?,
             idxr: a(if qsa { max_slots * n_attn * IDXR_RING * 256 } else { 4 })?, idxp: a(if qsa { n_attn * kv_ctx / 4 * 256 } else { 4 })?, iproj: a(sz(IDX_PROJ_ROWS))?,

@@ -63,16 +63,21 @@ extern "C" __global__ void __launch_bounds__(256) q4c_claim(int nslots, int age,
     }
 }
 
-// grid G x 256, G work-groups share the list: K and V of both KV heads, 1024 B of q8 values + 64 B of scales each
+// grid G x 256, G work-groups share the list: K and V of both KV heads, each 1024 B of q8 values + 64 B of scales (kq / vq = 1)
+// or 2048 B of f16 values (0)
 extern "C" __global__ void __launch_bounds__(256) q4c_copy(uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, long long hsk, long long hsv,
-        long long ctx, int hp, int base, const int * __restrict__ miss, const int * __restrict__ dst, const ColdSt * __restrict__ st) {
+        long long ctx, int kq, int vq, int hp, int base, const int * __restrict__ miss, const int * __restrict__ dst, const ColdSt * __restrict__ st) {
     const int n = st->ncopy, tid = threadIdx.x, pt = tid >> 6, j = tid & 63;
     uint8_t * a = (pt & 2) ? vc + (pt & 1) * hsv : kc + (pt & 1) * hsk;
+    const int q = (pt & 2) ? vq : kq, q2 = (tid & 8) ? vq : kq, sh = q ? 10 : 11;
     uint8_t * a2 = (tid & 8) ? vc + ((tid >> 2) & 1) * hsv : kc + ((tid >> 2) & 1) * hsk;
     for (int i = blockIdx.x; i < n; i += gridDim.x) {
         const long long s = (long long) hp + miss[i], d = (long long) base + dst[i];
-        ((uint4 *)(a + (d << 10)))[j] = ((const uint4 *)(a + (s << 10)))[j];
-        if (tid < 16) ((uint4 *)(a2 + ctx * 256 + (d << 6)))[tid & 3] = ((const uint4 *)(a2 + ctx * 256 + (s << 6)))[tid & 3];
+        uint4 * to = (uint4 *)(a + (d << sh));
+        const uint4 * from = (const uint4 *)(a + (s << sh));
+        to[j] = from[j];
+        if (!q) to[j + 64] = from[j + 64];
+        if (tid < 16 && q2) ((uint4 *)(a2 + ctx * 256 + (d << 6)))[tid & 3] = ((const uint4 *)(a2 + ctx * 256 + (s << 6)))[tid & 3];
     }
 }
 
@@ -98,18 +103,20 @@ extern "C" __global__ void __launch_bounds__(256) q4c_forget(const int * __restr
 }
 
 // Copy whole K/V pages (64 tokens) between any two places of the pool, VRAM or host memory. grid n x layers, one work-group per
-// page and layer: K and V of both KV heads (16 KiB of q8 values + 1 KiB of scales each) and the 4 KiB of the indexer cache.
+// page and layer: K and V of both KV heads (each 16 KiB of q8 values + 1 KiB of scales, or 32 KiB of f16 values) and the 4 KiB of
+// the indexer cache.
 // The caller passes moves that do not touch each other's pages.
 extern "C" __global__ void __launch_bounds__(256) q4c_move(uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, uint8_t * __restrict__ ic,
-        long long hsk, long long hsv, long long ctx, const int * __restrict__ mv) {
+        long long hsk, long long hsv, long long ctx, int kq, int vq, const int * __restrict__ mv) {
     const long long s = mv[blockIdx.x * 2], d = mv[blockIdx.x * 2 + 1], l = blockIdx.y;
     const int tid = threadIdx.x;
     for (int r = 0; r < 4; ++r) {
         uint8_t * a = (r & 2) ? vc + (l * 2 + (r & 1)) * hsv : kc + (l * 2 + (r & 1)) * hsk;
-        uint4 * to = (uint4 *)(a + (d << 14));
-        const uint4 * from = (const uint4 *)(a + (s << 14));
-        for (int j = tid; j < 1024; j += 256) to[j] = from[j];
-        if (tid < 64) ((uint4 *)(a + ctx * 256 + (d << 10)))[tid] = ((const uint4 *)(a + ctx * 256 + (s << 10)))[tid];
+        const int q = (r & 2) ? vq : kq, sh = q ? 14 : 15, n = q ? 1024 : 2048;
+        uint4 * to = (uint4 *)(a + (d << sh));
+        const uint4 * from = (const uint4 *)(a + (s << sh));
+        for (int j = tid; j < n; j += 256) to[j] = from[j];
+        if (q && tid < 64) ((uint4 *)(a + ctx * 256 + (d << 10)))[tid] = ((const uint4 *)(a + ctx * 256 + (s << 10)))[tid];
     }
     uint8_t * i = ic + l * (ctx / 4) * 256;
     ((uint4 *)(i + (d << 12)))[tid] = ((const uint4 *)(i + (s << 12)))[tid];

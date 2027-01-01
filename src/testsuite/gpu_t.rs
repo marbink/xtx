@@ -690,3 +690,59 @@ fn gpu_sel_attention_two_tokens() {
         }
     }
 }
+
+/// K/V tier (kernels/models/qwen4/cold.hip): whole pages and single pools, copied for each pair of K and V formats, against a
+/// copy on the CPU; no other byte of the buffers changes
+#[test]
+#[ignore = "GPU"]
+fn gpu_kv_tier_copies_each_format() {
+    let _l = GPU_LOCK.lock().unwrap();
+    let g = G::new();
+    let m = g.h.load_module(&std::fs::read("kernels/cold.hsaco").unwrap()).unwrap();
+    let (mv, cp) = (g.h.kernel(&m, "q4c_move").unwrap(), g.h.kernel(&m, "q4c_copy").unwrap());
+    const LAYERS: usize = 3;
+    const PAGES: usize = 40;
+    const CTX: usize = PAGES * 64;
+    let mut r = Rng::new(91);
+    // (bytes of values, bytes of scales) per token of one head
+    let fmt = |q8: bool| if q8 { (256usize, 16usize) } else { (512, 0) };
+    // copy `n` tokens from token s to token d in the head area at `o`
+    let cpu = |b: &mut [u8], o: usize, q8: bool, s: usize, d: usize, n: usize| {
+        let (v, c) = fmt(q8);
+        b.copy_within(o + s * v..o + (s + n) * v, o + d * v);
+        b.copy_within(o + CTX * v + s * c..o + CTX * v + (s + n) * c, o + CTX * v + d * c);
+    };
+    let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    for (kq, vq) in [(false, false), (false, true), (true, false), (true, true)] {
+        let hs = |q8: bool| { let (v, c) = fmt(q8); CTX * (v + c) };
+        let (hk, hv) = (hs(kq), hs(vq));
+        let (mut k, mut v, mut ix) = (r.bytes(LAYERS * 2 * hk), r.bytes(LAYERS * 2 * hv), r.bytes(LAYERS * CTX * 64));
+        let up = |b: &[u8]| { let mut x = b.to_vec(); x.resize(b.len() + GUARD, SENT); g.up(&x) };
+        let (dk, dv, di) = (up(&k), up(&v), up(&ix));
+        // pages, in the two directions, with the first and the last page
+        let moves = [(39usize, 0usize), (3, 21), (22, 5), (1, 38)];
+        let l = g.up(&bytes(&moves.iter().flat_map(|m| [m.0 as i32, m.1 as i32]).collect::<Vec<_>>()));
+        g.h.run(&mv, (moves.len() as u32, LAYERS as u32, 1), 256, &mut Args::new().buf(&dk).buf(&dv).buf(&di).i64(hk as i64).i64(hv as i64).i64(CTX as i64)
+            .i32(kq as i32).i32(vq as i32).buf(&l)).unwrap();
+        for (s, d) in moves { for i in 0..LAYERS {
+            for h in 0..2 { cpu(&mut k, (i * 2 + h) * hk, kq, s * 64, d * 64, 64); cpu(&mut v, (i * 2 + h) * hv, vq, s * 64, d * 64, 64); }
+            ix.copy_within((i * CTX / 4 + s * 16) * 256..(i * CTX / 4 + s * 16 + 16) * 256, (i * CTX / 4 + d * 16) * 256);
+        } }
+        let name = format!("K {} V {}", if kq { "q8_0" } else { "f16" }, if vq { "q8_0" } else { "f16" });
+        assert!(g.down(&dk, k.len(), "K") == k && g.down(&dv, v.len(), "V") == v && g.down(&di, ix.len(), "index") == ix, "{name}: pages");
+        // pools of layer 1: cold pool ids count from `hp`, slots from `base`
+        let (hp, base) = (320usize, 128usize);
+        let miss: Vec<i32> = (0..150).map(|i| (i * 37 % 320) as i32).collect();
+        let dst: Vec<i32> = (0..150).map(|i| (149 - i) as i32).collect();
+        let (dm, dd, st) = (g.up(&bytes(&miss)), g.up(&bytes(&dst)), g.up(&bytes(&[0, 0, 0, miss.len() as i32, 0, 0, 0, 0])));
+        let at = |b: &DevBuf, o: usize| unsafe { (b.ptr as *mut u8).add(o) as *mut std::ffi::c_void };
+        g.h.run(&cp, (64, 1, 1), 256, &mut Args::new().ptr(at(&dk, 2 * hk)).ptr(at(&dv, 2 * hv)).i64(hk as i64).i64(hv as i64).i64(CTX as i64)
+            .i32(kq as i32).i32(vq as i32).i32(hp as i32).i32(base as i32).buf(&dm).buf(&dd).buf(&st)).unwrap();
+        for (&a, &b) in miss.iter().zip(&dst) { for h in 0..2 {
+            let (s, d) = ((hp + a as usize) * 4, (base + b as usize) * 4);
+            cpu(&mut k, (2 + h) * hk, kq, s, d, 4); cpu(&mut v, (2 + h) * hv, vq, s, d, 4);
+        } }
+        assert!(g.down(&dk, k.len(), "K") == k && g.down(&dv, v.len(), "V") == v, "{name}: pools");
+        println!("K/V tier copies, {name}: exact");
+    }
+}

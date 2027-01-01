@@ -7,7 +7,7 @@ use crate::core::kvpool::{independent_steps, KvPool, TierPlan, PAGE_TOKENS};
 
 /// most pages of the K/V tiers: `q4b_sel_union2` tracks 131072 pools
 pub const TIER_MAX_TOKENS: usize = 524_288;
-/// the tiers are mapped in units of 2 MiB of q8_0 values
+/// the tiers are mapped in units of 2 MiB of q8_0 values (4 MiB of f16 values)
 pub const TIER_UNIT: usize = 8192;
 /// most page copies of one launch (about 65 ms over the link)
 const MOVE_BATCH: usize = 256;
@@ -84,7 +84,7 @@ impl Q4<'_> {
         self.run(h, &c.mark, (r, 1, 1), 256, &mut Args::new().ptr(sel).i32(stride).i32(rows as i32).i32(hp).ptr(map).ptr(stamp).buf(&c.miss).ptr(st))?;
         self.run(h, &c.claim, (1, 1, 1), 256, &mut Args::new().i32(c.slots as i32).i32(c.age).ptr(map).ptr(tag).ptr(stamp).buf(&c.miss).buf(&c.dst).ptr(st))?;
         self.run(h, &c.copy, (256, 1, 1), 256, &mut Args::new().ptr(kcl).ptr(vcl).i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64)
-            .i64(self.kv_ctx as i64).i32(hp).i32(base).buf(&c.miss).buf(&c.dst).ptr(st))?;
+            .i64(self.kv_ctx as i64).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).i32(hp).i32(base).buf(&c.miss).buf(&c.dst).ptr(st))?;
         self.run(h, &c.rewrite, (r, 1, 1), 256, &mut Args::new().ptr(sel).i32(stride).i32(rows as i32).i32(hp).i32(base).ptr(map))
     }
 
@@ -98,7 +98,7 @@ impl Q4<'_> {
                 h.sync()?;
                 h.h2d(&c.mvl, &v.iter().flat_map(|m| [m.0.to_le_bytes(), m.1.to_le_bytes()].concat()).collect::<Vec<u8>>())?;
                 h.run(&c.mv, (v.len() as u32, c.layers as u32, 1), 256, &mut Args::new().buf(&b.kc).buf(&b.vc).buf(&b.idxp)
-                    .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).i64(self.kv_ctx as i64).buf(&c.mvl))?;
+                    .i64(self.kv.hsk(self.kv_ctx) as i64).i64(self.kv.hsv(self.kv_ctx) as i64).i64(self.kv_ctx as i64).i32(self.kv.kq8 as i32).i32(self.kv.vq8 as i32).buf(&c.mvl))?;
             }
         }
         c.moved_pages.set(c.moved_pages.get() + moves.len() as u64);
@@ -167,7 +167,7 @@ impl Q4<'_> {
         let (Some(c), Some(pg)) = (&self.cold, &self.paged) else { return Ok(None) };
         let (n, over, peak) = c.counters(h)?;
         let t = pg.pool.borrow().tier_stats();
-        Ok(Some(format!("kv tiers: {t:?}, moved {} pages ({} while idle), promoted {:.1} MB, in place {over} pools, largest round {peak}, {}", c.moved_pages.get(), c.idle_pages.get(), n as f64 * 4352e-6, self.cold_ids(h)?)))
+        Ok(Some(format!("kv tiers: {t:?}, moved {} pages ({} while idle), promoted {:.1} MB, in place {over} pools, largest round {peak}, {}", c.moved_pages.get(), c.idle_pages.get(), (n as usize * self.hp.n_head_kv * (self.kv.hsk(4) + self.kv.hsv(4))) as f64 / 1e6, self.cold_ids(h)?)))
     }
     /// which pool ids (4 tokens) are cold in active slots, and which have a VRAM copy now
     fn cold_ids(&self, h: &Hip) -> Result<String> {
@@ -186,10 +186,15 @@ impl Q4<'_> {
     }
 }
 
-/// checks of the flags against the K/V format; returns the pages of the slot area
-pub fn check(c: ColdCfg, hot: usize, q8: bool, qsa: bool) -> Result<usize> {
+/// The (VRAM, host) parts of one K or V head area for `alloc_split`: q8_0 values and then scales, or f16 values
+pub fn parts(q8: bool, hot: usize, cold: usize) -> Vec<(usize, usize)> {
+    if q8 { vec![(hot * 256, cold * 256), (hot * 16, cold * 16)] } else { vec![(hot * 512, cold * 512)] }
+}
+
+/// checks of the flags; returns the pages of the slot area
+pub fn check(c: ColdCfg, hot: usize, qsa: bool) -> Result<usize> {
     let t = hot + c.tokens;
-    if !q8 || !qsa { bail!("--kv-cold-tokens needs QSA attention and a q8_0 K/V cache (-ctk q8_0 -ctv q8_0)"); }
+    if !qsa { bail!("--kv-cold-tokens needs QSA attention"); }
     if hot % TIER_UNIT != 0 || c.tokens % TIER_UNIT != 0 { bail!("--kv-pool-tokens {hot} and --kv-cold-tokens {} must be multiples of {TIER_UNIT}", c.tokens); }
     if t > TIER_MAX_TOKENS { bail!("--kv-pool-tokens + --kv-cold-tokens = {t} > {TIER_MAX_TOKENS}"); }
     if c.slots == 0 || c.slots % 256 != 0 { bail!("--kv-cold-slots {} must be a multiple of 256", c.slots); }
