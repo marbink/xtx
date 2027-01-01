@@ -181,6 +181,7 @@ impl KvPool {
             let pg = self.slots[slot].block_table[b] as usize;
             self.clock += 1;
             self.page_last_used[pg] = self.clock;
+            if self.tier.is_none() { self.keep_one_copy(h, pg); }
             if self.slots[slot].hashes[b].is_none() {
                 if self.tier.is_some() { self.touch_older_copy(h); }
                 if !self.prefix_cache.contains_key(&h) && self.page_hash[pg].is_none() {
@@ -190,6 +191,24 @@ impl KvPool {
                 self.slots[slot].hashes[b] = Some(h);
             }
         }
+    }
+
+    /// Page `pg` of an active slot holds block `h`, which can also be in the cache on a different page: a prompt without a
+    /// snapshot computes its cached prefix again. The new page replaces an old page that no slot holds. If the old page kept the
+    /// block, it would be the first to leave the pool, and the conversation would lose its prefix although its pages are there.
+    fn keep_one_copy(&mut self, h: u64, pg: usize) {
+        if self.page_hash[pg].is_some() { return; }
+        match self.prefix_cache.get(&h) {
+            Some(&old) if self.refcnt[old as usize] == 0 => {
+                self.page_hash[old as usize] = None;
+                self.page_last_used[old as usize] = 0;
+                self.free_pages.push(old);
+            }
+            Some(_) => return,
+            None => {}
+        }
+        self.page_hash[pg] = Some(h);
+        self.prefix_cache.insert(h, pg as u32);
     }
 
     /// Return `true` iff every complete 64-token block of `tokens` is present in the CoW prefix cache.
@@ -823,6 +842,31 @@ mod tests {
         pool.release_slot(1);
         assert_eq!(pool.stats().active_pages, 0);
         assert_invariants(&pool);
+    }
+
+    #[test]
+    fn a_prefix_computed_again_has_one_copy_that_stays() {
+        let t = |c: i32, n: usize| (0..(n * PAGE_TOKENS) as i32).map(|i| if i < 4 * PAGE_TOKENS as i32 { i } else { i + c }).collect::<Vec<i32>>();
+        let mut p = KvPool::new(16, 16, 2, false);
+        let run = |p: &mut KvPool, s: usize, x: &[i32]| { p.ensure_slot_pages(s, x.len()).unwrap(); p.register_full_pages(s, x); };
+        // a (6 pages) is idle; b has the first 4 pages of a and computes them again
+        let (a, b, c) = (t(10_000, 6), t(20_000, 8), t(30_000, 7));
+        run(&mut p, 0, &a); p.release_slot(0);
+        run(&mut p, 0, &b);
+        assert_eq!((p.stats().free_pages, p.has_prefix(&a), p.has_prefix(&b)), (6, true, true));
+        p.release_slot(0);
+        // c (the same 4 pages, again computed) needs room: the rest of a goes, b stays
+        run(&mut p, 0, &c); p.release_slot(0);
+        assert!(p.has_prefix(&b) && p.has_prefix(&c));
+        // two slots compute the same pages at the same time: after the first copy left, the second one is registered
+        let mut p = KvPool::new(16, 16, 2, false);
+        run(&mut p, 0, &a); run(&mut p, 1, &a);
+        p.release_slot(0);
+        p.register_full_pages(1, &a);
+        assert_eq!(p.stats().free_pages, 10);
+        p.release_slot(1);
+        assert!(p.has_prefix(&a));
+        assert_eq!(p.available_pages(), 16);
     }
 
     #[test]
