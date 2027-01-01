@@ -248,6 +248,25 @@ impl KvPool {
         self.lookup_prefix(tokens).map(|v| v.iter().filter(|&&pg| self.refcnt[pg as usize] > 0).count()).unwrap_or(0)
     }
 
+    /// The next `n` new pages (after the free pages, the cached pages that were not used for the longest time) take at least one page of
+    /// the cached prefix `tokens`. `keep`: the prefix that the request takes from the cache first. With a tier: always true.
+    pub fn loses_prefix(&self, tokens: &[i32], n: usize, keep: &[i32]) -> bool {
+        if self.tier.is_some() { return true; }
+        let Some(mine) = self.lookup_prefix(tokens) else { return true };
+        let n = n.saturating_sub(self.free_pages.len());
+        if n == 0 { return false; }
+        let mut kept = vec![false; self.num_pages];
+        for pg in self.lookup_prefix(keep).unwrap_or_default() { kept[pg as usize] = true; }
+        let mut order: Vec<(u64, usize)> = (0..self.num_pages)
+            .filter(|&p| self.refcnt[p] == 0 && self.page_hash[p].is_some() && !kept[p])
+            .map(|p| (self.page_last_used[p], p))
+            .collect();
+        order.sort_unstable();
+        let mut leaves = vec![false; self.num_pages];
+        for &(_, p) in order.iter().take(n) { leaves[p] = true; }
+        mine.iter().any(|&pg| leaves[pg as usize])
+    }
+
     /// Attach complete 64-token cached pages matching `tokens` into empty `slot` via Copy-on-Write (`refcnt += 1`).
     pub fn match_prefix(&mut self, slot: usize, tokens: &[i32]) -> usize {
         if slot >= self.slots.len() || !self.slots[slot].block_table.is_empty() {
@@ -660,6 +679,10 @@ impl PagedKv {
         self.pool.borrow().active_prefix_pages(tokens)
     }
 
+    pub fn loses_prefix(&self, tokens: &[i32], n: usize, keep: &[i32]) -> bool {
+        self.pool.borrow().loses_prefix(tokens, n, keep)
+    }
+
     pub fn register_full_pages(&self, slot: usize, tokens: &[i32]) {
         self.pool.borrow_mut().register_full_pages(slot, tokens);
     }
@@ -867,6 +890,27 @@ mod tests {
         p.release_slot(1);
         assert!(p.has_prefix(&a));
         assert_eq!(p.available_pages(), 16);
+    }
+
+    #[test]
+    fn loses_prefix_names_the_pages_that_leave_first() {
+        let mut p = KvPool::new(16, 16, 2, false);
+        let t = |c: i32, n: usize| seq_tokens(c, n * PAGE_TOKENS);
+        let (old, a, b) = (t(10_000, 4), t(20_000, 5), t(30_000, 5));
+        for x in [&old, &a, &b] { p.ensure_slot_pages(0, x.len()).unwrap(); p.register_full_pages(0, x); p.release_slot(0); }
+        // 2 free pages, then the 4 of old, then a
+        assert_eq!((p.stats().free_pages, p.loses_prefix(&old, 2, &[]), p.loses_prefix(&old, 3, &[])), (2, false, true));
+        assert_eq!((p.loses_prefix(&a, 6, &[]), p.loses_prefix(&a, 7, &[])), (false, true));
+        // the request goes on with a: its pages stay, b is next after old
+        assert_eq!((p.loses_prefix(&b, 6, &a), p.loses_prefix(&b, 7, &a), p.loses_prefix(&b, 7, &[])), (false, true, false));
+        // the answer agrees with what the pool then does, also with the pages of a in a slot
+        assert_eq!(p.match_prefix(0, &a), a.len());
+        assert!(!p.loses_prefix(&b, 6, &a) && !p.loses_prefix(&a, 11, &[]));
+        p.ensure_slot_pages(0, a.len() + 6 * PAGE_TOKENS).unwrap();
+        assert!(p.has_prefix(&b) && !p.has_prefix(&old));
+        assert!(p.loses_prefix(&b, 1, &[]));
+        p.ensure_slot_pages(0, a.len() + 7 * PAGE_TOKENS).unwrap();
+        assert!(!p.has_prefix(&b) && p.loses_prefix(&b, 0, &[]));
     }
 
     #[test]

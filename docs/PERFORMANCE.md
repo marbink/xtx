@@ -47,4 +47,9 @@ Values: xtx mean of 2 server runs, llama.cpp 1 run (2027-01-01). First token = m
 - llama.cpp: `-c 376832 --kv-unified -np 3 -ctk q8_0 -ctv q8_0 -ub 512 -b 2048 --cache-ram 5120 -ngl 99 -fa on -t 4 -lm dio` with the same
   draft flags, without `--mmproj`. With `-c 409600` it stops with "out of memory". Largest VRAM use: 24,543 MiB.
 - With `-ctk f16 --kv-pool-tokens 294912`, xtx has 26 and 17 tok/s: the conversations do not fit, and the server reads them again.
+- More conversations than the pool holds: 4 of 120k tokens, one request at a time, have 44 tok/s in xtx. Three conversations continue
+  from the pool or from the host RAM (first token 0.4 to 0.6 s). The fourth does not fit in the 5 GB of `--cache-ram`: the server
+  reads it again (18 s).
+- A request copies an idle conversation to the host RAM only when the new pages (its prompt and 16,384 tokens for answers) push that
+  conversation out of the pool.
 <!-- @model qwen4 end -->

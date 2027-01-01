@@ -35,6 +35,7 @@ impl PromptKv for Q4<'_> {
     #[inline] fn has_prefix(&self, tokens: &[i32]) -> bool { Q4::has_prefix(self, tokens) }
     #[inline] fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>> { Q4::lookup_prefix(self, tokens) }
     #[inline] fn active_prefix_pages(&self, tokens: &[i32]) -> usize { Q4::active_prefix_pages(self, tokens) }
+    #[inline] fn loses_prefix(&self, tokens: &[i32], n: usize, keep: &[i32]) -> bool { Q4::loses_prefix(self, tokens, n, keep) }
     #[inline] fn register_full_pages(&self, slot: usize, tokens: &[i32]) { Q4::register_full_pages(self, slot, tokens) }
     #[inline] fn match_prefix(&self, h: &Hip, slot: usize, tokens: &[i32]) -> Result<usize> { Q4::match_prefix(self, h, slot, tokens) }
     #[inline] fn page_regions(&self, pg: u32) -> Vec<(*mut c_void, usize)> { Q4::page_regions(self, pg) }

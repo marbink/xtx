@@ -897,6 +897,9 @@ impl<'g> Q4<'g> {
     pub fn active_prefix_pages(&self, tokens: &[i32]) -> usize {
         self.paged.as_ref().map(|pg| pg.active_prefix_pages(tokens)).unwrap_or(0)
     }
+    pub fn loses_prefix(&self, tokens: &[i32], n: usize, keep: &[i32]) -> bool {
+        self.paged.as_ref().map(|pg| pg.loses_prefix(tokens, n, keep)).unwrap_or(true)
+    }
     pub fn register_full_pages(&self, slot: usize, tokens: &[i32]) {
         if let Some(pg) = &self.paged { pg.register_full_pages(slot, tokens); }
     }

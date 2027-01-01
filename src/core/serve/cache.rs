@@ -44,6 +44,8 @@ pub trait PromptKv: SlotState + Decode {
     fn has_prefix(&self, tokens: &[i32]) -> bool;
     fn lookup_prefix(&self, tokens: &[i32]) -> Option<Vec<u32>>;
     fn active_prefix_pages(&self, tokens: &[i32]) -> usize;
+    /// `n` new pages push pages of the cached prefix `tokens` out of the pool (`keep`: the prefix that stays for the request)
+    fn loses_prefix(&self, _tokens: &[i32], _n: usize, _keep: &[i32]) -> bool { true }
     fn register_full_pages(&self, slot: usize, tokens: &[i32]);
     fn match_prefix(&self, h: &Hip, slot: usize, tokens: &[i32]) -> Result<usize>;
     /// the regions of page `pg`
@@ -68,6 +70,8 @@ pub(crate) struct HostE { pub(crate) toks: Vec<i32>, pub(crate) pages: Vec<usize
 /// page of the host prompt cache (section 17.1): pinned host memory, all allocated at load (pinning runs at ~0.6-1.8 GB/s,
 /// too slow for the request path), never freed, reused after evictions; an entry is a list of pages (no fragmentation)
 pub(crate) const HPAGE: usize = 16 << 20;
+/// room for answers when a request decides which idle conversations to copy to host RAM: 16384 tokens more than its prompt
+const ANSWER_PAGES: usize = 16384 / PAGE_TOKENS;
 
 pub(crate) fn pa(ptr: *mut c_void, off: usize) -> *mut c_void { unsafe { (ptr as *mut u8).add(off) as *mut c_void } }
 
@@ -350,6 +354,8 @@ impl PromptCache {
             let need_kv_pages = if restore_hpos.is_some() { p.div_ceil(PAGE_TOKENS) } else { p.saturating_sub(dpos).div_ceil(PAGE_TOKENS) };
             let free_kv = m.paged_stats().map(|st| st.free_pages).unwrap_or(0);
             if free_kv < need_kv_pages || restore_hpos.is_some() {
+                // a restore from host RAM writes new pages also for the part that the pool has
+                let keep = if restore_hpos.is_some() { &[][..] } else { &prompt[..full_tokens(dpos)] };
                 let mut cands: Vec<(u64, usize, usize)> = {
                     let metas = self.snap_metas(m);
                     (0..self.snaps.len())
@@ -361,6 +367,7 @@ impl PromptCache {
                                 && !is_snap_dominated(&metas, i)
                                 && lcp(prompt, &s.toks) + self.ac.save_min <= s.pos
                                 && !self.host.iter().any(|e| e.toks.len() == s.pos && e.toks[..] == s.toks[..])
+                                && m.loses_prefix(&s.toks[..full_tokens(s.pos)], need_kv_pages + ANSWER_PAGES, keep)
                         })
                         .map(|i| (self.snaps[i].used, self.snaps[i].pos, i))
                         .collect()
