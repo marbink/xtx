@@ -36,3 +36,15 @@ Measured hardware limits on `gfx1100`:
 - DRAM read ceiling: 917 GB/s
 - FP16 WMMA peak: 115–122 TFLOP/s
 - `hipGraph` launch cost: 2.7–3.8 µs
+
+## Several long conversations <!-- @model qwen4 begin -->
+
+Tool: `tools/parallel_chats.py URL N KTOK TEXT_FILE...`, first `3 125`, then `2 190` on the same server, 256 tokens per answer, greedy.
+Values: xtx mean of 2 server runs, llama.cpp 1 run (2027-01-01). First token = mean over the conversations and the 2 follow-up turns.
+
+- xtx: `-c 262144 -np 3 --kv-pool-tokens 409600 -ctk q8_0 -ctv q8_0 --prefill-chunk 512 -ub 2048 -b 2048 --snapshots 10 --cache-ram 5120
+  --spec-type draft-mtp --spec-draft-n-max 3 --mtp-adaptive on --budget-mb 23800`, with `--mmproj`. Largest VRAM use of the card: 23,715 MiB.
+- llama.cpp: `-c 376832 --kv-unified -np 3 -ctk q8_0 -ctv q8_0 -ub 512 -b 2048 --cache-ram 5120 -ngl 99 -fa on -t 4 -lm dio` with the same
+  draft flags, without `--mmproj`. With `-c 409600` it stops with "out of memory". Largest VRAM use: 24,543 MiB.
+- With `-ctk f16 --kv-pool-tokens 294912`, xtx has 26 and 17 tok/s: the conversations do not fit, and the server reads them again.
+<!-- @model qwen4 end -->

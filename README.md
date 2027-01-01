@@ -51,6 +51,19 @@ MTP (draft layers of the model) and DFlash2 (a separate draft model) are specula
 The test method and the flags are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 <!-- @model qwen4 begin -->
+### Several long conversations (Qwen4-35B-A3B)
+
+All conversations send a request at the same time. First token and speed are for the next questions, when the text is in the cache.
+
+| Conversations | Read all texts<br>xtx | Read all texts<br>llama.cpp | First token<br>xtx | First token<br>llama.cpp | Total speed<br>xtx | Total speed<br>llama.cpp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 of 125k tokens | **55 s** | 162 s | **0.3 s** | 5.6 s | **284 tok/s** | 68 tok/s |
+| 2 of 190k tokens | **56 s** | 181 s | **1.1 s** | 3.9 s | **182 tok/s** | 62 tok/s |
+
+MTP and an 8-bit KV cache in the two engines. Without MTP, llama.cpp has 78 and 33 tok/s. Flags: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+<!-- @model qwen4 end -->
+
+<!-- @model qwen4 begin -->
 ### Images (Qwen4-35B-A3B)
 
 Milliseconds to the first token. A lower value is better.
