@@ -18,6 +18,7 @@ We compare the dense models with the reference llama.cpp build (KL of the logits
 - `/slots` and `/stats` expose per-slot active states, KV pool allocation, shared CoW pages, host-RAM swap counts, and batch-size histograms.
 - The server includes VRAM anchor snapshots, a pinned host-RAM prompt cache (`--cache-ram`, `17.5 KB/tok`), a `llama.cpp`-compatible sampler, a BPE tokenizer, a GBNF tool-call grammar, and tool-text control-token protection.
 - The prompt cache keeps the previous end snapshot of a conversation when that snapshot is 2048 tokens or more (`--anchor-save-min`) after the next shorter one and a redundant slot is available. Thus a second question on the same document does not process the document again. A model without recurrent state continues at the end of the common prefix and does not need a snapshot.
+- A model without a shared KV pool has one KV cache for each slot. When a turn of a conversation goes to a different slot, and no request uses the slot that has its text, the two slots exchange their contents on the device. Thus the conversations can send their turns in any order, and none of them loses its text.
 - A built-in GPU profiler writes JSON traces (`--profile F.json`) and prints summaries (`xtx prof-summary`).
 
 ## Development Build

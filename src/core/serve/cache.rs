@@ -95,6 +95,9 @@ pub(crate) struct PromptCache {
     /// several slots without a paged pool: each slot has its own caches, and held[s] = the tokens whose caches are in slot s (a
     /// finished request leaves them there). None: one slot (`cur`) or a paged pool
     pub(crate) held: Option<Vec<Vec<i32>>>,
+    /// with `held`: device buffer to exchange the caches of two slots, and the slots that a request uses now
+    pub(crate) xbuf: Option<DevBuf>,
+    pub(crate) busy: Vec<bool>,
     /// snapshots in host RAM (--snapshots-host). When on, sequences with their K/V are not saved to `host`
     pub(crate) hs: HostSnaps,
     /// with `held`: the slot whose caches belong to snapshot i (else 0)
@@ -105,7 +108,7 @@ impl PromptCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(snaps: Vec<Snap>, hpages: Vec<DevBuf>, host_pages_max: usize, host_budget: usize, ac: AnchorCfg, im_start: Option<i32>, snap_mb: f64, log: bool) -> Self {
         let owner = vec![0; snaps.len()];
-        PromptCache { hs: HostSnaps::default(), held: None, owner, cur: vec![], snaps, clock: 0, host: vec![], host_budget, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, ac, im_start,
+        PromptCache { hs: HostSnaps::default(), held: None, xbuf: None, busy: vec![], owner, cur: vec![], snaps, clock: 0, host: vec![], host_budget, hfree: (0..hpages.len()).rev().collect(), hpages, host_pages_max, ac, im_start,
                       cs: CacheStats::default(), snap_mb, log }
     }
     pub(crate) fn live<M: PromptKv>(&self, m: &M, i: usize) -> bool {
@@ -511,8 +514,30 @@ impl PromptCache {
         }
         Ok(None)
     }
+    /// exchange the sequences of two slots (`held`): their caches on the device and the owner of their snapshots
+    fn exchange<M: PromptKv>(&mut self, m: &M, h: &Hip, a: usize, b: usize) -> Result<()> {
+        let held = self.held.as_mut().context("prompt cache: no slot list")?;
+        let x = self.xbuf.as_ref().context("prompt cache: no exchange buffer")?;
+        // (an error must not leave a wrong list)
+        let (ta, tb) = (std::mem::take(&mut held[a]), std::mem::take(&mut held[b]));
+        let n = ta.len().max(tb.len());
+        for ((pa_, len), (pb, _)) in m.kv_regions_slot(a, n).into_iter().zip(m.kv_regions_slot(b, n)) {
+            for o in (0..len).step_by(x.bytes) {
+                let (ca, cb, k) = (pa(pa_, o), pa(pb, o), x.bytes.min(len - o));
+                h.d2d_async(x.ptr, ca, k)?;
+                h.d2d_async(ca, cb, k)?;
+                h.d2d_async(cb, x.ptr, k)?;
+            }
+        }
+        h.sync()?;
+        let held = self.held.as_mut().unwrap();
+        (held[a], held[b]) = (tb, ta);
+        for o in self.owner.iter_mut() { if *o == a { *o = b } else if *o == b { *o = a } }
+        Ok(())
+    }
     /// `prepare_slot` for slots with their own caches (`held`): the longest prefix of `prompt` that a slot or the host RAM has. From
-    /// another slot, the caches are copied on the device (that slot can be active: it only appends). A model with a state resumes at
+    /// another slot, the caches are copied on the device (that slot can be active: it only appends). When no request uses the other
+    /// slot, the two slots exchange their sequences, so the next turns of some conversations can come in any order. A model with a state resumes at
     /// a snapshot, a model without one at each position. The sequence that `slot` had goes to the host RAM first when it is long
     fn prepare_fixed<M: PromptKv>(&mut self, m: &M, h: &Hip, slot: usize, prompt: &[i32]) -> Result<usize> {
         let p = prompt.len();
@@ -530,6 +555,14 @@ impl PromptCache {
         let dpos = dev.map(|d| d.0).unwrap_or(0);
         let hpos = self.host.iter().filter(|e| e.toks.len() < p && prompt[..e.toks.len()] == e.toks[..]).map(|e| e.toks.len()).max()
             .filter(|&x| x > dpos + 256 && !self.snaps.is_empty());
+        let dev = match dev {
+            Some((pos, snap, from)) if from != slot && hpos.is_none() && self.xbuf.is_some() && self.busy.get(from) == Some(&false) => {
+                self.exchange(m, h, slot, from)?;
+                if self.log { println!("prompt cache: slots {slot} and {from} exchanged their sequences"); }
+                Some((pos, snap, slot))
+            }
+            d => d,
+        };
         if self.ac.on && self.host_pages_max > 0 {
             let old = (0..self.snaps.len()).filter(|&i| self.owner[i] == slot && self.live(m, i)).max_by_key(|&i| self.snaps[i].pos);
             if let Some(i) = old.filter(|&i| self.snaps[i].pos >= lcp(prompt, &self.snaps[i].toks) + self.ac.save_min) {

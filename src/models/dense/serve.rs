@@ -270,7 +270,7 @@ pub(crate) fn serve_entry(a: &[String], c: &ServeCfg) -> Result<()> {
     let (mut pc, nsnap, snap_mb, kv_tok) = alloc_prompt_cache(&m, &h, 0, plan_mb, c.budget, want_snap, c.cache_ram, ac, head, c.log,
         if ring { "KV rings of the window layers" } else { "position only" }, "KV")?;
     if ring && nsnap == 0 { bail!("no room for a snapshot of the KV rings in --budget-mb {}", c.budget); }
-    if np > 1 { pc.held = Some(vec![vec![]; np]); }
+    if np > 1 { pc.held = Some(vec![vec![]; np]); pc.xbuf = Some(h.alloc(HPAGE)?); }
     let used_load = total - h.mem_info()?.0;
     println!("VRAM after load: device used {} MB, xtx {} MB", used_load >> 20, (used_load - (total - free0)) >> 20);
     if c.vram_limit > 0 && (used_load >> 20) > c.vram_limit { bail!("device VRAM after load {} MB > --vram-limit-mb {}", used_load >> 20, c.vram_limit); }

@@ -319,6 +319,7 @@ impl<'a, M: ServeModel> Engine<'a, M> {
         let (save0, snap0, rest0) = (self.pc.cs.save_ms, self.pc.cs.snap_ms, self.pc.cs.restore_ms);
         if crate::core::trace::on() { crate::core::trace::request(s); }
         let t_req = Instant::now();
+        self.pc.busy = slots.iter().map(|o| o.as_ref().is_some_and(|sl| sl.prepared)).collect();
         let reused = self.pc.prepare_slot(self.m, self.h, s, &prompt, l0)?;
         self.m.set_layout(self.h, s, &prompt)?;
         self.pc.cs.requests += 1;
