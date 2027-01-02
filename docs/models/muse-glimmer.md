@@ -28,25 +28,25 @@ Prefill is the speed of 2048 new tokens after a cached prefix of the given depth
 
 | Tokens per second | xtx | llama.cpp | Speedup |
 | --- | ---: | ---: | ---: |
-| Prefill, 4k | 1593 | 983 | 1.62x |
-| Prefill, 32k | 1409 | 857 | 1.64x |
-| Prefill, 128k | 997 | 593 | 1.68x |
-| Prefill, 256k | 720 | 420 | 1.71x |
-| Prefill, 480k | 486 | 279 | 1.74x |
-| Decode, 4k | 51.1 | 42.3 | 1.21x |
-| Decode, 32k | 49.8 | 41.2 | 1.21x |
-| Decode, 128k | 46.0 | 37.4 | 1.23x |
-| Decode, 256k | 41.8 | 33.6 | 1.24x |
+| Prefill, 4k | 1587 | 983 | 1.61x |
+| Prefill, 32k | 1407 | 857 | 1.64x |
+| Prefill, 128k | 999 | 593 | 1.68x |
+| Prefill, 256k | 722 | 420 | 1.72x |
+| Prefill, 480k | 487 | 279 | 1.75x |
+| Decode, 4k | 51.3 | 42.3 | 1.21x |
+| Decode, 32k | 49.7 | 41.2 | 1.21x |
+| Decode, 128k | 46.3 | 37.4 | 1.24x |
+| Decode, 256k | 41.9 | 33.6 | 1.25x |
 | Decode, 480k | 36.4 | 27.7 | 1.31x |
-| Decode with DFlash2, 4k | 100.4 | 55.9 | 1.80x |
-| Decode with DFlash2, 32k | 122.3 | 66.2 | 1.85x |
+| Decode with DFlash2, 4k | 100.3 | 55.9 | 1.79x |
+| Decode with DFlash2, 32k | 121.9 | 66.2 | 1.84x |
 | Decode with DFlash2, 128k | 89.0 | 47.0 | 1.89x |
-| Decode with DFlash2, 256k | 108.6 | 64.5 | 1.68x |
-| Decode with DFlash2, 480k | 132.8 | 69.4 | 1.91x |
+| Decode with DFlash2, 256k | 105.9 | 64.5 | 1.64x |
+| Decode with DFlash2, 480k | 132.9 | 69.4 | 1.91x |
 
-Measured on 2026-12-24, llama.cpp with `-ub 1024` (its best value) and `--spec-draft-n-max 15`. The decode with drafts depends on the text: the
-10 requests gave 62 to 134 tok/s (xtx) and 29 to 65 tok/s (llama.cpp) at 4k, 76 to 339 and 39 to 166 at 32k, 61 to 116 and 32 to 66 at
-128k, 36 to 163 and 21 to 100 at 256k, 97 to 227 and 48 to 120 at 480k. Thus a higher value at a larger depth comes from the text.
+Measured on 2027-01-02 (llama.cpp on 2026-12-24), llama.cpp with `-ub 1024` (its best value) and `--spec-draft-n-max 15`. The decode with drafts depends on the text: the
+10 requests gave 62 to 134 tok/s (xtx) and 29 to 65 tok/s (llama.cpp) at 4k, 80 to 339 and 39 to 166 at 32k, 60 to 116 and 32 to 66 at
+128k, 35 to 160 and 21 to 100 at 256k, 96 to 225 and 48 to 120 at 480k. Thus a higher value at a larger depth comes from the text.
 With the drafter, the prefill of xtx is approximately 1 % slower.
 
 The first prompt, measured before 11.24 (the prefill of xtx is faster now):

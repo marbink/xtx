@@ -17,7 +17,7 @@ The default is `-np 1`.
 - File version: the Unsloth Dynamic v3.5 release of `UD-IQ3_XXS` (2026-12-28, first shard 17,301,864,544 bytes). The file before
   that date (17,214,963,808 bytes) does not load: its `token_embd` is IQ4_NL, and `xtx` has only the types of the current file
   (`token_embd` in Q5_K; in the attention layers Q and the output in Q6_K, K and V in Q8_0).
-  The README table and the README Table Notes below come from the v3.5 file (2026-12-31). The other performance values in this file come
+  The README table and the README Table Notes below come from the v3.5 file (xtx 2027-01-02, llama.cpp 2026-12-31). The other performance values in this file come
   from the file before that date, if the text does not say differently.
 - Compare two model files: `xtx q4-nll <gguf> --files ids1.txt,ids2.txt [--from 256] [--out F]` gives the mean negative
   log-likelihood of the next token for each file of token ids. A lower value is better. Use the same ids for the two models.
@@ -63,10 +63,10 @@ itself, so its table rows are already in RAM. This is also true for most of the 
 
 | Depth | xtx | llama.cpp | Speedup |
 | ---: | ---: | ---: | ---: |
-| 4k | 7957 | 3047 | 2.61x |
-| 32k | 7670 | 2802 | 2.74x |
-| 96k | 7324 | 2453 | 2.99x |
-| 240k | 6780 | 2037 | 3.33x |
+| 4k | 7996 | 3047 | 2.62x |
+| 32k | 7715 | 2802 | 2.75x |
+| 96k | 7333 | 2453 | 2.99x |
+| 240k | 6784 | 2037 | 3.33x |
 
 The drafts come from the MTP layer of the model, 2 for each round in the two engines. At 32k, the two engines accepted almost all drafts.
 The context size of the server is 131072 (128k), and 262144 (256k) for the 240k rows.

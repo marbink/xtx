@@ -40,7 +40,7 @@ Measured hardware limits on `gfx1100`:
 ## Several long conversations <!-- @model qwen4 begin -->
 
 Tool: `tools/parallel_chats.py URL N KTOK TEXT_FILE...`, first `3 125`, then `2 190` on the same server, 256 tokens per answer, greedy.
-Values: xtx mean of 2 server runs, llama.cpp 1 run (2027-01-01). First token = mean over the conversations and the 2 follow-up turns.
+Values: xtx mean of 2 server runs (2027-01-02), llama.cpp 1 run (2027-01-01). First token = mean over the conversations and the 2 follow-up turns.
 
 - xtx: `-c 262144 -np 3 --kv-pool-tokens 409600 -ctk q8_0 -ctv q8_0 --prefill-chunk 512 -ub 2048 -b 2048 --snapshots 10 --cache-ram 5120
   --spec-type draft-mtp --spec-draft-n-max 3 --mtp-adaptive on --budget-mb 23800`, with `--mmproj`. Largest VRAM use of the card: 23,715 MiB.
