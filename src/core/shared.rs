@@ -15,7 +15,7 @@ pub(crate) fn ic_nt(group: &str) -> bool {
 }
 
 /// Default XTX_IC groups; XTX_IC=none = everything allocates.
-pub(crate) const IC_DEFAULT: &str = "w,router,ab,state,replay";
+pub(crate) const IC_DEFAULT: &str = "w";
 
 pub(crate) fn ic_groups() -> String { crate::core::opts::opts().ic.clone() }
 

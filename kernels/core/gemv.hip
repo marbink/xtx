@@ -268,8 +268,11 @@ static __device__ __forceinline__ void gemvb_impl(const uint8_t * __restrict__ W
         const float * __restrict__ xd, float * __restrict__ y, int K, int nrows, int xtok, int ytok) {
     gemvb_core<T, TPR, NW, UNR, NB>(W, xq, xd, y, K, nrows, xtok, ytok, blockIdx.x);
 }
+// From NB = 4 the compiler's default (16 waves per SIMD, at most 96 VGPRs) issues the loads of the weights and of each token one after the
+// other, with a wait between them. WAVES_NB lets it use the registers of 10 (8) waves, so all loads go out first, as for NB <= 3. Same arithmetic.
+#define WAVES_NB(NB) __attribute__((amdgpu_waves_per_eu(1, (NB) >= 6 ? 8 : (NB) >= 4 ? 10 : 16)))
 #define GEMVB_ONE(name, T, TPR, NW, UNR, NB) \
-    extern "C" __global__ void __launch_bounds__(NW * 32) gemvb##NB##_##name##_t##TPR##_w##NW##_u##UNR(const uint8_t * W, \
+    extern "C" __global__ void __launch_bounds__(NW * 32) WAVES_NB(NB) gemvb##NB##_##name##_t##TPR##_w##NW##_u##UNR(const uint8_t * W, \
         const int8_t * xq, const float * xd, float * y, int K, int nrows, int xtok, int ytok) { \
         gemvb_impl<T, TPR, NW, UNR, NB>(W, xq, xd, y, K, nrows, xtok, ytok); }
 #define GEMVB(name, T, TPR, NW, UNR) GEMVB_ONE(name, T, TPR, NW, UNR, 2) GEMVB_ONE(name, T, TPR, NW, UNR, 3) GEMVB_ONE(name, T, TPR, NW, UNR, 4) \
@@ -306,7 +309,7 @@ GEMVB8(q5_k, T_Q5_K, 32, 4, 1)
 // two dense matrices of different types with the same input in one launch (Q in Q6_K, K | V in Q8_0): workgroups 0 .. ga - 1 do A,
 // the next ones do B, whose output rows follow those of A. The arithmetic is that of the two single launches (their default configurations)
 #define GEMVB2_ONE(nA, TA, TPRA, UNRA, nB, TB, TPRB, UNRB, NW, NB) \
-    extern "C" __global__ void __launch_bounds__(NW * 32) gemv2b##NB##_##nA##__##nB(const uint8_t * WA, const uint8_t * WB, \
+    extern "C" __global__ void __launch_bounds__(NW * 32) WAVES_NB(NB) gemv2b##NB##_##nA##__##nB(const uint8_t * WA, const uint8_t * WB, \
         const int8_t * xq, const float * xd, float * y, int K, int nrowsA, int nrowsB, int xtok, int ytok) { \
         const int ga = nrowsA / (NW * (32 / TPRA)), bx = blockIdx.x; \
         if (bx < ga) gemvb_core<TA, TPRA, NW, UNRA, NB>(WA, xq, xd, y, K, nrowsA, xtok, ytok, bx); \

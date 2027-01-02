@@ -33,7 +33,7 @@ pub struct Opts {
     /// XTX_Q4_ROUTER_BF16_LOG (set): print how many router values the BF16 rounding changes
     pub router_bf16_log: bool,
     // ---- decode and verify
-    /// XTX_Q4_GDNPF=N (default 96): extra workgroups of the GDN launch prefetch ssm_out; 0 = off
+    /// XTX_Q4_GDNPF=N (default 0 = off): extra workgroups of the GDN launch prefetch ssm_out
     pub gdnpf: u32,
     /// XTX_Q4_ATTPF=N (default 96): extra workgroups of the decode / verify attention prefetch attn_output; 0 = off
     pub attpf: u32,
@@ -53,8 +53,6 @@ pub struct Opts {
     pub sel3: bool,
     /// XTX_Q4_QSAFUSE (default on): attn_prep + idx_prep in one launch
     pub qsafuse: bool,
-    /// XTX_Q4_MIXV_VGPR=1 (default off): q4_mixer_vs
-    pub mixv_vgpr: bool,
     /// XTX_Q4_MIXV (default on): q4_mixer_v; 0 = q4_mixer
     pub mixv: bool,
     /// XTX_Q4_SCOREP (default on): the paged indexer score with packed wave sums (q4v_idx_score_p<B>_paged, q4_idx_score_p_ms)
@@ -176,7 +174,7 @@ impl Opts {
             test_vocab: num::<usize>("XTX_Q4_TEST_VOCAB"),
             router_bf16: match var("XTX_Q4_ROUTER_BF16").as_deref() { Some("0") => Some(false), Some(_) => Some(true), None => None },
             router_bf16_log: set("XTX_Q4_ROUTER_BF16_LOG"),
-            gdnpf: num::<u32>("XTX_Q4_GDNPF").unwrap_or(96),
+            gdnpf: num::<u32>("XTX_Q4_GDNPF").unwrap_or(0),
             attpf: num::<u32>("XTX_Q4_ATTPF").unwrap_or(96),
             scsel: on("XTX_Q4_SCSEL", false),
             scsel_g: num::<u32>("XTX_Q4_SCSEL_G").unwrap_or(48u32).max(5),
@@ -186,7 +184,6 @@ impl Opts {
             sel2: on("XTX_Q4_SEL2", true),
             sel3: on("XTX_Q4_SEL3", true),
             qsafuse: on("XTX_Q4_QSAFUSE", true),
-            mixv_vgpr: on("XTX_Q4_MIXV_VGPR", false),
             mixv: on("XTX_Q4_MIXV", true),
             scorep: on("XTX_Q4_SCOREP", true),
             ic: on("XTX_Q4_IC", true),
@@ -308,8 +305,8 @@ mod tests {
     }
     const DEFAULTS: &str = concat!(
         "Opts { layout_dump: None, qsa: true, mtp_q8: true, test_vocab: None, router_bf16: None, ",
-        "router_bf16_log: false, gdnpf: 96, attpf: 96, scsel: false, scsel_g: 48, copyfold: true, ",
-        "gdnout_fuse: false, selatt_dec: true, sel2: true, sel3: true, qsafuse: true, mixv_vgpr: false, ",
+        "router_bf16_log: false, gdnpf: 0, attpf: 96, scsel: false, scsel_g: 48, copyfold: true, ",
+        "gdnout_fuse: false, selatt_dec: true, sel2: true, sel3: true, qsafuse: true, ",
         "mixv: true, scorep: true, ic: true, hcfuse: 3, qsasplit: 9, pfsel: 2048, no_short: false, moebm: None, ",
         "moe_tight: false, swiglu_epi: true, wmmaf: 2, wmmaf_mask: 7, hcpf_upmix_fused: false, hcdefer: false, ",
         "hcpre_lds: false, mix4v: false, idxs5: true, gdnpre8: false, maskstat: false, hc_f16: true, ",

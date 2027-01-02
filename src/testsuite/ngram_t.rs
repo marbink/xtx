@@ -74,7 +74,7 @@ fn gate_and_observe_bookkeeping() {
         let prop = ng.propose(&hist, pending, 100);
         let after: Vec<i32> = (1..=3).map(|k| pat[(i + k) % pat.len()]).collect();
         if let Some(p) = &prop { assert!(p.iter().all(|t| (0..100).contains(t))); }
-        ng.observe(&after);
+        ng.observe(&after, 2);
         hist.push(pending);
     }
     assert!(ng.ng_rounds > 0, "no n-gram round on a perfectly periodic stream");

@@ -34,24 +34,13 @@ typedef uint32_t u32x4e __attribute__((ext_vector_type(4)));
 #else
 #define WLD(T, p) (*(const T *)(p))
 #endif
-// Infinity Cache study (kernels/model_ic.hsaco = model.hip built with -DXTX_IC_NT): the F32/BF16 weight loads of the
-// fused router / ab kernels (FLD) and the GDN state loads / stores of gdn_b / gdn_bw / gdn_replay (SLD / SST) are
-// non-temporal (no IC allocation); selected per group at run time by XTX_IC (src/model.rs). Same values.
-// kernels/prefill_ic.hsaco (prefill.hip -DXTX_IC_NT): the K / V cache loads of the fdx decode attention (KLD4 / KLD2).
 typedef float f32x4e __attribute__((ext_vector_type(4)));
-#ifdef XTX_IC_NT
-static __device__ __forceinline__ uint4 KLD4(const void * p) { const u32x4e v = __builtin_nontemporal_load((const u32x4e *) p); return make_uint4(v.x, v.y, v.z, v.w); }
-static __device__ __forceinline__ uint2 KLD2(const void * p) { const u32x2e v = __builtin_nontemporal_load((const u32x2e *) p); return make_uint2(v.x, v.y); }
-#define FLD(T, p) __builtin_nontemporal_load((const T *)(p))
-static __device__ __forceinline__ float4 SLD(const float * p) { const f32x4e v = __builtin_nontemporal_load((const f32x4e *) p); return make_float4(v.x, v.y, v.z, v.w); }
-static __device__ __forceinline__ void SST(float * p, float4 v) { __builtin_nontemporal_store(f32x4e{v.x, v.y, v.z, v.w}, (f32x4e *) p); }
-#else
+// loads of the K / V cache (KLD4 / KLD2) and of F32 / BF16 weights (FLD), loads and stores of the GDN state (SLD / SST)
 #define KLD4(p) (*(const uint4 *)(p))
 #define KLD2(p) (*(const uint2 *)(p))
 #define FLD(T, p) (*(const T *)(p))
 #define SLD(p) (*(const float4 *)(p))
 #define SST(p, v) (*(float4 *)(p) = (v))
-#endif
 static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return WLD(uint32_t, p); }
 static __device__ __forceinline__ uint2 ld64(const uint8_t * p) { const u32x2e v = WLD(u32x2e, p); return make_uint2(v.x, v.y); }
 static __device__ __forceinline__ uint4 ld128(const uint8_t * p) { const u32x4e v = WLD(u32x4e, p); return make_uint4(v.x, v.y, v.z, v.w); }

@@ -818,9 +818,9 @@ pub const SERVE_HELP: &str = "xtx serve: OpenAI-compatible server (llama-server 
                               maximises expected tokens per modelled round cost from moving averages of the per-depth
                               acceptance of this request (deterministic; outputs never change); off = always n-max
   --mtp-min N                 smallest draft count of the adaptive policy (default 2 when max >= 2)
-  --mtp-cost C0,C1,CPOS       round cost model in ms: C0 + C1 * drafts + CPOS * position/1024 (default 3.85,1.75,0.020
-                              with compact draft head, 3.85,2.20,0.020 with full head); --mtp-alpha / --mtp-relax / --mtp-prior
-                              tune the moving averages (0.15 / 0.05 / 0.78)
+  --mtp-cost C0,C1,CPOS       round cost model in ms: C0 + C1 * drafts + CPOS * position/1024 (default 5.55,1.00,0.011
+                              with compact draft head, 5.55,1.45,0.011 with full head); --mtp-alpha / --mtp-relax / --mtp-prior
+                              tune the moving averages (0.15 / 0.05 / 0.70)
   --cache-ram MB              host RAM for the prompt cache (default 1024; 0 = off; Qwen4: pinned at load)
   --snapshots N               device prompt-cache snapshots (default 4, ~71 MB each on the full model, allocated at load,
                               counted in --budget-mb)

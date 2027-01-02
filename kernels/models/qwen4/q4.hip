@@ -466,8 +466,10 @@ static __device__ __forceinline__ void q4_mixer_impl(const uint8_t * __restrict_
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     float o[32];
-                    TR::deq(w + (sub + TPR * g) * TR::BYTES, 0, o);
-                    const float4 * x4 = (const float4 *)(mf + 32 * (sub + TPR * g));
+                    int gs = sub + TPR * g;
+                    if (g) __asm__ volatile("" : "+v"(acc), "+v"(gs));   // the loads of a group wait for the sum of the group before it
+                    TR::deq(w + gs * TR::BYTES, 0, o);
+                    const float4 * x4 = (const float4 *)(mf + 32 * gs);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const float4 vv = x4[i];

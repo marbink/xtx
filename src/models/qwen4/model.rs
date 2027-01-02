@@ -84,9 +84,15 @@ pub(crate) fn sel_name(v: bool) -> &'static str {
 }
 pub(crate) fn sel2_on() -> bool { opts().sel2 }
 pub(crate) fn qsafuse_on() -> bool { opts().qsafuse }
-/// XTX_Q4_MIXV_VGPR=1: q4_mixer_vs, the router phase streams its F32 weights one group at a time (60 instead of 138 VGPR, 384 instead of
-/// 240 co-resident workgroups; bit-identical; default off: no measurable gain with B <= 5, docs/OPTIMIZATION_ROADMAP.md OPT-03)
-fn mixvs_on() -> bool { opts().mixv_vgpr }
+/// Fused mixer kernel for `nb` tokens in one launch. From 4 tokens q4_mixer_vs: its router phase loads the weights one group at a time (72 instead of
+/// 138 VGPR), so 384 instead of 240 workgroups fit at once, and the 64 of a token wait for each other. Up to 3 tokens q4_mixer_v is faster. Bit-identical.
+fn mixer_name(nb: usize) -> &'static str {
+    match (mixv_on(), nb >= 4, router_bf16_on()) {
+        (false, _, false) => "q4_mixer", (false, _, true) => "q4_mixer_rb",
+        (true, false, false) => "q4_mixer_v", (true, false, true) => "q4_mixer_v_rb",
+        (true, true, false) => "q4_mixer_vs", (true, true, true) => "q4_mixer_vs_rb",
+    }
+}
 /// OPT-14a: the 40 MoE routers (ffn_gate_inp + shared gate, 257 x 2048) are stored as BF16 instead of F32 when every value is exactly
 /// representable in BF16 (the case of the Qwen4 GGUF: 0 of 526336 values change, so the result is bit-identical and the router
 /// reads half the bytes). XTX_Q4_ROUTER_BF16=0 turns it off, =1 forces the rounding even if values change (not bit-exact).
@@ -142,7 +148,7 @@ struct K {
     embed: Kernel, hc_norm: Kernel, hc_lo: Kernel, hc_mix: Kernel, ple_deq: Kernel, ple_block: Kernel, gdn: Kernel,
     copy_i32: Kernel, route: Kernel, act: Kernel, argmax_mb: Kernel, argmax_mbm: Kernel,
     // phase 3a fused kernels (bit-identical to the unfused sequence)
-    hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
+    hc_pre: Kernel, hc_down: Kernel, hc_pre_down: Kernel, mixer: Kernel, mixer_n: Kernel, up_mix: Kernel, router: Kernel, gdn_ab: Kernel,
     // QSA
     idx_prep: Kernel, attn_idx_prep: Kernel, idx_score: Kernel, idx_score_b1: Kernel, idx_select: Kernel, kv_gather: Kernel,
     /// XTX_Q4_SCSEL: indexer score + select in one launch, q4v_idx_scsel_b1..b5 (decode / draft step: b1)
@@ -482,7 +488,8 @@ impl<'g> Q4<'g> {
             b_idx_raw: kk("q4b_idx_raw")?, b_idx_pool: kk("q4b_idx_pool")?, b_idx_score3: kk("q4b_idx_score4")?, b_idx_select: kk("q4b_idx_select")?, b_idx_sel_list: kk("q4b_idx_sel_list")?,
             b_hc_pre4w: kk("q4b_hc_pre4w")?, b_mix4: kk("q4b_mix4")?,
             b_hc_pre1n: kk("q4b_hc_pre1n")?, b_hc_pre4d: kk("q4b_hc_pre4d")?, b_hc_pre4o: kk("q4b_hc_pre4o")?, b_mix4v: kk("q4b_mix4v")?, b_idx_score5: kk("q4b_idx_score5")?, b_gdn_pre8: kk("q4b_gdn_pre8")?,
-            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(&format!("{}{}", if mixv_on() { if mixvs_on() { "q4_mixer_vs" } else { "q4_mixer_v" } } else { "q4_mixer" }, if router_bf16_on() { "_rb" } else { "" }))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
+            hc_pre: kk("q4_hc_pre")?, hc_down: kk("q4_hc_down")?, hc_pre_down: kk("q4_hc_pre_down")?, mixer: kk(mixer_name(1))?,
+            mixer_n: kk(mixer_name(4))?, up_mix: kk("q4_up_mix")?, router: kk(if router_bf16_on() { "q4_router_rb" } else { "q4_router" })?, gdn_ab: kk("gdn_bw_q4_ab")?,
             gather_rows: kk("gather_rows")?,
         };
         let weights::WeightPlan { plans, layers, mtpw, head_mix, head, embd, n_attn: nkv, n_gdn: ngdn } = weights::plan(g, &hp, &weights::PlanCfg {

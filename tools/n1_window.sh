@@ -13,7 +13,7 @@
 #                by path; private data stays in $O/replay) -> TG / PP, draft acceptance, quality metrics, n-gram counters
 #                (/health ngram) per process
 # Server flags as tools/q8_window.sh (-c 131072 -ub 2048 --spec-draft-n-max 2 ...). Cap CAP_MIN (default 180) minutes.
-# Env: NO_BUILD=1 (skip ./build.sh), REPLAY_SET, BENCH_DIR (tools/env.sh), REPS (3), N1_ENV (extra env for the "on" runs, e.g. "XTX_Q4_NGRAM_COST=6.65,0.61,8.9"),
+# Env: NO_BUILD=1 (skip ./build.sh), REPLAY_SET, BENCH_DIR (tools/env.sh), REPS (3), N1_ENV (extra env for the "on" runs, e.g. "XTX_Q4_NGRAM_D=4"),
 #      XTX_Q4_MODEL. WINDOW_TEST=1: plumbing test next to other GPU workloads (<= 1.2 GiB, partial model, numbers meaningless).
 # Usage: tools/n1_window.sh [steps]
 set -uo pipefail

@@ -212,12 +212,13 @@ impl<'g> Q4<'g> {
             let rtl = rt.filter(|ly| Self::hcfuse(mx) >= 3 && crate::models::qwen4::model::router_fusable(&ly.router));
             let (wr, cnt) = match rtl { Some(ly) => (p(base, ly.router.off), vb.cnt.ptr), None => (null(), null()) };
             let _o = prof::op(|| wop("hc_mixer", &mx.down).lt("hc").tok(nb));
-            // Keep grid_barrier co-resident: single launch for nb <= 5 (unchanged), chunks of <= 4 tokens for nb > 5.
+            // the 64 workgroups of a token wait for each other (grid_barrier): at most 384 fit at once (6 tokens), else chunks of 4 tokens
             let mut b0 = 0;
             while b0 < nb {
-                let c = if nb <= 5 { nb } else { (nb - b0).min(4) };
+                let c = if nb <= 6 { nb } else { (nb - b0).min(4) };
+                let k = if c < 4 { &self.k.mixer } else { &self.k.mixer_n };
                 let opt = |ptr: *mut c_void, off: usize| if ptr.is_null() { null() } else { p(ptr, off) };
-                self.run(h, &self.k.mixer, (64, c as u32, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
+                self.run(h, k, (64, c as u32, 1), 256, &mut Args::new().ptr(p(base, mx.down.off)).i32(mx.down.nrows as i32)
                     .ptr(p(r, b0 * sz(HD))).ptr(opt(ya, b0 * sz(ytok))).ptr(opt(ysh, b0 * sz(D))).i32(ytok as i32)
                     .ptr(opt(wts, b0 * sz(9))).i32(na).ptr(opt(li_prev, b0 * sz(264))).ptr(p(base, mx.norm))
                     .ptr(p(vb.xnq.ptr, b0 * HD)).ptr(p(vb.xnd.ptr, b0 * sz(HD / 32))).ptr(p(vb.part.ptr, b0 * sz(HD / 32)))
@@ -1337,11 +1338,9 @@ impl Spec {
 impl<'g> SpecDecode for Q4<'g> {
     type Round = Spec;
     type Draft = DHead;
-    /// Fitted to RX 7900 XTX Qwen4 round timings (MTP2 7.27/7.84 ms vs MTP3 9.06/9.76 ms at short/32k):
-    /// T(nd) = 3.85 + 1.75 * nd + 0.020 * pos/1k (compact draft head) or c1 = 2.20 (full head).
-    /// Minimum nd = 2 (when max >= 2) so EMA never drops to 1; prior = 0.78 starts at nd=2 and promotes to 3 only
-    /// when conditional acceptance exceeds ~88-90%.
-    const COST: crate::core::spec::ndpol::CostModel = crate::core::spec::ndpol::CostModel { c0: 3.85, c1_full: 2.20, c1_compact: 1.75, cpos: 0.020, prior: 0.78, min: 2, min_from: 2 };
+    /// Measured on the RX 7900 XTX (2027-01-02): rounds of 1 / 2 / 3 / 4 drafts take 6.6 / 7.5 / 8.5 / 9.6 ms at 512 tokens and 7.7 / 8.6 / 9.7 / 10.9 ms at
+    /// 100k (compact draft head; the full head adds about 0.45 ms per draft). Minimum 2 drafts, so the average never drops to 1.
+    const COST: crate::core::spec::ndpol::CostModel = crate::core::spec::ndpol::CostModel { c0: 5.55, c1_full: 1.45, c1_compact: 1.00, cpos: 0.011, prior: 0.70, min: 2, min_from: 2 };
     fn has_mtp(&self) -> bool { self.mtp.is_some() }
     /// start of speculative decoding after a prefill: vt[0] = the sampled token, dpos = pos, par = 0, stats zero
     fn spec_start(&self, h: &Hip) -> Result<()> {
@@ -1577,7 +1576,7 @@ impl<'g> SpecRound<Q4<'g>> for Spec {
             if forced.is_none() || ng_round {
                 let mut after = out[1..].to_vec();
                 after.push(nx);
-                n.observe(&after);
+                n.observe(&after, self.last_nd);
             }
         }
         Ok((out, nx))

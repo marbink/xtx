@@ -124,8 +124,11 @@ difference is q8_0 minus the default (95 % interval, blocks of 128 tokens).
 
 - Wave32 `v_dot4_i32_iu8` GEMVs run batch-1 decode and batch 2–8 verify at 690–890 GB/s on large matrices.
 - Single-launch kernels fuse the hyper-connection mixer and router (`XTX_Q4_HCFUSE`, `XTX_Q4_MIXV`).
+- A verify of 4 or more tokens needs two precautions. Both keep the output bit-identical.
+  - The mixer workgroups of a token wait for each other. `q4_mixer_vs` uses 72 VGPRs instead of 138. Thus 384 workgroups fit on the GPU at the same time, not 240 (4 tokens need 256).
+  - The compiler limits a kernel to 96 VGPRs by default. From 4 tokens, this limit puts a wait between the loads of the dense GEMVs. `WAVES_NB` in `gemv.hip` removes the limit.
 - One fused kernel runs routed and shared MoE experts (`XTX_Q4_MOEFUSE`).
-- Register-resident GDN kernels fuse `ssm_beta_alpha` and prefetch weights into the Infinity Cache (`XTX_Q4_GDNPF`, `XTX_Q4_ATTPF`, `XTX_Q4_ABFUSE`).
+- Register-resident GDN kernels fuse `ssm_beta_alpha` (`XTX_Q4_ABFUSE`). The attention launch prefetches the `attn_output` weights into the Infinity Cache (`XTX_Q4_ATTPF`).
 - `xtx serve` pre-captures all active `hipGraph` objects at startup (`Spec::warmup` and `Decoder::warmup`) to prevent first-turn stalls.
 - A fast decode path handles single trailing prompt tokens (`XTX_Q4_LAST_DEC=1`), reducing multi-turn TTFT by 15–34%.
 - Fused `attn_idx_prep` kernels (`XTX_Q4_QSAFUSE`) run on `f16/f16`, hybrid `f16/q8_0`, and `q8_0/q8_0` caches with a pool-contiguous 4-key layout.
@@ -481,7 +484,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_TEST_VOCAB` | unset | tests only: keep the first V rows of the LM head |
 | `XTX_Q4_ROUTER_BF16` | unset (BF16 when every value is exact in BF16) | `0` = FP32 routers, any other value = force BF16 |
 | `XTX_Q4_ROUTER_BF16_LOG` | unset | print how many router values the BF16 rounding changes |
-| `XTX_Q4_GDNPF` | `96` | extra workgroups of the GDN launch prefetch `ssm_out` (`0` = off) |
+| `XTX_Q4_GDNPF` | `0` (off) | N extra workgroups of the GDN launch prefetch `ssm_out` |
 | `XTX_Q4_ATTPF` | `96` | extra workgroups of the decode / verify attention prefetch `attn_output` (`0` = off) |
 | `XTX_Q4_SCSEL` | off | QSA pool score and top-k select in one launch (`1` = on) |
 | `XTX_Q4_SCSEL_G` | `48` (at least 5) | workgroups of the `XTX_Q4_SCSEL` launch |
@@ -490,8 +493,7 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_SELATT_DEC` | on | decode attends through the selection list (`0` = gather + `fdx_hh`) |
 | `XTX_Q4_SEL2` | on | 12-bit histogram select `q4_idx_select2` / 3 (`0` = `q4_idx_select`) |
 | `XTX_Q4_SEL3` | on | 3-pass radix select for the rows above 8192 pools (needs `XTX_Q4_SEL2`) |
-| `XTX_Q4_MIXV_VGPR` | off | `q4_mixer_vs` mixer variant |
-| `XTX_Q4_MIXV` | on | `q4_mixer_v` (`0` = `q4_mixer`) |
+| `XTX_Q4_MIXV` | on | `q4_mixer_v`, and `q4_mixer_vs` for 4 or more tokens (`0` = `q4_mixer`) |
 | `XTX_Q4_SCOREP` | on | paged indexer score with packed wave sums |
 | `XTX_PLE_RAM` | off | `1` = the whole PLE table in host memory (11.5 GB), so no gather waits for the disk |
 | `XTX_VERIFY_LOAD` | off | `1` = read the weights back from the device after the load and compare them with the file |
@@ -552,7 +554,6 @@ The README table of `xtx` (before the model files) listed the main switches; thi
 | `XTX_Q4_NGRAM_D` | `7` with SuffixDecoding, else `4` | n-gram draft length |
 | `XTX_Q4_NGRAM_K` | `4` | n-gram match length (back-off down to `XTX_Q4_NGRAM_KMIN`) |
 | `XTX_Q4_NGRAM_KMIN` | `2` | smallest n-gram match length |
-| `XTX_Q4_NGRAM_COST` | built in | `plain,row,mtp_round` cost model of the n-gram gate (ms) |
 | `XTX_Q4_NGRAM_GATE` | the gate | `always`: every n-gram proposal is used (identity and stress tests) |
 | `XTX_Q4_NGSYNC_FULL` | off | `1`: full n-gram state sync |
 | `XTX_Q4_PAGED_PERM` | off | `1`: scrambled physical page allocator (parity tests) |

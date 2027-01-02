@@ -26,10 +26,15 @@ impl Hasher for FxHasher {
 }
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
-/// cost model (ms) of the gate: a plain 1-row step, each extra verify row, one MTP round (fitted to current Qwen4 7900 XTX)
+/// cost model (ms) of the gate, by the number of drafts: a round with copied drafts, a round with MTP drafts (Qwen4 on the RX 7900 XTX,
+/// short context, 2027-01-02; the depth adds nearly the same to both). Only the ratios matter.
 #[derive(Clone, Copy, Debug)]
-pub struct NgCost { pub plain: f64, pub row: f64, pub mtp_round: f64 }
-impl Default for NgCost { fn default() -> Self { NgCost { plain: 5.65, row: 0.55, mtp_round: 7.50 } } }
+pub struct NgCost { pub copy: [f64; 8], pub mtp: [f64; 8] }
+impl Default for NgCost {
+    fn default() -> Self {
+        NgCost { copy: [5.68, 5.98, 6.68, 7.53, 8.41, 9.47, 10.92, 11.8], mtp: [5.68, 6.57, 7.53, 8.50, 9.58, 10.7, 11.8, 12.9] }
+    }
+}
 
 /// SuffixDecoding switch (`XTX_Q4_SUFFIX`, default on; `0` = off): occurrence chains (up to 32-token
 /// backward suffix extension) + persistent cross-turn assistant response ring (preserved across `reset()`).
@@ -149,8 +154,9 @@ pub struct NgDraft {
     pub always: bool,
     /// EMA (0.3) of the accepted length of recent proposals, scored after the fact (also when MTP drafted)
     ema: f64,
-    /// EMA of the tokens emitted per MTP round (the gate's MTP rate)
+    /// EMA of the tokens emitted per MTP round and of its modelled time in ms (the gate's MTP rate)
     mtp_tpr: f64,
+    mtp_ms: f64,
     // statistics of this generation
     pub ng_rounds: u64, pub mtp_rounds: u64, pub ng_tokens: u64, pub mtp_tokens: u64,
     /// accepted draft count histogram of the n-gram rounds
@@ -172,7 +178,7 @@ impl NgDraft {
         let kmin = kmin.clamp(1, kmax);
         NgDraft { idx: (kmin..=kmax).rev().map(|k| Idx::new(k, false)).collect(), ctx: vec![], check_full: false,
                   suffix: false, resp_buf: vec![], resp_idx: (kmin..=kmax).rev().map(|k| Idx::new(k, true)).collect(),
-                  d: d.clamp(1, 7), cost, always: false, ema: 1.0, mtp_tpr: 2.59,
+                  d: d.clamp(1, 7), cost, always: false, ema: 1.0, mtp_tpr: 2.59, mtp_ms: cost.mtp[2],
                   ng_rounds: 0, mtp_rounds: 0, ng_tokens: 0, mtp_tokens: 0, hist: [0; 8], tot: [0; 4], pending_prop: vec![], used: false, rng: 1 }
     }
     pub fn with_suffix(mut self, on: bool) -> Self {
@@ -182,7 +188,7 @@ impl NgDraft {
         self
     }
     /// Enabled by default (XTX_Q4_NGRAM=0 turns it off; --ngram forces it on); XTX_Q4_NGRAM_D (7 with SuffixDecoding, else 4),
-    /// XTX_Q4_NGRAM_K (4, back-off down to 2), XTX_Q4_NGRAM_COST=plain,row,mtp_round (ms)
+    /// XTX_Q4_NGRAM_K (4, back-off down to 2)
     pub fn from_env(a: &[String], max_d: usize) -> anyhow::Result<Option<Self>> {
         let on = crate::flag(a, "--ngram") || std::env::var("XTX_Q4_NGRAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true);
         if !on { return Ok(None); }
@@ -191,27 +197,21 @@ impl NgDraft {
         let def_d = if suf { 7 } else { 4 };
         let d: usize = g("--ngram-d", "XTX_Q4_NGRAM_D").map(|v| v.parse()).transpose()?.unwrap_or(def_d).min(max_d);
         let k: usize = g("--ngram-k", "XTX_Q4_NGRAM_K").map(|v| v.parse()).transpose()?.unwrap_or(4);
-        let mut c = NgCost::default();
-        if let Some(s) = g("--ngram-cost", "XTX_Q4_NGRAM_COST") {
-            let v: Vec<f64> = s.split(',').map(|x| x.parse()).collect::<Result<_, _>>()?;
-            if v.len() != 3 { anyhow::bail!("--ngram-cost plain,row,mtp_round (ms)"); }
-            c = NgCost { plain: v[0], row: v[1], mtp_round: v[2] };
-        }
         let kmin: usize = std::env::var("XTX_Q4_NGRAM_KMIN").ok().map(|v| v.parse()).transpose()?.unwrap_or(2);
         if d == 0 || !(2..=4).contains(&k) || !(1..=k).contains(&kmin) { anyhow::bail!("n-gram: D 1..{max_d}, K 2..4, KMIN 1..K"); }
-        let mut n = Self::with_kmin(d, k, kmin, c).with_suffix(suf);
+        let mut n = Self::with_kmin(d, k, kmin, NgCost::default()).with_suffix(suf);
         n.always = std::env::var("XTX_Q4_NGRAM_GATE").map(|v| v == "always").unwrap_or(false);
         Ok(Some(n))
     }
     pub fn describe(&self) -> String {
-        format!("n-gram drafting: D {}, k {}..{}, {}{} (plain {} ms, row {} ms, MTP round {} ms)", self.d, self.idx[0].k, self.idx.last().map(|i| i.k).unwrap_or(0),
-                if self.always { "ALWAYS (gate off)" } else { "gated" }, if self.suffix { ", suffix+cross-turn" } else { "" }, self.cost.plain, self.cost.row, self.cost.mtp_round)
+        format!("n-gram drafting: D {}, k {}..{}, {}{}", self.d, self.idx[0].k, self.idx.last().map(|i| i.k).unwrap_or(0),
+                if self.always { "ALWAYS (gate off)" } else { "gated" }, if self.suffix { ", suffix+cross-turn" } else { "" })
     }
     /// start of a generation: keep `idx`/`ctx` so multi-turn prefix extensions update incrementally in `sync()`
     /// (verified via full prefix compare on first `sync()`), and preserve cross-turn `resp_buf`/`resp_idx`
     pub fn reset(&mut self) {
         self.check_full = true;
-        self.ema = 1.0; self.mtp_tpr = 2.59;
+        self.ema = 1.0; self.mtp_tpr = 2.59; self.mtp_ms = self.cost.mtp[2];
         self.ng_rounds = 0; self.mtp_rounds = 0; self.ng_tokens = 0; self.mtp_tokens = 0; self.hist = [0; 8];
         self.pending_prop.clear(); self.used = false;
     }
@@ -305,13 +305,9 @@ impl NgDraft {
         vec![]
     }
     /// gate: is the proposal (length l) expected to emit more tokens per ms than an MTP round?
-    /// Rows 1..=4 cost `cost.row` (~0.55 ms/row); rows 5..=7 cross the MoE expert-dedup saturation knee (~1.15 ms/row).
     pub fn worth(&self, l: usize) -> bool {
         if l == 0 { return false; }
-        let lo = l.min(4) as f64;
-        let hi = l.saturating_sub(4) as f64;
-        let round_ms = self.cost.plain + self.cost.row * lo + (self.cost.row * 2.1) * hi;
-        self.always || (self.ema + 1.0) / round_ms > self.mtp_tpr / self.cost.mtp_round
+        self.always || (self.ema + 1.0) / self.cost.copy[l.min(7)] > self.mtp_tpr / self.mtp_ms
     }
     /// proposal for this round, or None (MTP drafts). Remember it to score it after the round.
     pub fn propose(&mut self, hist: &[i32], pending: i32, vocab: i32) -> Option<Vec<i32>> {
@@ -331,8 +327,8 @@ impl NgDraft {
         self.pending_prop = p.clone();
         if self.used { Some(p) } else { None }
     }
-    /// after the round: emitted = the tokens known after pending (accepted drafts + the next pending token)
-    pub fn observe(&mut self, after: &[i32]) {
+    /// after the round: after = the tokens known after pending (accepted drafts + the next pending token), nd = the drafts of the round
+    pub fn observe(&mut self, after: &[i32], nd: usize) {
         let p = std::mem::take(&mut self.pending_prop);
         if !p.is_empty() {
             let acc = p.iter().zip(after).take_while(|(a, b)| a == b).count();
@@ -341,6 +337,7 @@ impl NgDraft {
         }
         self.mtp_rounds += 1; self.mtp_tokens += after.len() as u64; self.tot[1] += 1; self.tot[3] += after.len() as u64;
         self.mtp_tpr = 0.9 * self.mtp_tpr + 0.1 * after.len() as f64;
+        self.mtp_ms = 0.9 * self.mtp_ms + 0.1 * self.cost.mtp[nd.min(7)];
     }
     pub fn stats(&self) -> String {
         let r = self.ng_rounds + self.mtp_rounds;
@@ -408,13 +405,13 @@ mod tests {
     #[test]
     fn gate() {
         let mut n = ng();
-        // fresh EMA 1.0: (1 + 1) / (6.65 + 4 * 0.61) = 0.22 tokens/ms < MTP 2.59 / 8.9 = 0.29
+        // fresh EMA 1.0: (1 + 1) / 8.41 = 0.24 tokens/ms < MTP 2.59 / 7.53 = 0.34
         assert!(!n.worth(4));
-        // long acceptances raise the EMA: (3.7 + 1) / 9.09 = 0.52
-        for _ in 0..10 { n.pending_prop = vec![1, 2, 3, 4]; n.used = false; n.observe(&[1, 2, 3, 4, 5]); }
+        // long acceptances raise the EMA: (3.9 + 1) / 8.41 = 0.58
+        for _ in 0..10 { n.pending_prop = vec![1, 2, 3, 4]; n.used = false; n.observe(&[1, 2, 3, 4, 5], 2); }
         assert!(n.worth(4));
         // rejections lower it again
-        for _ in 0..10 { n.pending_prop = vec![1, 2, 3, 4]; n.used = true; n.observe(&[9, 9]); }
+        for _ in 0..10 { n.pending_prop = vec![1, 2, 3, 4]; n.used = true; n.observe(&[9, 9], 2); }
         assert!(!n.worth(4));
         assert!(!n.worth(0));
     }
