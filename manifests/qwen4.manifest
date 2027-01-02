@@ -9,6 +9,8 @@ lint     none
 path     src/models/qwen4/
 path     kernels/models/qwen4/
 path     tools/vision/
+path     tools/profiles/qwen4.sh
+path     tools/ref/serve_baseline.json
 path     tests/ref/qwen4_model.json
 path     tests/ref/chat4_cases.json
 # the model file (docs; its links in shared docs end with "<!-- @model qwen4 -->")

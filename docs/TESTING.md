@@ -12,13 +12,14 @@ weight-layout check, the model lint and the A/B comparison of two builds.
 | 0 | CPU logic: GGUF, tokenizer, chat template, dequantization reference, sampler, drafter, KV pool, server JSON | `tools/test_all.sh --tier0` | no | no | 30 s |
 | 1 | GPU kernels against a CPU reference | `tools/test_all.sh --gpu` | yes, 300 MiB | no | 30 s |
 | 2 | Greedy output of 21 prompts is identical to the reference | `tools/test_all.sh --gate` | yes, full | yes | 5 min |
-| 3 | Speed (prefill, decode, MTP2, TTFT) and logits (KL) | `tools/test_all.sh --perf` | yes, full | yes | 20 min |
+| 3 | Speed (prefill, decode, MTP2, TTFT) and logits (KL) | `tools/test_all.sh --perf` | yes, full | yes | 30 min |
 | 4 | GPU time per kernel group | `tools/test_all.sh --prof` | yes, full | yes | 3 min |
 | R | Kernel resources: VGPR, occupancy, LDS, scratch, spills | `tools/test_all.sh --res` | no | no | 1 s |
 | C | Kernel code hash: the instructions of each kernel (and the resources) | `tools/test_all.sh --code-hash` | no | no | 20 s |
 | L | Weight layout: tensor offsets, padding and conversions of the loader plan | `tools/test_all.sh --layout` | no | no (`--model`: yes) | 1 s |
 | N | Model lint: model names and constants outside the model modules (report only) | `tools/test_all.sh --lint` | no | no | 1 s |
 | T | Launch trace: each kernel launch, grid, block, LDS, arguments | `tools/test_all.sh --trace` (run `decode`; all runs: `tools/trace_gate.sh check --runs all`) | yes, full | yes | 1.5 min (all runs: 12 min) |
+| S | Speed of the server with the flags of real use, for each supported model: single requests, requests at the same time, images | `tools/test_all.sh --serve` (short version: `--serve-quick`) | yes, full | yes | 20 min |
 | A/B | Speed and logits of two builds, measured alternately | `tools/ab_compare.sh --ref-tree DIR` | yes, full | yes | 6 min (quick) |
 | MTP | Speculative decoding: verify rows, acceptance, round time, server identity | `tools/test_all.sh --mtp` | yes, full | yes | 30 to 55 min |
 
@@ -653,6 +654,32 @@ when a concurrent stream does not give the same output as its single-user run, w
 the best-round aggregate tg of a scenario drops more than 3 %. The shared-prefix scenario has two modes (prefix cache hit
 or miss, about 5 % apart), so the gate uses the best round of each build. The result goes to `report.txt` in the output
 directory. The server check (`tools/mtp_server_check.sh`, `--np "1 3"`) covers the correctness of the same paths.
+
+### Server speed gate
+
+Command: `tools/serve_gate.sh [MODEL...]` (or `tools/test_all.sh --serve`). Run it for all models before each push. Use `--quick`
+after a change.
+
+The tool starts `xtx serve` with the flags of real use and sends requests through HTTP. `tools/serve_gate.py` gives the
+definition of each metric.
+
+| Group | Requests |
+|---|---|
+| `short` | 12 short prompts, one at a time |
+| `d<N>` | A prompt of N tokens: new text, the same text again without the prompt cache, then the next turn |
+| `par<N>` | N conversations of 8000 tokens at the same time |
+| `join` | A new prompt of 8000 tokens arrives during an answer |
+| `img` | Small, medium and large images, then an image that arrives during an answer. Only for a model with image input |
+
+Each server start gives one value for each metric. The gate compares the median of the starts with the baseline of the model.
+The limit of a metric is 1.5 times the spread of the baseline starts. It is not less than 3 % for a speed and 5 % for a time.
+The time of the first token with new text (`cold`) and the longest pause (`gap`) only give a warning.
+
+The flags, the depths and the path of the baseline are in the profile of the model (`tools/profiles/<name>.sh`, `SERVE_*`).
+To add a model, add these values and write its baseline.
+
+To write a baseline, use the build of `main`: `tools/serve_gate.sh --image IMAGE --write-baseline` (5 starts). Then measure the
+local commits with `tools/serve_gate.sh`. The baseline is valid only for the same `CORPUS` files and the same PC.
 
 ### Tool profiles
 

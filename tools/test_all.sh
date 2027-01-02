@@ -3,7 +3,7 @@
 # and exits non-zero. Everything runs in the dev container (tools/env.sh); nothing here stops or kills another process.
 #
 # Usage: tools/test_all.sh [--tier0] [--res] [--code-hash] [--layout] [--lint] [--gpu] [--gate] [--trace] [--perf] [--prof]
-#                          [--mtp] [--mtp-ref DIR] [--all] [--build] [--model] [--wait S]
+#                          [--serve] [--serve-quick] [--mtp] [--mtp-ref DIR] [--all] [--build] [--model] [--wait S]
 #   --tier0   Tier 0: CPU tests (`cargo test`), no GPU, no model. About 30 s with the build.
 #   --res     kernel resource check (tools/kernel_resources.py check: VGPR, occupancy, LDS, scratch, spills against
 #             tools/ref/kernel_resources.json). No GPU, about 1 s.
@@ -17,8 +17,10 @@
 #   --gpu     Tier 1: GPU kernel parity tests (small buffers, about 300 MiB of VRAM). About 30 s.
 #   --gate    Tier 2: greedy identity gate (tools/ident_gate.sh, full model). About 5 min.
 #   --trace   launch trace check (tools/trace_gate.sh check against tools/ref/launch_trace.json, full model). About 1.5 min.
-#   --perf    Tier 3: performance gate + KL check (tools/perf_gate.sh, tools/kl_gate.sh check, full model). About 20 min.
+#   --perf    Tier 3: performance gate + KL check (tools/perf_gate.sh, tools/kl_gate.sh check, full model). Both models. About 30 min.
 #   --prof    Tier 4: profile regression check (tools/prof_gate.sh, full model). About 3 min.
+#   --serve   server speed gate of each supported model: single requests, requests at the same time, images
+#             (tools/serve_gate.sh). --serve-quick: the short version. Not part of --all: run it before each push.
 #   --mtp     MTP suite (tools/mtp_gate.sh: check, generate, long context, teacher-forced, server identity; full model).
 #             About 30 min (55 min with --mtp-ref). Not part of --all.
 #   --mtp-ref DIR  result directory of the reference build (tools/mtp_gate.sh --tree <its tree>): the MTP suite then runs
@@ -34,15 +36,16 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
 . tools/gpu_wait.sh
-T0=0; T1=0; T2=0; T3=0; T4=0; TM=0; TR=0; TT=0; TC=0; TL=0; TN=0; MTPREF=; BUILD=0; MODEL=0; WAIT=0
+T0=0; T1=0; T2=0; T3=0; T4=0; TM=0; TR=0; TT=0; TC=0; TL=0; TN=0; TS=; MTPREF=; BUILD=0; MODEL=0; WAIT=0
 [ $# -eq 0 ] && T0=1
 while [ $# -gt 0 ]; do case "$1" in
   --tier0) T0=1;; --gpu) T1=1;; --gate) T2=1;; --perf) T3=1;; --prof) T4=1;; --res) TR=1;; --trace) TT=1;;
   --code-hash) TC=1;; --layout) TL=1;; --lint) TN=1;;
   --all) T0=1; T1=1; T2=1; T3=1; T4=1; TR=1; TT=1; TC=1; TL=1; TN=1;;
+  --serve) TS=full;; --serve-quick) TS=--quick;;
   --mtp) TM=1;; --mtp-ref) MTPREF=$2; TM=1; shift;;
   --build) BUILD=1;; --model) MODEL=1;; --wait) WAIT=$2; shift;;
-  -h|--help) sed -n 2,31p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+  -h|--help) sed -n 2,33p "$0"; exit 0;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 mkdir -p rust-home out
 RESULTS=()
 step() {  # step NAME CMD...: run, record the time and the verdict, stop on failure
@@ -87,8 +90,13 @@ mkdir -p out/test
 [ $T2 -eq 1 ] && step "Tier 2 identity gate" tools/ident_gate.sh --wait "$WAIT"
 [ $TT -eq 1 ] && step "launch trace check" tools/trace_gate.sh check --wait "$WAIT"
 [ $T3 -eq 1 ] && step "Tier 3 performance gate" tools/perf_gate.sh --wait "$WAIT"
+[ $T3 -eq 1 ] && step "Tier 3 performance gate (Muse)" tools/perf_gate.sh --profile muse --wait "$WAIT" # @model muse
 [ $T3 -eq 1 ] && step "Tier 3 KL check" tools/kl_gate.sh check --wait "$WAIT"
 [ $T4 -eq 1 ] && step "Tier 4 profile check" tools/prof_gate.sh --wait "$WAIT"
+if [ -n "$TS" ]; then
+  [ "$TS" = full ] && TS=
+  step "server speed gate" tools/serve_gate.sh --wait "$WAIT" $TS
+fi
 if [ $TM -eq 1 ]; then
   MTPOUT=out/mtp/test-$(date +%Y%m%d-%H%M%S)
   step "MTP suite" tools/mtp_gate.sh --wait "$WAIT" --out "$MTPOUT" ${MTPREF:+--tf-ref "$MTPREF"}

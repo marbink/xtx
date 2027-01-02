@@ -51,3 +51,11 @@ PROF_TRACE_REF=$PROF_REF/launch_trace.json
 PROF_PERF_DEPTHS="4096 32768"
 prof_perf_cmd() { echo "decode-bench $PROF_MODEL --tokens-file /w/$1 --prompt-len $2 --ctx $(( $2 + 512 )) --ub 512 --n 128 --runs 4"; }
 PROF_PERF_BASE=$PROF_REF/perf_baseline.json
+
+# server speed gate (tools/serve_gate.sh): three slots with the DFlash2 drafter; the engine has no image input for this model
+SERVE_FLAGS="-m $PROF_MODEL -md ${XTX_MUSE_DRAFT:-/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf}
+ -c 49152 -np 3 --cache-ram 1024 --jinja"
+SERVE_VRAM_MB=20480
+SERVE_DEPTHS=4096,32768
+SERVE_PAR=2,3
+SERVE_BASE=$PROF_REF/serve_baseline.json
