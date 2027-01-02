@@ -1599,9 +1599,11 @@ impl<'g> Q4<'g> {
                     q8x(x.xn16, HD, mx.down.k)?;
                     gemm8(base, &mx.down, nr, li, HC_DOWN_PAD, 64, false)?;
                 } else {
-                    // 64-row M tiles (2x the workgroups of BM 128 for this K 8192 x 384 GEMM; same per-output WMMA chain)
+                    // 260 rows: 2 full N tiles + the 4 gate rows; else 384 rows in 64-row M tiles (the same per-output WMMA chain)
                     self.launches.set(self.launches.get() + 1);
-                    pk.gemm(h, mx.down.q.unwrap(), p(base, mx.down.off), 0, mx.down.k, nr, x.xn16, HD, null(), li, HC_DOWN_PAD, u, null(), null(), 0, 64)?;
+                    if !pk.gemm_tail(h, mx.down.q.unwrap(), p(base, mx.down.off), mx.down.k, mx.down.nrows, x.xn16, HD, li, HC_DOWN_PAD, u)? {
+                        pk.gemm(h, mx.down.q.unwrap(), p(base, mx.down.off), 0, mx.down.k, nr, x.xn16, HD, null(), li, HC_DOWN_PAD, u, null(), null(), 0, 64)?;
+                    }
                 }
                 let _o = prof::op(|| Op::new("hc_lo").lt("hc").tok(u));
                 self.run(h, &self.k.b_lo, (u as u32, 1, 1), 256, &mut Args::new().ptr(li).ptr(x.lo16))?;

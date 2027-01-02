@@ -876,6 +876,51 @@ static __device__ __forceinline__ void gemm_pl_impl(const uint8_t * __restrict__
                 }
     }
 }
+// Narrow N tile: the last ntv <= 16 weight rows (from row n0) for 128 X rows per workgroup, one wave per 16 X rows. No LDS: the A
+// fragments come from global memory and the B fragment is the ntv rows, dequantised as in gemm_pl_impl (lanes past ntv repeat the
+// last row and are not written). Each output gets the same WMMA chain as in the 128-row tile: bit-identical.
+// K % 128 == 0; types without a lookup table (FDQ<T>::LT == 0).
+template <class T>
+static __device__ __forceinline__ void gemm_tail_impl(const uint8_t * __restrict__ W, int K, const _Float16 * __restrict__ X, int ldx,
+        float * __restrict__ Y, int ldy, int M, int n0, int ntv) {
+    static_assert(FDQ<T>::LT == 0, "gemm_tail_impl: type with a lookup table");
+    constexpr int GPB = T::QK / 32, D = 4;             // D: groups of 32 K in flight
+    const int lane = threadIdx.x & 31, r0 = blockIdx.x * 128 + (threadIdx.x >> 5) * 16;
+    if (r0 >= M) return;
+    const int l = lane & 15, rr = r0 + l < M ? r0 + l : r0;
+    const _Float16 * xr = X + (long long) rr * ldx;
+    const uint8_t * wl = W + (long long)(n0 + min(l, ntv - 1)) * ((long long)(K / T::QK) * T::BYTES);
+    typename FDS<T>::R raw[D];
+    h16x16 xa[D][2];
+    f32x8 acc = {};
+    auto ld = [&](int sl, int g) __attribute__((always_inline)) {
+        raw[sl] = FDS<T>::load(wl + (g / GPB) * T::BYTES, g % GPB);
+        xa[sl][0] = *(const h16x16 *)(xr + g * 32);
+        xa[sl][1] = *(const h16x16 *)(xr + g * 32 + 16);
+    };
+    auto use = [&](int sl, int g) __attribute__((always_inline)) {
+        uint32_t o[16];
+        FDS<T>::deqr(raw[sl], g % GPB, o, nullptr);
+        h16x16 b[2];
+        __builtin_memcpy(b, o, 64);
+        acc = wmma(xa[sl][0], b[0], acc);
+        acc = wmma(xa[sl][1], b[1], acc);
+    };
+    const int NG = K / 32;
+#pragma unroll
+    for (int sl = 0; sl < D; ++sl) ld(sl, sl);
+    for (int g = 0; g < NG - D; g += D) {
+#pragma unroll
+        for (int sl = 0; sl < D; ++sl) { use(sl, g + sl); ld(sl, g + sl + D); }
+    }
+#pragma unroll
+    for (int sl = 0; sl < D; ++sl) use(sl, NG - D + sl);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const int r = r0 + 2 * v + (lane >> 4);
+        if (r < M && l < ntv) Y[(long long) r * ldy + n0 + l] = acc[v];
+    }
+}
 #define GEMM_PL_ARGS const uint8_t * W, long long es, int K, const _Float16 * X, int ldx, const int * xr
 #define GEMM_PL_KERNELS(name, T, P) \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name##_m64_fd_pl##P(GEMM_PL_ARGS, float * Y, int ldy, int M, const int * tl, const int * nt) { \

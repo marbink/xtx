@@ -10,6 +10,14 @@ XTX_FOR_FD_TYPES(GEMM_FD_KERNELS)
 XTX_FOR_PL_TYPES(GEMM_PL_ALL)
 XTX_FOR_PL_TYPES(GEMM_PL_H)
 XTX_FOR_PL_TYPES(GEMM_PL_W4_ALL)
+// GEMM of nw weight rows with 0 < nw % 128 <= 16: BM X rows per workgroup for the full N tiles, gemm_tail_impl for the last rows.
+// grid ceil(M / BM) x ceil(nw / 128)
+#define GEMM_TAIL(BM) \
+    extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_m##BM##_tail(const uint8_t * W, int K, const _Float16 * X, int ldx, float * Y, int ldy, int M, int nw) { \
+        const int n0 = nw / 128 * 128; \
+        if ((int) blockIdx.y * 128 < n0) { if ((int) blockIdx.x * BM < M) gemm_pl_impl<T_Q8_0, BM, false, 0, 1>(W, 0, K, X, ldx, nullptr, Y, ldy, M, nullptr, nullptr); } \
+        else gemm_tail_impl<T_Q8_0>(W, K, X, ldx, Y, ldy, M, n0, nw - n0); }
+GEMM_TAIL(32) GEMM_TAIL(64) GEMM_TAIL(96)
 extern "C" __global__ void __launch_bounds__(128) gemmw_bf16(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M, int split) { gemmw_impl<false>(W, K, N, X, ldx, Y, ldy, M, split); }
 extern "C" __global__ void __launch_bounds__(128) gemmw_f32(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M, int split) { gemmw_impl<true>(W, K, N, X, ldx, Y, ldy, M, split); }
 extern "C" __global__ void __launch_bounds__(256) gemmf_f32(const uint8_t * W, int K, int N, const float * X, int ldx, float * Y, int ldy, int M) { gemmf_impl<T_F32>(W, K, N, X, ldx, Y, ldy, M); }

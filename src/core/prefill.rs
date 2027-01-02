@@ -18,6 +18,8 @@ pub struct PK {
     gemm: HashMap<(QType, u32), Kernel>,
     /// gemm_*_sw: gate/up GEMM + swiglu epilogue (XTX_Q4_SWIGLU_EPI)
     gemm_sw: HashMap<(QType, u32), Kernel>,
+    /// gemm_q8_0_m{32,64,96}_tail (PK::gemm_tail); empty: not the default pipelined kernels
+    gemm_q8_tail: Vec<Kernel>,
     gemmf: HashMap<QType, Kernel>,
     gemmw: HashMap<QType, Kernel>,
     /// prefill flash attention per KV format (key: KvFmt::tag), decode/verify attention per (format, tokens 1..=5)
@@ -233,6 +235,8 @@ impl PK {
             // the 256-row tile with 64 x 64 wave tiles (plain GEMM; masks 1, 3, 11): used by PK::gemm, see gemm_bm256
             if let Some(v @ (1 | 3 | 11)) = pl { gemm.insert((q, 256), h.kernel(&mg, &format!("gemm_{}_m256_fd_pl{v}", q.kname().unwrap()))?); }
         }
+        let tails: &[u32] = if gemm_h.contains_key(&(QType::Q8_0, 64)) { &[32, 64, 96] } else { &[] };
+        let gemm_q8_tail = tails.iter().map(|bm| h.kernel(&mg, &format!("gemm_q8_0_m{bm}_tail"))).collect::<Result<Vec<_>>>()?;
         let mut gemmf = HashMap::new();
         gemmf.insert(QType::F32, h.kernel(&mg, "gemmf_f32")?);
         gemmf.insert(QType::BF16, h.kernel(&mg, "gemmf_bf16")?);
@@ -274,7 +278,7 @@ impl PK {
         }
         Ok(Self {
             fattn_qsa, fdxs_sel,
-            gemm, gemm_sw, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: opts().dec_attn.clone(), merge: ka("attn_merge2")?, fdxs: ka("fdxs_hh")?, merge_bs: ka("attn_merge_bs")?, prep_b: ka("attn_prep_b")?,
+            gemm, gemm_sw, gemm_q8_tail, gemmf, gemmw, fattn, fattn_t, fdq, fdw, fdx, dec_attn: opts().dec_attn.clone(), merge: ka("attn_merge2")?, fdxs: ka("fdxs_hh")?, merge_bs: ka("attn_merge_bs")?, prep_b: ka("attn_prep_b")?,
             swiglu: kp("swiglu_b")?, q4_up_mix: kp("q4b_up_mix")?, route: kp("moe_route_b")?, count: kp("moe_count")?,
             scan: kp("moe_scan")?, scatter: kp("moe_scatter")?, ring: kp("gdn_ring_b")?, gpre: kp("gdn_pre_b")?,
             gscan: kp("gdn_scan_b")?, gscan_c: kp("gdn_scan_c")?,
@@ -306,6 +310,18 @@ impl PK {
         if gx == 0 { return Ok(()); }
         h.run(kern, (gx as u32, (nrows / 128) as u32, 1), 256, &mut Args::new().ptr(w).i64(estride as i64).i32(k as i32)
             .ptr(x).i32(ldx as i32).ptr(xrows).ptr(y).i32(ldy as i32).i32(m as i32).ptr(tiles).ptr(ntiles))
+    }
+    /// Dense Q8_0 GEMM of nw weight rows, 0 < nw % 128 <= 16, without the padding rows that PK::gemm computes: the same bits in the
+    /// columns < nw, the others are not written. X rows per workgroup: the smallest of 32, 64, 96 with at most one full workgroup
+    /// per WGP (48), because a second round on a part of the WGPs costs as much as a full one. Ok(false): not available, use PK::gemm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_tail(&self, h: &Hip, q: QType, w: *mut c_void, k: usize, nw: usize, x: *mut c_void, ldx: usize, y: *mut c_void,
+                     ldy: usize, m: usize) -> Result<bool> {
+        if q != QType::Q8_0 || self.gemm_q8_tail.is_empty() || !(1..=16).contains(&(nw % 128)) || k % 128 != 0 || m == 0 { return Ok(false); }
+        let i = [32, 64].iter().position(|&bm| m.div_ceil(bm) * (nw / 128) <= 48).unwrap_or(2);
+        h.run(&self.gemm_q8_tail[i], (m.div_ceil([32, 64, 96][i]) as u32, nw.div_ceil(128) as u32, 1), 256, &mut Args::new().ptr(w).i32(k as i32)
+            .ptr(x).i32(ldx as i32).ptr(y).i32(ldy as i32).i32(m as i32).i32(nw as i32))?;
+        Ok(true)
     }
     /// XTX_Q4_F16EPI: an f16-output kernel exists for type q (None: not a quantised GEMM type) and tile rows bm
     pub fn has_h(&self, q: Option<QType>, bm: u32) -> bool { q.map(|q| self.gemm_h.contains_key(&(q, bm))).unwrap_or(false) }

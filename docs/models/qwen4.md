@@ -138,6 +138,7 @@ difference is q8_0 minus the default (95 % interval, blocks of 128 tokens).
 ### Prefill (`kernels/core/gemm.hip`, `kernels/models/qwen4/attn_q4.hip`, `prefill_q4.hip`, `big4.hip`, `q4.hip`)
 
 - RDNA3 FP16 WMMA GEMMs use software-pipelined K-loops (`XTX_Q4_GEMM_PIPE=1`), fast packed-f16 dequantisation (`XTX_Q4_DEQ_FAST`), fused SwiGLU epilogues (`XTX_Q4_SWIGLU_EPI`), and FP16 outputs (`XTX_Q4_F16EPI=all`).
+- The hyper-connection `down` product has 260 weight rows. Two full tiles of 128 rows and one narrow tile of 4 rows compute it, without padding rows. The number of tokens per workgroup (32, 64 or 96) is the smallest that gives each WGP a maximum of one full workgroup (`PK::gemm_tail`). The results are bit-identical to the padded product.
 - Persistent work-stealing MoE WMMA uses 2 tile buckets (`BM=128` and `BM=64`) in LPT order (`XTX_Q4_MOE_PERSIST`, `XTX_Q4_MOE_LPT`).
 - The hyper-connection residual stream uses FP16 storage with 16-byte loads and stores (`XTX_Q4_HC_F16`).
 - Prefill uses balanced 8-token FP16 GDN pre-conv (`XTX_Q4_GDN_PRE8H`), a two-stage parallel WY WMMA GDN scan (`XTX_Q4_GDN_WY=1`), and BF16 WMMA for router, `ple_kv`, and `idx_proj` (`XTX_Q4_WMMAF=2`).

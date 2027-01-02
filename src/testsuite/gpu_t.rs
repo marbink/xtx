@@ -296,6 +296,32 @@ fn gpu_gemm_matches_cpu_reference() {
     }
 }
 
+/// PK::gemm_tail (260 rows): the same bits as PK::gemm over the padded 384 rows; the padding columns and the rows >= m are not written
+#[test]
+#[ignore = "GPU"]
+fn gpu_gemm_tail_matches_padded_gemm() {
+    let _l = GPU_LOCK.lock().unwrap();
+    let g = G::new();
+    let pk = PK::load(&g.h).unwrap();
+    let mut r = Rng::new(304);
+    let (k, nw, pad, nul) = (512usize, 260usize, 384usize, std::ptr::null_mut());
+    let w = g.up(&qref::random_blocks(crate::core::gguf::QType::Q8_0, pad * k / 32, &mut r));
+    for m in [1usize, 15, 100, 512, 768, 769, 1500, 1536, 1537, 2047, 2048] {
+        let dx = g.up(&hb(&(0..m * k).map(|_| f32_to_f16(r.f32())).collect::<Vec<u16>>()));
+        let dy = g.out(m * pad * 4);
+        pk.gemm(&g.h, crate::core::gguf::QType::Q8_0, w.ptr, 0, k, pad, dx.ptr, k, nul, dy.ptr, pad, m, nul, nul, 0, 64).unwrap();
+        let want = g.down(&dy, m * pad * 4, "gemm padded");
+        let dt = g.up(&vec![0xA5u8; (m + 1) * pad * 4]);
+        assert!(pk.gemm_tail(&g.h, crate::core::gguf::QType::Q8_0, w.ptr, k, nw, dx.ptr, k, dt.ptr, pad, m).unwrap());
+        let mut got = vec![0u8; (m + 1) * pad * 4];
+        g.h.d2h(&mut got, &dt).unwrap();
+        for i in 0..(m + 1) * pad {
+            let e = if i / pad < m && i % pad < nw { &want[4 * i..4 * i + 4] } else { &[0xA5u8; 4][..] };
+            assert_eq!(&got[4 * i..4 * i + 4], e, "m={m} row {} col {}", i / pad, i % pad);
+        }
+    }
+}
+
 #[test]
 #[ignore = "GPU"]
 fn gpu_argmax_rows_ties_and_infinities() {
